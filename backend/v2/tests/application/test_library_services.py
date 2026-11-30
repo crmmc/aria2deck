@@ -12,7 +12,7 @@ from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.library.download import LibraryDownloadService
 from aria2deck.application.library.leases import ReadLeaseManager
-from aria2deck.application.library.models import StorageDeleteOutcome
+from aria2deck.application.library.models import StorageDeleteOutcome, UserGuard
 from aria2deck.application.library.queries import LibraryQueryService
 from aria2deck.domain.content import ContentDeletionState, ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -188,6 +188,7 @@ def _make_services(
     download = LibraryDownloadService(
         uow_factory=uow_factory,
         repository_factory=repository,
+        account_repository_factory=lambda uow: AccountRepository(uow.connection),  # type: ignore[attr-defined]
         leases=leases,
         content_store=store,
     )
@@ -554,6 +555,58 @@ async def test_open_download_resolves_targets_ranges_and_ownership(tmp_path: Pat
     _, _, leases = _make_services(database, clock, store)[:3]
     assert leases.in_flight(file_content) == 0
     assert leases.in_flight(dir_content) == 0
+
+
+async def test_open_download_enforces_user_guard_in_same_transaction(tmp_path: Path) -> None:
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    content_id, file_id = await _seed_file(database, user_id, 1)
+    async with SQLiteUnitOfWork(database) as uow:
+        generation = (
+            await AccountRepository(uow.connection).get_user(user_id)
+        ).credential_generation
+    store = FakeStore(tmp_path / "downloads")
+    _, _, leases, download = _make_services(database, clock, store)
+
+    target = await download.open_download(
+        user_id=user_id, file_id=file_id, expected_user=UserGuard(user_id, generation)
+    )
+    assert target.total_size == 10
+    await download.release(target)
+
+    # 凭证代数不符（改密后）→ 401，与归属查询同一事务。
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id, file_id=file_id, expected_user=UserGuard(user_id, generation + 1)
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert str(caught.value) == "链接已失效"
+
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE users SET status = 'frozen' WHERE id = :id"), {"id": user_id}
+        )
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id, file_id=file_id, expected_user=UserGuard(user_id, generation)
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE users SET status = 'active', pending_delete = 1 WHERE id = :id"),
+            {"id": user_id},
+        )
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id, file_id=file_id, expected_user=UserGuard(user_id, generation)
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert leases.in_flight(content_id) == 0  # 准入失败不取读租约。
+
+    # 不传 expected_user 时行为与现在完全一致：状态拦截交给会话层。
+    target = await download.open_download(user_id=user_id, file_id=file_id)
+    await download.release(target)
 
 
 async def test_iter_chunks_streams_exact_bytes_and_releases_on_completion(

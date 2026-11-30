@@ -203,6 +203,26 @@
         }
       }
     },
+    "/api/v2/dl/{token}/{filename}": {
+      "get": {
+        "parameters": [
+          "Range",
+          "filename",
+          "token"
+        ],
+        "responses": {
+          "200": "none",
+          "400": "ErrorResponse",
+          "401": "ErrorResponse",
+          "404": "ErrorResponse",
+          "409": "ErrorResponse",
+          "416": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
     "/api/v2/files": {
       "delete": {
         "parameters": [],
@@ -234,6 +254,19 @@
         }
       }
     },
+    "/api/v2/files/download-links": {
+      "post": {
+        "parameters": [],
+        "responses": {
+          "200": "DownloadLinksResponse",
+          "401": "ErrorResponse",
+          "403": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
     "/api/v2/files/{file_id}": {
       "patch": {
         "parameters": [
@@ -244,26 +277,6 @@
           "401": "ErrorResponse",
           "404": "ErrorResponse",
           "409": "ErrorResponse",
-          "422": "ErrorResponse",
-          "429": "ErrorResponse",
-          "500": "ErrorResponse"
-        }
-      }
-    },
-    "/api/v2/files/{file_id}/download": {
-      "get": {
-        "parameters": [
-          "Range",
-          "file_id",
-          "path"
-        ],
-        "responses": {
-          "200": "none",
-          "400": "ErrorResponse",
-          "401": "ErrorResponse",
-          "404": "ErrorResponse",
-          "409": "ErrorResponse",
-          "416": "ErrorResponse",
           "422": "ErrorResponse",
           "429": "ErrorResponse",
           "500": "ErrorResponse"
@@ -968,6 +981,42 @@
         "reserved_bytes",
         "total_bytes",
         "used_bytes"
+      ]
+    },
+    "DownloadLinkEntry": {
+      "fields": [
+        "file_id",
+        "path"
+      ],
+      "required": [
+        "file_id"
+      ]
+    },
+    "DownloadLinkItem": {
+      "fields": [
+        "error",
+        "filename",
+        "index",
+        "url"
+      ],
+      "required": [
+        "index"
+      ]
+    },
+    "DownloadLinksRequest": {
+      "fields": [
+        "entries"
+      ],
+      "required": [
+        "entries"
+      ]
+    },
+    "DownloadLinksResponse": {
+      "fields": [
+        "links"
+      ],
+      "required": [
+        "links"
       ]
     },
     "DownloadOptionsRequest": {

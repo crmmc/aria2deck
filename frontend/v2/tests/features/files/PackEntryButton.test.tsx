@@ -459,10 +459,25 @@ describe("PackRecordsPopover 关闭与焦点", () => {
 });
 
 describe("PackEntryButton 真实操作", () => {
-  it("下载 done 产物使用 output.user_file_id 与真实文件名", async () => {
-    mockFetch.mockResolvedValue(json(200, listEnvelope([
-      pack({ output_name: "record.zip", output: { user_file_id: 42, display_name: "actual.zip", size: 2048 } }),
-    ])));
+  const doneTask = pack({
+    output_name: "record.zip",
+    output: { user_file_id: 42, display_name: "actual.zip", size: 2048 },
+  });
+
+  function mockPackWorld(issue: unknown) {
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/files/download-links" && init?.method === "POST") {
+        expect(JSON.parse(init.body as string)).toEqual({ entries: [{ file_id: 42 }] });
+        return json(200, issue);
+      }
+      return json(200, listEnvelope([doneTask]));
+    });
+  }
+
+  it("下载 done 产物先签发临时链接，再用链接触发下载", async () => {
+    mockPackWorld({
+      links: [{ index: 0, url: "/api/v2/dl/tok42/actual.zip", filename: "actual.zip", error: null }],
+    });
     const clicked: HTMLAnchorElement[] = [];
     const clickSpy = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function click(this: HTMLAnchorElement) {
       clicked.push(this);
@@ -471,10 +486,46 @@ describe("PackEntryButton 真实操作", () => {
       renderEntry();
       await openPopover();
       fireEvent.click(screen.getByRole("button", { name: "下载 record.zip" }));
-      expect(clicked).toHaveLength(1);
-      expect(clicked[0].getAttribute("href")).toBe("/api/v2/files/42/download");
-      expect(clicked[0].download).toBe("actual.zip");
+      await waitFor(() => expect(clicked).toHaveLength(1));
+      expect(clicked[0].getAttribute("href")).toBe("http://localhost/api/v2/dl/tok42/actual.zip");
+      // 不再由前端猜文件名：交给服务端 Content-Disposition。
+      expect(clicked[0].getAttribute("download")).toBeNull();
       expect(await screen.findByText("已触发打包文件下载: record.zip")).toBeInTheDocument();
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("签发逐项失败时不触发下载并提示", async () => {
+    mockPackWorld({
+      links: [{ index: 0, url: null, filename: null, error: { code: "not_found", message: "用户文件不存在" } }],
+    });
+    const clickSpy = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      renderEntry();
+      await openPopover();
+      fireEvent.click(screen.getByRole("button", { name: "下载 record.zip" }));
+      expect(await screen.findByText("未能生成链接：文件不存在或无权访问")).toBeInTheDocument();
+      expect(clickSpy).not.toHaveBeenCalled();
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("签发请求被拒绝时提示下载失败且不触发下载", async () => {
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/files/download-links" && init?.method === "POST") {
+        return json(404, { error: { code: "not_found", message: "用户文件不存在" } });
+      }
+      return json(200, listEnvelope([doneTask]));
+    });
+    const clickSpy = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      renderEntry();
+      await openPopover();
+      fireEvent.click(screen.getByRole("button", { name: "下载 record.zip" }));
+      expect(await screen.findByText("下载失败: 用户文件不存在")).toBeInTheDocument();
+      expect(clickSpy).not.toHaveBeenCalled();
     } finally {
       clickSpy.mockRestore();
     }

@@ -8,10 +8,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from aria2deck.api.files import download_file
-from aria2deck.application.accounts.models import Principal
+from aria2deck.api.files import download_by_link
+from aria2deck.application.library.download_links import LinkGrant
 from aria2deck.application.library.models import DownloadTarget
-from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.packs import PackSourceSnapshot
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
@@ -336,96 +335,6 @@ def test_directory_entries_contract(client: TestClient, settings: Settings) -> N
     )
 
 
-def test_download_full_and_partial_ranges(client: TestClient, settings: Settings) -> None:
-    _, user_id = setup_users(client)
-    payload = bytes(range(256)) * 4  # 1 KiB
-    _, file_id = seed_file(
-        settings, user_id=user_id, index=1, name="数据 文件.bin", payload=payload
-    )
-    _, dir_file = seed_directory(
-        settings,
-        user_id=user_id,
-        index=2,
-        entries=[("", "docs", "directory", 0), ("docs", "child.bin", "file", 4)],
-        payload_path="objects/directory-2/docs/child.bin",
-        payload=b"abcd",
-    )
-
-    full = client.get(f"/api/v2/files/{file_id}/download")
-    assert full.status_code == 200
-    assert full.content == payload
-    assert full.headers["content-length"] == str(len(payload))
-    assert full.headers["accept-ranges"] == "bytes"
-    assert full.headers["content-disposition"].startswith("attachment;")
-    assert "filename*=UTF-8''" in full.headers["content-disposition"]
-
-    partial = client.get(f"/api/v2/files/{file_id}/download", headers={"Range": "bytes=2-5"})
-    assert partial.status_code == 206
-    assert partial.content == payload[2:6]
-    assert partial.headers["content-range"] == f"bytes 2-5/{len(payload)}"
-    assert partial.headers["content-length"] == "4"
-
-    open_end = client.get(f"/api/v2/files/{file_id}/download", headers={"Range": "bytes=1000-"})
-    assert open_end.status_code == 206
-    assert open_end.content == payload[1000:]
-    assert open_end.headers["content-range"] == f"bytes 1000-{len(payload) - 1}/{len(payload)}"
-
-    suffix = client.get(f"/api/v2/files/{file_id}/download", headers={"Range": "bytes=-3"})
-    assert suffix.status_code == 206
-    assert suffix.content == payload[-3:]
-
-    whole = client.get(f"/api/v2/files/{file_id}/download", headers={"Range": "bytes=0-"})
-    assert whole.status_code == 206
-    assert whole.content == payload
-    assert whole.headers["content-length"] == str(len(payload))
-
-    truncated_end = client.get(
-        f"/api/v2/files/{file_id}/download", headers={"Range": f"bytes=0-{len(payload) + 50}"}
-    )
-    assert truncated_end.status_code == 206
-    assert truncated_end.content == payload
-
-    for fallback_header in ("items=0-1", "bytes=0-1,5-6"):
-        fallback = client.get(
-            f"/api/v2/files/{file_id}/download", headers={"Range": fallback_header}
-        )
-        assert fallback.status_code == 200
-        assert fallback.content == payload
-
-    invalid = client.get(f"/api/v2/files/{file_id}/download", headers={"Range": "bytes=99999-"})
-    assert invalid.status_code == 416
-    assert invalid.json()["error"]["code"] == "range_not_satisfiable"
-    assert "content-range" not in invalid.headers
-
-    entry = client.get(
-        f"/api/v2/files/{dir_file}/download", params={"path": "docs/child.bin"}
-    )
-    assert entry.status_code == 200
-    assert entry.content == b"abcd"
-    assert entry.headers["content-disposition"].startswith("attachment;")
-
-    assert client.get(f"/api/v2/files/{dir_file}/download").status_code == 422
-    assert (
-        client.get(f"/api/v2/files/{dir_file}/download", params={"path": "docs"}).status_code
-        == 422
-    )
-    assert client.get("/api/v2/files/999/download").status_code == 404
-
-
-def test_download_requires_browser_session(
-    client: TestClient, app: FastAPI, settings: Settings
-) -> None:
-    create_admin(client)
-    login(client)
-    _, user_id = None, int(create_user(client)["id"])
-    login(client, "user", OTHER_PASSWORD)
-    _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"secret")
-
-    anon = TestClient(app)
-    assert anon.get(f"/api/v2/files/{file_id}/download").status_code == 401
-    assert anon.get("/api/v2/files").status_code == 401
-
-
 def test_rename_contract(client: TestClient, settings: Settings) -> None:
     _, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, name="one.bin")
@@ -512,7 +421,8 @@ def test_openapi_contains_library_paths_and_no_legacy_alias(app: FastAPI) -> Non
         "/api/v2/files",
         "/api/v2/files/{file_id}",
         "/api/v2/files/{file_id}/entries",
-        "/api/v2/files/{file_id}/download",
+        "/api/v2/files/download-links",
+        "/api/v2/dl/{token}/{filename}",
         "/api/v2/storage/files",
         "/api/v2/storage/files/delete",
         "/api/v2/storage/files/{content_id}/users",
@@ -600,7 +510,13 @@ class _DisconnectService:
         self._chunks = chunks
 
     async def open_download(
-        self, *, user_id: int, file_id: int, path: str | None, range_header: str | None
+        self,
+        *,
+        user_id: int,
+        file_id: int,
+        path: str | None,
+        range_header: str | None,
+        expected_user: object | None = None,
     ) -> DownloadTarget:
         return DownloadTarget(
             content_id=7,
@@ -623,24 +539,9 @@ class _DisconnectService:
         self._calls.append("content")
 
 
-def _session_principal() -> Principal:
-    return Principal(
-        user=User(
-            id=1,
-            username="u",
-            username_key="u",
-            password_hash="x",  # noqa: S106  # 测试夹具占位，非真实凭据
-            status=AccountStatus.ACTIVE,
-            is_admin=False,
-            quota_bytes=0,
-            is_initial_password=False,
-            pending_delete=False,
-            credential_generation=0,
-            created_at_ms=0,
-            updated_at_ms=0,
-        ),
-        kind=CredentialKind.SESSION,
-    )
+class _StaticLinkStore:
+    def verify(self, token: str) -> LinkGrant | None:
+        return LinkGrant(user_id=1, file_id=1, path=None, credential_generation=0)
 
 
 async def test_download_releases_read_lease_when_client_disconnects_mid_stream() -> None:
@@ -655,13 +556,13 @@ async def test_download_releases_read_lease_when_client_disconnects_mid_stream()
     calls: list[str] = []
     service = _DisconnectService(calls, [b"chunk-1", b"chunk-2", b"chunk-3"])
     lease = _DisconnectLease(calls)
-    response = await download_file(
-        file_id=1,
-        path=None,
+    response = await download_by_link(
+        token="token",  # noqa: S106  # 测试夹具占位，非真实令牌
+        filename="disconnect.bin",
         range_header=None,
-        principal=_session_principal(),
         service=service,
         connections=_DisconnectLimiter(lease),
+        store=_StaticLinkStore(),
     )
 
     bodies = 0
@@ -686,13 +587,13 @@ async def test_download_releases_read_lease_on_normal_completion() -> None:
     calls: list[str] = []
     service = _DisconnectService(calls, [b"chunk-1"])
     lease = _DisconnectLease(calls)
-    response = await download_file(
-        file_id=1,
-        path=None,
+    response = await download_by_link(
+        token="token",  # noqa: S106  # 测试夹具占位，非真实令牌
+        filename="complete.bin",
         range_header=None,
-        principal=_session_principal(),
         service=service,
         connections=_DisconnectLimiter(lease),
+        store=_StaticLinkStore(),
     )
     sent: list[dict] = []
 

@@ -6,6 +6,7 @@ from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import IO, Protocol
 
+from ...domain.accounts import AccountStatus
 from ...domain.content import (
     ContentDeletionState,
     ContentKind,
@@ -15,9 +16,9 @@ from ...domain.content import (
     parse_range_header,
 )
 from ...domain.errors import DomainError, ErrorCode
-from ..ports import UnitOfWork
+from ..ports import AccountRepositoryPort, UnitOfWork
 from .leases import ReadLeaseManager
-from .models import ContentEntryRecord, DownloadTarget, UserFileRecord
+from .models import ContentEntryRecord, DownloadTarget, UserFileRecord, UserGuard
 
 CHUNK_SIZE = 1024 * 1024
 
@@ -37,6 +38,7 @@ class ContentReadStore(Protocol):
 
 
 RepositoryFactory = Callable[[UnitOfWork], DownloadRepository]
+AccountRepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
@@ -46,12 +48,14 @@ class LibraryDownloadService:
         *,
         uow_factory: UowFactory,
         repository_factory: RepositoryFactory,
+        account_repository_factory: AccountRepositoryFactory,
         leases: ReadLeaseManager,
         content_store: ContentReadStore,
         chunk_size: int = CHUNK_SIZE,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
+        self.account_repository_factory = account_repository_factory
         self.leases = leases
         self.content_store = content_store
         self.chunk_size = chunk_size
@@ -63,8 +67,11 @@ class LibraryDownloadService:
         file_id: int,
         path: str | None = None,
         range_header: str | None = None,
+        expected_user: UserGuard | None = None,
     ) -> DownloadTarget:
         async with self.uow_factory() as uow:
+            if expected_user is not None:
+                await self._require_user(uow, expected_user)
             repository = self.repository_factory(uow)
             record = await repository.get_user_file(user_id=user_id, file_id=file_id)
             entry_relative_path: str | None = None
@@ -99,6 +106,16 @@ class LibraryDownloadService:
             total_size=total_size,
             range_spec=range_spec,
         )
+
+    async def _require_user(self, uow: UnitOfWork, guard: UserGuard) -> None:
+        """与归属查询同一事务：冻结/锁定/待删除/改密后的凭证一律 401，不区分原因。"""
+        user = await self.account_repository_factory(uow).get_user(guard.user_id)
+        if (
+            user.pending_delete
+            or user.status is not AccountStatus.ACTIVE
+            or user.credential_generation != guard.credential_generation
+        ):
+            raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
 
     async def iter_chunks(self, target: DownloadTarget) -> AsyncIterator[bytes]:
         handle: IO[bytes] | None = None

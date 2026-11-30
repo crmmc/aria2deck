@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import logging
 from functools import partial
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Header, Path, Query
+from fastapi import APIRouter, Depends, Header, Path, Query, Response
 
 from ..application.accounts.models import Principal
 from ..application.downloads.queries import DownloadQueryService
@@ -16,16 +17,31 @@ from ..application.library.disk_scan import (
     QueueSnapshot,
 )
 from ..application.library.download import LibraryDownloadService
-from ..application.library.models import CanonicalEntry, UserFileView
+from ..application.library.download_links import (
+    DownloadLinkService,
+    DownloadLinkStore,
+    IssuedLink,
+    LinkGrant,
+    LinkIssued,
+    LinkRequest,
+)
+from ..application.library.models import CanonicalEntry, DownloadTarget, UserFileView, UserGuard
 from ..application.library.queries import LibraryQueryService
-from ..application.settings.download_limit import DownloadConnectionLimiter
+from ..application.settings.download_limit import (
+    DownloadConnectionLease,
+    DownloadConnectionLimiter,
+)
 from ..application.settings.rate_limit import RateLimiter
 from ..domain.accounts import require_session
 from ..domain.content import ContentKind
+from ..domain.errors import DomainError, ErrorCode
 from ..domain.quota import VisibleSpace
 from .contracts import (
     DiskOrphanItemResponse,
     DiskOrphanListResponse,
+    DownloadLinkItem,
+    DownloadLinksRequest,
+    DownloadLinksResponse,
     ErrorBody,
     FileBatchDeleteRequest,
     FileBatchDeleteResponse,
@@ -55,6 +71,8 @@ from .contracts import (
 from .dependencies import (
     disk_orphans,
     download_connections,
+    download_link_store,
+    download_links,
     download_queries,
     library_commands,
     library_download,
@@ -64,8 +82,11 @@ from .dependencies import (
     required_principal,
     required_session_principal,
 )
+from .download_headers import download_headers
 from .errors import error_responses
-from .streaming import LeaseStreamingResponse
+from .streaming import LeaseStreamingResponse, release_all
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v2", tags=["files"])
 
@@ -157,11 +178,6 @@ def _delete_result(outcome: DeleteOutcome) -> QueueDeleteResultResponse:
     )
 
 
-def _content_disposition(name: str) -> str:
-    fallback = name if name.isascii() and '"' not in name and "\\" not in name else "download"
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
-
-
 @router.get(
     "/files",
     response_model=FileListResponse | FileSearchResponse,
@@ -239,45 +255,91 @@ async def list_file_entries(
     )
 
 
-@router.get(
-    "/files/{file_id}/download",
-    responses=error_responses(400, 401, 404, 409, 416, 422, 429, 500),
+@router.post(
+    "/files/download-links",
+    response_model=DownloadLinksResponse,
+    responses=error_responses(401, 403, 422, 429, 500),
 )
-async def download_file(
-    file_id: int = Path(ge=1),
-    path: str | None = Query(default=None),
-    range_header: str | None = Header(default=None, alias="Range"),
+async def issue_download_links(
+    payload: DownloadLinksRequest,
     principal: Principal = Depends(required_session_principal),
-    service: LibraryDownloadService = Depends(library_download),
-    connections: DownloadConnectionLimiter = Depends(download_connections),
-) -> LeaseStreamingResponse:
+    service: DownloadLinkService = Depends(download_links),
+) -> DownloadLinksResponse:
+    """批量签发临时下载链接：逐项受理，单项失败不阻断其余（对齐 POST /tasks）。"""
     require_session(principal.kind)  # API Token 不能下载文件，仅浏览器会话可用。
+    issued = await service.issue(
+        user_id=principal.user.id,
+        credential_generation=principal.user.credential_generation,
+        requests=[LinkRequest(entry.file_id, entry.path) for entry in payload.entries],
+    )
+    return DownloadLinksResponse(
+        links=[_link_item(index, item) for index, item in enumerate(issued)]
+    )
+
+
+def _link_item(index: int, item: IssuedLink) -> DownloadLinkItem:
+    if isinstance(item, LinkIssued):
+        return DownloadLinkItem(
+            index=index, url=_download_url(item.token, item.filename), filename=item.filename
+        )
+    return DownloadLinkItem(index=index, error=ErrorBody(code=item.error_code, message=item.message))
+
+
+def _download_url(token: str, filename: str) -> str:
+    # filename 段只给下载器命名，不参与查找；返回相对路径，绝对化由前端拼 origin。
+    return f"/api/v2/dl/{token}/{quote(filename, safe='')}"
+
+
+def _link_expired(token: str) -> DomainError:
+    # 无效/过期/被淘汰一律同一响应；日志只记长度，不记 token 明文。
+    logger.debug("下载链接拒绝 token_length=%s", len(token))
+    return DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
+
+
+async def _open_link_download(
+    token: str,
+    range_header: str | None,
+    service: LibraryDownloadService,
+    connections: DownloadConnectionLimiter,
+    store: DownloadLinkStore,
+) -> tuple[LinkGrant, DownloadTarget, DownloadConnectionLease]:
+    grant = store.verify(token)
+    if grant is None:
+        raise _link_expired(token)
+    # 凭证先行：无效 token 不占用连接档；连接仍按 token 所属用户计数，不走匿名池。
     lease = await connections.acquire_authenticated(
-        user_id=principal.user.id, file_key=str(file_id)
+        user_id=grant.user_id, file_key=str(grant.file_id)
     )
     try:
         target = await service.open_download(
-            user_id=principal.user.id,
-            file_id=file_id,
-            path=path,
+            user_id=grant.user_id,
+            file_id=grant.file_id,
+            path=grant.path,
             range_header=range_header,
+            expected_user=UserGuard(grant.user_id, grant.credential_generation),
         )
     except BaseException:
         await lease.release()
         raise
-    headers = {
-        "Content-Disposition": _content_disposition(target.display_name),
-        "Accept-Ranges": "bytes",
-    }
-    if target.range_spec is not None:
-        headers["Content-Length"] = str(target.range_spec.length)
-        headers["Content-Range"] = (
-            f"bytes {target.range_spec.start}-{target.range_spec.end}/{target.total_size}"
-        )
-        status_code = 206
-    else:
-        headers["Content-Length"] = str(target.total_size)
-        status_code = 200
+    return grant, target, lease
+
+
+@router.get(
+    "/dl/{token}/{filename}",
+    responses=error_responses(400, 401, 404, 409, 416, 422, 429, 500),
+)
+async def download_by_link(
+    token: str,
+    filename: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+    service: LibraryDownloadService = Depends(library_download),
+    connections: DownloadConnectionLimiter = Depends(download_connections),
+    store: DownloadLinkStore = Depends(download_link_store),
+) -> LeaseStreamingResponse:
+    grant, target, lease = await _open_link_download(
+        token, range_header, service, connections, store
+    )
+    status_code, headers = download_headers(target, fallback_id=grant.file_id)
     # 连接租约与内容读租约都挂进 releases=：ASGI finally 覆盖正常结束、
     # 中途异常与客户端断开；Starlette 的 BackgroundTask 在断开时不会执行，
     # 曾导致读租约只增不减、删除后的内容永久 pending_delete（实测回归）。
@@ -287,6 +349,27 @@ async def download_file(
         status_code=status_code,
         headers=headers,
     )
+
+
+@router.head(
+    "/dl/{token}/{filename}",
+    responses=error_responses(400, 401, 404, 409, 416, 422, 429, 500),
+)
+async def download_by_link_head(
+    token: str,
+    filename: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+    service: LibraryDownloadService = Depends(library_download),
+    connections: DownloadConnectionLimiter = Depends(download_connections),
+    store: DownloadLinkStore = Depends(download_link_store),
+) -> Response:
+    """轻量 HEAD：同一准入与头构造，但不读内容，租约当场归还。"""
+    grant, target, lease = await _open_link_download(
+        token, range_header, service, connections, store
+    )
+    status_code, headers = download_headers(target, fallback_id=grant.file_id)
+    await release_all((lease.release, partial(service.release, target)))
+    return Response(status_code=status_code, headers=headers)
 
 
 @router.patch(

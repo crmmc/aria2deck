@@ -58,6 +58,7 @@ from .application.library.deletion import (
 from .application.library.deletion import ContentDeletionWorker
 from .application.library.disk_scan import DiskAdmissionQueue, DiskOrphanService
 from .application.library.download import LibraryDownloadService
+from .application.library.download_links import DownloadLinkService, DownloadLinkStore
 from .application.library.leases import ReadLeaseManager
 from .application.library.queries import LibraryQueryService
 from .application.packs.admission import PackAdmissionService
@@ -72,7 +73,7 @@ from .application.packs.source_cleanup import (
     POLL_INTERVAL_SECONDS as source_cleanup_poll_default,
 )
 from .application.packs.source_cleanup import SourceCleanupWorker
-from .application.ports import UnitOfWork
+from .application.ports import RevocationReason, SessionRevocation, UnitOfWork
 from .application.settings.download_limit import DownloadConnectionLimiter
 from .application.settings.rate_limit import RateLimiter
 from .application.settings.service import SettingsService
@@ -323,6 +324,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     library_download = LibraryDownloadService(
         uow_factory=uow_factory,
         repository_factory=content_repository,
+        account_repository_factory=account_repository,
         leases=read_leases,
         content_store=content_store,
     )
@@ -411,6 +413,19 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     supervisor.register("pack-dispatcher", pack_dispatcher.run_worker)
     supervisor.register("pack-source-cleanup", pack_source_cleanup.run_worker)
     share_tokens = ShareAccessTokenStore(clock_ms=_clock_ms)
+    # 临时下载链接同样是进程内状态：重启即全部失效（与分享令牌、限流器同一假设）。
+    download_link_store = DownloadLinkStore(clock_ms=_clock_ms)
+    download_links = DownloadLinkService(
+        uow_factory=uow_factory,
+        repository_factory=content_repository,
+        store=download_link_store,
+    )
+
+    def revoke_download_links(revocation: SessionRevocation) -> None:
+        # 只对凭证终止类事件清空；登录也会发布 user 级撤销（踢本端旧会话），不得误杀链接。
+        if revocation.reason in (RevocationReason.FROZEN, RevocationReason.DELETED):
+            download_link_store.revoke_user(revocation.user_id)
+
     share_manage = ShareManageService(
         uow_factory=uow_factory,
         repository_factory=lambda uow: ShareRepository(cast(AsyncConnection, uow.connection)),
@@ -483,6 +498,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.library_queries = library_queries
     app.state.library_commands = library_commands
     app.state.library_download = library_download
+    app.state.download_links = download_links
+    app.state.download_link_store = download_link_store
     app.state.library_deletion = library_deletion
     app.state.disk_orphans = disk_orphans
     app.state.disk_admission = disk_admission
@@ -510,6 +527,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         allowed_origins=ws_allowed_origins,
     )
     session_revocations.subscribe(ws_service.on_revocation)
+    session_revocations.subscribe(revoke_download_links)
     app.state.rpc_cors = RpcCorsSettings(
         allow_all=config.rpc_allow_all_origins,
         allowed_origins=config.rpc_allowed_origins,

@@ -49,9 +49,28 @@ function json(status: number, body: unknown): unknown {
 
 type Handler = (url: string, init?: { method?: string; body?: string }) => unknown;
 
+/** 每次签发换一批 token：验证「重开弹窗等于重新签发」。 */
+let issueCounter = 0;
+
+/** 签发端点的默认应答：按请求 entries 逐项返回相对链接；failures 里的 file_id 逐项失败。 */
+function issuedLinks(init?: { body?: string }, failures: Record<number, boolean> = {}) {
+  const entries = (init?.body ? JSON.parse(init.body).entries : []) as { file_id: number }[];
+  const batch = (issueCounter += 1);
+  return {
+    links: entries.map((entry, index) =>
+      failures[entry.file_id]
+        ? { index, url: null, filename: null, error: { code: "not_found", message: "用户文件不存在" } }
+        : { index, url: `/api/v2/dl/t${batch}-${index}/${entry.file_id}.bin`, filename: `${entry.file_id}.bin`, error: null }),
+  };
+}
+
+const ISSUES_PATH = "/api/v2/files/download-links";
+const issueCalls = () => mockFetch.mock.calls.filter(([url, init]) => String(url) === ISSUES_PATH && init?.method === "POST");
+
 function setup(handler: Handler): void {
   mockFetch.mockReset();
   window.localStorage.clear();
+  issueCounter = 0;
   mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     if (url === "/api/v2/auth/me") return json(200, ME);
     if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
@@ -59,7 +78,7 @@ function setup(handler: Handler): void {
     if (url.startsWith("/api/v2/packs?") && (!init?.method || init.method === "GET")) {
       return json(200, { items: [] });
     }
-    const result = handler(url, init);
+    const result = await handler(url, init);
     if (typeof result === "object" && result !== null && "status" in result) return result;
     return json(200, result);
   });
@@ -551,14 +570,27 @@ describe("FilesPage 单条操作", () => {
     expect(await screen.findByText("删除失败: 服务器错误")).toBeInTheDocument();
   });
 
-  it("下载触发浏览器下载链接", async () => {
-    setup(() => filesEnvelope([fileItem(3, "下载.bin")]));
+  it("下载先签发临时链接，再用链接触发浏览器下载", async () => {
+    setup((url, init) => (url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(3, "下载.bin")])));
     renderPage();
     await screen.findByText("下载.bin");
     fireEvent.click(screen.getByRole("button", { name: "下载" }));
     await waitFor(() => expect(anchorClickSpy).toHaveBeenCalled());
+    expect(issueCalls()).toHaveLength(1);
+    expect(JSON.parse(issueCalls()[0][1].body as string)).toEqual({ entries: [{ file_id: 3 }] });
+    const anchor = anchorClickSpy.mock.instances[0] as HTMLAnchorElement;
+    expect(anchor.getAttribute("href")).toBe("http://localhost/api/v2/dl/t1-0/3.bin");
     // 下载按钮回归可点状态。
     await waitFor(() => expect(screen.getByRole("button", { name: "下载" })).toBeEnabled());
+  });
+
+  it("单文件签发失败时提示且不触发下载", async () => {
+    setup((url, init) => (url === ISSUES_PATH ? issuedLinks(init, { 3: true }) : filesEnvelope([fileItem(3, "下载.bin")])));
+    renderPage();
+    await screen.findByText("下载.bin");
+    fireEvent.click(screen.getByRole("button", { name: "下载" }));
+    expect(await screen.findByText("未能生成链接：文件不存在或无权访问")).toBeInTheDocument();
+    expect(anchorClickSpy).not.toHaveBeenCalled();
   });
 
   it("重命名为空时提示，不调接口", async () => {
@@ -703,17 +735,26 @@ describe("FilesPage 批量操作", () => {
     await waitFor(() => expect(document.querySelector(".bulk-bar")).toBeNull());
   });
 
-  it("批量下载通知开始与完成", async () => {
-    setup(() => filesEnvelope([fileItem(1, "a.txt")]));
+  it("批量下载一次签发后只对成功项触发，并汇总失败数", async () => {
+    setup((url, init) =>
+      url === ISSUES_PATH
+        ? issuedLinks(init, { 2: true })
+        : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]),
+    );
     renderPage();
     await screen.findByText("a.txt");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(screen.getAllByLabelText("选择文件")[1]);
     fireEvent.click(within(bulkBar()).getByRole("button", { name: "批量下载" }));
+    expect(await screen.findByText("1 个文件未能生成链接：文件不存在或无权访问")).toBeInTheDocument();
+    expect(issueCalls()).toHaveLength(1);
+    // 可见顺序按 created_at 倒序：b.txt(2) 在前。
+    expect(JSON.parse(issueCalls()[0][1].body as string)).toEqual({ entries: [{ file_id: 2 }, { file_id: 1 }] });
     expect(await screen.findByText("已完成 1 个文件的下载触发")).toBeInTheDocument();
   });
 
   it("选中含文件夹时批量下载被拒绝", async () => {
-    setup(() => filesEnvelope([fileItem(2, "素材", { kind: "directory" })]));
+    setup((url, init) => (url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(2, "素材", { kind: "directory" })])));
     renderPage();
     await screen.findByText("素材");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
@@ -721,6 +762,86 @@ describe("FilesPage 批量操作", () => {
     expect(
       await screen.findByText("当前选择包含文件夹，无法批量下载，请先打包后下载"),
     ).toBeInTheDocument();
+    expect(issueCalls()).toHaveLength(0);
+  });
+
+  it("导出下载链接：签发一次后弹窗逐行展示绝对链接，关闭后重开换一批", async () => {
+    setup((url, init) =>
+      url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(screen.getAllByLabelText("选择文件")[1]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    const box = within(dialog).getByLabelText("下载链接列表") as HTMLTextAreaElement;
+    // 可见顺序按 created_at 倒序：b.txt(2) 在前。
+    await waitFor(() =>
+      expect(box.value).toBe(
+        "http://localhost/api/v2/dl/t1-0/2.bin\nhttp://localhost/api/v2/dl/t1-1/1.bin",
+      ),
+    );
+    expect(box).toHaveAttribute("readonly");
+    expect(within(dialog).getByRole("button", { name: "复制全部链接" })).toBeEnabled();
+    expect(issueCalls()).toHaveLength(1);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭下载链接" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument());
+
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const reopened = await screen.findByRole("dialog", { name: "下载链接" });
+    await waitFor(() =>
+      expect((within(reopened).getByLabelText("下载链接列表") as HTMLTextAreaElement).value).toContain(
+        "/t2-0/2.bin",
+      ),
+    );
+    expect(issueCalls()).toHaveLength(2);
+  });
+
+  it("导出下载链接逐项失败时弹窗内显示失败行", async () => {
+    setup((url, init) =>
+      url === ISSUES_PATH
+        ? issuedLinks(init, { 2: true })
+        : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(screen.getAllByLabelText("选择文件")[1]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    // b.txt(2) 在前且失败，a.txt(1) 成功。
+    expect(await within(dialog).findByText("1 个文件未能生成链接：文件不存在或无权访问")).toBeInTheDocument();
+    expect((within(dialog).getByLabelText("下载链接列表") as HTMLTextAreaElement).value).toBe(
+      "http://localhost/api/v2/dl/t1-1/1.bin",
+    );
+  });
+
+  it("签发进行中批量下载与导出按钮禁用，完成后恢复", async () => {
+    let resolveIssue: ((value: unknown) => void) | undefined;
+    setup((url) => {
+      if (url === ISSUES_PATH) return new Promise((resolve) => { resolveIssue = resolve; });
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    expect(within(dialog).getByText("正在生成 1 个链接…")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "复制全部链接" })).toBeDisabled();
+    expect(within(bulkBar()).getByRole("button", { name: "处理中…" })).toBeDisabled();
+    expect(within(bulkBar()).getByRole("button", { name: "生成链接…" })).toBeDisabled();
+
+    await act(async () => {
+      resolveIssue?.(json(200, { links: [{ index: 0, url: "/api/v2/dl/t9/1.bin", filename: "1.bin", error: null }] }));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(within(dialog).getByLabelText("下载链接列表")).toHaveValue("http://localhost/api/v2/dl/t9/1.bin"),
+    );
+    expect(within(bulkBar()).getByRole("button", { name: "批量下载" })).toBeEnabled();
+    expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled();
   });
 
   it("打包预计算失败关闭弹窗并提示", async () => {
@@ -777,7 +898,8 @@ describe("FilesPage 批量操作", () => {
 });
 
 describe("FilesPage 目录浏览", () => {
-  const dirListing = (url: string) => {
+  const dirListing = (url: string, init?: { method?: string; body?: string }) => {
+    if (url === ISSUES_PATH) return issuedLinks(init);
     if (url.startsWith("/api/v2/files?")) {
       return filesEnvelope([fileItem(2, "素材", { kind: "directory" })]);
     }
@@ -816,7 +938,7 @@ describe("FilesPage 目录浏览", () => {
     expect(screen.queryByText("a.png")).not.toBeInTheDocument();
   });
 
-  it("目录内下载触发浏览器下载链接", async () => {
+  it("目录内下载先签发带 path 的链接再触发浏览器下载", async () => {
     setup(dirListing);
     renderPage();
     await screen.findByText("素材");
@@ -825,6 +947,10 @@ describe("FilesPage 目录浏览", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "下载" }));
     await waitFor(() => expect(anchorClickSpy).toHaveBeenCalled());
+    expect(JSON.parse(issueCalls()[0][1].body as string)).toEqual({ entries: [{ file_id: 2, path: "a.png" }] });
+    expect((anchorClickSpy.mock.instances[0] as HTMLAnchorElement).getAttribute("href")).toBe(
+      "http://localhost/api/v2/dl/t1-0/2.bin",
+    );
     expect(screen.getByText("a.png")).toBeInTheDocument();
   });
 
@@ -915,11 +1041,12 @@ describe("FilesPage 目录浏览", () => {
     fireEvent.click(within(bulkBar()).getByRole("button", { name: "取消选择" }));
     await waitFor(() => expect(screen.queryByText(/已选 /)).not.toBeInTheDocument());
 
-    // 只选文件后批量下载。
+    // 只选文件后批量下载（签发带目录内 path）。
     fireEvent.click(screen.getAllByLabelText("选择文件")[1]);
     await waitFor(() => expect(bulkBar()).toHaveTextContent("已选 1 项"));
     fireEvent.click(within(bulkBar()).getByRole("button", { name: "批量下载" }));
     expect(await screen.findByText("已完成 1 个文件的下载触发")).toBeInTheDocument();
+    expect(JSON.parse(issueCalls()[0][1].body as string)).toEqual({ entries: [{ file_id: 2, path: "a.png" }] });
   });
 
   it("根目录选择在进入文件夹后清理，不跨选择域残留", async () => {

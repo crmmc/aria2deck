@@ -4,7 +4,7 @@
 const BATCH_INTERVAL_MS = 800;
 const IFRAME_CLEANUP_MS = 5000;
 
-/** 普通文件：a[download] 触发浏览器下载（Cookie 会话）。 */
+/** 普通文件：a[download] 触发浏览器下载（url 为签发返回的临时链接，免 Cookie）。 */
 export function triggerFileDownload(url: string, filename?: string): void {
   const anchor = document.createElement("a");
   anchor.href = url;

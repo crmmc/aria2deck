@@ -296,13 +296,13 @@ async def test_same_origin_connection_accepted() -> None:
 
 async def test_revocation_closes_connection_immediately() -> None:
     """P2-7：撤销到达立即关闭（不等 30s 复验）。"""
-    from aria2deck.application.ports import SessionRevocation
+    from aria2deck.application.ports import RevocationReason, SessionRevocation
 
     service, _, _ = _service()
     socket = FakeSocket()
     handle = asyncio.create_task(_handle(service, socket))
     await asyncio.sleep(0.05)
-    service.on_revocation(SessionRevocation(user_id=PRINCIPAL_USER_ID))
+    service.on_revocation(SessionRevocation(user_id=PRINCIPAL_USER_ID, reason=RevocationReason.LOGOUT))
     await asyncio.wait_for(handle, timeout=1)
     assert socket.closed == 4401
 

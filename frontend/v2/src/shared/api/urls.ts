@@ -1,8 +1,12 @@
-/** URL 构造：下载链接走 Cookie 会话（文件库）或公开页下载端点（批次 2 使用）。 */
+/** URL 构造：下载走签发的临时链接（文件库）或公开页下载端点。 */
 
-export function fileDownloadUrl(fileId: number, path?: string): string {
-  const query = path ? `?path=${encodeURIComponent(path)}` : "";
-  return `/api/v2/files/${fileId}/download${query}`;
+export function downloadLinksUrl(): string {
+  return "/api/v2/files/download-links";
+}
+
+/** 后端只返回相对路径；绝对化在前端拼 origin（后端不感知外部访问域名与反代前缀）。 */
+export function absoluteUrl(relative: string): string {
+  return `${window.location.origin}${relative}`;
 }
 
 export function publicShareDownloadUrl(code: string): string {

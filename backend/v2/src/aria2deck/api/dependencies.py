@@ -15,6 +15,7 @@ from ..application.library.commands import LibraryCommandService
 from ..application.library.deletion import ContentDeletionWorker
 from ..application.library.disk_scan import DiskOrphanService
 from ..application.library.download import LibraryDownloadService
+from ..application.library.download_links import DownloadLinkService, DownloadLinkStore
 from ..application.library.queries import LibraryQueryService
 from ..application.packs.admission import PackAdmissionService
 from ..application.packs.control import PackControlService
@@ -70,6 +71,14 @@ def library_commands(request: Request) -> LibraryCommandService:
 
 def library_download(request: Request) -> LibraryDownloadService:
     return cast(LibraryDownloadService, request.app.state.library_download)
+
+
+def download_links(request: Request) -> DownloadLinkService:
+    return cast(DownloadLinkService, request.app.state.download_links)
+
+
+def download_link_store(request: Request) -> DownloadLinkStore:
+    return cast(DownloadLinkStore, request.app.state.download_link_store)
 
 
 def library_deletion(request: Request) -> ContentDeletionWorker:
