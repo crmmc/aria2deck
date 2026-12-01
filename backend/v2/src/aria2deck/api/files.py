@@ -292,7 +292,7 @@ def _download_url(token: str, filename: str) -> str:
 
 def _link_expired(token: str) -> DomainError:
     # 无效/过期/被淘汰一律同一响应；日志只记长度，不记 token 明文。
-    logger.debug("下载链接拒绝 token_length=%s", len(token))
+    logger.debug("下载链接拒绝 link_length=%s", len(token))
     return DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
 
 
