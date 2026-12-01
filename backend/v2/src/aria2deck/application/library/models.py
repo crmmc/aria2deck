@@ -178,6 +178,14 @@ class StorageDeleteOutcome:
     message: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class UserGuard:
+    """下载准入时额外校验的用户状态快照：用户必须仍正常且凭证代数未变。"""
+
+    user_id: int
+    credential_generation: int
+
+
 @dataclass(slots=True)
 class DownloadTarget:
     """Resolved download with an acquired read lease; release exactly once."""

@@ -19,15 +19,25 @@ from fastapi.testclient import TestClient
 from aria2deck.domain.settings import DOWNLOAD_CONNECTION_LIMIT_KEYS
 from aria2deck.infrastructure.config import Settings
 from tests.api.conftest import OTHER_PASSWORD, login
-from tests.api.test_files import seed_file, setup_users
+from tests.api.test_files import remove_reference, seed_file, setup_users
 
 SESSION_COOKIE = "aria2deck_v2_session"
+ISSUE_LINKS_PATH = "/api/v2/files/download-links"
 
 
 def _tighten(client: TestClient, limits: dict[str, int]) -> None:
     login(client)  # 管理员收紧设置
     response = client.patch("/api/v2/settings", json={"download_connection_limits": limits})
     assert response.status_code == 200, response.text
+
+
+async def _issue_link(app: FastAPI, user_cookie: str, file_id: int) -> str:
+    """签发一条临时下载链接；下载路由免 Cookie，返回的相对路径可直接请求。"""
+    issued = await _post_json(
+        app, ISSUE_LINKS_PATH, {"entries": [{"file_id": file_id}]}, cookie=user_cookie
+    )
+    assert _status(issued) == 200, _body(issued)
+    return str(json.loads(_body(issued))["links"][0]["url"])
 
 
 def _scope(app: FastAPI, path: str, *, method: str = "GET", cookie: str | None = None) -> dict[str, Any]:
@@ -165,12 +175,16 @@ async def _bootstrap_admin(app: FastAPI) -> str:
 def test_file_download_error_releases_lease(
     app: FastAPI, client: TestClient, settings: Settings
 ) -> None:
-    setup_users(client)
+    _, user_id = setup_users(client)
+    _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"gone")
+    issued = client.post(ISSUE_LINKS_PATH, json={"entries": [{"file_id": file_id}]})
+    url = issued.json()["links"][0]["url"]
+    remove_reference(settings, user_id=user_id, file_id=file_id)
     _tighten(client, {"authenticated_per_user_connections": 1})
-    missing = client.get("/api/v2/files/999999/download")
-    assert missing.status_code == 404
+    anon = TestClient(app)
+    assert anon.get(url).status_code == 404
     # 失败路径同样释放占用：下一次（仍会 404 而非 429）。
-    assert client.get("/api/v2/files/999999/download").status_code == 404
+    assert anon.get(url).status_code == 404
 
 
 async def test_file_download_holds_slot_until_stream_completes(
@@ -202,19 +216,17 @@ async def test_file_download_holds_slot_until_stream_completes(
         )
         user_cookie = _session_cookie(user_login)
 
-        path = f"/api/v2/files/{file_id}/download"
-        first_task, gate = await _held_first_response(
-            app, _scope(app, path, cookie=user_cookie)
-        )
+        path = await _issue_link(app, user_cookie, file_id)
+        first_task, gate = await _held_first_response(app, _scope(app, path))
 
-        second = await _call(app, _scope(app, path, cookie=user_cookie))
+        second = await _call(app, _scope(app, path))
         assert _status(second) == 429
         assert "当前账号的下载连接数已达上限" in _body(second)
 
         gate.set()  # 首个流结束 → 后台释放
         await asyncio.wait_for(first_task, timeout=5.0)
 
-        third = await _call(app, _scope(app, path, cookie=user_cookie))
+        third = await _call(app, _scope(app, path))
         assert _status(third) == 200
 
 
@@ -333,12 +345,12 @@ async def test_file_download_mid_stream_failure_releases_connection_slot(
             app.state.library_download, "iter_chunks", _failing_once_iterator()
         )
 
-        path = f"/api/v2/files/{file_id}/download"
+        path = await _issue_link(app, user_cookie, file_id)
         with pytest.raises(OSError):
-            await _call(app, _scope(app, path, cookie=user_cookie))
+            await _call(app, _scope(app, path))
 
         # 中途异常后槽已释放：per_user=1 下再次下载不被 429 拒绝。
-        retry = await _call(app, _scope(app, path, cookie=user_cookie))
+        retry = await _call(app, _scope(app, path))
         assert _status(retry) == 200
 
 
@@ -373,7 +385,7 @@ async def test_client_disconnect_releases_slot_exactly_once(
             app, settings, index=13, payload=b"disconnect" * 128
         )
         await _tighten_limits(app, admin_cookie, {"authenticated_per_user_connections": 1})
-        path = f"/api/v2/files/{file_id}/download"
+        path = await _issue_link(app, user_cookie, file_id)
 
         seen_chunk = asyncio.Event()
         gate = asyncio.Event()
@@ -391,13 +403,13 @@ async def test_client_disconnect_releases_slot_exactly_once(
             return {"type": "http.disconnect"}
 
         disconnected = asyncio.create_task(
-            app(_scope(app, path, cookie=user_cookie), receive, send)
+            app(_scope(app, path), receive, send)
         )
         await asyncio.wait_for(disconnected, timeout=5.0)
         gate.set()  # 释放 send 协程可能残留的挂起（已取消则为空操作）
 
         # 断开后槽已释放（且未双重释放破坏计数）：可再次下载。
-        retry = await _call(app, _scope(app, path, cookie=user_cookie))
+        retry = await _call(app, _scope(app, path))
         assert _status(retry) == 200
 
 
@@ -483,8 +495,7 @@ async def test_zero_download_limits_persist_and_take_effect(
         assert _status(blocked) == 429
         assert "匿名下载连接数已达上限" in _body(blocked)
 
-        # 总量/认证分档 0：不限，认证下载正常放行。
-        allowed = await _call(
-            app, _scope(app, f"/api/v2/files/{file_id}/download", cookie=user_cookie)
-        )
+        # 总量/认证分档 0：不限，认证下载正常放行（临时链接免 Cookie）。
+        path = await _issue_link(app, user_cookie, file_id)
+        allowed = await _call(app, _scope(app, path))
         assert _status(allowed) == 200

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol
 
 from ..domain.accounts import AccountStatus, ApiToken, Session, User
@@ -144,11 +145,22 @@ class UserCleanupPort(Protocol):
     async def cleanup_user(self, user_id: int) -> None: ...
 
 
+class RevocationReason(StrEnum):
+    """撤销原因：订阅方据此区分「本端旧会话失效」与「凭证终止」（冻结/删除）。"""
+
+    LOGIN = "login"
+    LOGOUT = "logout"
+    PASSWORD_CHANGED = "password_changed"  # noqa: S105  # 撤销原因标识，不是密钥
+    FROZEN = "frozen"
+    DELETED = "deleted"
+
+
 @dataclass(frozen=True, slots=True)
 class SessionRevocation:
-    """会话撤销通知：user 级（session_id=None）或精确会话。"""
+    """会话撤销通知：user 级（session_id=None）或精确会话。reason 必填，不设兜底值。"""
 
     user_id: int
+    reason: RevocationReason
     session_id: str | None = None
 
 

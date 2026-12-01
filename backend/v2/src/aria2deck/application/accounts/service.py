@@ -33,6 +33,7 @@ from ...domain.quota import available_user_bytes
 from ..ports import (
     AccountRepositoryPort,
     CredentialPort,
+    RevocationReason,
     SessionRevocation,
     SessionRevocationBus,
     UnitOfWork,
@@ -131,7 +132,9 @@ class AccountService:
             if not self.credentials.verify_password(password_hash, user.password_hash):
                 raise _authentication_failed()
             await repository.revoke_user_sessions(user_id=user.id, now_ms=now_ms)
-            self._publish_revocation(SessionRevocation(user_id=user.id))
+            self._publish_revocation(
+                SessionRevocation(user_id=user.id, reason=RevocationReason.LOGIN)
+            )
             raw_session_id = self.credentials.new_session_id()
             await repository.create_session(
                 session_id=self.credentials.digest_session(raw_session_id),
@@ -141,7 +144,7 @@ class AccountService:
                 expires_at_ms=now_ms + self.session_ttl_seconds * 1000,
             )
             view = await self._view(repository, user)
-        self._publish_revocation(SessionRevocation(user_id=user.id))
+        self._publish_revocation(SessionRevocation(user_id=user.id, reason=RevocationReason.LOGIN))
         return LoginResult(view, raw_session_id)
 
     async def logout(self, principal: Principal) -> None:
@@ -153,7 +156,11 @@ class AccountService:
                 session_id=principal.session_id, now_ms=self.clock_ms()
             )
         self._publish_revocation(
-            SessionRevocation(user_id=principal.user.id, session_id=principal.session_id)
+            SessionRevocation(
+                user_id=principal.user.id,
+                reason=RevocationReason.LOGOUT,
+                session_id=principal.session_id,
+            )
         )
 
     async def current_user(self, principal: Principal) -> UserView:
@@ -193,7 +200,9 @@ class AccountService:
             if not changed:
                 raise DomainError(ErrorCode.INVALID_STATE, "密码已被其他请求修改，请重试")
             await repository.revoke_user_sessions(user_id=user.id, now_ms=now_ms)
-            self._publish_revocation(SessionRevocation(user_id=user.id))
+            self._publish_revocation(
+                SessionRevocation(user_id=user.id, reason=RevocationReason.PASSWORD_CHANGED)
+            )
             raw_session_id = self.credentials.new_session_id()
             await repository.create_session(
                 session_id=self.credentials.digest_session(raw_session_id),
@@ -286,7 +295,7 @@ class AccountService:
         changes: Mapping[str, object],
     ) -> UserView:
         self._require_admin(principal, Permission.MANAGE_USERS)
-        revoked = False
+        reason: RevocationReason | None = None
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
             user = await repository.get_user(user_id)
@@ -354,13 +363,13 @@ class AccountService:
                 if not changed:
                     raise DomainError(ErrorCode.INVALID_STATE, "用户凭证已变化，请重试")
                 await repository.revoke_user_sessions(user_id=user.id, now_ms=now_ms)
-                revoked = True
+                reason = RevocationReason.PASSWORD_CHANGED
             elif status is AccountStatus.FROZEN:
                 await repository.revoke_user_sessions(user_id=user.id, now_ms=now_ms)
-                revoked = True
+                reason = RevocationReason.FROZEN
             view = await self._view(repository, await repository.get_user(user.id))
-        if revoked:
-            self._publish_revocation(SessionRevocation(user_id=user_id))
+        if reason is not None:
+            self._publish_revocation(SessionRevocation(user_id=user_id, reason=reason))
         return view
 
     async def _updated_status(
@@ -419,7 +428,9 @@ class AccountService:
                 raise DomainError(ErrorCode.INVALID_STATE, "用户凭证已变化，请重试")
             await repository.revoke_user_sessions(user_id=user.id, now_ms=now_ms)
             view = await self._view(repository, await repository.get_user(user.id))
-        self._publish_revocation(SessionRevocation(user_id=user_id))
+        self._publish_revocation(
+            SessionRevocation(user_id=user_id, reason=RevocationReason.PASSWORD_CHANGED)
+        )
         return view, temporary_password
 
     async def delete_user(self, principal: Principal, *, user_id: int) -> None:
@@ -435,7 +446,9 @@ class AccountService:
                 admin_count=await repository.count_admins(),
             )
             await repository.mark_pending_delete(user_id=user.id, now_ms=self.clock_ms())
-        self._publish_revocation(SessionRevocation(user_id=user_id))
+        self._publish_revocation(
+            SessionRevocation(user_id=user_id, reason=RevocationReason.DELETED)
+        )
 
 
     async def authenticate_rpc_secret(self, raw_secret: str) -> Principal:

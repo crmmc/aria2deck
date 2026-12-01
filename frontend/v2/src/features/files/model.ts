@@ -1,7 +1,12 @@
 /**
  * F1 文件功能模型：归档参考 视图形状、排序规则、搜索命中映射与逐页定位。
  */
-import type { FileItemResponse, FileSearchHitResponse } from "@/shared/api/types";
+import type {
+  DownloadLinkItemResponse,
+  FileItemResponse,
+  FileSearchHitResponse,
+} from "@/shared/api/types";
+import { absoluteUrl } from "@/shared/api/urls";
 
 export type SortField = "name" | "size" | "created_at" | "type";
 export type SortOrder = "asc" | "desc";
@@ -182,6 +187,26 @@ export function toSearchHitView(hit: FileSearchHitResponse): SearchHitView {
     isDirectory: hit.kind === "directory",
     entryPath: segments.length > 1 ? segments.join("/") : null,
   };
+}
+
+export interface IssuedLinks {
+  /** 成功项的绝对 URL，保持请求顺序；供 a[download]、隐藏 iframe 与链接列表共用。 */
+  urls: string[];
+  failedCount: number;
+}
+
+/** 签发响应 → 可直接触发的链接列表与失败计数（逐项受理，失败项不阻断成功项）。 */
+export function collectIssuedLinks(links: readonly DownloadLinkItemResponse[]): IssuedLinks {
+  const urls: string[] = [];
+  let failedCount = 0;
+  for (const item of links) {
+    if (item.url !== null && item.error === null) {
+      urls.push(absoluteUrl(item.url));
+    } else {
+      failedCount += 1;
+    }
+  }
+  return { urls, failedCount };
 }
 
 /** 归档参考 排序：文件夹永远在前，然后按字段与方向。 */

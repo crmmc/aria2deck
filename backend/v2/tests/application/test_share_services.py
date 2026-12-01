@@ -17,6 +17,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.shares import ShareStatus
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
@@ -34,8 +35,6 @@ def _write(root: Path, storage_path: str, payload: bytes) -> None:
 
 
 async def _user(database: SQLiteDatabase, username: str = "owner") -> int:
-    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
-
     async with SQLiteUnitOfWork(database) as uow:
         return await AccountRepository(uow.connection).create_user(
             username=username,
@@ -112,6 +111,7 @@ class ShareWorld:
         streamer = LibraryDownloadService(
             uow_factory=lambda: SQLiteUnitOfWork(database),
             repository_factory=lambda uow: ContentRepository(uow.connection),
+            account_repository_factory=lambda uow: AccountRepository(uow.connection),
             leases=self.leases,
             content_store=store,
         )

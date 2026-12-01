@@ -12,7 +12,7 @@ from aria2deck.api.contracts import SettingsUpdateRequest
 from aria2deck.api.settings import public_site_info, update_settings
 from aria2deck.application.accounts.models import Principal
 from aria2deck.application.accounts.service import AccountService
-from aria2deck.application.ports import SessionRevocation
+from aria2deck.application.ports import RevocationReason, SessionRevocation
 from aria2deck.domain.accounts import AccountStatus, CredentialKind
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
@@ -377,7 +377,9 @@ async def test_freeze_revokes_sessions_publishes_and_blocks_session_api_token_an
     )
 
     assert frozen.user.status is AccountStatus.FROZEN
-    assert published == [SessionRevocation(user_id=user.user.id)]
+    assert published == [
+        SessionRevocation(user_id=user.user.id, reason=RevocationReason.FROZEN)
+    ]
     with pytest.raises(DomainError) as caught:
         await service.authenticate_session(raw_session)
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
@@ -596,3 +598,65 @@ async def test_stale_generation_blocks_reset_and_manual_password_write(
     assert caught.value.code is ErrorCode.INVALID_STATE
     assert await status_of(service, view.user.id) is AccountStatus.ACTIVE
     assert (await service.login(username="user", password_hash=OTHER_PASSWORD)).session_id
+
+
+async def test_revocation_reasons_distinguish_login_from_credential_termination(
+    tmp_path: Path,
+) -> None:
+    """订阅方靠 reason 区分「本端旧会话失效」与「凭证终止」；登录不得被误判为后者。"""
+    app, service = await make_service(tmp_path)
+    published: list[SessionRevocation] = []
+    app.state.session_revocations.subscribe(published.append)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=None,
+    )
+    user_id = user.user.id
+
+    principal, _raw = await login_session(service, "user", OTHER_PASSWORD)
+    assert [item.reason for item in published] == [RevocationReason.LOGIN] * 2
+    assert all(item.user_id == user_id and item.session_id is None for item in published)
+
+    await service.logout(principal)
+    assert published[-1] == SessionRevocation(
+        user_id=user_id, reason=RevocationReason.LOGOUT, session_id=principal.session_id
+    )
+
+    fresh, _raw = await login_session(service, "user", OTHER_PASSWORD)
+    await service.change_password(
+        fresh, old_password_hash=OTHER_PASSWORD, new_password_hash=THIRD_PASSWORD
+    )
+    assert published[-1].reason is RevocationReason.PASSWORD_CHANGED
+
+    frozen = await service.update_user(admin, user_id=user_id, changes={"status": "frozen"})
+    assert frozen.user.status is AccountStatus.FROZEN
+    assert published[-1].reason is RevocationReason.FROZEN
+    count = len(published)
+    await service.update_user(admin, user_id=user_id, changes={"status": "active"})
+    assert len(published) == count  # 解冻不发布事件。
+
+    await service.reset_password(admin, user_id=user_id)
+    assert published[-1].reason is RevocationReason.PASSWORD_CHANGED
+    await service.update_user(admin, user_id=user_id, changes={"password_hash": OTHER_PASSWORD})
+    assert published[-1].reason is RevocationReason.PASSWORD_CHANGED
+
+    await service.delete_user(admin, user_id=user_id)
+    assert published[-1].reason is RevocationReason.DELETED
+    assert {item.reason for item in published} == {
+        RevocationReason.LOGIN,
+        RevocationReason.LOGOUT,
+        RevocationReason.PASSWORD_CHANGED,
+        RevocationReason.FROZEN,
+        RevocationReason.DELETED,
+    }
+
+
+def test_session_revocation_requires_reason() -> None:
+    """reason 无默认值：新增发布点漏填会直接 TypeError，而不是默默不清链接。"""
+    with pytest.raises(TypeError):
+        SessionRevocation(user_id=1)  # type: ignore[call-arg]

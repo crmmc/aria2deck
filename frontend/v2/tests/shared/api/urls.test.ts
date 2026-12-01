@@ -1,10 +1,13 @@
-import { fileDownloadUrl, publicShareDownloadUrl } from "@/shared/api/urls";
+import { absoluteUrl, downloadLinksUrl, publicShareDownloadUrl } from "@/shared/api/urls";
 
 describe("urls", () => {
-  it("builds cookie-session file download URL", () => {
-    expect(fileDownloadUrl(3)).toBe("/api/v2/files/3/download");
-    expect(fileDownloadUrl(3, "docs/a b.bin")).toBe(
-      "/api/v2/files/3/download?path=docs%2Fa%20b.bin",
+  it("builds the download-links issue endpoint", () => {
+    expect(downloadLinksUrl()).toBe("/api/v2/files/download-links");
+  });
+
+  it("absolutizes the relative link returned by the backend with the page origin", () => {
+    expect(absoluteUrl("/api/v2/dl/tok/%E6%8A%A5%E5%91%8A.pdf")).toBe(
+      `${window.location.origin}/api/v2/dl/tok/%E6%8A%A5%E5%91%8A.pdf`,
     );
   });
 

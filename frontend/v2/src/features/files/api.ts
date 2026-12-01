@@ -1,6 +1,8 @@
 import { api } from "@/shared/api/client";
-import { fileDownloadUrl } from "@/shared/api/urls";
+import { downloadLinksUrl } from "@/shared/api/urls";
 import type {
+  DownloadLinkEntry,
+  DownloadLinksResponse,
   FileBatchDeleteResponse,
   FileEntryListResponse,
   FileItemResponse,
@@ -54,6 +56,13 @@ export async function batchDeleteFiles(fileIds: number[]): Promise<FileBatchDele
   return api.del<FileBatchDeleteResponse>("/api/v2/files", { file_ids: fileIds });
 }
 
+/** 临时下载链接签发：逐项受理，调用方按 error 过滤后再触发下载。 */
+export async function issueDownloadLinks(
+  entries: DownloadLinkEntry[],
+): Promise<DownloadLinksResponse> {
+  return api.post<DownloadLinksResponse>(downloadLinksUrl(), { entries });
+}
+
 export async function createShare(
   userFileId: number,
   options: ShareCreateOptions,
@@ -101,5 +110,3 @@ export async function deletePackRecord(packId: number): Promise<void> {
 export async function clearPackRecords(): Promise<PackClearRecordsResponse> {
   return api.del<PackClearRecordsResponse>("/api/v2/packs/records");
 }
-
-export { fileDownloadUrl };

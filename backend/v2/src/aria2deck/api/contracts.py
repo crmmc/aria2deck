@@ -372,6 +372,28 @@ class FileBatchDeleteResponse(BaseModel):
     results: list[FileBatchDeleteResultResponse]
 
 
+class DownloadLinkEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_id: int = Field(ge=1)
+    path: str | None = Field(default=None, max_length=1024)
+
+
+class DownloadLinksRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entries: list[DownloadLinkEntry] = Field(min_length=1, max_length=200)
+
+
+class DownloadLinkItem(BaseModel):
+    index: int
+    url: str | None = None
+    filename: str | None = None
+    error: ErrorBody | None = None
+
+
+class DownloadLinksResponse(BaseModel):
+    links: list[DownloadLinkItem]
+
+
 class PackClearRecordsResponse(BaseModel):
     """清空全部终态打包记录（保留输出文件）（A3）。"""
 

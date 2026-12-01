@@ -5,9 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "@/shared/components/Icon";
 import { useToast } from "@/shared/components/toast-context";
 import type { PackStatus, PackViewResponse } from "@/shared/api/types";
-import { fileDownloadUrl } from "@/shared/api/urls";
 import { triggerFileDownload } from "@/shared/lib/download";
-import { cancelPack, clearPackRecords, deletePackRecord, fetchPacks } from "../api";
+import { cancelPack, clearPackRecords, deletePackRecord, fetchPacks, issueDownloadLinks } from "../api";
+import { collectIssuedLinks } from "../model";
 import { PackRecordsPopover, type PackOperation } from "./PackRecordsPopover";
 
 type PackEntryButtonProps = {
@@ -135,9 +135,18 @@ export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
     }
   };
 
-  const handleDownload = (task: PackViewResponse, output: NonNullable<PackViewResponse["output"]>) => {
-    triggerFileDownload(fileDownloadUrl(output.user_file_id), output.display_name);
-    showToast(`已触发打包文件下载: ${task.output_name}`, "success");
+  const handleDownload = async (task: PackViewResponse, output: NonNullable<PackViewResponse["output"]>) => {
+    try {
+      const issued = collectIssuedLinks((await issueDownloadLinks([{ file_id: output.user_file_id }])).links);
+      if (issued.urls.length === 0) {
+        showToast("未能生成链接：文件不存在或无权访问", "error");
+        return;
+      }
+      triggerFileDownload(issued.urls[0]);
+      showToast(`已触发打包文件下载: ${task.output_name}`, "success");
+    } catch (err) {
+      showToast(`下载失败: ${(err as Error).message}`, "error");
+    }
   };
 
   const activeCount = tasks.filter((task) => task.status === "pending" || task.status === "packing").length;

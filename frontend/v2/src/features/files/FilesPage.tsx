@@ -11,13 +11,14 @@ import { useIsMobile } from "@/shared/hooks/useIsMobile";
 import { Icon, type SortDirection } from "@/shared/components/Icon";
 import { useMounted } from "@/shared/hooks/useMounted";
 import { useListSelection } from "@/shared/hooks/useListSelection";
-import { fileDownloadUrl } from "@/shared/api/urls";
+import type { DownloadLinkEntry } from "@/shared/api/types";
 import { triggerBatchDownloads, triggerFileDownload } from "@/shared/lib/download";
 import { formatBytes } from "@/shared/lib/format";
 import { requestModalClose } from "@/shared/ui/modalClose";
-import { batchDeleteFiles, createPack, fetchEntries, fetchFiles, precomputePack, renameFile, searchFiles } from "./api";
+import { batchDeleteFiles, createPack, fetchEntries, fetchFiles, issueDownloadLinks, precomputePack, renameFile, searchFiles } from "./api";
 import {
   browseItemKey,
+  collectIssuedLinks,
   formatFileDate,
   locateFilePage,
   matchesCondition,
@@ -38,6 +39,7 @@ import { PackDialog } from "./components/PackDialog";
 import { RootFileTable } from "./components/RootFileTable";
 import { PackEntryButton } from "./components/PackEntryButton";
 import { CreateShareDialog } from "./components/CreateShareDialog";
+import { DownloadLinksDialog, type DownloadLinksDialogState } from "./components/DownloadLinksDialog";
 import { FilterPopover } from "./components/FilterPopover";
 
 const LOCATE_HIGHLIGHT_MS = 1800;
@@ -75,6 +77,9 @@ export function FilesPage() {
   // Batch selection state
   const [isBatchOperating, setIsBatchOperating] = useState(false);
   const [batchFailures, setBatchFailures] = useState<BatchFailure[]>([]);
+  // 签发进行中：批量下载与导出链接共用一把锁，避免并发签发两批令牌。
+  const [issuing, setIssuing] = useState(false);
+  const [linksDialog, setLinksDialog] = useState<DownloadLinksDialogState | null>(null);
 
   // Folder browsing state（in-page navigation）
   const [browseContext, setBrowseContext] = useState<BrowseContext | null>(null);
@@ -133,6 +138,18 @@ export function FilesPage() {
     toggleAll: toggleBrowseSelectionAll,
     handleKeyDown: handleBrowseSelectionKeyDown,
   } = browseSelection;
+
+  // 批量下载与导出链接都不接受文件夹：两处入口共用同一判定，文案各自保留。
+  const rootSelectionHasFolder = useMemo(
+    () => visibleFiles.some((file) => file.isDirectory && selectedFiles.has(file.id)),
+    [visibleFiles, selectedFiles],
+  );
+  const browseSelectionHasFolder = useMemo(
+    () => browseContents.some(
+      (item) => item.isDirectory && selectedBrowseFiles.has(browseItemKey(browseContext?.path ?? [], item.name)),
+    ),
+    [browseContents, browseContext, selectedBrowseFiles],
+  );
 
   // 筛选/翻页导致可见集合变化时，剔除已不可见的选中项：隐藏项不参与任何批量操作
   useEffect(() => {
@@ -453,23 +470,67 @@ export function FilesPage() {
     }
   };
 
+  /** 签发一批链接：请求失败给 toast 并返回 null，逐项失败由调用方按 failedCount 汇总。 */
+  const issueLinks = async (entries: DownloadLinkEntry[]) => {
+    try {
+      return collectIssuedLinks((await issueDownloadLinks(entries)).links);
+    } catch (err) {
+      showToast(`生成下载链接失败: ${(err as Error).message}`, "error");
+      return null;
+    }
+  };
+
   const handleBatchDownload = async () => {
     if (selectedFiles.size === 0) return;
-    const hasFolder = visibleFiles.some((f) => selectedFiles.has(f.id) && f.isDirectory);
-    if (hasFolder) {
+    if (rootSelectionHasFolder) {
       showToast("当前选择包含文件夹，无法批量下载，请先打包后下载", "warning");
       return;
     }
 
-    const selectedList = visibleFiles.filter((f) => selectedFiles.has(f.id));
-    showToast(`正在发送已选 ${selectedList.length} 个文件的下载请求，请稍候...`, "info");
+    setIssuing(true);
+    try {
+      const issued = await issueLinks(
+        visibleFiles.filter((file) => selectedFiles.has(file.id)).map((file) => ({ file_id: file.id })),
+      );
+      if (!issued) return;
+      if (issued.failedCount > 0) {
+        showToast(`${issued.failedCount} 个文件未能生成链接：文件不存在或无权访问`, "warning");
+      }
+      if (issued.urls.length === 0) return;
+      showToast(`正在发送已选 ${issued.urls.length} 个文件的下载请求，请稍候...`, "info");
+      // C24：归档参考 节奏 1200ms，显式传入。
+      await triggerBatchDownloads(issued.urls, BATCH_DOWNLOAD_INTERVAL_MS);
+      showToast(`已完成 ${issued.urls.length} 个文件的下载触发`, "success");
+    } finally {
+      setIssuing(false);
+    }
+  };
 
-    // C24：归档参考 节奏 1200ms，显式传入。
-    await triggerBatchDownloads(
-      selectedList.map((file) => fileDownloadUrl(file.id)),
-      BATCH_DOWNLOAD_INTERVAL_MS,
-    );
-    showToast(`已完成 ${selectedList.length} 个文件的下载触发`, "success");
+  /** 导出下载链接：签发一次，弹窗内只读展示；重开即重新签发。 */
+  const openLinksDialog = async () => {
+    if (isInsideFolder) {
+      if (browseSelectionHasFolder) {
+        showToast("当前选择包含文件夹，无法生成链接，请仅选择文件", "warning");
+        return;
+      }
+    } else if (rootSelectionHasFolder) {
+      showToast("当前选择包含文件夹，无法生成链接，请先打包后下载", "warning");
+      return;
+    }
+    const entries = isInsideFolder && browseContext
+      ? Array.from(selectedBrowseFiles, (path) => ({ file_id: browseContext.fileId, path }))
+      : visibleFiles.filter((file) => selectedFiles.has(file.id)).map((file) => ({ file_id: file.id }));
+    if (entries.length === 0) return;
+    setLinksDialog({ status: "issuing", count: entries.length });
+    setIssuing(true);
+    try {
+      const issued = await issueLinks(entries);
+      setLinksDialog(
+        issued ? { status: "ready", links: issued.urls, failedCount: issued.failedCount } : null,
+      );
+    } finally {
+      setIssuing(false);
+    }
   };
 
   const openPackDialog = async () => {
@@ -560,8 +621,16 @@ export function FilesPage() {
   const handleDownload = async (file: FileView, subpath?: string) => {
     setDownloadingFile(file.id);
     try {
-      const downloadName = subpath ? subpath.split("/").pop() || file.name : file.name;
-      triggerFileDownload(fileDownloadUrl(file.id, subpath), downloadName);
+      const issued = await issueLinks([
+        subpath === undefined ? { file_id: file.id } : { file_id: file.id, path: subpath },
+      ]);
+      if (!issued) return;
+      if (issued.failedCount > 0) {
+        showToast("未能生成链接：文件不存在或无权访问", "error");
+        return;
+      }
+      // 不传 download 属性：文件名由服务端 Content-Disposition（库内 display_name）决定。
+      triggerFileDownload(issued.urls[0]);
     } finally {
       setDownloadingFile(null);
     }
@@ -639,23 +708,27 @@ export function FilesPage() {
 
   const handleBrowseBatchDownload = async () => {
     if (!browseContext || selectedBrowseFiles.size === 0) return;
-    const hasFolder = browseContents.some((item) => {
-      const key = [...(browseContext.path ?? []), item.name].join("/");
-      return item.isDirectory && selectedBrowseFiles.has(key);
-    });
-    if (hasFolder) {
+    if (browseSelectionHasFolder) {
       showToast("当前选择包含文件夹，无法批量下载，请仅选择文件", "warning");
       return;
     }
 
-    const selectedPaths = Array.from(selectedBrowseFiles);
-    showToast(`正在发送已选 ${selectedPaths.length} 个文件的下载请求...`, "info");
-
-    await triggerBatchDownloads(
-      selectedPaths.map((path) => fileDownloadUrl(browseContext.fileId, path)),
-      BATCH_DOWNLOAD_INTERVAL_MS,
-    );
-    showToast(`已完成 ${selectedPaths.length} 个文件的下载触发`, "success");
+    setIssuing(true);
+    try {
+      const issued = await issueLinks(
+        Array.from(selectedBrowseFiles, (path) => ({ file_id: browseContext.fileId, path })),
+      );
+      if (!issued) return;
+      if (issued.failedCount > 0) {
+        showToast(`${issued.failedCount} 个文件未能生成链接：文件不存在或无权访问`, "warning");
+      }
+      if (issued.urls.length === 0) return;
+      showToast(`正在发送已选 ${issued.urls.length} 个文件的下载请求...`, "info");
+      await triggerBatchDownloads(issued.urls, BATCH_DOWNLOAD_INTERVAL_MS);
+      showToast(`已完成 ${issued.urls.length} 个文件的下载触发`, "success");
+    } finally {
+      setIssuing(false);
+    }
   };
 
   const handlePackTaskComplete = useCallback(() => {
@@ -784,9 +857,17 @@ export function FilesPage() {
               type="button"
               className="button secondary btn-sm"
               onClick={() => { void (isInsideFolder ? handleBrowseBatchDownload() : handleBatchDownload()); }}
-              disabled={!isInsideFolder && isBatchOperating}
+              disabled={issuing || (!isInsideFolder && isBatchOperating)}
             >
-              <Icon name="download" className="icon-sm" />批量下载
+              <Icon name="download" className="icon-sm" />{issuing ? "处理中…" : "批量下载"}
+            </button>
+            <button
+              type="button"
+              className="button secondary btn-sm"
+              onClick={() => { void openLinksDialog(); }}
+              disabled={issuing || (!isInsideFolder && isBatchOperating)}
+            >
+              <Icon name="link" className="icon-sm" />{issuing ? "生成链接…" : "导出下载链接"}
             </button>
             {!isInsideFolder && (
               <>
@@ -871,6 +952,10 @@ export function FilesPage() {
           onConfirm={(trigger) => { void handlePackConfirm(trigger); }}
         />,
         document.body,
+      )}
+      {/* Download links dialog */}
+      {linksDialog && (
+        <DownloadLinksDialog state={linksDialog} onClose={() => setLinksDialog(null)} />
       )}
       {/* Share Dialog */}
       {shareDialogFile && (

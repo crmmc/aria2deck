@@ -355,7 +355,9 @@ def test_bootstrap_wiring_broadcast_shared(app: FastAPI) -> None:
 
     # 撤销总线确实接了 ws_service 回调。
     user_id = 42  # 任意不存在用户：仅验证订阅链路存在。
-    from aria2deck.application.ports import SessionRevocation
+    from aria2deck.application.ports import RevocationReason, SessionRevocation
 
-    app.state.session_revocations.publish(SessionRevocation(user_id=user_id))
+    app.state.session_revocations.publish(
+        SessionRevocation(user_id=user_id, reason=RevocationReason.LOGIN)
+    )
     # 若未接通会抛 TypeError（publish 只迭代已注册回调），此处静默即接通。

@@ -8,7 +8,7 @@ import {
   fetchEntries,
   fetchFiles,
   fetchPacks,
-  fileDownloadUrl,
+  issueDownloadLinks,
   precomputePack,
   renameFile,
   searchFiles,
@@ -190,12 +190,22 @@ describe("files api request shapes", () => {
   });
 });
 
-describe("fileDownloadUrl", () => {
-  it("appends encoded path when present", () => {
-    expect(fileDownloadUrl(3)).toBe("/api/v2/files/3/download");
-    expect(fileDownloadUrl(3, "docs/a b.txt")).toBe(
-      "/api/v2/files/3/download?path=docs%2Fa%20b.txt",
-    );
+describe("issueDownloadLinks", () => {
+  it("posts entries to the issue endpoint and returns per-item results", async () => {
+    const body = {
+      links: [
+        { index: 0, url: "/api/v2/dl/tok/a.pdf", filename: "a.pdf", error: null },
+        { index: 1, url: null, filename: null, error: { code: "not_found", message: "用户文件不存在" } },
+      ],
+    };
+    mockFetch.mockResolvedValueOnce(json(200, body));
+    const response = await issueDownloadLinks([{ file_id: 3 }, { file_id: 4, path: "docs/a.pdf" }]);
+    expect(response).toEqual(body);
+    expect(mockFetch.mock.calls[0][0]).toBe("/api/v2/files/download-links");
+    expect(mockFetch.mock.calls[0][1].method).toBe("POST");
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body as string)).toEqual({
+      entries: [{ file_id: 3 }, { file_id: 4, path: "docs/a.pdf" }],
+    });
   });
 });
 

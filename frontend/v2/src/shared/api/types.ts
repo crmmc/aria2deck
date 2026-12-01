@@ -210,6 +210,23 @@ export interface FileBatchDeleteResponse {
   results: FileBatchDeleteResultResponse[];
 }
 
+/** 临时下载链接签发（POST /api/v2/files/download-links）：逐项受理，error 为 null 即成功。 */
+export interface DownloadLinkEntry {
+  file_id: number;
+  path?: string;
+}
+
+export interface DownloadLinkItemResponse {
+  index: number;
+  url: string | null;
+  filename: string | null;
+  error: ApiError | null;
+}
+
+export interface DownloadLinksResponse {
+  links: DownloadLinkItemResponse[];
+}
+
 /* ============ 打包（PACK-01~04） ============ */
 
 export interface PackPrecomputeItemResponse {

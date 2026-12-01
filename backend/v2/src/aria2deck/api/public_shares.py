@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from functools import partial
 from typing import Annotated
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request
 
@@ -18,15 +17,11 @@ from .contracts import (
     ShareVerifyResponse,
 )
 from .dependencies import client_ip, download_connections, public_shares, rate_limiter
+from .download_headers import download_headers
 from .errors import error_responses
 from .streaming import LeaseStreamingResponse, Releaser
 
 router = APIRouter(prefix="/api/s", tags=["public-shares"])
-
-
-def _content_disposition(name: str) -> str:
-    fallback = name if name.isascii() and '"' not in name and "\\" not in name else "download"
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def _bearer_token(authorization: str | None) -> str:
@@ -44,17 +39,7 @@ def _streaming(
     service: PublicShareService,
     connection: DownloadConnectionLease | None = None,
 ) -> LeaseStreamingResponse:
-    headers = {
-        "Content-Disposition": _content_disposition(result.display_name),
-        "Accept-Ranges": "bytes",
-    }
-    if result.decision.status_code == 206:
-        headers["Content-Length"] = str(result.decision.content_length)
-        headers["Content-Range"] = (
-            f"bytes {result.decision.start}-{result.decision.end}/{result.total_size}"
-        )
-    else:
-        headers["Content-Length"] = str(result.total_size)
+    status_code, headers = download_headers(result.target, fallback_id=result.content_id)
     # 连接租约与内容读租约都挂进 releases=：ASGI finally 覆盖正常结束、
     # 中途异常与客户端断开；BackgroundTask 在断开时不会执行，曾导致读租约泄漏。
     releases: tuple[Releaser, ...] = (
@@ -65,7 +50,7 @@ def _streaming(
     return LeaseStreamingResponse(
         service.iter_chunks(result),
         releases=releases,
-        status_code=result.decision.status_code,
+        status_code=status_code,
         headers=headers,
     )
 

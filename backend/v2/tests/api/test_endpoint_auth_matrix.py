@@ -43,10 +43,12 @@ PATH_PARAM_VALUES: dict[str, str] = {
     "code": "deadbeefdeadbeef",
     "content_id": "1",
     "file_id": "1",
+    "filename": "placeholder.bin",
     "pack_id": "1",
     "requested_path": "index.html",
     "source_index": "0",
     "task_id": "1",
+    "token": "placeholder-token",
     "token_id": "1",
     "user_id": "1",
 }
@@ -66,6 +68,11 @@ PUBLIC_ENDPOINTS: dict[tuple[str, str], str] = {
     ("POST", "/api/s/{code}/verify"): "公开分享：提交分享密码换取访问令牌",
     ("GET", "/api/s/{code}/entries"): "公开分享：目录浏览；目录分享需令牌",
     ("GET", "/api/s/{code}/download"): "公开分享：下载；有密码时需 Bearer 令牌",
+    (
+        "GET",
+        "/api/v2/dl/{token}/{filename}",
+    ): "临时下载链接：链接自带凭证，由 DownloadLinkStore 校验，免会话",
+    ("HEAD", "/api/v2/dl/{token}/{filename}"): "临时下载链接的轻量 HEAD（同上，只回头部）",
     (
         "GET",
         "/api/v2/internal/fetch/{attempt_id}/{source_index}",
