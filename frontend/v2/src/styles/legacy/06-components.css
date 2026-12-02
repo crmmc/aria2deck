@@ -1346,9 +1346,15 @@ body.col-resizing {
   gap: 8px;
 }
 
-.admin-settings-section .number-unit-readonly {
+.admin-settings-section .number-unit-static {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
   color: var(--muted);
   text-align: center;
+  pointer-events: none;
+  user-select: none;
 }
 
 .admin-settings-section .mono {
