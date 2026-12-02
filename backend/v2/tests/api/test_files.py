@@ -7,9 +7,10 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from starlette.requests import Request
 
 from aria2deck.api.files import download_by_link
-from aria2deck.application.library.download_links import LinkGrant
+from aria2deck.application.library.download_links import LinkCheck, LinkGrant
 from aria2deck.application.library.models import DownloadTarget
 from aria2deck.domain.packs import PackSourceSnapshot
 from aria2deck.infrastructure.config import Settings
@@ -539,9 +540,36 @@ class _DisconnectService:
         self._calls.append("content")
 
 
-class _StaticLinkStore:
-    def verify(self, token: str) -> LinkGrant | None:
-        return LinkGrant(user_id=1, file_id=1, path=None, credential_generation=0)
+class _StaticLinkService:
+    def __init__(self, grant: LinkGrant) -> None:
+        self._grant = grant
+        self.marked: list[LinkGrant] = []
+
+    async def verify(self, token: str) -> LinkCheck:
+        return LinkCheck(self._grant, database_miss=False)
+
+    async def mark_used(self, grant: LinkGrant) -> None:
+        self.marked.append(grant)
+
+
+class _PassThroughLimiter:
+    def check_public(self, ip: str) -> None:
+        return None
+
+
+def _request() -> Request:
+    return Request({"type": "http", "client": ("127.0.0.1", 1234), "headers": []})
+
+
+def _grant() -> LinkGrant:
+    return LinkGrant(
+        user_id=1,
+        file_id=1,
+        path=None,
+        credential_generation=0,
+        token_digest="ab" * 32,
+        verified_at_ms=1,
+    )
 
 
 async def test_download_releases_read_lease_when_client_disconnects_mid_stream() -> None:
@@ -559,10 +587,12 @@ async def test_download_releases_read_lease_when_client_disconnects_mid_stream()
     response = await download_by_link(
         token="token",  # noqa: S106  # 测试夹具占位，非真实令牌
         filename="disconnect.bin",
+        request=_request(),
         range_header=None,
         service=service,
         connections=_DisconnectLimiter(lease),
-        store=_StaticLinkStore(),
+        links=_StaticLinkService(_grant()),
+        limiter=_PassThroughLimiter(),
     )
 
     bodies = 0
@@ -590,10 +620,12 @@ async def test_download_releases_read_lease_on_normal_completion() -> None:
     response = await download_by_link(
         token="token",  # noqa: S106  # 测试夹具占位，非真实令牌
         filename="complete.bin",
+        request=_request(),
         range_header=None,
         service=service,
         connections=_DisconnectLimiter(lease),
-        store=_StaticLinkStore(),
+        links=_StaticLinkService(_grant()),
+        limiter=_PassThroughLimiter(),
     )
     sent: list[dict] = []
 

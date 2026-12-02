@@ -27,11 +27,12 @@ describe("triggerFileDownload", () => {
       return document.createElement(tag);
     });
     try {
-      triggerFileDownload("/api/v2/files/3/download", "报告.pdf");
+      const url = "http://localhost/api/v2/dl/example-token/%E6%8A%A5%E5%91%8A.pdf";
+      triggerFileDownload(url, "报告.pdf");
       expect(created).toHaveLength(1);
       expect(click).toHaveBeenCalledTimes(1);
       expect(remove).toHaveBeenCalledTimes(1);
-      expect(assigned).toEqual({ href: "/api/v2/files/3/download", rel: "noopener", download: "报告.pdf" });
+      expect(assigned).toEqual({ href: url, rel: "noopener", download: "报告.pdf" });
     } finally {
       anchorSpy.mockRestore();
       appendChild.mockRestore();

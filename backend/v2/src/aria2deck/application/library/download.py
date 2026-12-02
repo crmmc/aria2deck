@@ -18,7 +18,13 @@ from ...domain.content import (
 from ...domain.errors import DomainError, ErrorCode
 from ..ports import AccountRepositoryPort, UnitOfWork
 from .leases import ReadLeaseManager
-from .models import ContentEntryRecord, DownloadTarget, UserFileRecord, UserGuard
+from .models import (
+    LINK_IDLE_MS,
+    ContentEntryRecord,
+    DownloadTarget,
+    UserFileRecord,
+    UserGuard,
+)
 
 CHUNK_SIZE = 1024 * 1024
 
@@ -37,8 +43,13 @@ class ContentReadStore(Protocol):
     ) -> IO[bytes]: ...
 
 
+class LinkTokenRepository(Protocol):
+    async def touch_token(self, *, digest: str, now_ms: int, idle_ms: int) -> bool: ...
+
+
 RepositoryFactory = Callable[[UnitOfWork], DownloadRepository]
 AccountRepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
+LinkRepositoryFactory = Callable[[UnitOfWork], LinkTokenRepository]
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
@@ -49,16 +60,20 @@ class LibraryDownloadService:
         uow_factory: UowFactory,
         repository_factory: RepositoryFactory,
         account_repository_factory: AccountRepositoryFactory,
+        link_repository_factory: LinkRepositoryFactory,
         leases: ReadLeaseManager,
         content_store: ContentReadStore,
         chunk_size: int = CHUNK_SIZE,
+        link_idle_ms: int = LINK_IDLE_MS,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
         self.account_repository_factory = account_repository_factory
+        self.link_repository_factory = link_repository_factory
         self.leases = leases
         self.content_store = content_store
         self.chunk_size = chunk_size
+        self.link_idle_ms = link_idle_ms
 
     async def open_download(
         self,
@@ -108,13 +123,23 @@ class LibraryDownloadService:
         )
 
     async def _require_user(self, uow: UnitOfWork, guard: UserGuard) -> None:
-        """与归属查询同一事务：冻结/锁定/待删除/改密后的凭证一律 401，不区分原因。"""
+        """与归属查询同一事务：冻结/锁定/待删除/改密后的凭证一律 401，不区分原因。
+
+        临时链接在同一事务里顺手滑动 `last_used_ms`：记录已被撤销或过期时当即失效。
+        """
         user = await self.account_repository_factory(uow).get_user(guard.user_id)
         if (
             user.pending_delete
             or user.status is not AccountStatus.ACTIVE
             or user.credential_generation != guard.credential_generation
         ):
+            raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
+        if guard.token_digest is None or guard.verified_at_ms is None:
+            return
+        touched = await self.link_repository_factory(uow).touch_token(
+            digest=guard.token_digest, now_ms=guard.verified_at_ms, idle_ms=self.link_idle_ms
+        )
+        if not touched:
             raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
 
     async def iter_chunks(self, target: DownloadTarget) -> AsyncIterator[bytes]:

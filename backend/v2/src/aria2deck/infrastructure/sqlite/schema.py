@@ -20,7 +20,7 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 metadata = MetaData()
 
 schema_meta = Table(
@@ -308,6 +308,26 @@ user_files = Table(
     UniqueConstraint("user_id", "display_name", name="uq_user_files_user_name"),
 )
 
+download_link_tokens = Table(
+    "download_link_tokens",
+    metadata,
+    Column("token_digest", Text, primary_key=True),
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("file_id", Integer, nullable=False),
+    Column("path", Text),
+    Column("credential_generation", Integer, nullable=False),
+    Column("issued_at_ms", BigInteger, nullable=False),
+    Column("last_used_ms", BigInteger, nullable=False),
+    Column("max_expires_at_ms", BigInteger, nullable=False),
+    CheckConstraint(
+        "length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'",
+        name="ck_download_link_digest",
+    ),
+    CheckConstraint("credential_generation >= 1", name="ck_download_link_generation"),
+    # 不约束 last_used_ms 相对 issued_at_ms 的先后：系统时钟回拨时续期写回不能变成 500。
+    CheckConstraint("issued_at_ms <= max_expires_at_ms", name="ck_download_link_expiry"),
+)
+
 share_links = Table(
     "share_links",
     metadata,
@@ -479,6 +499,21 @@ Index(
     sqlite_where=pack_jobs.c.status.in_(("pending", "packing")),
 )
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
+Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
+
+# 冻结/锁定/待删除/凭证代数变化必须与用户行同事务撤销：解冻或重启都不能复活旧链接。
+# 只挂在三列的 UPDATE 上，配额、显示名等无关改动不误删。
+DOWNLOAD_LINK_TOKEN_REVOKE_TRIGGER = (
+    """
+    CREATE TRIGGER trg_download_link_tokens_revocation
+    AFTER UPDATE OF status, pending_delete, credential_generation ON users
+    WHEN NEW.status <> 'active' OR NEW.pending_delete <> 0
+       OR NEW.credential_generation <> OLD.credential_generation
+    BEGIN
+        DELETE FROM download_link_tokens WHERE user_id = NEW.id;
+    END
+    """.strip()
+)
 
 TRIGGER_STATEMENTS = (
     """
@@ -517,6 +552,7 @@ TRIGGER_STATEMENTS = (
         SELECT RAISE(ABORT, 'quota account cannot be negative');
     END
     """.strip(),
+    DOWNLOAD_LINK_TOKEN_REVOKE_TRIGGER,
 )
 
 TARGET_TABLES = tuple(sorted(metadata.tables))
@@ -526,6 +562,15 @@ _DIALECT = cast(type[Dialect], sqlite.dialect)()
 def create_table_statement(table_name: str) -> str:
     """目标结构的建表语句；新库与升级后的旧库执行同一段文本，快照才能逐字一致。"""
     return str(CreateTable(metadata.tables[table_name]).compile(dialect=_DIALECT)).strip()
+
+
+def index_statement(index_name: str) -> str:
+    """按名字取一条建索引语句；升级步骤与全量 DDL 用同一段文本。"""
+    for table in metadata.tables.values():
+        for index in table.indexes:
+            if index.name == index_name:
+                return str(CreateIndex(index).compile(dialect=_DIALECT)).strip()
+    raise KeyError(index_name)
 
 
 DDL_STATEMENTS = tuple(

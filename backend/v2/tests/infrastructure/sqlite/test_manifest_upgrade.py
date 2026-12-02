@@ -31,6 +31,8 @@ from aria2deck.infrastructure.sqlite.upgrade import (
 
 FIXED_TIME = datetime(2026, 11, 27, 2, 0, tzinfo=UTC)
 MANIFESTS = "attempt_manifests"
+LINK_TOKENS = "download_link_tokens"
+NEW_TABLES = (MANIFESTS, LINK_TOKENS)
 REAL_HASH = "pbkdf2_sha256$120000$00112233445566778899aabbccddeeff$" + "11" * 32
 SECOND_HASH = "pbkdf2_sha256$120000$ffeeddccbbaa99887766554433221100$" + "22" * 32
 SOURCE_TABLES = (
@@ -154,7 +156,7 @@ def seed(path: Path) -> None:
 
 
 async def make_schema_2(path: Path, *, seeded: bool = True) -> Path:
-    """全新 v3 库去掉 `attempt_manifests` 并把版本写回 2：结构与已发布 schema 2 逐字一致。"""
+    """全新库去掉 schema 3/4 的新对象并把版本写回 2：结构与已发布 schema 2 逐字一致。"""
     database = SQLiteDatabase(path)
     try:
         await initialize_database(database)
@@ -165,6 +167,9 @@ async def make_schema_2(path: Path, *, seeded: bool = True) -> Path:
     connection = sqlite3.connect(path)
     try:
         connection.execute(f"DROP TABLE {MANIFESTS}")  # noqa: S608  # 内部常量
+        # 撤销触发器挂在 users 上，删表不会带走它，必须单独删。
+        connection.execute("DROP TRIGGER trg_download_link_tokens_revocation")
+        connection.execute(f"DROP TABLE {LINK_TOKENS}")  # noqa: S608  # 内部常量
         connection.execute("UPDATE schema_meta SET schema_version = 2")
         connection.commit()
     finally:
@@ -188,13 +193,24 @@ async def test_released_schema_2_is_the_target_structure_without_the_manifest_ta
     without_manifest = {
         name: table for name, table in target.tables.items() if name != MANIFESTS
     }
-    assert released.tables == without_manifest
-    assert released.indexes == target.indexes
-    assert released.triggers == target.triggers
+    without_new = {
+        name: table for name, table in without_manifest.items() if name != LINK_TOKENS
+    }
+    assert released.tables == without_new
+    assert released.indexes == {
+        name: index for name, index in target.indexes.items() if index.table not in NEW_TABLES
+    }
+    assert released.triggers == {
+        name: sql for name, sql in target.triggers.items() if LINK_TOKENS not in sql
+    }
     # 只有显式 CREATE INDEX 会出现在快照常量里，UNIQUE 约束自带的自动索引由建表语句派生。
-    explicit_indexes = [index for index in target.indexes.values() if index.origin == "c"]
+    explicit_indexes = [
+        index
+        for index in target.indexes.values()
+        if index.origin == "c" and index.table not in NEW_TABLES
+    ]
     assert len(RELEASED_SCHEMA_2_DDL) == (
-        len(without_manifest) + len(explicit_indexes) + len(target.triggers)
+        len(without_new) + len(explicit_indexes) + len(released.triggers)
     )
 
 
@@ -215,7 +231,7 @@ async def test_v2_library_upgrades_to_v3_without_touching_existing_rows(tmp_path
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 3
+    assert report.version == SCHEMA_VERSION == 4
     assert (report.active_accounts, report.locked_accounts) == (2, 0)
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.backup_path.name == "v2-pre-status-upgrade-20261127T020000Z.db"
@@ -225,9 +241,12 @@ async def test_v2_library_upgrades_to_v3_without_touching_existing_rows(tmp_path
 
     after_counts = row_counts(path)
     assert MANIFESTS in after_counts
-    assert {name: count for name, count in after_counts.items() if name != MANIFESTS} == before_counts
+    assert {
+        name: count for name, count in after_counts.items() if name not in NEW_TABLES
+    } == before_counts
     assert after_counts[MANIFESTS] == 0
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(3,)]
+    assert after_counts[LINK_TOKENS] == 0
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
     assert rows(
         path,
         "SELECT id, username, password_hash, quota_bytes, status FROM users ORDER BY id",
@@ -265,10 +284,12 @@ async def test_real_dev_v2_library_upgrades_on_a_copy(tmp_path: Path) -> None:
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == 3
+    assert report.version == 4
     after_counts = row_counts(path)
     assert MANIFESTS in after_counts
-    assert {name: count for name, count in after_counts.items() if name != MANIFESTS} == before_counts
+    assert {
+        name: count for name, count in after_counts.items() if name not in NEW_TABLES
+    } == before_counts
     assert rows(path, "SELECT COUNT(*) FROM download_attempts") == attempt_rows_before
 
     # 升级后的真实库必须能直接过启动链路（initialize_database 含结构校验）。
@@ -302,9 +323,9 @@ async def test_repeating_the_upgrade_never_applies_step_three_twice(tmp_path: Pa
 
     assert second.changed is False
     assert second.backup_path is None
-    assert second.version == 3
+    assert second.version == 4
     assert len(backups(path)) == 1
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(3,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
     # 幂等重跑既不重复建表，也不丢表里的数据。
     assert rows(path, "SELECT COUNT(*) FROM sqlite_master WHERE name = ?", (MANIFESTS,)) == [(1,)]
     assert table_names(path).count(MANIFESTS) == 1
@@ -380,11 +401,12 @@ async def test_failed_step_three_rolls_back_and_leaves_a_valid_schema_2(
     assert await snapshot_of(path) == released
     assert len(backups(path)) == 1
 
-    # 修好之后再跑一次只补做 2→3，不需要重来。
+    # 修好之后再跑一次只补做 2→3→4，不需要重来。
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(3,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
     assert MANIFESTS in table_names(path)
+    assert LINK_TOKENS in table_names(path)
 
 
 async def test_step_three_detects_pre_existing_foreign_key_damage(tmp_path: Path) -> None:
@@ -408,7 +430,7 @@ async def test_step_three_detects_pre_existing_foreign_key_damage(tmp_path: Path
     assert rows(path, "SELECT schema_version FROM schema_meta") == [(2,)]
 
 
-def test_cli_reports_schema_3(
+def test_cli_reports_schema_4(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = asyncio.run(make_schema_2(tmp_path / "v2.db"))
@@ -417,10 +439,10 @@ def test_cli_reports_schema_3(
     assert upgrade_module.main([]) == 0
     first = capsys.readouterr().out
     assert "升级前备份" in first
-    assert "数据库已升级到 schema 3。" in first
-    assert "schema 版本: 3" in first
+    assert "数据库已升级到 schema 4。" in first
+    assert "schema 版本: 4" in first
 
     assert upgrade_module.main([]) == 0
     second = capsys.readouterr().out
-    assert "数据库已是 schema 3，无需升级。" in second
+    assert "数据库已是 schema 4，无需升级。" in second
     assert "升级前备份" not in second

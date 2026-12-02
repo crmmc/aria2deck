@@ -27,6 +27,23 @@ def test_credentials_have_unique_raw_values_and_purpose_specific_digests() -> No
     assert token not in manager.digest_api_token(token)
 
 
+def test_download_link_digest_is_isolated_from_session_and_api_token_purposes() -> None:
+    """同一原始串在三种用途下得到三个不同摘要：链接摘要不能与登录凭证互相冒充。"""
+    manager = CredentialManager(pepper=None, debug=True)
+    raw = "b7EKq3mZ0Jx1cWq7nQ8rT2vY4pL6sD9fG0hJ1kM3nP5"
+
+    digest = manager.digest_download_link(raw)
+
+    assert digest == manager.digest_download_link(raw)
+    assert digest != manager.digest_session(raw)
+    assert digest != manager.digest_api_token(raw)
+    assert raw not in digest
+    assert len(digest) == 64
+
+    other = CredentialManager(pepper="pepper-2" * 8, debug=True)
+    assert other.digest_download_link(raw) != digest
+
+
 def test_password_hashes_verify_and_malformed_storage_fails_closed() -> None:
     manager = CredentialManager(pepper=None, debug=True)
     stored = manager.hash_password("ab" * 32)

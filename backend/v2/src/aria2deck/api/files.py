@@ -5,7 +5,7 @@ from functools import partial
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Response
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 
 from ..application.accounts.models import Principal
 from ..application.downloads.queries import DownloadQueryService
@@ -19,8 +19,8 @@ from ..application.library.disk_scan import (
 from ..application.library.download import LibraryDownloadService
 from ..application.library.download_links import (
     DownloadLinkService,
-    DownloadLinkStore,
     IssuedLink,
+    LinkCheck,
     LinkGrant,
     LinkIssued,
     LinkRequest,
@@ -69,9 +69,9 @@ from .contracts import (
     TaskQuotaResponse,
 )
 from .dependencies import (
+    client_ip,
     disk_orphans,
     download_connections,
-    download_link_store,
     download_links,
     download_queries,
     library_commands,
@@ -296,32 +296,55 @@ def _link_expired(token: str) -> DomainError:
     return DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
 
 
-async def _open_link_download(
+async def _verify_link(
     token: str,
+    links: DownloadLinkService,
+    limiter: RateLimiter,
+    client: str,
+) -> LinkGrant:
+    """先查缓存/数据库，再只对「数据库确认无效」的请求记账。"""
+    check: LinkCheck = await links.verify(token)
+    if check.database_miss:
+        limiter.check_public(client)
+    if check.grant is None:
+        raise _link_expired(token)
+    return check.grant
+
+
+async def _open_link_download(
+    grant: LinkGrant,
     range_header: str | None,
     service: LibraryDownloadService,
     connections: DownloadConnectionLimiter,
-    store: DownloadLinkStore,
-) -> tuple[LinkGrant, DownloadTarget, DownloadConnectionLease]:
-    grant = store.verify(token)
-    if grant is None:
-        raise _link_expired(token)
+    links: DownloadLinkService,
+) -> tuple[DownloadTarget, DownloadConnectionLease]:
     # 凭证先行：无效 token 不占用连接档；连接仍按 token 所属用户计数，不走匿名池。
-    lease = await connections.acquire_authenticated(
-        user_id=grant.user_id, file_key=str(grant.file_id)
-    )
+    try:
+        lease = await connections.acquire_authenticated(
+            user_id=grant.user_id, file_key=str(grant.file_id)
+        )
+    except BaseException:
+        # 429 等准入失败同样滑动续期：验证成功即续期是既有语义。
+        await links.mark_used(grant)
+        raise
     try:
         target = await service.open_download(
             user_id=grant.user_id,
             file_id=grant.file_id,
             path=grant.path,
             range_header=range_header,
-            expected_user=UserGuard(grant.user_id, grant.credential_generation),
+            expected_user=UserGuard(
+                grant.user_id,
+                grant.credential_generation,
+                grant.token_digest,
+                grant.verified_at_ms,
+            ),
         )
     except BaseException:
         await lease.release()
+        await links.mark_used(grant)
         raise
-    return grant, target, lease
+    return target, lease
 
 
 @router.get(
@@ -331,14 +354,15 @@ async def _open_link_download(
 async def download_by_link(
     token: str,
     filename: str,
+    request: Request,
     range_header: str | None = Header(default=None, alias="Range"),
     service: LibraryDownloadService = Depends(library_download),
     connections: DownloadConnectionLimiter = Depends(download_connections),
-    store: DownloadLinkStore = Depends(download_link_store),
+    links: DownloadLinkService = Depends(download_links),
+    limiter: RateLimiter = Depends(rate_limiter),
 ) -> LeaseStreamingResponse:
-    grant, target, lease = await _open_link_download(
-        token, range_header, service, connections, store
-    )
+    grant = await _verify_link(token, links, limiter, client_ip(request))
+    target, lease = await _open_link_download(grant, range_header, service, connections, links)
     status_code, headers = download_headers(target, fallback_id=grant.file_id)
     # 连接租约与内容读租约都挂进 releases=：ASGI finally 覆盖正常结束、
     # 中途异常与客户端断开；Starlette 的 BackgroundTask 在断开时不会执行，
@@ -358,15 +382,16 @@ async def download_by_link(
 async def download_by_link_head(
     token: str,
     filename: str,
+    request: Request,
     range_header: str | None = Header(default=None, alias="Range"),
     service: LibraryDownloadService = Depends(library_download),
     connections: DownloadConnectionLimiter = Depends(download_connections),
-    store: DownloadLinkStore = Depends(download_link_store),
+    links: DownloadLinkService = Depends(download_links),
+    limiter: RateLimiter = Depends(rate_limiter),
 ) -> Response:
     """轻量 HEAD：同一准入与头构造，但不读内容，租约当场归还。"""
-    grant, target, lease = await _open_link_download(
-        token, range_header, service, connections, store
-    )
+    grant = await _verify_link(token, links, limiter, client_ip(request))
+    target, lease = await _open_link_download(grant, range_header, service, connections, links)
     status_code, headers = download_headers(target, fallback_id=grant.file_id)
     await release_all((lease.release, partial(service.release, target)))
     return Response(status_code=status_code, headers=headers)
