@@ -41,6 +41,9 @@ class CredentialManager:
     def digest_api_token(self, token: str) -> str:
         return self._digest(b"api-token", token)
 
+    def digest_download_link(self, token: str) -> str:
+        return self._digest(b"download-link", token)
+
     def _digest(self, purpose: bytes, value: str) -> str:
         return hmac.new(self._key, purpose + b":" + value.encode("utf-8"), hashlib.sha256).hexdigest()
 

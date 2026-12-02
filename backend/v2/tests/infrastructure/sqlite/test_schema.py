@@ -38,6 +38,7 @@ EXPECTED_TABLES = {
     "pack_sources",
     "quota_accounts",
     "tracker_cache",
+    "download_link_tokens",
 }
 
 
@@ -165,7 +166,7 @@ async def test_fresh_database_defaults_new_accounts_to_active(database: SQLiteDa
         await connection.commit()
         status = (await connection.execute(text("SELECT status FROM users"))).scalar_one()
     assert status == "active"
-    assert SCHEMA_VERSION == 3
+    assert SCHEMA_VERSION == 4
 
 
 def test_users_status_column_is_required_with_active_default() -> None:

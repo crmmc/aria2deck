@@ -5,6 +5,23 @@ from pathlib import Path
 
 from ...domain.content import ContentDeletionState, ContentKind, RangeSpec
 
+# 临时下载链接的有效期语义：静置 30 分钟失效，签发后最晚 12 小时失效。
+LINK_IDLE_MS = 30 * 60 * 1000
+LINK_MAX_MS = 12 * 3600 * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class LinkRecord:
+    """一条临时下载链接的授权记录：内存缓存与 SQLite 行是同一形状。"""
+
+    user_id: int
+    file_id: int
+    path: str | None
+    credential_generation: int
+    issued_at_ms: int
+    last_used_ms: int
+    max_expires_at_ms: int
+
 
 @dataclass(frozen=True, slots=True)
 class ContentRecord:
@@ -180,10 +197,16 @@ class StorageDeleteOutcome:
 
 @dataclass(frozen=True, slots=True)
 class UserGuard:
-    """下载准入时额外校验的用户状态快照：用户必须仍正常且凭证代数未变。"""
+    """下载准入时额外校验的用户状态快照：用户必须仍正常且凭证代数未变。
+
+    `token_digest`/`verified_at_ms` 只在临时链接链路上有值：准入事务里顺手把
+    `last_used_ms` 写进 token 表，正常请求只多一条 UPDATE。
+    """
 
     user_id: int
     credential_generation: int
+    token_digest: str | None = None
+    verified_at_ms: int | None = None
 
 
 @dataclass(slots=True)

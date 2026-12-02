@@ -19,6 +19,7 @@ from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.repositories.download_links import DownloadLinkRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
@@ -112,6 +113,7 @@ class ShareWorld:
             uow_factory=lambda: SQLiteUnitOfWork(database),
             repository_factory=lambda uow: ContentRepository(uow.connection),
             account_repository_factory=lambda uow: AccountRepository(uow.connection),
+            link_repository_factory=lambda uow: DownloadLinkRepository(uow.connection),
             leases=self.leases,
             content_store=store,
         )

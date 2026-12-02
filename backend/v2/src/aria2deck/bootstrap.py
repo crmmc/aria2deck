@@ -60,6 +60,10 @@ from .application.library.disk_scan import DiskAdmissionQueue, DiskOrphanService
 from .application.library.download import LibraryDownloadService
 from .application.library.download_links import DownloadLinkService, DownloadLinkStore
 from .application.library.leases import ReadLeaseManager
+from .application.library.link_janitor import (
+    POLL_INTERVAL_SECONDS as link_janitor_poll_default,
+)
+from .application.library.link_janitor import DownloadLinkJanitor
 from .application.library.queries import LibraryQueryService
 from .application.packs.admission import PackAdmissionService
 from .application.packs.cleanup import PackUserCleanup
@@ -105,6 +109,7 @@ from .infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_TTL_MS,
     ContentRepository,
 )
+from .infrastructure.sqlite.repositories.download_links import DownloadLinkRepository
 from .infrastructure.sqlite.repositories.downloads import DownloadRepository
 from .infrastructure.sqlite.repositories.packs import PackRepository
 from .infrastructure.sqlite.repositories.quota import QuotaRepository
@@ -157,6 +162,9 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
 
     def pack_repository(uow: UnitOfWork) -> PackRepository:
         return PackRepository(cast(AsyncConnection, uow.connection))
+
+    def link_repository(uow: UnitOfWork) -> DownloadLinkRepository:
+        return DownloadLinkRepository(cast(AsyncConnection, uow.connection))
 
     observations = InMemoryDownloadObservations()
     task_projector = TaskProjector(observations=observations, clock_ms=_clock_ms)
@@ -325,6 +333,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         uow_factory=uow_factory,
         repository_factory=content_repository,
         account_repository_factory=account_repository,
+        link_repository_factory=link_repository,
         leases=read_leases,
         content_store=content_store,
     )
@@ -413,13 +422,25 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     supervisor.register("pack-dispatcher", pack_dispatcher.run_worker)
     supervisor.register("pack-source-cleanup", pack_source_cleanup.run_worker)
     share_tokens = ShareAccessTokenStore(clock_ms=_clock_ms)
-    # 临时下载链接同样是进程内状态：重启即全部失效（与分享令牌、限流器同一假设）。
-    download_link_store = DownloadLinkStore(clock_ms=_clock_ms)
+    # 临时下载链接：内存是有界 TTL 缓存，SQLite 里的摘要行才是重启后恢复的权威。
+    download_link_store = DownloadLinkStore(
+        clock_ms=_clock_ms, digest=credentials.digest_download_link
+    )
     download_links = DownloadLinkService(
         uow_factory=uow_factory,
         repository_factory=content_repository,
+        token_repository_factory=link_repository,
         store=download_link_store,
     )
+    download_link_janitor = DownloadLinkJanitor(
+        uow_factory=uow_factory,
+        token_repository_factory=link_repository,
+        store=download_link_store,
+        poll_interval_seconds=(
+            poll_override if poll_override is not None else link_janitor_poll_default
+        ),
+    )
+    supervisor.register("download-link-janitor", download_link_janitor.run_worker)
 
     def revoke_download_links(revocation: SessionRevocation) -> None:
         # 只对凭证终止类事件清空；登录也会发布 user 级撤销（踢本端旧会话），不得误杀链接。
@@ -500,6 +521,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.library_download = library_download
     app.state.download_links = download_links
     app.state.download_link_store = download_link_store
+    app.state.download_link_janitor = download_link_janitor
     app.state.library_deletion = library_deletion
     app.state.disk_orphans = disk_orphans
     app.state.disk_admission = disk_admission

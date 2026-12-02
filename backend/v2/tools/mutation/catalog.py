@@ -160,6 +160,58 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=("tests/infrastructure/sqlite/test_sqlite_downloads.py",),
         rationale="分页 total 直接影响前端页数；多算一条会让最后一页出现空页。",
     ),
+    Mutant(
+        name="链接缓存满仍淘汰写新",
+        path="src/aria2deck/application/library/download_links.py",
+        old=(
+            "        if len(self._tokens) >= self.capacity:\n"
+            "            return False\n"
+            "        self._tokens[digest] = record\n"
+        ),
+        new=(
+            "        if len(self._tokens) >= self.capacity:\n"
+            "            oldest = next(iter(self._tokens))\n"
+            "            self._drop(oldest, self._tokens[oldest])\n"
+            "        self._tokens[digest] = record\n"
+        ),
+        tests=("tests/application/test_download_links.py",),
+        rationale=(
+            "容量旁路是本次设计的核心承诺：满容量只跳过缓存写入，链接在数据库里仍有效。"
+            "改成淘汰旧条目后，`cache()` 由返回 False 变成 True 并踢掉一条有效缓存，"
+            "`test_capacity_bypass_never_invalidates_cached_or_uncached_links` 直接断言了"
+            "False 返回值与两条旧链接仍可命中，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="撤销触发器漏掉凭证代数",
+        path="src/aria2deck/infrastructure/sqlite/schema.py",
+        old=(
+            "    WHEN NEW.status <> 'active' OR NEW.pending_delete <> 0\n"
+            "       OR NEW.credential_generation <> OLD.credential_generation\n"
+        ),
+        new="    WHEN NEW.status <> 'active' OR NEW.pending_delete <> 0\n",
+        tests=("tests/infrastructure/sqlite/test_download_link_tokens.py",),
+        rationale=(
+            "改密/管理员重置只递增 `users.credential_generation`，状态列不变；"
+            "去掉这一支后 token 行会活到自然过期，改密后的旧链接在数据库里仍然可恢复。"
+            "准入虽会再比对一次代数，但那是第二层防御，"
+            "`test_user_state_and_credential_changes_revoke_tokens_in_the_same_transaction` "
+            "的代数参数化用例断言了行被同事务删除，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="链接验证每次都计匿名限流",
+        path="src/aria2deck/api/files.py",
+        old="    if check.database_miss:\n        limiter.check_public(client)\n",
+        new="    limiter.check_public(client)\n",
+        tests=("tests/api/test_download_links.py",),
+        rationale=(
+            "PT-10 要求只有数据库确认无效才计入匿名公开限流桶，合法链接的数据库恢复不消耗额度。"
+            "取消 guard 后每个下载请求都会扣一次额度，"
+            "`test_invalid_links_consume_public_rate_limit_but_valid_links_do_not` 在桶打满后"
+            "断言合法链接仍为 200，变异后应变成 429，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。

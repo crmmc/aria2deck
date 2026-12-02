@@ -12,7 +12,12 @@ from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.library.download import LibraryDownloadService
 from aria2deck.application.library.leases import ReadLeaseManager
-from aria2deck.application.library.models import StorageDeleteOutcome, UserGuard
+from aria2deck.application.library.models import (
+    LINK_MAX_MS,
+    LinkRecord,
+    StorageDeleteOutcome,
+    UserGuard,
+)
 from aria2deck.application.library.queries import LibraryQueryService
 from aria2deck.domain.content import ContentDeletionState, ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -26,6 +31,7 @@ from aria2deck.infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_TTL_MS,
     ContentRepository,
 )
+from aria2deck.infrastructure.sqlite.repositories.download_links import DownloadLinkRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
@@ -156,6 +162,41 @@ async def _seed_directory(
     return content_id, file_id
 
 
+async def _seed_link(
+    database: SQLiteDatabase,
+    *,
+    user_id: int,
+    file_id: int,
+    issued_at_ms: int,
+    last_used_ms: int | None = None,
+) -> str:
+    """写入一条摘要行，模拟上一个进程签发的临时下载链接。"""
+    digest = "ab" * 32
+    record = LinkRecord(
+        user_id=user_id,
+        file_id=file_id,
+        path=None,
+        credential_generation=1,
+        issued_at_ms=issued_at_ms,
+        last_used_ms=issued_at_ms if last_used_ms is None else last_used_ms,
+        max_expires_at_ms=issued_at_ms + LINK_MAX_MS,
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        await DownloadLinkRepository(uow.connection).insert_token(digest=digest, record=record)
+    return digest
+
+
+async def _link_last_used(database: SQLiteDatabase, digest: str) -> int | None:
+    async with database.connection() as connection:
+        row = (
+            await connection.execute(
+                text("SELECT last_used_ms FROM download_link_tokens WHERE token_digest = :digest"),
+                {"digest": digest},
+            )
+        ).first()
+    return None if row is None else int(row[0])
+
+
 def _make_services(
     database: SQLiteDatabase, clock: FakeClock, store: FakeStore
 ) -> tuple[
@@ -189,6 +230,7 @@ def _make_services(
         uow_factory=uow_factory,
         repository_factory=repository,
         account_repository_factory=lambda uow: AccountRepository(uow.connection),  # type: ignore[attr-defined]
+        link_repository_factory=lambda uow: DownloadLinkRepository(uow.connection),  # type: ignore[attr-defined]
         leases=leases,
         content_store=store,
     )
@@ -607,6 +649,66 @@ async def test_open_download_enforces_user_guard_in_same_transaction(tmp_path: P
     # 不传 expected_user 时行为与现在完全一致：状态拦截交给会话层。
     target = await download.open_download(user_id=user_id, file_id=file_id)
     await download.release(target)
+
+
+async def test_open_download_slides_persisted_link_usage_in_the_same_transaction(
+    tmp_path: Path,
+) -> None:
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    content_id, file_id = await _seed_file(database, user_id, 1)
+    store = FakeStore(tmp_path / "downloads")
+    _, _, leases, download = _make_services(database, clock, store)
+    async with SQLiteUnitOfWork(database) as uow:
+        generation = (await AccountRepository(uow.connection).get_user(user_id)).credential_generation
+    digest = await _seed_link(
+        database, user_id=user_id, file_id=file_id, issued_at_ms=clock.now_ms - 10 * 60 * 1000
+    )
+
+    target = await download.open_download(
+        user_id=user_id,
+        file_id=file_id,
+        expected_user=UserGuard(user_id, generation, digest, clock.now_ms),
+    )
+    assert target.total_size == 10
+    await download.release(target)
+    # 准入事务里顺手写回 last_used_ms：不新增独立事务。
+    assert await _link_last_used(database, digest) == clock.now_ms
+    assert leases.in_flight(content_id) == 0
+
+
+async def test_open_download_rejects_revoked_or_idle_link_records(tmp_path: Path) -> None:
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    content_id, file_id = await _seed_file(database, user_id, 1)
+    store = FakeStore(tmp_path / "downloads")
+    _, _, leases, download = _make_services(database, clock, store)
+    async with SQLiteUnitOfWork(database) as uow:
+        generation = (await AccountRepository(uow.connection).get_user(user_id)).credential_generation
+
+    # 记录已被撤销（冻结/删除/改密的触发器会删行）：即使内存还认为有效也按失效处理。
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id,
+            file_id=file_id,
+            expected_user=UserGuard(user_id, generation, "cd" * 32, clock.now_ms),
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert str(caught.value) == "链接已失效"
+
+    # 记录已静置过期：UPDATE 的条件不满足，同样按失效处理。
+    stale = await _seed_link(
+        database, user_id=user_id, file_id=file_id, issued_at_ms=clock.now_ms - 2 * LINK_MAX_MS
+    )
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id,
+            file_id=file_id,
+            expected_user=UserGuard(user_id, generation, stale, clock.now_ms),
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert await _link_last_used(database, stale) == clock.now_ms - 2 * LINK_MAX_MS
+    assert leases.in_flight(content_id) == 0
 
 
 async def test_iter_chunks_streams_exact_bytes_and_releases_on_completion(
