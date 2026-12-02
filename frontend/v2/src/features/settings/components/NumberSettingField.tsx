@@ -86,16 +86,13 @@ export function NumberSettingField({
             value={value}
             onChange={(event) => onChange(event.target.value)}
             aria-label={label}
+            aria-describedby={unit ? `${id}-unit` : undefined}
             aria-invalid={error ? true : undefined}
           />
           {unit && (
-            <input
-              className="input number-unit-readonly"
-              value={unit}
-              aria-label={`${label}单位`}
-              tabIndex={-1}
-              readOnly
-            />
+            <span id={`${id}-unit`} className="number-unit-static">
+              {unit}
+            </span>
           )}
         </div>
       )}

@@ -85,7 +85,7 @@ describe("NumberSettingField", () => {
     expect(onChange).toHaveBeenCalledWith(typed);
   });
 
-  it("keeps a readonly unit and a fixed error row", () => {
+  it("renders a static non-interactive unit and a fixed error row", () => {
     const view = render(
       <NumberSettingField
         id="field-a"
@@ -109,8 +109,12 @@ describe("NumberSettingField", () => {
         onChange={jest.fn()}
       />,
     );
-    expect(screen.getByLabelText("测试数值单位")).toHaveValue("GB");
-    expect(screen.getByLabelText("测试数值单位")).toHaveAttribute("readonly");
+    const unit = screen.getByText("GB");
+    expect(unit.tagName).toBe("SPAN");
+    expect(unit).toHaveAttribute("id", "field-a-unit");
+    expect(unit).not.toHaveAttribute("tabindex");
+    expect(screen.queryByLabelText("测试数值单位")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("测试数值")).toHaveAttribute("aria-describedby", "field-a-unit");
     expect(screen.getByRole("alert")).toHaveTextContent("数值无效");
     expect(screen.getByLabelText("测试数值")).toHaveAttribute("aria-invalid", "true");
   });
@@ -142,7 +146,7 @@ describe("DownloadConnectionSettingsSection", () => {
     const onChange = jest.fn();
     render(<DownloadConnectionSettingsSection values={{}} onChange={onChange} />);
     expect(screen.getAllByRole("spinbutton")).toHaveLength(6);
-    expect(screen.getAllByLabelText(/单位$/)).toHaveLength(6);
+    expect(screen.getAllByText("个")).toHaveLength(6);
     fireEvent.change(screen.getByLabelText("匿名总连接数"), { target: { value: "40" } });
     expect(onChange).toHaveBeenCalledWith("anonymous_total_connections", "40");
   });
@@ -368,8 +372,8 @@ describe("BasicSettingsSection", () => {
     render(<BasicSettingsSection form={initialSettingsFormState} onFieldChange={onFieldChange} />);
     expect(screen.queryByLabelText("机器磁盘空间")).not.toBeInTheDocument();
     expect(document.querySelectorAll(".field-error")).toHaveLength(4);
-    expect(screen.getByLabelText("最大任务大小单位")).toHaveValue("GB");
-    expect(screen.getByLabelText("历史保留天数单位")).toHaveValue("天");
+    expect(screen.getAllByText("GB")).toHaveLength(2);
+    expect(screen.getByText("天")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "标题" } });
     fireEvent.change(screen.getByLabelText("最大任务大小"), { target: { value: "7" } });
     fireEvent.change(screen.getByLabelText("最小剩余磁盘空间"), { target: { value: "2" } });
