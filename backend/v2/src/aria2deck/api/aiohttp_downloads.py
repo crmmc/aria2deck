@@ -10,8 +10,12 @@ from aiohttp.typedefs import Handler
 from uvicorn.middleware.proxy_headers import _TrustedHosts
 
 from ..application.library.download import LibraryDownloadService
-from ..application.library.download_links import DownloadLinkService
-from ..application.settings.download_limit import DownloadConnectionLimiter
+from ..application.library.download_links import DownloadLinkService, LinkGrant
+from ..application.library.models import DownloadTarget
+from ..application.settings.download_limit import (
+    DownloadConnectionLease,
+    DownloadConnectionLimiter,
+)
 from ..application.settings.rate_limit import RateLimiter
 from ..application.shares.access import PublicShareService
 from ..domain.errors import DomainError
@@ -99,7 +103,9 @@ async def error_middleware(request: web.Request, handler: Handler) -> web.Stream
 def create_download_application(data: DownloadDataPlane) -> web.Application:
     trusted_hosts = _TrustedHosts(data.forwarded_allow_ips)
 
-    async def download_by_link(request: web.Request) -> web.StreamResponse:
+    async def open_link_target(
+        request: web.Request, *, acquire_lease: bool = True
+    ) -> tuple[LinkGrant, DownloadTarget, DownloadConnectionLease]:
         grant = await _verify_link(
             request.match_info["token"],
             data.download_links,
@@ -112,7 +118,12 @@ def create_download_application(data: DownloadDataPlane) -> web.Application:
             data.library_download,
             data.connections,
             data.download_links,
+            acquire_lease=acquire_lease,
         )
+        return grant, target, lease
+
+    async def download_by_link(request: web.Request) -> web.StreamResponse:
+        grant, target, lease = await open_link_target(request)
         return await LeaseSendfileResponse.open(
             target=target,
             content_store=data.library_download.content_store,
@@ -122,20 +133,7 @@ def create_download_application(data: DownloadDataPlane) -> web.Application:
         )
 
     async def download_by_link_head(request: web.Request) -> web.Response:
-        grant = await _verify_link(
-            request.match_info["token"],
-            data.download_links,
-            data.rate_limiter,
-            client_ip(request, trusted_hosts),
-        )
-        target, lease = await _open_link_download(
-            grant,
-            request.headers.get("Range"),
-            data.library_download,
-            data.connections,
-            data.download_links,
-            acquire_lease=False,
-        )
+        grant, target, lease = await open_link_target(request, acquire_lease=False)
         status, headers = download_headers(target, fallback_id=grant.file_id)
         headers["Server"] = "uvicorn"
         await release_all((lease.release, partial(data.library_download.release, target)))

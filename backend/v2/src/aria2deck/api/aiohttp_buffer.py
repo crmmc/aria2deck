@@ -148,5 +148,4 @@ class DownloadBufferFactory:
         return self.pool
 
 
-def buffer_factory(budget_bytes: int) -> DownloadBufferFactory:
-    return DownloadBufferFactory(budget_bytes)
+buffer_factory = DownloadBufferFactory
