@@ -93,6 +93,23 @@ docker run -d \
   ghcr.io/crmmc/aria2deck:<tag>
 ```
 
+### 下载数据面（Caddy v2）
+
+文件下载由 aiohttp 数据面承载，默认监听 `127.0.0.1:8002`。外部下载 URL 保持不变，Caddy 只需把下载路径转到 8002，页面与其他 API 继续使用 8001。
+
+最简 Caddy v2 配置如下，域名仅为占位示例：
+
+```caddy
+https://download.example.com:9999 {
+    @download path /api/v2/dl/* /api/s/*/download
+    reverse_proxy @download 127.0.0.1:8002
+
+    reverse_proxy 127.0.0.1:8001
+}
+```
+
+Compose 默认已将 8002 映射到宿主机回环地址，并在容器内监听 `0.0.0.0`。使用 `network_mode: host` 时，把 `ARIA2DECK_DOWNLOAD_DATA_HOST` 设为 `127.0.0.1`，无需额外端口映射。`FORWARDED_ALLOW_IPS` 应设为实际代理来源，Compose 网桥部署默认使用 `172.17.0.0/16`，宿主机 Caddy 使用 `127.0.0.1`。已有 TLS、日志与压缩配置可以继续保留。
+
 <br>
 
 ## 使用流程
@@ -207,6 +224,10 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_DOWNLOAD_DIR` | 下载文件存放目录 | `<数据根目录>/downloads` |
 | `ARIA2DECK_STATIC_DIR` | 前端静态文件目录 | `static` |
 | `ARIA2DECK_INTERNAL_BASE_URL` | 交给 aria2 的内部回源地址前缀，HTTP 下载经此网关做校验 | `http://127.0.0.1:8001` |
+| `ARIA2DECK_DOWNLOAD_DATA_HOST` | 内容库下载数据面的监听地址 | `127.0.0.1` |
+| `ARIA2DECK_DOWNLOAD_DATA_PORT` | 内容库下载数据面的监听端口 | `8002` |
+| `ARIA2DECK_DOWNLOAD_BUFFER_BYTES` | 原生 sendfile 不可用时的动态读写缓冲预算，最低 1 MiB | `33554432`（32 MiB） |
+| `FORWARDED_ALLOW_IPS` | 信任 `X-Forwarded-For` 的代理 IP 或网段，多个来源用逗号分隔 | `127.0.0.1` |
 | `ARIA2DECK_SHARE_JWT_SECRET` | 分享链接与短时访问令牌签名密钥，非调试模式必填，至少 32 字节 | - |
 | `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节且不能与分享密钥相同 | - |
 | `ARIA2DECK_INITIAL_ADMIN_PASSWORD` | 首次创建管理员时使用，至少 16 个字符 | - |
