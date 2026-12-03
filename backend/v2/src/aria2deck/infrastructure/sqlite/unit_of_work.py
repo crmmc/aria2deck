@@ -23,7 +23,6 @@ class SQLiteUnitOfWork:
             raise RuntimeError("Unit of Work 不能重复进入")
         connection = await self.database.engine.connect()
         try:
-            await self.database.configure(connection)
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
         except BaseException:
             await connection.close()

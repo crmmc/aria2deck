@@ -3,36 +3,64 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Protocol
 
+from sqlalchemy import event
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
+
+
+class _SyncCursor(Protocol):
+    def execute(self, operation: str) -> object: ...
+
+    def close(self) -> None: ...
+
+
+class _SyncConnection(Protocol):
+    def cursor(self) -> _SyncCursor: ...
+
+    def close(self) -> None: ...
+
+
+def _configure_connection(
+    dbapi_connection: _SyncConnection, _record: ConnectionPoolEntry
+) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        try:
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA busy_timeout = 30000")
+            cursor.execute("PRAGMA journal_mode = WAL")
+            cursor.execute("PRAGMA synchronous = NORMAL")
+        finally:
+            cursor.close()
+    except BaseException:
+        # 取消可能发生在连接入池前，dispose 看不到它，必须直接停止 aiosqlite 线程。
+        dbapi_connection.close()
+        raise
 
 
 class SQLiteDatabase:
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path, *, pool_size: int = 2, pool_timeout: float = 30
+    ) -> None:
         self.path = path
         url = URL.create("sqlite+aiosqlite", database=str(path))
         self.engine: AsyncEngine = create_async_engine(
             url,
-            poolclass=NullPool,
+            poolclass=AsyncAdaptedQueuePool,
+            pool_size=pool_size,
+            max_overflow=0,
+            pool_timeout=pool_timeout,
             connect_args={"timeout": 30},
         )
-
-    async def configure(self, connection: AsyncConnection) -> None:
-        await connection.exec_driver_sql("PRAGMA foreign_keys = ON")
-        await connection.exec_driver_sql("PRAGMA busy_timeout = 30000")
-        await connection.exec_driver_sql("PRAGMA journal_mode = WAL")
-        await connection.exec_driver_sql("PRAGMA synchronous = NORMAL")
+        event.listen(self.engine.sync_engine, "connect", _configure_connection)
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[AsyncConnection]:
-        connection = await self.engine.connect()
-        try:
-            await self.configure(connection)
+        async with self.engine.connect() as connection:
             yield connection
-        finally:
-            await connection.close()
 
     async def close(self) -> None:
         await self.engine.dispose()

@@ -11,7 +11,7 @@ from starlette.requests import Request
 from aria2deck.application.library.models import DownloadTarget
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
+from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login, portal_client
 from tests.api.test_files import seed_file
 
 PASSWORD = "公开口令"  # noqa: S105  # 测试夹具口令，非凭据
@@ -74,7 +74,7 @@ def test_public_info_no_auth_and_states(client: TestClient, settings) -> None:
     file_id = seed_file(settings, user_id=user_id, index=1, payload=b"payload")[1]
     code = _make_share(client, file_id, expires_in_seconds=3600, max_downloads=3, password=PASSWORD)
 
-    anon = TestClient(client.app)
+    anon = portal_client(client)
     info = anon.get(f"/api/s/{code}/info")
     assert info.status_code == 200
     body = info.json()
@@ -95,7 +95,7 @@ def test_verify_semantics_and_rate_limit(client: TestClient, settings) -> None:
     guarded = seed_file(settings, user_id=user_id, index=2, payload=b"g")[1]
     plain_code = _make_share(client, plain)
     guarded_code = _make_share(client, guarded, expires_in_seconds=3600, password=PASSWORD)
-    anon = TestClient(client.app)
+    anon = portal_client(client)
 
     no_password = anon.post(f"/api/s/{plain_code}/verify", json={"password": "x"})
     assert no_password.status_code == 422
@@ -127,7 +127,7 @@ def test_verify_semantics_and_rate_limit(client: TestClient, settings) -> None:
     login(client)
     client.patch("/api/v2/settings", json={"share_access_rate_limit": 1})
     login(client, "user", OTHER_PASSWORD)
-    limited_client = TestClient(client.app, client=("203.0.113.9", 1234))  # 独立 IP 限流桶。
+    limited_client = portal_client(client, client=("203.0.113.9", 1234))  # 独立 IP 限流桶。
     assert limited_client.post(f"/api/s/{fresh}/verify", json={"password": PASSWORD}).status_code == 200
     second = limited_client.post(f"/api/s/{fresh}/verify", json={"password": PASSWORD})
     assert second.status_code == 429
@@ -141,7 +141,7 @@ def test_browse_and_query_token_ignored(client: TestClient, settings) -> None:
     dir_code = _make_share(client, dir_file)  # 无密码：凭分享码直接访问（V1 语义）。
     guarded_file = seed_file(settings, user_id=user_id, index=2, payload=b"y")[1]
     guarded_code = _make_share(client, guarded_file, password=PASSWORD)
-    anon = TestClient(client.app)
+    anon = portal_client(client)
 
     # 无密码分享：无 token 200；对 Bearer 内容不敏感（token 仅对有密码分享有意义）。
     entries = anon.get(f"/api/s/{dir_code}/entries")
@@ -179,7 +179,7 @@ def test_download_matrix_headers_and_token_semantics(client: TestClient, setting
     dir_file = _seed_directory(settings, user_id, 3)
     code = _make_share(client, file_id, max_downloads=4)  # 非 bytes 回退也是完整实体，计入计数。
     dir_code = _make_share(client, dir_file)
-    anon = TestClient(client.app)
+    anon = portal_client(client)
 
     # 无密码分享：凭分享码直接下载（无任何 token）。
     full = anon.get(f"/api/s/{code}/download")
@@ -259,7 +259,7 @@ def test_public_rate_limit_covers_every_share_route(client: TestClient, settings
         lambda anon: anon.get(f"/api/s/{file_code}/download"),
     )
     for index, request in enumerate(requests):
-        anon = TestClient(client.app, client=(f"198.51.100.{30 + index}", 4321))
+        anon = portal_client(client, client=(f"198.51.100.{30 + index}", 4321))
         first = request(anon)
         assert first.status_code == 200, first.text
         limited = request(anon)
@@ -275,12 +275,12 @@ def test_info_and_entries_are_rate_limited_by_ip(client: TestClient, settings) -
     login(client)
     client.patch("/api/v2/settings", json={"share_access_rate_limit": 1})
     login(client, "user", OTHER_PASSWORD)
-    limited = TestClient(client.app, client=("198.51.100.8", 3333))
+    limited = portal_client(client, client=("198.51.100.8", 3333))
 
     assert limited.get(f"/api/s/{code}/info").status_code == 200
     assert limited.get(f"/api/s/{code}/info").status_code == 429
 
-    entries_client = TestClient(client.app, client=("198.51.100.9", 3334))
+    entries_client = portal_client(client, client=("198.51.100.9", 3334))
     assert entries_client.get(f"/api/s/{code}/entries").status_code == 200
     assert entries_client.get(f"/api/s/{code}/entries").status_code == 429
 
@@ -299,7 +299,7 @@ def test_share_info_and_download_name_follow_rename(
     file_id = seed_file(settings, user_id=user_id, index=7, name="old-name.bin", payload=payload)[1]
     code = _make_share(client, file_id)
 
-    anon = TestClient(client.app)
+    anon = portal_client(client)
     info_before = anon.get(f"/api/s/{code}/info")
     assert info_before.status_code == 200
     assert info_before.json()["file_name"] == "old-name.bin"
@@ -325,7 +325,7 @@ def test_directory_share_breadcrumb_root_follows_rename(
     user_id = _setup(client)
     dir_file = _seed_directory(settings, user_id, 8)
     code = _make_share(client, dir_file)
-    anon = TestClient(client.app)
+    anon = portal_client(client)
 
     response = client.patch(f"/api/v2/files/{dir_file}", json={"name": "bundle-v2"})
     assert response.status_code == 200
@@ -351,7 +351,7 @@ def test_deleted_file_share_keeps_snapshot_shell_and_blocks_access(
     deleted = client.request("DELETE", "/api/v2/files", json={"file_ids": [file_id]})
     assert deleted.status_code == 200
 
-    anon = TestClient(client.app)
+    anon = portal_client(client)
     info = anon.get(f"/api/s/{code}/info")
     assert info.status_code == 410
     assert info.json()["error"]["code"] == "share_unavailable"
@@ -591,7 +591,7 @@ def test_bearer_header_with_non_bearer_scheme_is_ignored(client: TestClient, set
     user_id = _setup(client)
     file_id = seed_file(settings, user_id=user_id, index=90, payload=b"x")[1]
     guarded = _make_share(client, file_id, password=PASSWORD)
-    anon = TestClient(client.app)
+    anon = portal_client(client)
     token = anon.post(f"/api/s/{guarded}/verify", json={"password": PASSWORD}).json()[
         "access_token"
     ]

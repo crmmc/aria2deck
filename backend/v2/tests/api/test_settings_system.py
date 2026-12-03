@@ -15,7 +15,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SECRET_MASK
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.repositories.settings import SettingsRepository
-from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
+from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login, portal_client
 
 
 def test_public_site_info_and_settings_roles(client: TestClient) -> None:
@@ -47,7 +47,7 @@ def test_public_site_info_uses_the_non_default_public_ip_limit(
         client.patch("/api/v2/settings", json={"public_api_rate_limit": 1}).status_code
         == 200
     )
-    public = TestClient(client.app, client=("198.51.100.20", 4321))
+    public = portal_client(client, client=("198.51.100.20", 4321))
 
     assert public.get("/api/v2/public/site-info").status_code == 200
     limited = public.get("/api/v2/public/site-info")

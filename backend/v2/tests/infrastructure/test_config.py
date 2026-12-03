@@ -16,6 +16,7 @@ from aria2deck.infrastructure.sqlite.repositories.settings import SettingsReposi
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
 RPC_SECRET = "rpc-" + "test-" * 5
+ALL_INTERFACES = "0.0.0.0"  # noqa: S104  # 仅验证容器内监听配置
 
 
 def environment(tmp_path: Path) -> dict[str, str]:
@@ -32,12 +33,48 @@ def test_debug_configuration_is_independent_and_creates_only_v2_directories(tmp_
     assert settings.database_path == tmp_path / "data" / "v2.db"
     assert settings.database_path.name == "v2.db"
     assert settings.debug
+    assert settings.download_data_host == "127.0.0.1"
+    assert settings.download_data_port == 8002
+    assert settings.download_buffer_budget_bytes == 32 * 1024 * 1024
+    assert settings.forwarded_allow_ips == "127.0.0.1"
     settings.ensure_directories()
     assert settings.database_path.parent.is_dir()
     assert settings.download_directory.is_dir()
     assert not settings.static_directory.exists()
 
 
+def test_download_data_plane_environment_is_read_and_validated(tmp_path: Path) -> None:
+    settings = Settings.from_env(
+        environment(tmp_path)
+        | {
+            "ARIA2DECK_DOWNLOAD_DATA_HOST": ALL_INTERFACES,
+            "ARIA2DECK_DOWNLOAD_DATA_PORT": "0",
+            "ARIA2DECK_DOWNLOAD_BUFFER_BYTES": str(16 * 1024 * 1024),
+            "FORWARDED_ALLOW_IPS": "172.16.0.0/12",
+        }
+    )
+    assert settings.download_data_host == ALL_INTERFACES
+    assert settings.download_data_port == 0
+    assert settings.download_buffer_budget_bytes == 16 * 1024 * 1024
+    assert settings.forwarded_allow_ips == "172.16.0.0/12"
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("ARIA2DECK_DOWNLOAD_DATA_HOST", " "),
+        ("ARIA2DECK_DOWNLOAD_DATA_PORT", "bad"),
+        ("ARIA2DECK_DOWNLOAD_DATA_PORT", "65536"),
+        ("ARIA2DECK_DOWNLOAD_BUFFER_BYTES", "bad"),
+        ("ARIA2DECK_DOWNLOAD_BUFFER_BYTES", "1024"),
+    ],
+)
+def test_invalid_download_data_plane_configuration_fails_closed(
+    tmp_path: Path, name: str, value: str
+) -> None:
+    with pytest.raises(DomainError) as caught:
+        Settings.from_env(environment(tmp_path) | {name: value})
+    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
 def test_production_configuration_requires_long_distinct_secrets(tmp_path: Path) -> None:
     env = environment(tmp_path) | {
         "ARIA2DECK_DEBUG": "false",

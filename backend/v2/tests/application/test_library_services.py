@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import IO
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.deletion import ContentDeletionWorker
@@ -544,12 +544,23 @@ async def test_open_download_resolves_targets_ranges_and_ownership(tmp_path: Pat
     _write_store_file(root, "objects/file-1", b"0123456789")
     _write_store_file(root, "objects/directory-2/docs/child.bin", b"abcd")
     store = FakeStore(root)
-    _, _, _, download = _make_services(database, clock, store)
+    _, _, leases, download = _make_services(database, clock, store)
 
     target = await download.open_download(user_id=user_id, file_id=file_id)
     assert (target.display_name, target.total_size, target.range_spec) == ("file-1", 10, None)
     assert target.physical_path == root / "objects" / "file-1"
     await download.release(target)
+
+    active_target = await download.open_download(user_id=user_id, file_id=file_id)
+    metadata_target = await download.open_download(
+        user_id=user_id, file_id=file_id, acquire_lease=False
+    )
+    assert metadata_target.lease_acquired is False
+    await download.release(metadata_target)
+    assert metadata_target.released is True
+    assert leases.in_flight(file_content) == 1
+    await download.release(active_target)
+    assert leases.in_flight(file_content) == 0
 
     target = await download.open_download(
         user_id=user_id, file_id=file_id, range_header="bytes=2-5"
@@ -665,15 +676,31 @@ async def test_open_download_slides_persisted_link_usage_in_the_same_transaction
         database, user_id=user_id, file_id=file_id, issued_at_ms=clock.now_ms - 10 * 60 * 1000
     )
 
-    target = await download.open_download(
-        user_id=user_id,
-        file_id=file_id,
-        expected_user=UserGuard(user_id, generation, digest, clock.now_ms),
-    )
+    statements: list[str] = []
+
+    def listener(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    engine = database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        target = await download.open_download(
+            user_id=user_id,
+            file_id=file_id,
+            expected_user=UserGuard(user_id, generation, digest, clock.now_ms),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
     assert target.total_size == 10
     await download.release(target)
-    # 准入事务里顺手写回 last_used_ms：不新增独立事务。
+    # 准入事务里顺手写回 last_used_ms：不新增独立事务，也不再 SELECT users。
     assert await _link_last_used(database, digest) == clock.now_ms
+    assert not [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith("SELECT") and "FROM users" in statement
+    ]
+    assert any("UPDATE download_link_tokens" in statement for statement in statements)
     assert leases.in_flight(content_id) == 0
 
 
@@ -709,6 +736,72 @@ async def test_open_download_rejects_revoked_or_idle_link_records(tmp_path: Path
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
     assert await _link_last_used(database, stale) == clock.now_ms - 2 * LINK_MAX_MS
     assert leases.in_flight(content_id) == 0
+
+
+async def test_open_download_rejects_existing_token_when_user_is_frozen(
+    tmp_path: Path,
+) -> None:
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    _, file_id = await _seed_file(database, user_id, 1)
+    _, _, _, download = _make_services(
+        database, clock, FakeStore(tmp_path / "downloads")
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        generation = (
+            await AccountRepository(uow.connection).get_user(user_id)
+        ).credential_generation
+        await uow.connection.execute(
+            text("UPDATE users SET status = 'frozen' WHERE id = :user_id"),
+            {"user_id": user_id},
+        )
+    # 先冻结再插入，确保 token 行真实存在，直接验证 UPDATE 内的 users EXISTS。
+    digest = await _seed_link(
+        database, user_id=user_id, file_id=file_id, issued_at_ms=clock.now_ms
+    )
+
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id,
+            file_id=file_id,
+            expected_user=UserGuard(user_id, generation, digest, clock.now_ms),
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert await _link_last_used(database, digest) == clock.now_ms
+
+
+async def test_open_download_keeps_404_when_guard_user_is_hard_deleted(
+    tmp_path: Path,
+) -> None:
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    _, file_id = await _seed_file(database, user_id, 1)
+    _, _, _, download = _make_services(
+        database, clock, FakeStore(tmp_path / "downloads")
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        generation = (
+            await AccountRepository(uow.connection).get_user(user_id)
+        ).credential_generation
+    digest = await _seed_link(
+        database, user_id=user_id, file_id=file_id, issued_at_ms=clock.now_ms
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("DELETE FROM user_files WHERE user_id = :user_id"), {"user_id": user_id}
+        )
+        await uow.connection.execute(
+            text("DELETE FROM users WHERE id = :user_id"), {"user_id": user_id}
+        )
+
+    with pytest.raises(DomainError) as caught:
+        await download.open_download(
+            user_id=user_id,
+            file_id=file_id,
+            expected_user=UserGuard(user_id, generation, digest, clock.now_ms),
+        )
+    assert caught.value.code is ErrorCode.NOT_FOUND
+    assert str(caught.value) == "用户不存在"
 
 
 async def test_iter_chunks_streams_exact_bytes_and_releases_on_completion(

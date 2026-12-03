@@ -11,11 +11,14 @@ from functools import partial
 from pathlib import Path
 from typing import cast
 
+from aiohttp.web import AppRunner, TCPSite
 from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .api.accounts import router as accounts_router
+from .api.aiohttp_buffer import buffer_factory
+from .api.aiohttp_downloads import DownloadDataPlane, create_download_application
 from .api.aria2_rpc import router as aria2_rpc_router
 from .api.downloads import router as downloads_router
 from .api.errors import install_error_handlers
@@ -468,11 +471,14 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         supervisor=supervisor,
     )
 
+    download_fallback_factory = buffer_factory(config.download_buffer_budget_bytes)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         config.ensure_directories()
         instance_lock = InstanceLock(config.instance_lock_path)
         instance_lock.acquire()
+        download_runner: AppRunner | None = None
         try:
             await initialize_database(
                 database,
@@ -493,14 +499,44 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
             app.state.readiness_check = health_service.is_ready
             app.state.readiness_details = health_service.errors
             await supervisor.start()
+            download_app = create_download_application(
+                DownloadDataPlane(
+                    library_download=library_download,
+                    download_links=download_links,
+                    public_shares=public_shares,
+                    connections=download_connections,
+                    rate_limiter=rate_limiter,
+                    forwarded_allow_ips=config.forwarded_allow_ips,
+                    fallback_factory=download_fallback_factory,
+                )
+            )
+            download_runner = AppRunner(
+                download_app,
+                access_log=None,
+                shutdown_timeout=4,
+                handle_signals=False,
+            )
+            await download_runner.setup()
+            download_site = TCPSite(
+                download_runner,
+                host=config.download_data_host,
+                port=config.download_data_port,
+            )
+            await download_site.start()
+            app.state.download_data_addresses = tuple(download_runner.addresses)
             yield
         finally:
             app.state.readiness_check = None
             app.state.readiness_details = None
-            await supervisor.stop()
-            await ws_service.shutdown()
-            await database.close()
-            instance_lock.release()
+            app.state.download_data_addresses = ()
+            try:
+                if download_runner is not None:
+                    await download_runner.cleanup()
+            finally:
+                await supervisor.stop()
+                await ws_service.shutdown()
+                await database.close()
+                instance_lock.release()
 
     @dataclass(frozen=True)
     class RpcCorsSettings:
@@ -558,6 +594,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.session_revocations = session_revocations
     app.state.readiness_check = None
     app.state.readiness_details = None
+    app.state.download_data_addresses = ()
+    app.state.download_buffer_factory = download_fallback_factory
     install_error_handlers(app)
     app.include_router(aria2_rpc_router)
     app.include_router(accounts_router)

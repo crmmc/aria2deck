@@ -19,6 +19,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     tracker_cache,
     users,
 )
+from aria2deck.infrastructure.sqlite.upgrade import create_backup
 
 EXPECTED_TABLES = {
     "schema_meta",
@@ -59,13 +60,14 @@ async def test_opening_an_existing_valid_database_does_not_rewrite_it(tmp_path: 
     await initialize_database(first)
     async with first.connection() as connection:
         await connection.commit()
-    before = path.read_bytes()
+    before = create_backup(path).read_bytes()
     await first.close()
 
     second = SQLiteDatabase(path)
     await initialize_database(second)
-    assert path.read_bytes() == before
     await second.close()
+    after = create_backup(path).read_bytes()
+    assert after == before
 
 
 @pytest.mark.parametrize(

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from aria2deck.application.downloads.models import DownloadObservation, ObservedFile
+from aria2deck.application.downloads.models import DownloadObservation, ObservedFile, TaskProjection
 from aria2deck.application.downloads.recovery import RecoveryReport
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -229,9 +229,14 @@ def test_completed_single_file_is_projected_after_observation_is_empty(
     assert status.json()["result"]["files"] == [expected]
     files = _rpc(rpc_client, "aria2.getFiles", [gid])
     assert files.json()["result"] == [expected]
-    projection = asyncio.run(
-        rpc_client.app.state.download_queries.get_task(user_id=user_id, task_id=task_id)
-    )
+    async def load_projection() -> TaskProjection:
+        return await rpc_client.app.state.download_queries.get_task(
+            user_id=user_id, task_id=task_id
+        )
+
+    if rpc_client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    projection = rpc_client.portal.call(load_projection)
     assert projection.files == (
         ObservedFile(
             name="completed.bin",
@@ -291,9 +296,14 @@ def test_completed_directory_projects_sorted_real_files_and_safe_rpc_basenames(
     files = _rpc(rpc_client, "aria2.getFiles", [gid])
     assert files.json()["result"] == expected
     assert "folder/" not in files.text
-    projection = asyncio.run(
-        rpc_client.app.state.download_queries.get_task(user_id=user_id, task_id=task_id)
-    )
+    async def load_projection() -> TaskProjection:
+        return await rpc_client.app.state.download_queries.get_task(
+            user_id=user_id, task_id=task_id
+        )
+
+    if rpc_client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    projection = rpc_client.portal.call(load_projection)
     assert projection.files == (
         ObservedFile("folder/a-first.bin", 4, 4, True, "folder/a-first.bin"),
         ObservedFile("folder/nested/b.bin", 2, 2, True, "folder/nested/b.bin"),
@@ -1734,7 +1744,9 @@ def test_registration_failures_stay_synchronous(rpc_client: TestClient, settings
                 {"used": int(quota_bytes), "user_id": user_id},
             )
 
-    asyncio.run(exhaust_quota())
+    if rpc_client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    rpc_client.portal.call(exhaust_quota)
 
     rejected = _rpc(rpc_client, "aria2.addTorrent", [make_torrent(files=[("big.iso", 3)])])
 

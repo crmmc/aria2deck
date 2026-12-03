@@ -18,6 +18,10 @@ class Settings:
     debug: bool
     aria2_rpc_url: str = "http://127.0.0.1:6800/jsonrpc"
     internal_base_url: str = "http://127.0.0.1:8001"
+    download_data_host: str = "127.0.0.1"
+    download_data_port: int = 8002
+    download_buffer_budget_bytes: int = 32 * 1024 * 1024
+    forwarded_allow_ips: str = "127.0.0.1"
     aria2_rpc_secret: str | None = field(default=None, repr=False)
     share_jwt_secret: str | None = field(default=None, repr=False)
     credential_pepper: str | None = field(default=None, repr=False)
@@ -89,6 +93,24 @@ class Settings:
             raise DomainError(
                 ErrorCode.CONFIGURATION_INVALID, "aria2 RPC 地址或密钥配置无效"
             ) from None
+        try:
+            download_data_port = int(env.get("ARIA2DECK_DOWNLOAD_DATA_PORT", "8002"))
+            download_buffer_budget_bytes = int(
+                env.get("ARIA2DECK_DOWNLOAD_BUFFER_BYTES", str(32 * 1024 * 1024))
+            )
+        except ValueError:
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID, "下载数据面端口或缓冲预算无效"
+            ) from None
+        download_data_host = env.get("ARIA2DECK_DOWNLOAD_DATA_HOST", "127.0.0.1").strip()
+        if (
+            not download_data_host
+            or not 0 <= download_data_port <= 65535
+            or download_buffer_budget_bytes < 1024 * 1024
+        ):
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID, "下载数据面监听地址、端口或缓冲预算无效"
+            )
         return cls(
             database_path=(
                 Path(database_value).expanduser()
@@ -102,6 +124,10 @@ class Settings:
             debug=debug,
             aria2_rpc_url=aria2_rpc_url,
             internal_base_url=internal_base_url,
+            download_data_host=download_data_host,
+            download_data_port=download_data_port,
+            download_buffer_budget_bytes=download_buffer_budget_bytes,
+            forwarded_allow_ips=env.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
             aria2_rpc_secret=aria2_rpc_secret,
             share_jwt_secret=share_secret,
             credential_pepper=pepper,

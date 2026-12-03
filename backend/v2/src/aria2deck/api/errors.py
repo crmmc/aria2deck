@@ -9,45 +9,14 @@ from starlette.exceptions import HTTPException
 
 from ..domain.errors import DomainError, ErrorCode
 from .contracts import ErrorResponse
+from .error_contract import (
+    HTTP_MESSAGES,
+    domain_error_status,
+    error_content,
+    http_error_content,
+)
 
 logger = logging.getLogger(__name__)
-
-_STATUS = {
-    ErrorCode.INVALID_INPUT: 422,
-    ErrorCode.UNAUTHENTICATED: 401,
-    ErrorCode.ACCOUNT_FROZEN: 403,
-    ErrorCode.ACCOUNT_LOCKED: 403,
-    ErrorCode.CREDENTIAL_INVALID: 401,
-    ErrorCode.MISSING_CREDENTIALS: 401,
-    ErrorCode.INVALID_CREDENTIALS: 403,
-    ErrorCode.PERMISSION_DENIED: 403,
-    ErrorCode.NOT_FOUND: 404,
-    ErrorCode.DUPLICATE_RESOURCE: 409,
-    ErrorCode.INVALID_STATE: 409,
-    ErrorCode.QUOTA_EXCEEDED: 409,
-    ErrorCode.PHYSICAL_SPACE_EXCEEDED: 409,
-    ErrorCode.CONTENT_BUSY: 409,
-    ErrorCode.CONTENT_PENDING_DELETE: 409,
-    ErrorCode.LAST_ADMIN: 409,
-    ErrorCode.SELF_DELETE: 409,
-    ErrorCode.SHARE_LIMIT_EXCEEDED: 409,
-    ErrorCode.STALE_EVENT: 409,
-    ErrorCode.SHARE_EXPIRED: 410,
-    ErrorCode.SHARE_REVOKED: 410,
-    ErrorCode.SHARE_EXHAUSTED: 410,
-    ErrorCode.SHARE_UNAVAILABLE: 410,
-    ErrorCode.RANGE_NOT_SATISFIABLE: 416,
-    ErrorCode.SUBMISSION_UNCERTAIN: 502,
-    ErrorCode.TASK_TOO_LARGE: 413,
-    ErrorCode.DOWNLOAD_UNAVAILABLE: 410,
-    ErrorCode.UPSTREAM_FAILURE: 502,
-    ErrorCode.RECOVERY_UNSAFE: 503,
-    ErrorCode.RPC_UNAVAILABLE: 503,
-    ErrorCode.CONFIGURATION_INVALID: 500,
-    ErrorCode.SCHEMA_MISMATCH: 500,
-    ErrorCode.RATE_LIMITED: 429,
-    ErrorCode.NOT_IMPLEMENTED: 501,
-}
 
 ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     400: {"model": ErrorResponse, "description": "请求无效"},
@@ -71,26 +40,6 @@ def error_responses(*status_codes: int) -> dict[int | str, dict[str, object]]:
     return {status: ERROR_RESPONSES[status] for status in status_codes}
 
 
-_HTTP_MESSAGES = {
-    400: "请求无效",
-    401: "请先登录",
-    403: "没有执行该操作的权限",
-    404: "接口不存在",
-    405: "请求方法不允许",
-    409: "请求状态冲突",
-    413: "请求体过大",
-    422: "请求参数无效",
-    429: "请求过于频繁",
-    500: "服务器内部错误",
-    502: "外部服务暂不可用",
-    503: "服务暂不可用",
-}
-
-
-def _content(code: str, message: str) -> dict[str, object]:
-    return {"error": {"code": code, "message": message}}
-
-
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError) -> JSONResponse:
@@ -100,8 +49,8 @@ def install_error_handlers(app: FastAPI) -> None:
             else None
         )
         return JSONResponse(
-            status_code=_STATUS.get(error.code, 500),
-            content=_content(str(error.code), str(error)),
+            status_code=domain_error_status(error),
+            content=error_content(error.code, str(error)),
             headers=headers,
         )
 
@@ -109,28 +58,14 @@ def install_error_handlers(app: FastAPI) -> None:
     async def validation_error(_request: Request, _error: RequestValidationError) -> JSONResponse:
         return JSONResponse(
             status_code=422,
-            content=_content(ErrorCode.INVALID_INPUT, "请求参数无效"),
+            content=error_content(ErrorCode.INVALID_INPUT, "请求参数无效"),
         )
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, error: HTTPException) -> JSONResponse:
-        code = {
-            401: ErrorCode.UNAUTHENTICATED,
-            403: ErrorCode.PERMISSION_DENIED,
-            404: ErrorCode.NOT_FOUND,
-            409: ErrorCode.INVALID_STATE,
-            422: ErrorCode.INVALID_INPUT,
-        }.get(error.status_code, "http_error")
-        detail = error.detail
-        message = (
-            detail
-            if isinstance(detail, str)
-            and any("\u4e00" <= character <= "\u9fff" for character in detail)
-            else _HTTP_MESSAGES.get(error.status_code, "请求失败")
-        )
         return JSONResponse(
             status_code=error.status_code,
-            content=_content(str(code), message),
+            content=http_error_content(error.status_code, error.detail),
             headers=error.headers,
         )
 
@@ -139,5 +74,5 @@ def install_error_handlers(app: FastAPI) -> None:
         logger.error("未处理请求异常 error_type=%s", type(error).__name__)
         return JSONResponse(
             status_code=500,
-            content=_content("internal_error", "服务器内部错误"),
+            content=error_content("internal_error", HTTP_MESSAGES[500]),
         )

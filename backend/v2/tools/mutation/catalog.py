@@ -212,6 +212,31 @@ MUTANTS: tuple[Mutant, ...] = (
             "断言合法链接仍为 200，变异后应变成 429，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="library-download-performance HEAD误释放GET租约",
+        path="src/aria2deck/application/library/download.py",
+        old=(
+            "        if target.lease_acquired:\n"
+            "            await self.leases.release(target.content_id)"
+        ),
+        new="        await self.leases.release(target.content_id)",
+        tests=("tests/application/test_library_services.py",),
+        rationale=(
+            "HEAD 不持有内容读租约，误释放会让并发中的 GET 失去删除保护。"
+            "测试在 GET 租约仍活跃时释放 HEAD 目标，必须保持计数为 1。"
+        ),
+    ),
+    Mutant(
+        name="library-download-performance 条件更新漏掉用户状态",
+        path="src/aria2deck/infrastructure/sqlite/repositories/download_links.py",
+        old="            .where(valid_user)\n            .values(last_used_ms=now_ms)",
+        new="            .values(last_used_ms=now_ms)",
+        tests=("tests/application/test_library_services.py",),
+        rationale=(
+            "触发器只能删除变更时已经存在的 token，冻结后伪造的存量行仍必须被 users EXISTS 拒绝。"
+            "测试先冻结再插入 token，缺少该谓词会错误准入。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。

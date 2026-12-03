@@ -4,7 +4,8 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ....application.library.models import LinkRecord
-from ..schema import download_link_tokens
+from ....domain.accounts import AccountStatus
+from ..schema import download_link_tokens, users
 
 
 class DownloadLinkRepository:
@@ -54,6 +55,37 @@ class DownloadLinkRepository:
             .where(download_link_tokens.c.token_digest == digest)
             .where(download_link_tokens.c.max_expires_at_ms > now_ms)
             .where(download_link_tokens.c.last_used_ms + idle_ms > now_ms)
+            .values(last_used_ms=now_ms)
+        )
+        return result.rowcount == 1
+
+    async def touch_token_for_user(
+        self,
+        *,
+        digest: str,
+        user_id: int,
+        credential_generation: int,
+        now_ms: int,
+        idle_ms: int,
+    ) -> bool:
+        valid_user = (
+            select(users.c.id)
+            .where(users.c.id == user_id)
+            .where(users.c.status == AccountStatus.ACTIVE)
+            .where(users.c.pending_delete.is_(False))
+            .where(users.c.credential_generation == credential_generation)
+            .exists()
+        )
+        result = await self.connection.execute(
+            update(download_link_tokens)
+            .where(download_link_tokens.c.token_digest == digest)
+            .where(download_link_tokens.c.user_id == user_id)
+            .where(
+                download_link_tokens.c.credential_generation == credential_generation
+            )
+            .where(download_link_tokens.c.max_expires_at_ms > now_ms)
+            .where(download_link_tokens.c.last_used_ms + idle_ms > now_ms)
+            .where(valid_user)
             .values(last_used_ms=now_ms)
         )
         return result.rowcount == 1

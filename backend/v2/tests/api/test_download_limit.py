@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from aria2deck.domain.settings import DOWNLOAD_CONNECTION_LIMIT_KEYS
 from aria2deck.infrastructure.config import Settings
-from tests.api.conftest import OTHER_PASSWORD, login
+from tests.api.conftest import OTHER_PASSWORD, login, portal_client
 from tests.api.test_files import remove_reference, seed_file, setup_users
 
 SESSION_COOKIE = "aria2deck_v2_session"
@@ -181,7 +181,7 @@ def test_file_download_error_releases_lease(
     url = issued.json()["links"][0]["url"]
     remove_reference(settings, user_id=user_id, file_id=file_id)
     _tighten(client, {"authenticated_per_user_connections": 1})
-    anon = TestClient(app)
+    anon = portal_client(client)
     assert anon.get(url).status_code == 404
     # 失败路径同样释放占用：下一次（仍会 404 而非 429）。
     assert anon.get(url).status_code == 404
