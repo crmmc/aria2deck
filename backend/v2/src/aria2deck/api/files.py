@@ -317,6 +317,7 @@ async def _open_link_download(
     service: LibraryDownloadService,
     connections: DownloadConnectionLimiter,
     links: DownloadLinkService,
+    acquire_lease: bool = True,
 ) -> tuple[DownloadTarget, DownloadConnectionLease]:
     # 凭证先行：无效 token 不占用连接档；连接仍按 token 所属用户计数，不走匿名池。
     try:
@@ -339,6 +340,7 @@ async def _open_link_download(
                 grant.token_digest,
                 grant.verified_at_ms,
             ),
+            acquire_lease=acquire_lease,
         )
     except BaseException:
         await lease.release()
@@ -391,7 +393,9 @@ async def download_by_link_head(
 ) -> Response:
     """轻量 HEAD：同一准入与头构造，但不读内容，租约当场归还。"""
     grant = await _verify_link(token, links, limiter, client_ip(request))
-    target, lease = await _open_link_download(grant, range_header, service, connections, links)
+    target, lease = await _open_link_download(
+        grant, range_header, service, connections, links, acquire_lease=False
+    )
     status_code, headers = download_headers(target, fallback_id=grant.file_id)
     await release_all((lease.release, partial(service.release, target)))
     return Response(status_code=status_code, headers=headers)

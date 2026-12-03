@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from pathlib import Path
+from types import TracebackType
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient, Cookies, Response
 from sqlalchemy import text
 
 from aria2deck.bootstrap import create_app
@@ -81,6 +83,7 @@ def settings(tmp_path: Path) -> Settings:
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=True,
+        download_data_port=0,
         # 后台循环小节拍：收敛从「秒级碰运气」变为确定快速，
         # 消除高负载 CI 上的轮询超时型 flaky。
         # 不低于 0.2s：创建响应等「初始态」断言依赖请求窗口内不被认领，
@@ -94,10 +97,81 @@ def app(settings: Settings) -> FastAPI:
     return create_app(settings=settings)
 
 
+class PortalClient:
+    """在主 TestClient 的应用循环中发请求，同时隔离 Cookie 与来源地址。"""
+
+    def __init__(
+        self, owner: TestClient, *, client: tuple[str, int] = ("testclient", 50000)
+    ) -> None:
+        self.app = owner.app
+        self.portal = owner.portal
+        self.client_address = client
+        self.cookies = Cookies()
+        self._session: AsyncClient | None = None
+
+    def request(self, method: str, path: str, **kwargs: object) -> Response:
+        async def send() -> Response:
+            if self._session is None:
+                transport = ASGITransport(app=self.app, client=self.client_address)
+                self._session = AsyncClient(
+                    transport=transport, base_url="http://testserver", cookies=self.cookies
+                )
+                self.cookies = self._session.cookies
+            return await self._session.request(method, path, **kwargs)
+
+        if self.portal is None:
+            raise RuntimeError("主 TestClient 尚未进入上下文")
+        return self.portal.call(send)
+
+    def get(self, path: str, **kwargs: object) -> Response:
+        return self.request("GET", path, **kwargs)
+
+    def head(self, path: str, **kwargs: object) -> Response:
+        return self.request("HEAD", path, **kwargs)
+
+    def post(self, path: str, **kwargs: object) -> Response:
+        return self.request("POST", path, **kwargs)
+
+    async def aclose(self) -> None:
+        if self._session is not None:
+            await self._session.aclose()
+
+    def __enter__(self) -> PortalClient:
+        return self
+
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if self.portal is None:
+            raise RuntimeError("主 TestClient 的 portal 已提前关闭")
+        self.portal.call(self.aclose)
+
+
+def portal_client(
+    owner: TestClient, *, client: tuple[str, int] = ("testclient", 50000)
+) -> PortalClient:
+    portal = PortalClient(owner, client=client)
+    clients = getattr(owner, "portal_clients", None)
+    if clients is None:
+        clients = []
+        owner.portal_clients = clients
+    clients.append(portal)
+    return portal
+
+
 @pytest.fixture
 def client(app: FastAPI) -> Iterator[TestClient]:
     with TestClient(app) as test_client:
-        yield test_client
+        try:
+            yield test_client
+        finally:
+            for portal in getattr(test_client, "portal_clients", []):
+                if test_client.portal is None:
+                    raise RuntimeError("主 TestClient 的 portal 已提前关闭")
+                test_client.portal.call(portal.aclose)
 
 
 def create_admin(client: TestClient) -> dict[str, object]:

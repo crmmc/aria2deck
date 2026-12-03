@@ -46,6 +46,16 @@ class ContentReadStore(Protocol):
 class LinkTokenRepository(Protocol):
     async def touch_token(self, *, digest: str, now_ms: int, idle_ms: int) -> bool: ...
 
+    async def touch_token_for_user(
+        self,
+        *,
+        digest: str,
+        user_id: int,
+        credential_generation: int,
+        now_ms: int,
+        idle_ms: int,
+    ) -> bool: ...
+
 
 RepositoryFactory = Callable[[UnitOfWork], DownloadRepository]
 AccountRepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
@@ -83,6 +93,7 @@ class LibraryDownloadService:
         path: str | None = None,
         range_header: str | None = None,
         expected_user: UserGuard | None = None,
+        acquire_lease: bool = True,
     ) -> DownloadTarget:
         async with self.uow_factory() as uow:
             if expected_user is not None:
@@ -109,7 +120,8 @@ class LibraryDownloadService:
             if record.deletion_state is not ContentDeletionState.ACTIVE:
                 raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "内容正在删除，不能下载")
             range_spec = self._resolve_range(range_header, total_size)
-        await self.leases.acquire(record.content_id)
+        if acquire_lease:
+            await self.leases.acquire(record.content_id)
         return DownloadTarget(
             content_id=record.content_id,
             storage_path=record.storage_path,
@@ -120,6 +132,7 @@ class LibraryDownloadService:
             display_name=display_name,
             total_size=total_size,
             range_spec=range_spec,
+            lease_acquired=acquire_lease,
         )
 
     async def _require_user(self, uow: UnitOfWork, guard: UserGuard) -> None:
@@ -127,20 +140,27 @@ class LibraryDownloadService:
 
         临时链接在同一事务里顺手滑动 `last_used_ms`：记录已被撤销或过期时当即失效。
         """
-        user = await self.account_repository_factory(uow).get_user(guard.user_id)
-        if (
-            user.pending_delete
-            or user.status is not AccountStatus.ACTIVE
-            or user.credential_generation != guard.credential_generation
-        ):
-            raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
         if guard.token_digest is None or guard.verified_at_ms is None:
+            user = await self.account_repository_factory(uow).get_user(guard.user_id)
+            if (
+                user.pending_delete
+                or user.status is not AccountStatus.ACTIVE
+                or user.credential_generation != guard.credential_generation
+            ):
+                raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
             return
-        touched = await self.link_repository_factory(uow).touch_token(
-            digest=guard.token_digest, now_ms=guard.verified_at_ms, idle_ms=self.link_idle_ms
+        touched = await self.link_repository_factory(uow).touch_token_for_user(
+            digest=guard.token_digest,
+            user_id=guard.user_id,
+            credential_generation=guard.credential_generation,
+            now_ms=guard.verified_at_ms,
+            idle_ms=self.link_idle_ms,
         )
-        if not touched:
-            raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
+        if touched:
+            return
+        # 条件 UPDATE 失败只补查用户是否存在，保留硬删除的 404，其余原因统一 401。
+        await self.account_repository_factory(uow).get_user(guard.user_id)
+        raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
 
     async def iter_chunks(self, target: DownloadTarget) -> AsyncIterator[bytes]:
         handle: IO[bytes] | None = None
@@ -178,7 +198,8 @@ class LibraryDownloadService:
         if target.released:
             return
         target.released = True
-        await self.leases.release(target.content_id)
+        if target.lease_acquired:
+            await self.leases.release(target.content_id)
 
     @staticmethod
     def _resolve_range(range_header: str | None, total_size: int) -> RangeSpec | None:

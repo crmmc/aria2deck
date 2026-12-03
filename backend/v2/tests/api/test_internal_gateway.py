@@ -257,7 +257,9 @@ def test_streaming_rejects_actual_bytes_beyond_limit_or_declaration(
                 pass
         assert caught.value.code is expected
 
-    asyncio.run(collect())
+    if client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    client.portal.call(collect)
     assert closed == [True]
 
 
@@ -296,7 +298,9 @@ def test_streaming_rejects_actual_bytes_below_declaration(
                 pass
         assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
 
-    asyncio.run(collect())
+    if client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    client.portal.call(collect)
     assert closed == [True]
 
 

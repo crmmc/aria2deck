@@ -9,7 +9,7 @@ from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
+from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login, portal_client
 
 ORPHANS = "/api/v2/storage/disk-orphans"
 QUEUE = f"{ORPHANS}/queue"
@@ -248,7 +248,7 @@ def test_disk_orphan_endpoints_are_admin_only(client: TestClient, app: FastAPI) 
         refused = client.request(method.upper(), path, json=body)
         assert refused.status_code == 403, (method, path)
         assert refused.json()["error"]["code"] == "permission_denied"
-        denied = TestClient(app).request(method.upper(), path, json=body)
+        denied = portal_client(client).request(method.upper(), path, json=body)
         assert denied.status_code == 401, (method, path)
 
 

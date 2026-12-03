@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import text
 
 from aria2deck.bootstrap import create_app
@@ -22,6 +22,7 @@ from tests.api.conftest import (
     create_admin,
     create_user,
     login,
+    portal_client,
     set_user_status,
 )
 
@@ -55,6 +56,16 @@ def test_first_admin_login_me_and_logout(client: TestClient) -> None:
     assert client.post("/api/v2/auth/logout").json() == {"ok": True}
     assert client.get("/api/v2/auth/me").status_code == 401
     assert client.post("/api/v2/auth/logout").status_code == 401
+
+
+def test_portal_client_applies_cookie_expiry(client: TestClient) -> None:
+    create_admin(client)
+    portal = portal_client(client)
+    login(portal)
+    assert portal.cookies.get(COOKIE) is not None
+    assert portal.post("/api/v2/auth/logout").status_code == 200
+    assert portal.cookies.get(COOKIE) is None
+    assert portal.get("/api/v2/auth/me").status_code == 401
 
 
 def test_invalid_bearer_never_falls_back_to_valid_cookie(client: TestClient) -> None:
@@ -171,23 +182,31 @@ async def test_concurrent_first_user_creation_has_one_admin(app: FastAPI, settin
     assert (count, admins) == (1, 1)
 
 
-async def test_concurrent_password_changes_have_one_winning_generation(client: TestClient) -> None:
+def test_concurrent_password_changes_have_one_winning_generation(client: TestClient) -> None:
     create_admin(client)
     login(client)
     old_cookie = client.cookies.get(COOKIE)
-    transport = ASGITransport(app=client.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as async_client:
-        async_client.cookies.set(COOKIE, old_cookie)
-        responses = await asyncio.gather(
-            async_client.post(
-                "/api/v2/auth/password",
-                json={"old_password": PASSWORD, "new_password": OTHER_PASSWORD},
-            ),
-            async_client.post(
-                "/api/v2/auth/password",
-                json={"old_password": PASSWORD, "new_password": THIRD_PASSWORD},
-            ),
-        )
+
+    async def change_passwords() -> list[Response]:
+        transport = ASGITransport(app=client.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as async_client:
+            async_client.cookies.set(COOKIE, old_cookie)
+            return list(
+                await asyncio.gather(
+                    async_client.post(
+                        "/api/v2/auth/password",
+                        json={"old_password": PASSWORD, "new_password": OTHER_PASSWORD},
+                    ),
+                    async_client.post(
+                        "/api/v2/auth/password",
+                        json={"old_password": PASSWORD, "new_password": THIRD_PASSWORD},
+                    ),
+                )
+            )
+
+    if client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    responses = client.portal.call(change_passwords)
     assert [response.status_code for response in responses].count(200) == 1
     assert [response.status_code for response in responses].count(200) + [
         response.status_code in {401, 409} for response in responses

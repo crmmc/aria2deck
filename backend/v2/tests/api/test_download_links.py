@@ -18,7 +18,7 @@ from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, login
+from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, login, portal_client
 from tests.api.test_download_limit import (
     _body,
     _bootstrap_admin,
@@ -230,10 +230,10 @@ def test_issue_requires_browser_session(
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"secret")
     payload = {"entries": [{"file_id": file_id}]}
 
-    assert TestClient(app).post("/api/v2/files/download-links", json=payload).status_code == 401
+    assert portal_client(client).post("/api/v2/files/download-links", json=payload).status_code == 401
 
     token = _api_token(app, settings, user_id)
-    refused = TestClient(app).post(
+    refused = portal_client(client).post(
         "/api/v2/files/download-links", json=payload, headers={"Authorization": f"Bearer {token}"}
     )
     assert refused.status_code == 403
@@ -259,7 +259,7 @@ def test_download_by_link_needs_no_cookie_and_sets_headers(
     payload = bytes(range(256)) * 4  # 1 KiB
     _, file_id = seed_file(settings, user_id=user_id, index=1, name="数据 文件.bin", payload=payload)
     url = _link(client, file_id)
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     full = anon.get(url)
     assert full.status_code == 200
@@ -293,7 +293,7 @@ def test_download_by_link_supports_full_range_matrix(
     )
     url = _link(client, file_id)
     entry_url = _link(client, folder, "docs/child.bin")
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     partial = anon.get(url, headers={"Range": "bytes=2-5"})
     assert partial.status_code == 206
@@ -334,7 +334,7 @@ def test_download_by_link_supports_full_range_matrix(
 
 
 def test_head_by_link_returns_headers_without_body_and_releases_leases(
-    client: TestClient, app: FastAPI, settings: Settings
+    client: TestClient, app: FastAPI, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, user_id = setup_users(client)
     payload = b"0123456789"
@@ -344,20 +344,33 @@ def test_head_by_link_returns_headers_without_body_and_releases_leases(
     assert client.patch(
         "/api/v2/settings", json={"download_connection_limits": {"authenticated_per_file_connections": 1}}
     ).status_code == 200
-    anon = TestClient(app)
+    anon = portal_client(client)
 
-    head = anon.head(url)
-    assert head.status_code == 200
-    assert head.content == b""
-    assert head.headers["content-length"] == "10"
-    assert head.headers["content-type"] == DOWNLOAD_CONTENT_TYPE
-    assert head.headers["accept-ranges"] == "bytes"
-    assert _filename_star(head.headers["content-disposition"]) == "a.bin"
+    async def reject_content_access(*args: object, **kwargs: object) -> None:
+        raise AssertionError("HEAD 不得打开文件或获取内容读租约")
 
-    partial = anon.head(url, headers={"Range": "bytes=2-4"})
-    assert partial.status_code == 206
-    assert partial.content == b""
-    assert partial.headers["content-range"] == "bytes 2-4/10"
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            app.state.library_download.leases, "acquire", reject_content_access
+        )
+        guard.setattr(
+            app.state.library_download.content_store,
+            "open_read_handle",
+            reject_content_access,
+        )
+        head = anon.head(url)
+        assert head.status_code == 200
+        assert head.content == b""
+        assert head.headers["content-length"] == "10"
+        assert head.headers["content-type"] == DOWNLOAD_CONTENT_TYPE
+        assert head.headers["accept-ranges"] == "bytes"
+        assert _filename_star(head.headers["content-disposition"]) == "a.bin"
+
+        partial = anon.head(url, headers={"Range": "bytes=2-4"})
+        assert partial.status_code == 206
+        assert partial.content == b""
+        assert partial.headers["content-range"] == "bytes 2-4/10"
+        assert app.state.library_download.leases.in_flight(content_id) == 0
 
     # HEAD 不占住连接档与读租约：per_file=1 下紧接着的 GET 仍 200。
     assert anon.get(url).content == payload
@@ -371,7 +384,7 @@ def test_download_rejects_forged_and_expired_links_identically(
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"secret")
     store = app.state.download_link_store
     forged_url = "/api/v2/dl/" + "x" * 43 + "/a.bin"
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     expiring_url = _link(client, file_id)
     real_clock = store.clock_ms
@@ -401,7 +414,7 @@ def test_capacity_full_skips_caching_without_invalidating_links(
     first_url = _link(client, first_file)
     store.capacity = 1  # 第一个链接已占满唯一缓存槽。
     second_url = _link(client, second_file)
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     assert anon.get(second_url).content == b"second"
     assert anon.get(first_url).content == b"first"
@@ -415,7 +428,7 @@ def test_links_are_recovered_from_database_when_memory_cache_is_empty(
     payload = bytes(range(256)) * 4
     _, file_id = seed_file(settings, user_id=user_id, index=1, name="恢复.bin", payload=payload)
     url = _link(client, file_id)
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     app.state.download_link_store.revoke_user(user_id)  # 只清内存，数据库记录仍在
 
@@ -438,7 +451,7 @@ def test_cache_hit_skips_token_select_but_normal_request_updates_it(
     _, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"cached")
     url = _link(client, file_id)
-    anon = TestClient(app)
+    anon = portal_client(client)
     engine = app.state.library_download.uow_factory().database.engine.sync_engine
     statements: list[str] = []
 
@@ -454,6 +467,11 @@ def test_cache_hit_skips_token_select_but_normal_request_updates_it(
     token_sql = [sql for sql in statements if "download_link_tokens" in sql]
     assert [sql for sql in token_sql if sql.lstrip().upper().startswith("SELECT")] == []
     assert [sql for sql in token_sql if sql.lstrip().upper().startswith("UPDATE")] != []
+    assert not [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "FROM users" in sql
+    ]
 
 
 def test_registered_janitor_cleans_expired_rows(app: FastAPI) -> None:
@@ -468,7 +486,7 @@ def test_invalid_links_consume_public_rate_limit_but_valid_links_do_not(
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"payload")
     valid_url = _link(client, file_id)
     forged_url = "/api/v2/dl/" + "y" * 43 + "/a.bin"
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     login(client)  # 管理员登录后收紧匿名公开限流。
     assert client.patch(
@@ -493,7 +511,7 @@ def test_download_slides_idle_window_and_caps_at_max_lifetime(
     url = _link(client, file_id)
     store = app.state.download_link_store
     issued_at = store.clock_ms()
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     store.clock_ms = lambda: issued_at + 29 * 60 * 1000  # type: ignore[assignment, union-attr]
     assert anon.get(url).status_code == 200
@@ -513,7 +531,7 @@ def test_download_returns_404_for_deleted_file_and_409_while_deleting(
     deleting_content, deleting = seed_file(settings, user_id=user_id, index=2, payload=b"busy")
     removed_url = _link(client, removed)
     deleting_url = _link(client, deleting)
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     remove_reference(settings, user_id=user_id, file_id=removed)
     missing = anon.get(removed_url)
@@ -627,7 +645,7 @@ def test_freeze_invalidates_links_and_unfreeze_does_not_revive_them(
     admin_id, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"frozen")
     url = _link(client, file_id)
-    anon = TestClient(app)
+    anon = portal_client(client)
     assert anon.get(url).status_code == 200
 
     login(client)  # 管理员冻结：旧链接立即 401。
@@ -650,10 +668,10 @@ def test_password_change_and_reset_invalidate_links_but_relogin_does_not(
     _, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"rotated")
     url = _link(client, file_id)
-    anon = TestClient(app)
+    anon = portal_client(client)
 
     # 同一用户换设备重新登录：旧链接仍可用（登录不是凭证变更；它会踢掉本端旧会话）。
-    other_device = TestClient(app)
+    other_device = portal_client(client)
     login(other_device, "user", OTHER_PASSWORD)
     assert anon.get(url).status_code == 200
 
@@ -678,7 +696,7 @@ def test_deleting_user_invalidates_links(client: TestClient, app: FastAPI, setti
     login(client)
     assert client.delete(f"/api/v2/users/{user_id}").status_code == 202
 
-    assert TestClient(app).get(url).json() == EXPIRED_BODY
+    assert portal_client(client).get(url).json() == EXPIRED_BODY
     assert app.state.download_link_store.revoke_user(user_id) == 0  # DELETED 事件已清空。
 
 
@@ -779,9 +797,9 @@ def test_restart_keeps_link_after_ordinary_relogin(settings: Settings) -> None:
         _, user_id = setup_users(first)
         _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"relogin")
         url = _link(first, file_id)
-        other_device = TestClient(first.app)
-        login(other_device, "user", OTHER_PASSWORD)
-        assert first.get(url).content == b"relogin"
+        with portal_client(first) as other_device:
+            login(other_device, "user", OTHER_PASSWORD)
+            assert first.get(url).content == b"relogin"
 
     with TestClient(create_app(settings=settings)) as restarted:
         assert restarted.get(url).content == b"relogin"

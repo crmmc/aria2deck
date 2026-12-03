@@ -245,10 +245,8 @@ async def test_startup_resets_read_leases_and_unblocks_deletion(tmp_path: Path) 
     await database.close()
     _write_store_file(settings.download_directory, "objects/file-9", b"stale!!")
 
-    from fastapi.testclient import TestClient
-
     app = create_app(settings=settings)
-    with TestClient(app):  # lifespan：恢复阶段先复位读租约，再启动 worker。
+    async with app.router.lifespan_context(app):  # 恢复与后续 worker 均在测试循环执行。
         # 复位在 worker 启动前顺序执行；若后台 worker 抢先收敛（行已删）同样证明未被租约阻塞。
         database = SQLiteDatabase(settings.database_path)
         async with SQLiteUnitOfWork(database) as uow:

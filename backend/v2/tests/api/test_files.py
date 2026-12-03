@@ -24,6 +24,7 @@ from tests.api.conftest import (
     create_admin,
     create_user,
     login,
+    portal_client,
 )
 from tests.api.test_space_consistency import FixedMachineSpace
 
@@ -234,7 +235,7 @@ def test_root_files_list_contract(
         assert invalid.status_code == 422, params
         assert invalid.json()["error"]["code"] == "invalid_input", params
 
-    anonymous = TestClient(app).get("/api/v2/files")
+    anonymous = portal_client(client).get("/api/v2/files")
     assert anonymous.status_code == 401
 
 
@@ -412,7 +413,7 @@ def test_storage_admin_endpoints(client: TestClient, app: FastAPI, settings: Set
 
     login(client, "user", OTHER_PASSWORD)
     assert client.get("/api/v2/storage/files").status_code == 403
-    assert TestClient(app).get("/api/v2/storage/files").status_code == 401
+    assert portal_client(client).get("/api/v2/storage/files").status_code == 401
 
 
 def test_openapi_contains_library_paths_and_no_legacy_alias(app: FastAPI) -> None:
@@ -518,6 +519,7 @@ class _DisconnectService:
         path: str | None,
         range_header: str | None,
         expected_user: object | None = None,
+        acquire_lease: bool = True,
     ) -> DownloadTarget:
         return DownloadTarget(
             content_id=7,

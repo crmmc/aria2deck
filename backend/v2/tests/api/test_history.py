@@ -66,7 +66,9 @@ def test_recreating_empty_source_rebuilds_payload_and_supports_new_retry(
     async def expire_history() -> None:
         await client.app.state.download_history.expire(cutoff_ms=2**63 - 1)
 
-    asyncio.run(expire_history())
+    if client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    client.portal.call(expire_history)
 
     if not detached_marker:
         async def clear_marker() -> None:

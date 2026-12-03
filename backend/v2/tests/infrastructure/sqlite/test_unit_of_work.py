@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
@@ -45,10 +46,17 @@ async def test_unit_of_work_cannot_be_reentered_or_used_outside_context(database
 
 
 async def test_begin_failure_closes_the_connection(database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fail_configure(_connection: object) -> None:
-        raise RuntimeError("测试开始事务失败")
+    original = AsyncConnection.exec_driver_sql
 
-    monkeypatch.setattr(database, "configure", fail_configure)
+    async def fail_begin(
+        self: AsyncConnection, statement: str, *args: object, **kwargs: object
+    ) -> object:
+        if statement == "BEGIN IMMEDIATE":
+            raise RuntimeError("测试开始事务失败")
+        return await original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncConnection, "exec_driver_sql", fail_begin)
     with pytest.raises(RuntimeError):
         async with SQLiteUnitOfWork(database):
             pass
+    assert database.engine.pool.checkedout() == 0

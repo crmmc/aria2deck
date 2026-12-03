@@ -220,4 +220,5 @@ class DownloadTarget:
     display_name: str
     total_size: int
     range_spec: RangeSpec | None
+    lease_acquired: bool = True
     released: bool = False
