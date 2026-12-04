@@ -246,7 +246,7 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
-        name="schema5 异值冲突不拒绝",
+        name="settings-schema-cleanup 迁移异值冲突不拒绝",
         path="src/aria2deck/infrastructure/sqlite/upgrade.py",
         old=(
             "        if canonical in converted and converted[canonical] != value:\n"
