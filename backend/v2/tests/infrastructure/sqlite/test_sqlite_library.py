@@ -345,35 +345,6 @@ async def test_search_truncates_at_two_hundred_hits(database: SQLiteDatabase) ->
     assert hits[-1].display_name == "match-199"
 
 
-async def test_read_leases_are_conditional_floored_and_resettable(database: SQLiteDatabase) -> None:
-    content_id = await make_object(database, 1)
-    claimed_id = await make_object(database, 2)
-    async with SQLiteUnitOfWork(database) as uow:
-        repo = ContentRepository(uow.connection)
-        await repo.acquire_read_lease(content_id)
-        await repo.acquire_read_lease(content_id)
-        assert (await repo.get_object(content_id)).read_leases == 2
-        await repo.release_read_lease(content_id)
-        await repo.release_read_lease(content_id)
-        await repo.release_read_lease(content_id)
-        assert (await repo.get_object(content_id)).read_leases == 0
-        await repo.claim_orphan_delete(
-            claimed_id, now_ms=1, lease_owner="w1", lease_ttl_ms=1000
-        )
-    async with SQLiteUnitOfWork(database) as uow:
-        repo = ContentRepository(uow.connection)
-        with pytest.raises(DomainError) as caught:
-            await repo.acquire_read_lease(claimed_id)
-        assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
-        with pytest.raises(DomainError) as caught:
-            await repo.acquire_read_lease(999)
-        assert caught.value.code is ErrorCode.NOT_FOUND
-        await repo.acquire_read_lease(content_id)
-        assert await repo.reset_all_read_leases() == 1
-        assert (await repo.get_object(content_id)).read_leases == 0
-        assert await repo.reset_all_read_leases() == 0
-
-
 async def test_concurrent_claims_allow_exactly_one_winner(database: SQLiteDatabase) -> None:
     content_id = await make_object(database, 1)
 
@@ -430,10 +401,62 @@ async def test_list_deletion_candidates_requires_lease_expiry_or_ownership(
     assert sorted(item.content_id for item in expired) == [pending_id, tombstoned_id]
     candidate = next(item for item in expired if item.content_id == pending_id)
     assert candidate.reference_count == 0
-    assert candidate.read_leases == 0
     assert candidate.storage_path == "objects/1"
     assert candidate.tombstone_path is None
     assert active_id > 0
+
+
+async def test_download_handoff_is_monotonic_and_requires_active_content(
+    database: SQLiteDatabase,
+) -> None:
+    content_id = await make_object(database, 1)
+    pending_id = await make_object(database, 2)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        await repo.register_download_handoff(content_id, now_ms=100, grace_ms=500)
+        await repo.register_download_handoff(content_id, now_ms=200, grace_ms=1000)
+        await repo.register_download_handoff(content_id, now_ms=300, grace_ms=1)
+        assert await repo.claim_orphan_delete(
+            pending_id, now_ms=100, lease_owner="w1", lease_ttl_ms=1000
+        )
+        with pytest.raises(DomainError) as caught:
+            await repo.register_download_handoff(pending_id, now_ms=300, grace_ms=1000)
+        row = (
+            await uow.connection.execute(
+                text("SELECT next_delete_attempt_at_ms FROM content_objects WHERE id = :id"),
+                {"id": content_id},
+            )
+        )
+    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
+    assert row.scalar_one() == 1200
+
+
+async def test_deletion_writes_recheck_download_handoff_deadline(
+    database: SQLiteDatabase,
+) -> None:
+    content_id = await make_object(database, 1)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        assert await repo.claim_orphan_delete(
+            content_id, now_ms=100, lease_owner="w1", lease_ttl_ms=1000
+        )
+        await uow.connection.execute(
+            text("UPDATE content_objects SET next_delete_attempt_at_ms = 5000 WHERE id = :id"),
+            {"id": content_id},
+        )
+        assert await repo.list_deletion_candidates(owner="w1", now_ms=4999) == []
+        assert not await repo.acquire_or_reclaim(
+            content_id, now_ms=4999, lease_owner="w1", lease_ttl_ms=1000
+        )
+        assert not await repo.write_tombstone(content_id, owner="w1", now_ms=4999)
+        assert [
+            item.content_id
+            for item in await repo.list_deletion_candidates(owner="w1", now_ms=5000)
+        ] == [content_id]
+        assert await repo.acquire_or_reclaim(
+            content_id, now_ms=5000, lease_owner="w1", lease_ttl_ms=1000
+        )
+        assert await repo.write_tombstone(content_id, owner="w1", now_ms=5000)
 
 
 async def test_acquire_or_reclaim_requires_expired_or_own_lease(database: SQLiteDatabase) -> None:
@@ -692,7 +715,6 @@ async def test_storage_objects_listing_filters_orphans_and_searches_paths(
     by_id = {item.content_id: item for item in everything}
     assert by_id[referenced].reference_count == 1
     assert by_id[orphan].reference_count == 0
-    assert by_id[referenced].read_leases == 0
     assert by_id[orphan].storage_path == "objects/22"
     assert orphan_total == 2
     assert {item.content_id for item in orphans} == {orphan, free}

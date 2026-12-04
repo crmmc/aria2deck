@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from sqlalchemy import text
 
-from aria2deck.application.library.download import LibraryDownloadService
-from aria2deck.application.library.leases import ReadLeaseManager
 from aria2deck.application.shares.access import PublicShareService
 from aria2deck.application.shares.manage import ShareManageService
 from aria2deck.application.shares.models import ShareRecord
@@ -19,7 +18,6 @@ from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
-from aria2deck.infrastructure.sqlite.repositories.download_links import DownloadLinkRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
@@ -100,31 +98,16 @@ class ShareWorld:
         self.root = root
         self.store = store
         self.tokens = ShareAccessTokenStore(clock_ms=clock)
-        self.leases = ReadLeaseManager(
-            uow_factory=lambda: SQLiteUnitOfWork(database),
-            repository_factory=lambda uow: ContentRepository(uow.connection),
-        )
         self.manage = ShareManageService(
             uow_factory=lambda: SQLiteUnitOfWork(database),
             repository_factory=lambda uow: ShareRepository(uow.connection),
             clock_ms=clock,
-        )
-        streamer = LibraryDownloadService(
-            uow_factory=lambda: SQLiteUnitOfWork(database),
-            repository_factory=lambda uow: ContentRepository(uow.connection),
-            account_repository_factory=lambda uow: AccountRepository(uow.connection),
-            link_repository_factory=lambda uow: DownloadLinkRepository(uow.connection),
-            leases=self.leases,
-            content_store=store,
         )
         self.public = PublicShareService(
             uow_factory=lambda: SQLiteUnitOfWork(database),
             repository_factory=lambda uow: ShareRepository(uow.connection),
             content_repository_factory=lambda uow: ContentRepository(uow.connection),
             tokens=self.tokens,
-            leases=self.leases,
-            content_paths=store,
-            streamer=streamer,
             clock_ms=clock,
         )
 
@@ -393,7 +376,7 @@ async def test_browse_requires_token_and_directory(tmp_path: Path) -> None:
     assert await world.public.browse(guarded_dir.code, dir_token, "", 1, 10) is not None
 
 
-async def test_download_decision_matrix_and_lease(tmp_path: Path) -> None:
+async def test_download_decision_matrix_and_handoff(tmp_path: Path) -> None:
     world, user_id = await _world(tmp_path)
     payload = b"0123456789"
     content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, payload)
@@ -402,39 +385,39 @@ async def test_download_decision_matrix_and_lease(tmp_path: Path) -> None:
 
     full = await world.public.download(shared.code, token, None, None)
     assert (full.decision.status_code, full.decision.count_download) == (200, True)
-    body = b"".join([chunk async for chunk in world.public.iter_chunks(full)])
-    assert body == payload
-    await world.public.release(full)
-    assert world.leases.in_flight(content_id) == 0
+    assert full.target.internal_uri == "/_aria2deck_content/objects/file-1"
 
     whole = await world.public.download(shared.code, token, None, "bytes=0-")
     assert (whole.decision.status_code, whole.decision.count_download) == (206, True)
-    await world.public.release(whole)
     partial = await world.public.download(shared.code, token, None, "bytes=2-4")
     assert (partial.decision.status_code, partial.decision.count_download) == (206, False)
-    window = b"".join([chunk async for chunk in world.public.iter_chunks(partial)])
-    assert window == payload[2:5]
-    await world.public.release(partial)
+    head = await world.public.download(
+        shared.code, token, None, "bytes=2-4", count_request=False
+    )
+    assert head.decision.count_download is False
+    assert head.target.internal_uri == "/_aria2deck_content/objects/file-1"
 
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, "bytes=99-")
     assert caught.value.code is ErrorCode.RANGE_NOT_SATISFIABLE
 
     async with SQLiteUnitOfWork(world.database) as uow:
-        count = (
+        row = (
             await uow.connection.execute(
-                text("SELECT download_count FROM share_links WHERE code = :c"),
-                {"c": shared.code},
+                text(
+                    "SELECT download_count, "
+                    "(SELECT next_delete_attempt_at_ms FROM content_objects WHERE id = :content_id) "
+                    "FROM share_links WHERE code = :code"
+                ),
+                {"code": shared.code, "content_id": content_id},
             )
-        ).scalar_one()
-    assert count == 2, "两次完整实体各计 1，部分区间不计"
+        ).one()
+    assert tuple(row) == (2, world.clock() + 60_000)
 
-    third = await world.public.download(shared.code, token, None, None)  # 第 3 次达上限。
-    await world.public.release(third)
+    await world.public.download(shared.code, token, None, None)
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, None)
     assert caught.value.code is ErrorCode.SHARE_EXHAUSTED
-    assert world.leases.in_flight(content_id) == 0, "计数失败不得泄漏读租约"
 
 
 @pytest.mark.parametrize("range_header", [None, "bytes=0-0"])
@@ -447,7 +430,7 @@ async def test_download_decision_matrix_and_lease(tmp_path: Path) -> None:
         ("file_deleted", ErrorCode.SHARE_UNAVAILABLE),
     ],
 )
-async def test_download_rechecks_share_after_lease_acquisition(
+async def test_download_rechecks_share_before_authorization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     state: str,
@@ -455,7 +438,7 @@ async def test_download_rechecks_share_after_lease_acquisition(
     range_header: str | None,
 ) -> None:
     world, user_id = await _world(tmp_path)
-    content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
     shared = await world.manage.create(
         user_id,
         user_file_id=file_id,
@@ -464,66 +447,78 @@ async def test_download_rechecks_share_after_lease_acquisition(
         password=None,
     )
     token, _ = world.tokens.issue(shared.code)
-    original_acquire = world.leases.acquire
+    original_content_factory = world.public.content_repository_factory
 
-    async def acquire_then_invalidate(leased_content_id: int) -> None:
-        await original_acquire(leased_content_id)
-        if state == "expired":
-            world.clock.advance(1_000)
-        elif state == "revoked":
-            await world.manage.revoke(user_id, [shared.view.id])
-        else:
-            async with SQLiteUnitOfWork(world.database) as uow:
-                if state == "exhausted":
-                    await uow.connection.execute(
-                        text("UPDATE share_links SET download_count = 1 WHERE id = :id"),
-                        {"id": shared.view.id},
-                    )
-                else:
-                    await uow.connection.execute(
-                        text("DELETE FROM user_files WHERE id = :id"), {"id": file_id}
-                    )
+    class _InvalidatingContentRepository:
+        def __init__(self, inner: ContentRepository, connection: object) -> None:
+            self._inner = inner
+            self._connection = connection
 
-    monkeypatch.setattr(world.leases, "acquire", acquire_then_invalidate)
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+        async def get_user_file(self, *, user_id: int, file_id: int):
+            record = await self._inner.get_user_file(user_id=user_id, file_id=file_id)
+            if state == "expired":
+                world.clock.advance(1_000)
+            elif state == "revoked":
+                await self._connection.execute(
+                    text("UPDATE share_links SET revoked_at_ms = :now WHERE id = :id"),
+                    {"now": world.clock(), "id": shared.view.id},
+                )
+            elif state == "exhausted":
+                await self._connection.execute(
+                    text("UPDATE share_links SET download_count = 1 WHERE id = :id"),
+                    {"id": shared.view.id},
+                )
+            else:
+                await self._connection.execute(
+                    text("DELETE FROM user_files WHERE id = :id"), {"id": file_id}
+                )
+            return record
+
+    def invalidating_factory(uow: object) -> object:
+        return _InvalidatingContentRepository(original_content_factory(uow), uow.connection)
+
+    monkeypatch.setattr(world.public, "content_repository_factory", invalidating_factory)
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, range_header)
     assert caught.value.code is expected_code
-    assert world.leases.in_flight(content_id) == 0
     async with SQLiteUnitOfWork(world.database) as uow:
         current = await ShareRepository(uow.connection).get_share(shared.view.id)
     assert current.download_count == (1 if state == "exhausted" else 0)
 
 
-async def test_count_retry_rechecks_revoked_share_and_releases_lease(
+async def test_count_retry_rechecks_revoked_share(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world, user_id = await _world(tmp_path)
-    content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
     shared = await world.manage.create(
         user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=3, password=None
     )
     token, _ = world.tokens.issue(shared.code)
-    original_acquire = world.leases.acquire
+    original_active = world.public._active_share
     original_find = world.public._find_share
 
-    async def acquire_then_create_count_conflict(leased_content_id: int) -> None:
-        await original_acquire(leased_content_id)
+    async def read_then_create_count_conflict(code: str) -> ShareRecord:
+        record = await original_active(code)
         async with SQLiteUnitOfWork(world.database) as uow:
             await uow.connection.execute(
                 text("UPDATE share_links SET download_count = 1 WHERE id = :id"),
                 {"id": shared.view.id},
             )
+        return record
 
     async def find_after_revoke(code: str) -> ShareRecord:
         await world.manage.revoke(user_id, [shared.view.id])
         return await original_find(code)
 
-    monkeypatch.setattr(world.leases, "acquire", acquire_then_create_count_conflict)
+    monkeypatch.setattr(world.public, "_active_share", read_then_create_count_conflict)
     monkeypatch.setattr(world.public, "_find_share", find_after_revoke)
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, None)
     assert caught.value.code is ErrorCode.SHARE_REVOKED
-    assert world.leases.in_flight(content_id) == 0
     async with SQLiteUnitOfWork(world.database) as uow:
         current = await ShareRepository(uow.connection).get_share(shared.view.id)
     assert current.download_count == 1
@@ -533,25 +528,25 @@ async def test_count_retry_uses_fresh_active_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world, user_id = await _world(tmp_path)
-    content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
     shared = await world.manage.create(
         user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=3, password=None
     )
     token, _ = world.tokens.issue(shared.code)
-    original_acquire = world.leases.acquire
+    original_active = world.public._active_share
 
-    async def acquire_then_create_count_conflict(leased_content_id: int) -> None:
-        await original_acquire(leased_content_id)
+    async def read_then_create_count_conflict(code: str) -> ShareRecord:
+        record = await original_active(code)
         async with SQLiteUnitOfWork(world.database) as uow:
             await uow.connection.execute(
                 text("UPDATE share_links SET download_count = 1 WHERE id = :id"),
                 {"id": shared.view.id},
             )
+        return record
 
-    monkeypatch.setattr(world.leases, "acquire", acquire_then_create_count_conflict)
+    monkeypatch.setattr(world.public, "_active_share", read_then_create_count_conflict)
     result = await world.public.download(shared.code, token, None, None)
-    await world.public.release(result)
-    assert world.leases.in_flight(content_id) == 0
+    assert result.target.internal_uri == "/_aria2deck_content/objects/file-1"
     async with SQLiteUnitOfWork(world.database) as uow:
         current = await ShareRepository(uow.connection).get_share(shared.view.id)
     assert current.download_count == 2
@@ -561,7 +556,7 @@ async def test_count_retry_stops_after_five_active_conflicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world, user_id = await _world(tmp_path)
-    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
     shared = await world.manage.create(
         user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=5, password=None
     )
@@ -588,7 +583,7 @@ async def test_count_retry_stops_after_five_active_conflicts(
 
     monkeypatch.setattr(world.public, "repository_factory", conflicting_factory)
     with pytest.raises(DomainError) as caught:
-        await world.public._count_download(record)
+        await world.public._count_download(record, content_id)
     assert caught.value.code is ErrorCode.INVALID_STATE
     assert attempts == 5
 
@@ -602,17 +597,14 @@ async def test_concurrent_full_downloads_hit_max_exactly(tmp_path: Path) -> None
 
     async def full_download() -> str:
         result = await world.public.download(shared.code, token, None, None)
-        body = b"".join([chunk async for chunk in world.public.iter_chunks(result)])
-        await world.public.release(result)
-        return body.decode()
+        return result.target.internal_uri
 
-    bodies = await asyncio.gather(*(full_download() for _ in range(3)))
-    assert bodies == ["abcdef"] * 3
+    targets = await asyncio.gather(*(full_download() for _ in range(3)))
+    assert targets == ["/_aria2deck_content/objects/file-1"] * 3
 
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, None)
     assert caught.value.code is ErrorCode.SHARE_EXHAUSTED
-    assert world.leases.in_flight(content_id) == 0
 
 
 async def test_directory_entry_download_and_invalid_targets(tmp_path: Path) -> None:
@@ -625,9 +617,7 @@ async def test_directory_entry_download_and_invalid_targets(tmp_path: Path) -> N
 
     entry = await world.public.download(shared.code, token, "docs/child.bin", "bytes=1-2")
     assert entry.decision.status_code == 206
-    window = b"".join([chunk async for chunk in world.public.iter_chunks(entry)])
-    assert window == b"bc"
-    await world.public.release(entry)
+    assert entry.target.internal_uri == "/_aria2deck_content/objects/directory-2/docs/child.bin"
 
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, None)
@@ -641,7 +631,40 @@ async def test_directory_entry_download_and_invalid_targets(tmp_path: Path) -> N
     assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
-async def test_count_failure_releases_lease_on_any_exception(tmp_path: Path) -> None:
+async def test_download_missing_records_keep_stable_not_found(tmp_path: Path) -> None:
+    world, user_id = await _world(tmp_path)
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    shared = await world.manage.create(
+        user_id,
+        user_file_id=file_id,
+        expires_in_seconds=None,
+        max_downloads=None,
+        password=None,
+    )
+    record = await world.public._active_share(shared.code)
+
+    async with SQLiteUnitOfWork(world.database) as uow:
+        assert await world.public._owned_file(
+            ContentRepository(uow.connection), replace(record, user_file_id=None)
+        ) is None
+
+    class _MissingContent:
+        async def get_user_file(self, *, user_id: int, file_id: int) -> None:
+            return None
+
+    world.public.content_repository_factory = lambda uow: _MissingContent()  # type: ignore[assignment]
+    with pytest.raises(DomainError) as caught:
+        await world.public.download(shared.code, None, None, None)
+    assert caught.value.code is ErrorCode.NOT_FOUND
+    with pytest.raises(DomainError) as caught:
+        await world.public._register_uncounted_download("missing", 1)
+    assert caught.value.code is ErrorCode.NOT_FOUND
+    with pytest.raises(DomainError) as caught:
+        await world.public._find_share("missing")
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_count_failure_propagates_storage_errors(tmp_path: Path) -> None:
     world, user_id = await _world(tmp_path)
     _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
     shared = await world.manage.create(
@@ -672,15 +695,15 @@ async def test_count_failure_releases_lease_on_any_exception(tmp_path: Path) -> 
             await world.public.download(shared.code, token, None, None)
     finally:
         world.public.repository_factory = original_factory  # type: ignore[assignment]
-    assert world.leases.in_flight(1) == 0, "非 DomainError 异常也必须释放读租约"
+
 
 
 @pytest.mark.parametrize("range_header", [None, "bytes=0-0"])
-async def test_download_cancellation_after_acquire_releases_lease(
+async def test_download_cancellation_propagates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, range_header: str | None
 ) -> None:
     world, user_id = await _world(tmp_path)
-    content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
     shared = await world.manage.create(
         user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=5, password=None
     )
@@ -689,26 +712,17 @@ async def test_download_cancellation_after_acquire_releases_lease(
 
     if range_header is None:
 
-        async def cancel_count(record: ShareRecord) -> None:
-            assert world.leases.in_flight(content_id) == 1
+        async def cancel_count(record: ShareRecord, content_id: int) -> None:
             raise cancelled
 
         monkeypatch.setattr(world.public, "_count_download", cancel_count)
     else:
-        original_active_share = world.public._active_share
-        active_share_calls = 0
 
-        async def cancel_recheck(code: str) -> ShareRecord:
-            nonlocal active_share_calls
-            active_share_calls += 1
-            if active_share_calls == 1:
-                return await original_active_share(code)
-            assert world.leases.in_flight(content_id) == 1
+        async def cancel_register(code: str, content_id: int) -> None:
             raise cancelled
 
-        monkeypatch.setattr(world.public, "_active_share", cancel_recheck)
+        monkeypatch.setattr(world.public, "_register_uncounted_download", cancel_register)
 
     with pytest.raises(asyncio.CancelledError) as caught:
         await world.public.download(shared.code, token, None, range_header)
     assert caught.value is cancelled
-    assert world.leases.in_flight(content_id) == 0

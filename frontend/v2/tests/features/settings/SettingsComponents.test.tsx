@@ -147,6 +147,8 @@ describe("DownloadConnectionSettingsSection", () => {
     render(<DownloadConnectionSettingsSection values={{}} onChange={onChange} />);
     expect(screen.getAllByRole("spinbutton")).toHaveLength(6);
     expect(screen.getAllByText("个")).toHaveLength(6);
+    expect(screen.getByLabelText("单下载来源 IP 最大并发")).toBeInTheDocument();
+    expect(screen.getByLabelText("单下载链接最大并发")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("匿名总连接数"), { target: { value: "40" } });
     expect(onChange).toHaveBeenCalledWith("anonymous_total_connections", "40");
   });

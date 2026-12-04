@@ -1,0 +1,31 @@
+location /_aria2deck_content/ {
+    internal;
+    alias ${ARIA2DECK_DOWNLOAD_DIR}/;
+    max_ranges 1;
+    disable_symlinks on;
+    error_page 403 = @content_not_found;
+    error_page 404 = @content_not_found;
+    error_page 416 = @content_range_error;
+}
+
+location @content_not_found {
+    internal;
+    default_type application/json;
+    return 404 '{"error":{"code":"not_found","message":"文件不存在或已删除"}}';
+}
+
+location @content_range_error {
+    internal;
+    default_type application/json;
+    return 416 '{"error":{"code":"range_not_satisfiable","message":"请求的区间无法满足"}}';
+}
+
+location @download_limited {
+    internal;
+    default_type application/json;
+    return 429 '{"error":{"code":"rate_limited","message":"下载连接数已达上限，请稍后再试"}}';
+}
+
+location / {
+    include /etc/nginx/conf.d/locations/proxy.conf;
+}

@@ -111,10 +111,10 @@ class ContentDeletionWorker:
             return
         try:
             require_physical_deletable(
-                candidate.deletion_state, candidate.reference_count, candidate.read_leases
+                candidate.deletion_state, candidate.reference_count
             )
         except DomainError:
-            return  # 引用或读租约未排空：本轮跳过，等待下一轮
+            return  # 引用未排空：本轮跳过，等待下一轮
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)

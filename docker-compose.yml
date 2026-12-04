@@ -4,14 +4,14 @@ services:
     container_name: aria2
     restart: unless-stopped
     environment:
-      - PUID=1000
-      - PGID=1000
+      - PUID=0
+      - PGID=0
       - "RPC_SECRET=${ARIA2DECK_ARIA2_RPC_SECRET:?ARIA2DECK_ARIA2_RPC_SECRET is required}"
       - RPC_PORT=6800
       - LISTEN_PORT=6888
     volumes:
       - ./data/aria2-config:/config
-      - ./data/downloads:/downloads
+      - ./data/downloads:/app/backend/downloads
     ports:
       - "6888:6888"
       - "6888:6888/udp"
@@ -20,35 +20,92 @@ services:
       options:
         max-size: 1m
 
+  gateway:
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    container_name: aria2deck-gateway
+    restart: unless-stopped
+    environment:
+      NGINX_ENVSUBST_FILTER: "^ARIA2DECK_"
+      ARIA2DECK_TLS_ENABLED: "${ARIA2DECK_TLS_ENABLED:-false}"
+      ARIA2DECK_DOMAIN: "${ARIA2DECK_DOMAIN:-}"
+      ARIA2DECK_TLS_CERT_FILE: "${ARIA2DECK_TLS_CERT_FILE:-}"
+      ARIA2DECK_TLS_KEY_FILE: "${ARIA2DECK_TLS_KEY_FILE:-}"
+      ARIA2DECK_DOWNLOAD_DIR: /app/backend/downloads
+      ARIA2DECK_LISTEN_PORT: "${ARIA2DECK_GATEWAY_PORT:-80}"
+      ARIA2DECK_NGINX_TOTAL_CONNECTIONS: "${ARIA2DECK_NGINX_TOTAL_CONNECTIONS:-100}"
+      ARIA2DECK_NGINX_PER_LINK_CONNECTIONS: "${ARIA2DECK_NGINX_PER_LINK_CONNECTIONS:-8}"
+      ARIA2DECK_NGINX_PER_IP_CONNECTIONS: "${ARIA2DECK_NGINX_PER_IP_CONNECTIONS:-16}"
+      ARIA2DECK_NGINX_ANONYMOUS_TOTAL_CONNECTIONS: "${ARIA2DECK_NGINX_ANONYMOUS_TOTAL_CONNECTIONS:-40}"
+      ARIA2DECK_NGINX_ANONYMOUS_PER_IP_CONNECTIONS: "${ARIA2DECK_NGINX_ANONYMOUS_PER_IP_CONNECTIONS:-4}"
+      ARIA2DECK_NGINX_ANONYMOUS_PER_FILE_CONNECTIONS: "${ARIA2DECK_NGINX_ANONYMOUS_PER_FILE_CONNECTIONS:-2}"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/templates:/etc/nginx/templates:ro
+      - ./deploy/nginx/40-aria2deck-gateway.sh:/docker-entrypoint.d/40-aria2deck-gateway.sh:ro
+      - ./data/downloads:/app/backend/downloads:ro
+      - gateway-config:/etc/nginx/aria2deck
+      - type: bind
+        source: ${ARIA2DECK_TLS_CERT_FILE:-./deploy/nginx/tls/disabled.pem}
+        target: /etc/nginx/tls/cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ARIA2DECK_TLS_KEY_FILE:-./deploy/nginx/tls/disabled.pem}
+        target: /etc/nginx/tls/key.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "${ARIA2DECK_BIND_ADDRESS:-0.0.0.0}:${ARIA2DECK_GATEWAY_PORT:-80}:${ARIA2DECK_GATEWAY_PORT:-80}"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          if [ "$${ARIA2DECK_TLS_ENABLED}" = true ]; then
+          wget --no-check-certificate -q -O /dev/null "https://127.0.0.1:$${ARIA2DECK_LISTEN_PORT}/api/health/ready";
+          else
+          wget -q -O /dev/null "http://127.0.0.1:$${ARIA2DECK_LISTEN_PORT}/api/health/ready";
+          fi
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+
   app:
     build: .
     container_name: aria2-controler
     restart: unless-stopped
     depends_on:
       - aria2
+      - gateway
+    network_mode: service:gateway
+    pid: service:gateway
     environment:
       - ARIA2DECK_ARIA2_RPC_URL=http://aria2:6800/jsonrpc
       - "ARIA2DECK_ARIA2_RPC_SECRET=${ARIA2DECK_ARIA2_RPC_SECRET:?ARIA2DECK_ARIA2_RPC_SECRET is required}"
       - "ARIA2DECK_SHARE_JWT_SECRET=${ARIA2DECK_SHARE_JWT_SECRET:?ARIA2DECK_SHARE_JWT_SECRET is required}"
       - "ARIA2DECK_CREDENTIAL_PEPPER=${ARIA2DECK_CREDENTIAL_PEPPER:?ARIA2DECK_CREDENTIAL_PEPPER is required}"
-      - ARIA2DECK_INTERNAL_BASE_URL=http://app:8001
-      - ARIA2DECK_DOWNLOAD_DATA_HOST=0.0.0.0
-      - "FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-172.17.0.0/16}"
+      - ARIA2DECK_INTERNAL_BASE_URL=http://gateway:8001
+      - ARIA2DECK_NGINX_LOCATIONS_FILE=/etc/nginx/aria2deck/download-locations.conf
+      - ARIA2DECK_HOST=0.0.0.0
       - "ARIA2DECK_INITIAL_ADMIN_PASSWORD=${ARIA2DECK_INITIAL_ADMIN_PASSWORD:-}"
       - ARIA2DECK_DOWNLOAD_DIR=/app/backend/downloads
       - ARIA2DECK_DATABASE_PATH=/app/backend/data/v2.db
       - ARIA2DECK_DEBUG=false
-      # 容器内变量名必须与 infrastructure/config.py 的读取名一致（ARIA2C_RPC_*）；
-      # 宿主侧沿用 ARIA2DECK_* 命名保持 .env 兼容。
       - "ARIA2C_RPC_ALLOWED_ORIGINS=${ARIA2DECK_CORS_ORIGINS:-}"
       - "ARIA2C_RPC_ALLOW_ALL_ORIGINS=${ARIA2DECK_RPC_ALLOW_ALL_ORIGINS:-false}"
     volumes:
       - ./data/app:/app/backend/data
       - ./data/downloads:/app/backend/downloads
-    ports:
-      - "${ARIA2DECK_BIND_ADDRESS:-127.0.0.1}:${ARIA2DECK_PORT:-8001}:8001"
-      - "127.0.0.1:${ARIA2DECK_DOWNLOAD_DATA_PORT:-8002}:8002"
+      - gateway-config:/etc/nginx/aria2deck
     logging:
       driver: json-file
       options:
         max-size: 10m
+
+volumes:
+  gateway-config:

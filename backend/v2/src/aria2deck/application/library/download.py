@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator, Callable
+import time
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from pathlib import Path
-from typing import IO, Protocol
+from typing import Protocol
 
 from ...domain.accounts import AccountStatus
 from ...domain.content import (
@@ -17,7 +16,6 @@ from ...domain.content import (
 )
 from ...domain.errors import DomainError, ErrorCode
 from ..ports import AccountRepositoryPort, UnitOfWork
-from .leases import ReadLeaseManager
 from .models import (
     LINK_IDLE_MS,
     ContentEntryRecord,
@@ -26,7 +24,11 @@ from .models import (
     UserGuard,
 )
 
-CHUNK_SIZE = 1024 * 1024
+DOWNLOAD_HANDOFF_GRACE_MS = 60_000
+
+
+def _clock_ms() -> int:
+    return time.time_ns() // 1_000_000
 
 
 class DownloadRepository(Protocol):
@@ -34,13 +36,9 @@ class DownloadRepository(Protocol):
 
     async def get_entry(self, *, content_id: int, path: str) -> ContentEntryRecord: ...
 
-
-class ContentReadStore(Protocol):
-    def physical_path(self, storage_path: str, entry_relative_path: str | None = None) -> Path: ...
-
-    async def open_read_handle(
-        self, storage_path: str, entry_relative_path: str | None = None
-    ) -> IO[bytes]: ...
+    async def register_download_handoff(
+        self, content_id: int, *, now_ms: int, grace_ms: int
+    ) -> None: ...
 
 
 class LinkTokenRepository(Protocol):
@@ -61,6 +59,7 @@ RepositoryFactory = Callable[[UnitOfWork], DownloadRepository]
 AccountRepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
 LinkRepositoryFactory = Callable[[UnitOfWork], LinkTokenRepository]
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
+ClockMs = Callable[[], int]
 
 
 class LibraryDownloadService:
@@ -71,18 +70,16 @@ class LibraryDownloadService:
         repository_factory: RepositoryFactory,
         account_repository_factory: AccountRepositoryFactory,
         link_repository_factory: LinkRepositoryFactory,
-        leases: ReadLeaseManager,
-        content_store: ContentReadStore,
-        chunk_size: int = CHUNK_SIZE,
+        clock_ms: ClockMs = _clock_ms,
+        handoff_grace_ms: int = DOWNLOAD_HANDOFF_GRACE_MS,
         link_idle_ms: int = LINK_IDLE_MS,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
         self.account_repository_factory = account_repository_factory
         self.link_repository_factory = link_repository_factory
-        self.leases = leases
-        self.content_store = content_store
-        self.chunk_size = chunk_size
+        self.clock_ms = clock_ms
+        self.handoff_grace_ms = handoff_grace_ms
         self.link_idle_ms = link_idle_ms
 
     async def open_download(
@@ -93,7 +90,6 @@ class LibraryDownloadService:
         path: str | None = None,
         range_header: str | None = None,
         expected_user: UserGuard | None = None,
-        acquire_lease: bool = True,
     ) -> DownloadTarget:
         async with self.uow_factory() as uow:
             if expected_user is not None:
@@ -119,20 +115,18 @@ class LibraryDownloadService:
                 total_size = entry.size
             if record.deletion_state is not ContentDeletionState.ACTIVE:
                 raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "内容正在删除，不能下载")
-            range_spec = self._resolve_range(range_header, total_size)
-        if acquire_lease:
-            await self.leases.acquire(record.content_id)
+            self._resolve_range(range_header, total_size)
+            await repository.register_download_handoff(
+                record.content_id,
+                now_ms=self.clock_ms(),
+                grace_ms=self.handoff_grace_ms,
+            )
         return DownloadTarget(
             content_id=record.content_id,
             storage_path=record.storage_path,
             entry_relative_path=entry_relative_path,
-            physical_path=self.content_store.physical_path(
-                record.storage_path, entry_relative_path
-            ),
             display_name=display_name,
             total_size=total_size,
-            range_spec=range_spec,
-            lease_acquired=acquire_lease,
         )
 
     async def _require_user(self, uow: UnitOfWork, guard: UserGuard) -> None:
@@ -161,45 +155,6 @@ class LibraryDownloadService:
         # 条件 UPDATE 失败只补查用户是否存在，保留硬删除的 404，其余原因统一 401。
         await self.account_repository_factory(uow).get_user(guard.user_id)
         raise DomainError(ErrorCode.UNAUTHENTICATED, "链接已失效")
-
-    async def iter_chunks(self, target: DownloadTarget) -> AsyncIterator[bytes]:
-        handle: IO[bytes] | None = None
-        try:
-            # 打开句柄也在租约保护内：打开失败同样必须释放租约，否则内容会被残留租约阻塞删除。
-            handle = await self.content_store.open_read_handle(
-                target.storage_path, target.entry_relative_path
-            )
-            if target.range_spec is not None:
-                await asyncio.to_thread(handle.seek, target.range_spec.start)
-                remaining = target.range_spec.length
-                while remaining > 0:
-                    chunk = await asyncio.to_thread(
-                        handle.read, min(self.chunk_size, remaining)
-                    )
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-            else:
-                while True:
-                    chunk = await asyncio.to_thread(handle.read, self.chunk_size)
-                    if not chunk:
-                        break
-                    yield chunk
-        finally:
-            if handle is not None:
-                await asyncio.to_thread(handle.close)
-            # 租约释放只走响应层 releases=（ASGI finally 覆盖正常/异常/断开）；
-            # 不在生成器 finally 里释放：生成器关闭上下文里的连接获取会悬挂，
-            # 且其先置 released 标志会让响应层释放被跳过（实测读租约只增不减）。
-
-    async def release(self, target: DownloadTarget) -> None:
-        """Exactly-once release：唯一调用方是响应层 releases=（ASGI finally）。"""
-        if target.released:
-            return
-        target.released = True
-        if target.lease_acquired:
-            await self.leases.release(target.content_id)
 
     @staticmethod
     def _resolve_range(range_header: str | None, total_size: int) -> RangeSpec | None:

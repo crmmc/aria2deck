@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
 from ...domain.content import ContentKind
 from ...domain.packs import PreparedOutput
@@ -98,17 +97,8 @@ class ShareEntryBreadcrumb:
 
 @dataclass(frozen=True, slots=True)
 class PublicShareDownload:
-    """Resolved public download: decision plus a leased target ready for streaming.
-
-    target 在 download() 解析时构建一次并由结果携带：响应层与调用方
-    多次 release 同一结果时，DownloadTarget.released 标志保证恰好一次。
-    """
+    """分享下载的计数决策与已授权内部目标。"""
 
     decision: DownloadDecision
     content_id: int
-    storage_path: str
-    entry_relative_path: str | None
-    physical_path: Path
-    display_name: str
-    total_size: int
     target: DownloadTarget

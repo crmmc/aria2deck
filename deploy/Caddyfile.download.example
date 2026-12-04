@@ -1,9 +1,0 @@
-# 仅下载路径转发到 aiohttp，其余 API 继续走 uvicorn。
-# Docker 部署请把 FORWARDED_ALLOW_IPS 设为实际网桥网段（默认 compose 为 172.17.0.0/16），
-# 自定义网络必须同步调整，否则 XFF 不会被信任，匿名限流会统一落到网关桶。
-:9999 {
-    @download path /api/v2/dl/* /api/s/*/download
-    reverse_proxy @download 127.0.0.1:8002
-
-    reverse_proxy 127.0.0.1:8001
-}

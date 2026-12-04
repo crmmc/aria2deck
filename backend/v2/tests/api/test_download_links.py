@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -19,17 +18,6 @@ from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, login, portal_client
-from tests.api.test_download_limit import (
-    _body,
-    _bootstrap_admin,
-    _call,
-    _held_first_response,
-    _post_json,
-    _scope,
-    _session_cookie,
-    _status,
-    _tighten_limits,
-)
 from tests.api.test_files import remove_reference, seed_directory, seed_file, setup_users
 
 EXPIRED_BODY = {"error": {"code": "unauthenticated", "message": "链接已失效"}}
@@ -58,6 +46,15 @@ def _filename_star(disposition: str) -> str:
     return unquote(disposition.split(marker, 1)[1])
 
 
+def _assert_authorized(response: Any, internal_uri: str) -> None:
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers["x-accel-redirect"] == internal_uri
+    assert response.headers["content-type"] == DOWNLOAD_CONTENT_TYPE
+    assert "content-length" not in response.headers
+    assert "content-range" not in response.headers
+
+
 def _api_token(app: FastAPI, settings: Settings, user_id: int) -> str:
     credentials = app.state.account_service.credentials
     raw = credentials.new_api_token()
@@ -78,14 +75,6 @@ def _api_token(app: FastAPI, settings: Settings, user_id: int) -> str:
 
     asyncio.run(write())
     return raw
-
-
-async def _issue_path(app: FastAPI, file_id: int, cookie: str) -> str:
-    issued = await _post_json(
-        app, "/api/v2/files/download-links", {"entries": [{"file_id": file_id}]}, cookie=cookie
-    )
-    assert _status(issued) == 200
-    return str(json.loads(_body(issued))["links"][0]["url"])
 
 
 def _link_last_used(app: FastAPI, settings: Settings, path: str) -> int | None:
@@ -252,36 +241,31 @@ def test_issue_requires_browser_session(
 # ---------- 下载契约 ----------
 
 
-def test_download_by_link_needs_no_cookie_and_sets_headers(
+def test_download_by_link_needs_no_cookie_and_sets_authorization_headers(
     client: TestClient, app: FastAPI, settings: Settings
 ) -> None:
     _, user_id = setup_users(client)
-    payload = bytes(range(256)) * 4  # 1 KiB
+    payload = bytes(range(256)) * 4
     _, file_id = seed_file(settings, user_id=user_id, index=1, name="数据 文件.bin", payload=payload)
     url = _link(client, file_id)
     anon = portal_client(client)
 
     full = anon.get(url)
-    assert full.status_code == 200
-    assert full.content == payload
-    assert full.headers["content-length"] == str(len(payload))
-    assert full.headers["accept-ranges"] == "bytes"
-    assert full.headers["content-type"] == DOWNLOAD_CONTENT_TYPE
+    _assert_authorized(full, "/_aria2deck_content/objects/file-1")
     disposition = full.headers["content-disposition"]
     assert disposition.startswith("attachment;")
-    assert 'filename="file.bin"' in disposition  # 非 ASCII 名的回退保留扩展名。
+    assert 'filename="file.bin"' in disposition
     assert _filename_star(disposition) == "数据 文件.bin"
 
-    # filename 段只用于下载器命名，不参与查找：改名后旧链接仍可下载。
     renamed = url.rsplit("/", 1)[0] + "/whatever-name.txt"
-    assert anon.get(renamed).content == payload
+    _assert_authorized(anon.get(renamed), "/_aria2deck_content/objects/file-1")
 
 
-def test_download_by_link_supports_full_range_matrix(
+def test_download_by_link_preserves_range_validation_and_internal_paths(
     client: TestClient, app: FastAPI, settings: Settings
 ) -> None:
     _, user_id = setup_users(client)
-    payload = bytes(range(256)) * 4  # 1 KiB
+    payload = bytes(range(256)) * 4
     _, file_id = seed_file(settings, user_id=user_id, index=1, name="report.bin", payload=payload)
     _, folder = seed_directory(
         settings,
@@ -295,32 +279,19 @@ def test_download_by_link_supports_full_range_matrix(
     entry_url = _link(client, folder, "docs/child.bin")
     anon = portal_client(client)
 
-    partial = anon.get(url, headers={"Range": "bytes=2-5"})
-    assert partial.status_code == 206
-    assert partial.content == payload[2:6]
-    assert partial.headers["content-range"] == f"bytes 2-5/{len(payload)}"
-    assert partial.headers["content-length"] == "4"
-    assert partial.headers["content-type"] == DOWNLOAD_CONTENT_TYPE
-
-    open_end = anon.get(url, headers={"Range": "bytes=1000-"})
-    assert open_end.status_code == 206
-    assert open_end.content == payload[1000:]
-    assert open_end.headers["content-range"] == f"bytes 1000-{len(payload) - 1}/{len(payload)}"
-
-    suffix = anon.get(url, headers={"Range": "bytes=-3"})
-    assert suffix.status_code == 206 and suffix.content == payload[-3:]
-
-    whole = anon.get(url, headers={"Range": "bytes=0-"})
-    assert whole.status_code == 206 and whole.content == payload
-    assert whole.headers["content-length"] == str(len(payload))
-
-    truncated_end = anon.get(url, headers={"Range": f"bytes=0-{len(payload) + 50}"})
-    assert truncated_end.status_code == 206 and truncated_end.content == payload
-
-    for fallback_header in ("items=0-1", "bytes=0-1,5-6"):
-        fallback = anon.get(url, headers={"Range": fallback_header})
-        assert fallback.status_code == 200
-        assert fallback.content == payload
+    for range_header in (
+        "bytes=2-5",
+        "bytes=1000-",
+        "bytes=-3",
+        "bytes=0-",
+        f"bytes=0-{len(payload) + 50}",
+        "items=0-1",
+        "bytes=0-1,5-6",
+    ):
+        _assert_authorized(
+            anon.get(url, headers={"Range": range_header}),
+            "/_aria2deck_content/objects/file-1",
+        )
 
     invalid = anon.get(url, headers={"Range": "bytes=99999-"})
     assert invalid.status_code == 416
@@ -328,53 +299,25 @@ def test_download_by_link_supports_full_range_matrix(
     assert "content-range" not in invalid.headers
 
     entry = anon.get(entry_url)
-    assert entry.status_code == 200
-    assert entry.content == b"abcd"
+    _assert_authorized(entry, "/_aria2deck_content/objects/directory-2/docs/child.bin")
     assert _filename_star(entry.headers["content-disposition"]) == "child.bin"
 
 
-def test_head_by_link_returns_headers_without_body_and_releases_leases(
-    client: TestClient, app: FastAPI, settings: Settings, monkeypatch: pytest.MonkeyPatch
+def test_head_by_link_returns_authorization_without_body(
+    client: TestClient, app: FastAPI, settings: Settings
 ) -> None:
     _, user_id = setup_users(client)
-    payload = b"0123456789"
-    content_id, file_id = seed_file(settings, user_id=user_id, index=1, name="a.bin", payload=payload)
+    _, file_id = seed_file(settings, user_id=user_id, index=1, name="a.bin", payload=b"0123456789")
     url = _link(client, file_id)
-    login(client)
-    assert client.patch(
-        "/api/v2/settings", json={"download_connection_limits": {"authenticated_per_file_connections": 1}}
-    ).status_code == 200
     anon = portal_client(client)
 
-    async def reject_content_access(*args: object, **kwargs: object) -> None:
-        raise AssertionError("HEAD 不得打开文件或获取内容读租约")
+    head = anon.head(url)
+    _assert_authorized(head, "/_aria2deck_content/objects/file-1")
+    assert _filename_star(head.headers["content-disposition"]) == "a.bin"
 
-    with monkeypatch.context() as guard:
-        guard.setattr(
-            app.state.library_download.leases, "acquire", reject_content_access
-        )
-        guard.setattr(
-            app.state.library_download.content_store,
-            "open_read_handle",
-            reject_content_access,
-        )
-        head = anon.head(url)
-        assert head.status_code == 200
-        assert head.content == b""
-        assert head.headers["content-length"] == "10"
-        assert head.headers["content-type"] == DOWNLOAD_CONTENT_TYPE
-        assert head.headers["accept-ranges"] == "bytes"
-        assert _filename_star(head.headers["content-disposition"]) == "a.bin"
-
-        partial = anon.head(url, headers={"Range": "bytes=2-4"})
-        assert partial.status_code == 206
-        assert partial.content == b""
-        assert partial.headers["content-range"] == "bytes 2-4/10"
-        assert app.state.library_download.leases.in_flight(content_id) == 0
-
-    # HEAD 不占住连接档与读租约：per_file=1 下紧接着的 GET 仍 200。
-    assert anon.get(url).content == payload
-    assert app.state.library_download.leases.in_flight(content_id) == 0
+    partial = anon.head(url, headers={"Range": "bytes=2-4"})
+    _assert_authorized(partial, "/_aria2deck_content/objects/file-1")
+    _assert_authorized(anon.get(url), "/_aria2deck_content/objects/file-1")
 
 
 def test_download_rejects_forged_and_expired_links_identically(
@@ -416,8 +359,8 @@ def test_capacity_full_skips_caching_without_invalidating_links(
     second_url = _link(client, second_file)
     anon = portal_client(client)
 
-    assert anon.get(second_url).content == b"second"
-    assert anon.get(first_url).content == b"first"
+    _assert_authorized(anon.get(second_url), "/_aria2deck_content/objects/file-2")
+    _assert_authorized(anon.get(first_url), "/_aria2deck_content/objects/file-1")
 
 
 def test_links_are_recovered_from_database_when_memory_cache_is_empty(
@@ -433,15 +376,11 @@ def test_links_are_recovered_from_database_when_memory_cache_is_empty(
     app.state.download_link_store.revoke_user(user_id)  # 只清内存，数据库记录仍在
 
     full = anon.get(url)
-    assert full.status_code == 200
-    assert full.content == payload
+    _assert_authorized(full, "/_aria2deck_content/objects/file-1")
     head = anon.head(url)
-    assert head.status_code == 200
-    assert head.headers["content-length"] == str(len(payload))
+    _assert_authorized(head, "/_aria2deck_content/objects/file-1")
     partial = anon.get(url, headers={"Range": "bytes=2-4"})
-    assert partial.status_code == 206
-    assert partial.content == payload[2:5]
-    assert partial.headers["content-range"] == f"bytes 2-4/{len(payload)}"
+    _assert_authorized(partial, "/_aria2deck_content/objects/file-1")
 
 
 def test_cache_hit_skips_token_select_but_normal_request_updates_it(
@@ -545,95 +484,24 @@ def test_download_returns_404_for_deleted_file_and_409_while_deleting(
     assert removed_content != deleting_content
 
 
-async def test_download_by_link_counts_against_authenticated_user_and_file_limits(
-    app: FastAPI, settings: Settings
+def test_missing_file_request_still_slides_persisted_usage(
+    client: TestClient, app: FastAPI, settings: Settings
 ) -> None:
-    async with app.router.lifespan_context(app):
-        admin_cookie = await _bootstrap_admin(app)
-        user = await _post_json(
-            app, "/api/v2/users", {"username": "user", "password": OTHER_PASSWORD}, cookie=admin_cookie
-        )
-        assert _status(user) == 201
-        user_id = int(json.loads(_body(user))["id"])
-        _, file_id = await asyncio.to_thread(
-            seed_file, settings, user_id=user_id, index=1, payload=b"payload-1" * 512
-        )
-        await _tighten_limits(app, admin_cookie, {"authenticated_per_user_connections": 1})
-        user_login = await _post_json(
-            app, "/api/v2/auth/login", {"username": "user", "password": OTHER_PASSWORD}
-        )
-        issued = await _post_json(
-            app,
-            "/api/v2/files/download-links",
-            {"entries": [{"file_id": file_id}]},
-            cookie=_session_cookie(user_login),
-        )
-        assert _status(issued) == 200
-        path = str(json.loads(_body(issued))["links"][0]["url"])
+    _, user_id = setup_users(client)
+    _, gone_file = seed_file(settings, user_id=user_id, index=2, payload=b"gone")
+    gone_path = _link(client, gone_file)
+    store = app.state.download_link_store
+    issued_at = store.clock_ms()
+    remove_reference(settings, user_id=user_id, file_id=gone_file)
+    anon = portal_client(client)
 
-        first_task, gate = await _held_first_response(app, _scope(app, path))
+    store.clock_ms = lambda: issued_at + 20 * 60 * 1000  # type: ignore[assignment, union-attr]
+    assert anon.get(gone_path).status_code == 404
+    assert _link_last_used(app, settings, gone_path) == store.clock_ms()
 
-        second = await _call(app, _scope(app, path))
-        assert _status(second) == 429
-        assert "当前账号的下载连接数已达上限" in _body(second)  # 认证档，不是匿名池。
-
-        gate.set()
-        await asyncio.wait_for(first_task, timeout=5.0)
-
-        third = await _call(app, _scope(app, path))
-        assert _status(third) == 200
-
-
-async def test_rate_limited_and_missing_file_requests_still_slide_persisted_usage(
-    app: FastAPI, settings: Settings
-) -> None:
-    """验证成功即滑动续期：429 与 404 也要把 last_used_ms 写回去，行为与旧内存实现一致。"""
-    async with app.router.lifespan_context(app):
-        admin_cookie = await _bootstrap_admin(app)
-        user = await _post_json(
-            app, "/api/v2/users", {"username": "user", "password": OTHER_PASSWORD}, cookie=admin_cookie
-        )
-        user_id = int(json.loads(_body(user))["id"])
-        _, busy_file = await asyncio.to_thread(
-            seed_file, settings, user_id=user_id, index=1, payload=b"busy-1" * 256
-        )
-        _, gone_file = await asyncio.to_thread(
-            seed_file, settings, user_id=user_id, index=2, payload=b"gone"
-        )
-        await _tighten_limits(app, admin_cookie, {"authenticated_per_user_connections": 1})
-        user_login = await _post_json(
-            app, "/api/v2/auth/login", {"username": "user", "password": OTHER_PASSWORD}
-        )
-        cookie = _session_cookie(user_login)
-        store = app.state.download_link_store
-        issued_at = store.clock_ms()
-        busy_path = await _issue_path(app, busy_file, cookie)
-        gone_path = await _issue_path(app, gone_file, cookie)
-        await asyncio.to_thread(remove_reference, settings, user_id=user_id, file_id=gone_file)
-
-        # 404：文件引用已删除，准入阶段失败同样续期。
-        store.clock_ms = lambda: issued_at + 20 * 60 * 1000  # type: ignore[assignment, union-attr]
-        missing = await _call(app, _scope(app, gone_path))
-        assert _status(missing) == 404
-        assert await asyncio.to_thread(
-            _link_last_used, app, settings, gone_path
-        ) == store.clock_ms()
-
-        # 429：连接档已被占满，请求在连接准入阶段失败。
-        first_task, gate = await _held_first_response(app, _scope(app, busy_path))
-        store.clock_ms = lambda: issued_at + 25 * 60 * 1000  # type: ignore[assignment, union-attr]
-        limited = await _call(app, _scope(app, busy_path))
-        assert _status(limited) == 429
-        assert await asyncio.to_thread(
-            _link_last_used, app, settings, busy_path
-        ) == store.clock_ms()
-
-        gate.set()
-        await asyncio.wait_for(first_task, timeout=5.0)
-
-        # 上次续期在 25 分钟点：静置窗口被推后，40 分钟时仍有效（未续期的话 30 分钟即失效）。
-        store.clock_ms = lambda: issued_at + 40 * 60 * 1000  # type: ignore[assignment, union-attr]
-        assert _status(await _call(app, _scope(app, busy_path))) == 200
+    store.clock_ms = lambda: issued_at + 40 * 60 * 1000  # type: ignore[assignment, union-attr]
+    assert anon.get(gone_path).status_code == 404
+    assert _link_last_used(app, settings, gone_path) == store.clock_ms()
 
 
 # ---------- R11 用户状态联动失效 ----------
@@ -711,24 +579,16 @@ def test_restart_recovers_get_head_and_range_from_database(settings: Settings) -
             settings, user_id=user_id, index=1, name="重启.bin", payload=payload
         )
         url = _link(first, file_id)
-        assert first.get(url).content == payload
+        _assert_authorized(first.get(url), "/_aria2deck_content/objects/file-1")
 
     with TestClient(create_app(settings=settings)) as restarted:
-        full = restarted.get(url)
-        assert full.status_code == 200
-        assert full.content == payload
-        head = restarted.head(url)
-        assert head.status_code == 200
-        assert head.content == b""
-        assert head.headers["content-length"] == str(len(payload))
-        for range_header, expected, expected_range in (
-            ("bytes=2-4", payload[2:5], f"bytes 2-4/{len(payload)}"),
-            ("bytes=1000-", payload[1000:], f"bytes 1000-{len(payload) - 1}/{len(payload)}"),
-        ):
-            partial = restarted.get(url, headers={"Range": range_header})
-            assert partial.status_code == 206
-            assert partial.content == expected
-            assert partial.headers["content-range"] == expected_range
+        _assert_authorized(restarted.get(url), "/_aria2deck_content/objects/file-1")
+        _assert_authorized(restarted.head(url), "/_aria2deck_content/objects/file-1")
+        for range_header in ("bytes=2-4", "bytes=1000-"):
+            _assert_authorized(
+                restarted.get(url, headers={"Range": range_header}),
+                "/_aria2deck_content/objects/file-1",
+            )
 
 
 def test_restart_does_not_revive_link_after_freeze_and_unfreeze(settings: Settings) -> None:
@@ -799,10 +659,10 @@ def test_restart_keeps_link_after_ordinary_relogin(settings: Settings) -> None:
         url = _link(first, file_id)
         with portal_client(first) as other_device:
             login(other_device, "user", OTHER_PASSWORD)
-            assert first.get(url).content == b"relogin"
+            _assert_authorized(first.get(url), "/_aria2deck_content/objects/file-1")
 
     with TestClient(create_app(settings=settings)) as restarted:
-        assert restarted.get(url).content == b"relogin"
+        _assert_authorized(restarted.get(url), "/_aria2deck_content/objects/file-1")
         assert user_id > 0
 
 

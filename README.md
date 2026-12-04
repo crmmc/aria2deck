@@ -69,7 +69,7 @@ printf '\n'
 make docker-up
 ```
 
-浏览器打开 `http://localhost:8001`，使用账号 `admin` 和上面设置的初始密码登录。已有管理员的升级部署可省略 `ARIA2DECK_INITIAL_ADMIN_PASSWORD`。
+浏览器打开 `http://localhost`，使用账号 `admin` 和上面设置的初始密码登录。已有管理员的升级部署可省略 `ARIA2DECK_INITIAL_ADMIN_PASSWORD`。
 
 以上三个 secret 中，`ARIA2DECK_ARIA2_RPC_SECRET`、`ARIA2DECK_SHARE_JWT_SECRET`、`ARIA2DECK_CREDENTIAL_PEPPER` 缺失时 Compose 会直接拒绝启动；后两个必须各自至少 32 字节且互不相同，否则后端启动即报配置错误。
 
@@ -93,22 +93,44 @@ docker run -d \
   ghcr.io/crmmc/aria2deck:<tag>
 ```
 
-### 下载数据面（Caddy v2）
+### 统一入口与文件下载（Nginx）
 
-文件下载由 aiohttp 数据面承载，默认监听 `127.0.0.1:8002`。外部下载 URL 保持不变，Caddy 只需把下载路径转到 8002，页面与其他 API 继续使用 8001。
+Compose 默认启动 Nginx，由它统一承接前端页面、API、WebSocket、TLS 和文件正文传输。应用只在内部提供 8001 端口，不向宿主机发布。已有临时下载链接和公开分享 URL 不变。
 
-最简 Caddy v2 配置如下，域名仅为占位示例：
+未开启 TLS 时默认发布 `80` 端口。可通过 `ARIA2DECK_HTTP_PORT` 修改，例如：
 
-```caddy
-https://download.example.com:9999 {
-    @download path /api/v2/dl/* /api/s/*/download
-    reverse_proxy @download 127.0.0.1:8002
-
-    reverse_proxy 127.0.0.1:8001
-}
+```bash
+export ARIA2DECK_HTTP_PORT=8080
+make docker-up
 ```
 
-Compose 默认已将 8002 映射到宿主机回环地址，并在容器内监听 `0.0.0.0`。使用 `network_mode: host` 时，把 `ARIA2DECK_DOWNLOAD_DATA_HOST` 设为 `127.0.0.1`，无需额外端口映射。`FORWARDED_ALLOW_IPS` 应设为实际代理来源，Compose 网桥部署默认使用 `172.17.0.0/16`，宿主机 Caddy 使用 `127.0.0.1`。已有 TLS、日志与压缩配置可以继续保留。
+开启 TLS 后只发布 `ARIA2DECK_HTTPS_PORT` 指定的 HTTPS 端口，默认 `443`。开关、域名、证书和私钥缺一不可，缺项时启动会失败并列出所有缺失变量：
+
+```bash
+export ARIA2DECK_TLS_ENABLED=true
+export ARIA2DECK_DOMAIN=download.example.com
+export ARIA2DECK_TLS_CERT_FILE=/absolute/path/fullchain.pem
+export ARIA2DECK_TLS_KEY_FILE=/absolute/path/privkey.pem
+make docker-up
+```
+
+证书与私钥使用宿主机绝对路径，以只读方式挂载。需要修改 HTTPS 端口时，再设置 `ARIA2DECK_HTTPS_PORT`。`make docker-up` 会调用 `deploy/nginx/up.sh` 选择唯一发布端口。
+
+生产环境使用 host 网络时，启动命令为：
+
+```bash
+bash deploy/nginx/up.sh \
+  -f docker-compose.yml \
+  -f deploy/nginx/host-network.compose.yaml
+```
+
+该覆盖文件会同时调整 gateway、应用和 aria2 的网络及回源地址。gateway 重启后需要联动重启应用，让数据库中的连接限制重新下发：
+
+```bash
+bash deploy/nginx/restart.sh
+```
+
+host 模式执行时，在上述脚本后追加同样的两个 `-f` 参数。系统设置中的六档下载连接限制由 Nginx 热重载生效，不重启容器。
 
 <br>
 
@@ -224,10 +246,13 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_DOWNLOAD_DIR` | 下载文件存放目录 | `<数据根目录>/downloads` |
 | `ARIA2DECK_STATIC_DIR` | 前端静态文件目录 | `static` |
 | `ARIA2DECK_INTERNAL_BASE_URL` | 交给 aria2 的内部回源地址前缀，HTTP 下载经此网关做校验 | `http://127.0.0.1:8001` |
-| `ARIA2DECK_DOWNLOAD_DATA_HOST` | 内容库下载数据面的监听地址 | `127.0.0.1` |
-| `ARIA2DECK_DOWNLOAD_DATA_PORT` | 内容库下载数据面的监听端口 | `8002` |
-| `ARIA2DECK_DOWNLOAD_BUFFER_BYTES` | 原生 sendfile 不可用时的动态读写缓冲预算，最低 1 MiB | `33554432`（32 MiB） |
-| `FORWARDED_ALLOW_IPS` | 信任 `X-Forwarded-For` 的代理 IP 或网段，多个来源用逗号分隔 | `127.0.0.1` |
+| `ARIA2DECK_BIND_ADDRESS` | Nginx 对外发布地址，host 网络模式下不起作用 | `0.0.0.0` |
+| `ARIA2DECK_HTTP_PORT` | 未开启 TLS 时的对外 HTTP 端口 | `80` |
+| `ARIA2DECK_TLS_ENABLED` | 是否由 Nginx 提供 HTTPS，只接受 `true` 或 `false` | `false` |
+| `ARIA2DECK_HTTPS_PORT` | 开启 TLS 后的对外 HTTPS 端口 | `443` |
+| `ARIA2DECK_DOMAIN` | TLS 域名，开启 TLS 时必填 | - |
+| `ARIA2DECK_TLS_CERT_FILE` | 宿主机证书绝对路径，开启 TLS 时必填 | - |
+| `ARIA2DECK_TLS_KEY_FILE` | 宿主机私钥绝对路径，开启 TLS 时必填 | - |
 | `ARIA2DECK_SHARE_JWT_SECRET` | 分享链接与短时访问令牌签名密钥，非调试模式必填，至少 32 字节 | - |
 | `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节且不能与分享密钥相同 | - |
 | `ARIA2DECK_INITIAL_ADMIN_PASSWORD` | 首次创建管理员时使用，至少 16 个字符 | - |
@@ -270,7 +295,7 @@ Docker 部署时需要挂载两个目录：
   2. 配置新的 `ARIA2DECK_SHARE_JWT_SECRET` 与 `ARIA2DECK_CREDENTIAL_PEPPER`（各至少 32 字节、互不相同）
   3. 启动服务后，管理员在「系统设置 → 安全与限流」点击作废全部 API Token / RPC Secret
   4. 通知用户重新启用外部访问以获取新的 RPC Secret
-- Compose 默认仅在 `127.0.0.1:8001` 提供 Web 服务，且不向宿主机发布 aria2 RPC 6800 端口。
+- Compose 默认通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。
 - 远程访问必须使用提供 TLS 的反向代理；客户端 PBKDF2 结果仍是可重放的密码等价物，不能替代传输加密。
 - 定期备份 `data/` 目录。
 

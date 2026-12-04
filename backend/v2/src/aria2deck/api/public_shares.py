@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-from functools import partial
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Request
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 
-from ..application.settings.download_limit import DownloadConnectionLease, DownloadConnectionLimiter
 from ..application.settings.rate_limit import RateLimiter
 from ..application.shares.access import PublicShareService
-from ..application.shares.models import PublicShareDownload
 from .contracts import (
     PublicEntryItemResponse,
     PublicEntryListResponse,
@@ -16,10 +13,9 @@ from .contracts import (
     ShareVerifyRequest,
     ShareVerifyResponse,
 )
-from .dependencies import client_ip, download_connections, public_shares, rate_limiter
-from .download_headers import download_headers
+from .dependencies import client_ip, public_shares, rate_limiter
+from .download_headers import download_response
 from .errors import error_responses
-from .streaming import LeaseStreamingResponse, Releaser
 
 router = APIRouter(prefix="/api/s", tags=["public-shares"])
 
@@ -32,27 +28,6 @@ def _bearer_token(authorization: str | None) -> str:
     if scheme.casefold() != "bearer" or not separator:
         return ""
     return value.strip()
-
-
-def _streaming(
-    result: PublicShareDownload,
-    service: PublicShareService,
-    connection: DownloadConnectionLease | None = None,
-) -> LeaseStreamingResponse:
-    status_code, headers = download_headers(result.target, fallback_id=result.content_id)
-    # 连接租约与内容读租约都挂进 releases=：ASGI finally 覆盖正常结束、
-    # 中途异常与客户端断开；BackgroundTask 在断开时不会执行，曾导致读租约泄漏。
-    releases: tuple[Releaser, ...] = (
-        partial(service.release, result),
-    )
-    if connection is not None:
-        releases = (connection.release, partial(service.release, result))
-    return LeaseStreamingResponse(
-        service.iter_chunks(result),
-        releases=releases,
-        status_code=status_code,
-        headers=headers,
-    )
 
 
 @router.get(
@@ -134,6 +109,30 @@ async def browse_share(
     )
 
 
+async def _download_response(
+    request: Request,
+    code: str,
+    path: str | None,
+    range_header: str | None,
+    authorization: str | None,
+    limiter: RateLimiter,
+    service: PublicShareService,
+    *,
+    count_request: bool,
+) -> Response:
+    ip = client_ip(request)
+    limiter.check_public(ip)
+    limiter.check_share_access(ip)
+    result = await service.download(
+        code,
+        _bearer_token(authorization),
+        path,
+        range_header,
+        count_request=count_request,
+    )
+    return download_response(result.target, fallback_id=result.content_id)
+
+
 @router.get(
     "/{code}/download",
     responses=error_responses(400, 401, 403, 404, 410, 416, 422, 429, 500),
@@ -146,21 +145,39 @@ async def download_share(
     authorization: Annotated[str | None, Header()] = None,
     limiter: RateLimiter = Depends(rate_limiter),
     service: PublicShareService = Depends(public_shares),
-    connections: DownloadConnectionLimiter = Depends(download_connections),
-) -> LeaseStreamingResponse:
-    ip = client_ip(request)
-    limiter.check_public(ip)
-    limiter.check_share_access(ip)
-    # 校验先行（与旧版同序）：无效分享码/令牌不消耗匿名连接档；
-    # per-file 档按内容身份计（旧版用 content_hash 口径，此处对应 content_key）。
-    record = await service.check_access(code, _bearer_token(authorization))
-    connection = await connections.acquire_anonymous(
-        client_ip=client_ip(request), file_key=record.content_key
+) -> Response:
+    return await _download_response(
+        request,
+        code,
+        path,
+        range_header,
+        authorization,
+        limiter,
+        service,
+        count_request=True,
     )
-    try:
-        result = await service.download(code, _bearer_token(authorization), path, range_header)
-    except BaseException:
-        await connection.release()
-        raise
-    return _streaming(result, service, connection)
 
+
+@router.head(
+    "/{code}/download",
+    responses=error_responses(400, 401, 403, 404, 410, 416, 422, 429, 500),
+)
+async def download_share_head(
+    request: Request,
+    code: str = Path(min_length=1, max_length=64),
+    path: str | None = Query(default=None),
+    range_header: str | None = Header(default=None, alias="Range"),
+    authorization: Annotated[str | None, Header()] = None,
+    limiter: RateLimiter = Depends(rate_limiter),
+    service: PublicShareService = Depends(public_shares),
+) -> Response:
+    return await _download_response(
+        request,
+        code,
+        path,
+        range_header,
+        authorization,
+        limiter,
+        service,
+        count_request=False,
+    )

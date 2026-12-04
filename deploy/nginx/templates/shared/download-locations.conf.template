@@ -1,0 +1,14 @@
+location ^~ /api/v2/dl/ {
+    ${ARIA2DECK_NGINX_PER_LINK_RULE}
+    ${ARIA2DECK_NGINX_PER_IP_RULE}
+    ${ARIA2DECK_NGINX_TOTAL_RULE}
+    include /etc/nginx/conf.d/locations/proxy.conf;
+}
+
+location ~ ^/api/s/(?:[^/]+)/download$ {
+    ${ARIA2DECK_NGINX_ANONYMOUS_TOTAL_RULE}
+    ${ARIA2DECK_NGINX_ANONYMOUS_PER_IP_RULE}
+    ${ARIA2DECK_NGINX_ANONYMOUS_PER_FILE_RULE}
+    ${ARIA2DECK_NGINX_TOTAL_RULE}
+    include /etc/nginx/conf.d/locations/proxy.conf;
+}

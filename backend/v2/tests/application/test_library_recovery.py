@@ -5,10 +5,8 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
-from aria2deck.bootstrap import create_app
 from aria2deck.domain.content import ContentDeletionState
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_OWNER,
@@ -94,7 +92,7 @@ async def _seed_pending_scenario(tmp_path: Path) -> tuple:
     root = tmp_path / "downloads"
     _write_store_file(root, "objects/file-1", b"payload")
     store = FakeStore(root)
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     async with SQLiteUnitOfWork(database) as uow:
         await QuotaRepository(uow.connection).rebuild(user_id)
     return database, clock, store, user_id, content_id, file_id, commands
@@ -204,103 +202,48 @@ async def test_recovery_blocked_by_foreign_lease_until_expiry(tmp_path: Path) ->
     await _assert_converged(database, store, user_id, content_id, "objects/file-1")
 
 
-async def test_startup_resets_read_leases_and_unblocks_deletion(tmp_path: Path) -> None:
-    """重启复位：进程重启后虚假租约归零，worker 不再被阻塞。"""
-    settings = Settings(
-        database_path=tmp_path / "data" / "v2.db",
-        download_directory=tmp_path / "downloads",
-        static_directory=tmp_path / "static",
-        debug=True,
+async def test_restart_preserves_download_handoff_deadline(tmp_path: Path) -> None:
+    database, clock, store, user_id, content_id, file_id, commands = (
+        await _seed_pending_scenario(tmp_path)
     )
-    settings.download_directory.mkdir(parents=True, exist_ok=True)
-    database = SQLiteDatabase(settings.database_path)
-    from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
+    await _sql(
+        database,
+        "UPDATE content_objects SET next_delete_attempt_at_ms = :deadline WHERE id = :id",
+        {"deadline": clock() + 60_000, "id": content_id},
+    )
+    await commands.delete_user_file(user_id=user_id, file_id=file_id)
 
-    await initialize_database(database)
-    async with SQLiteUnitOfWork(database) as uow:
-        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+    await _worker(database, clock, store).step_once()
+    assert await _state(database, content_id) is ContentDeletionState.PENDING_DELETE
+    assert _physical(store)
 
-        from .test_library_services import _digest
+    restarted_worker = _worker(database, clock, store)
+    await restarted_worker.step_once()
+    assert await _state(database, content_id) is ContentDeletionState.PENDING_DELETE
+    assert _physical(store)
 
-        user_id = await AccountRepository(uow.connection).create_user(
-            username="admin", password_hash=_digest(1), is_admin=True, quota_bytes=1000, now_ms=1
-        )
-        repository = ContentRepository(uow.connection)
-        content_id = await repository.create_object(
-            kind="file", digest=_digest(2), size=7, storage_path="objects/file-9", now_ms=1
-        )
-        await repository.remove_user_file(
-            user_id=user_id,
-            file_id=await repository.add_user_file(
-                user_id=user_id, content_id=content_id, display_name="stale", now_ms=1
-            ),
-        )
-        await repository.claim_orphan_delete(
-            content_id, now_ms=1, lease_owner=DELETE_LEASE_OWNER, lease_ttl_ms=DELETE_LEASE_TTL_MS
-        )
-        await uow.connection.execute(
-            text("UPDATE content_objects SET read_leases = 3 WHERE id = :id"),
-            {"id": content_id},
-        )
-    await database.close()
-    _write_store_file(settings.download_directory, "objects/file-9", b"stale!!")
-
-    app = create_app(settings=settings)
-    async with app.router.lifespan_context(app):  # 恢复与后续 worker 均在测试循环执行。
-        # 复位在 worker 启动前顺序执行；若后台 worker 抢先收敛（行已删）同样证明未被租约阻塞。
-        database = SQLiteDatabase(settings.database_path)
-        async with SQLiteUnitOfWork(database) as uow:
-            leases = (
-                await uow.connection.execute(
-                    text("SELECT read_leases FROM content_objects WHERE id = :id"),
-                    {"id": content_id},
-                )
-            ).scalar_one_or_none()
-        await database.close()
-        if leases is not None:
-            assert leases == 0, "启动必须把跨进程不存在的读租约归零"
-        worker = app.state.library_deletion
-        await worker.step_once()
-        database = SQLiteDatabase(settings.database_path)
-        async with SQLiteUnitOfWork(database) as uow:
-            with pytest.raises(DomainError):
-                await ContentRepository(uow.connection).get_object(content_id)
-        await database.close()
-    assert not (settings.download_directory / "objects" / "file-9").exists()
+    clock.advance(60_000)
+    await restarted_worker.step_once()
+    await _assert_converged(database, store, user_id, content_id, "objects/file-1")
 
 
-async def test_concurrent_download_survives_reference_deletion(tmp_path: Path) -> None:
-    """并发下载 vs 删除：下载迭代器读完剩余字节，租约排空后 worker 收敛。"""
+async def test_download_handoff_defers_reference_deletion_until_expiry(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
-    payload = bytes(range(256)) * 8
-    content_id, file_id = await _seed_file(database, user_id, 1, payload=payload)
+    content_id, file_id = await _seed_file(database, user_id, 1, payload=b"payload")
     root = tmp_path / "downloads"
-    _write_store_file(root, "objects/file-1", payload)
+    _write_store_file(root, "objects/file-1", b"payload")
     store = FakeStore(root)
-    _, commands, leases, download = _make_services(database, clock, store)
-    download.chunk_size = 512
+    _, commands, download = _make_services(database, clock, store)
 
     target = await download.open_download(user_id=user_id, file_id=file_id)
-    assert leases.in_flight(content_id) == 1
-
-    # 下载进行中删除引用：物理删除必须等待读租约排空。
+    assert target.internal_uri == "/_aria2deck_content/objects/file-1"
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     worker = _worker(database, clock, store)
     await worker.step_once()
     assert await _state(database, content_id) is ContentDeletionState.PENDING_DELETE
-    assert store.physical_path("objects/file-1").exists(), "读租约未排空不得删除文件"
+    assert _physical(store)
 
-    received = bytearray()
-    async for chunk in download.iter_chunks(target):
-        received.extend(chunk)
-    assert bytes(received) == payload, "下载必须完整读完且不抛错"
-    # 新契约：iter_chunks 不释放租约（响应层 releases= 负责）；调用方显式释放。
-    assert target.released is False
-    assert leases.in_flight(content_id) == 1
-    await download.release(target)
-    assert target.released is True
-    assert leases.in_flight(content_id) == 0
-
+    clock.advance(60_000)
     await worker.step_once()
     await _assert_converged(database, store, user_id, content_id, "objects/file-1")

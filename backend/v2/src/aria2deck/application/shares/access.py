@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from pathlib import Path
+from dataclasses import replace
 from typing import Protocol
 
-from ...domain.content import ContentKind, RangeSpec
+from ...domain.content import ContentKind
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.shares import plan_share_download, require_password, require_share_available
-from ..library.download import LibraryDownloadService
-from ..library.leases import ReadLeaseManager
+from ..library.download import DOWNLOAD_HANDOFF_GRACE_MS
 from ..library.models import ContentEntryRecord, DownloadTarget, UserFileRecord
 from ..ports import UnitOfWork
 from .models import (
@@ -39,9 +38,9 @@ class ContentRepositoryPort(Protocol):
         self, *, content_id: int, parent_path: str, offset: int, limit: int
     ) -> tuple[list[ContentEntryRecord], int]: ...
 
-
-class ContentPathPort(Protocol):
-    def physical_path(self, storage_path: str, entry_relative_path: str | None = None) -> Path: ...
+    async def register_download_handoff(
+        self, content_id: int, *, now_ms: int, grace_ms: int
+    ) -> None: ...
 
 
 RepositoryFactory = Callable[[UnitOfWork], ShareRepositoryPort]
@@ -60,19 +59,15 @@ class PublicShareService:
         repository_factory: RepositoryFactory,
         content_repository_factory: ContentRepositoryFactory,
         tokens: ShareAccessTokenStore,
-        leases: ReadLeaseManager,
-        content_paths: ContentPathPort,
-        streamer: LibraryDownloadService,
         clock_ms: ClockMs,
+        handoff_grace_ms: int = DOWNLOAD_HANDOFF_GRACE_MS,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
         self.content_repository_factory = content_repository_factory
         self.tokens = tokens
-        self.leases = leases
-        self.content_paths = content_paths
-        self.streamer = streamer
         self.clock_ms = clock_ms
+        self.handoff_grace_ms = handoff_grace_ms
 
     async def info(self, code: str) -> PublicShareInfoView:
         record = await self._active_share(code)
@@ -83,7 +78,6 @@ class PublicShareService:
             # 真正的删除竞态由 get_user_file 抛 NOT_FOUND 呈现（同样不回退快照）。
             # 保留本分支防御仓储实现不一致，并与 download() 的既有判空写法对齐。
             raise DomainError(ErrorCode.SHARE_UNAVAILABLE, "分享文件已删除")
-        # 有效期间展示与下载同源：一律读当前 user_file（download 同样如此）。
         return PublicShareInfoView(
             file_name=file_record.display_name,
             file_size=file_record.size,
@@ -131,22 +125,14 @@ class PublicShareService:
             for entry in entries
         ], breadcrumbs, total
 
-    async def check_access(self, code: str, token: str | None) -> ShareRecord:
-        """校验分享可用性与访问令牌（不解析目标、不计数）。
-
-        供匿名连接限流在占用连接档之前做准入判断：无效分享码/令牌的请求
-        不应消耗匿名连接额度（旧版 check_share_access 同位职责）。
-        """
-        record = await self._active_share(code)
-        self._require_token(record, token)
-        return record
-
     async def download(
         self,
         code: str,
         token: str | None,
         path: str | None,
         range_header: str | None,
+        *,
+        count_request: bool = True,
     ) -> PublicShareDownload:
         now_ms = self.clock_ms()
         record = await self._active_share(code)
@@ -176,47 +162,23 @@ class PublicShareService:
         decision = plan_share_download(
             record.as_domain(), now_ms=now_ms, size=total_size, range_header=range_header
         )
-        await self.leases.acquire(content_id)
-        try:
-            if decision.count_download:
-                await self._count_download(record)
-            else:
-                await self._active_share(record.code)
-        except BaseException:
-            # 租约后的任何准入异常（含协程取消）都必须释放读租约；原样抛出，不得吞掉取消。
-            await self.leases.release(content_id)
-            raise
-        physical_path = self.content_paths.physical_path(storage_path, entry_relative_path)
+        if not count_request:
+            decision = replace(decision, count_download=False)
+        if decision.count_download:
+            await self._count_download(record, content_id)
+        else:
+            await self._register_uncounted_download(record.code, content_id)
         return PublicShareDownload(
             decision=decision,
             content_id=content_id,
-            storage_path=storage_path,
-            entry_relative_path=entry_relative_path,
-            physical_path=physical_path,
-            display_name=display_name,
-            total_size=total_size,
             target=DownloadTarget(
                 content_id=content_id,
                 storage_path=storage_path,
                 entry_relative_path=entry_relative_path,
-                physical_path=physical_path,
                 display_name=display_name,
                 total_size=total_size,
-                range_spec=(
-                    None
-                    if decision.status_code == 200
-                    else RangeSpec(decision.start, decision.end)
-                ),
             ),
         )
-
-    async def iter_chunks(self, result: PublicShareDownload) -> AsyncIterator[bytes]:
-        async for chunk in self.streamer.iter_chunks(result.target):
-            yield chunk
-
-    async def release(self, result: PublicShareDownload) -> None:
-        # 结果携带同一个 target：DownloadTarget.released 保证多次调用只释放一次。
-        await self.streamer.release(result.target)
 
     async def _active_share(self, code: str) -> ShareRecord:
         async with self.uow_factory() as uow:
@@ -240,15 +202,33 @@ class PublicShareService:
             return None
         return await content.get_user_file(user_id=record.owner_id, file_id=record.user_file_id)
 
-    async def _count_download(self, record: ShareRecord) -> None:
+    async def _register_uncounted_download(self, code: str, content_id: int) -> None:
+        async with self.uow_factory() as uow:
+            record = await self.repository_factory(uow).find_share_by_code(code)
+            if record is None:
+                raise DomainError(ErrorCode.NOT_FOUND, "分享不存在")
+            require_share_available(record.as_domain(), self.clock_ms())
+            await self.content_repository_factory(uow).register_download_handoff(
+                content_id,
+                now_ms=self.clock_ms(),
+                grace_ms=self.handoff_grace_ms,
+            )
+
+    async def _count_download(self, record: ShareRecord, content_id: int) -> None:
         # 条件计数 + 失败重读重试：并发完整下载恰好到达 max 次时全部成功，越界即 410。
         for _ in range(5):
             try:
                 async with self.uow_factory() as uow:
+                    now_ms = self.clock_ms()
                     await self.repository_factory(uow).increment_download_count(
                         record.id,
                         expected_count=record.download_count,
-                        now_ms=self.clock_ms(),
+                        now_ms=now_ms,
+                    )
+                    await self.content_repository_factory(uow).register_download_handoff(
+                        content_id,
+                        now_ms=now_ms,
+                        grace_ms=self.handoff_grace_ms,
                     )
                 return
             except DomainError:

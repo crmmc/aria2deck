@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import Response as FastAPIResponse
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import text
@@ -27,6 +29,40 @@ from tests.api.conftest import (
 )
 
 COOKIE = "aria2deck_v2_session"
+
+
+@pytest.mark.parametrize("scheme,expected_secure", [("http", False), ("https", True)])
+def test_session_cookie_secure_matches_actual_transport(
+    scheme: str, expected_secure: bool
+) -> None:
+    from aria2deck.api.accounts import _set_session_cookie
+
+    app = FastAPI()
+    app.state.cookie_secure = True
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": scheme,
+            "method": "GET",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 1234),
+            "server": ("test", 80),
+            "app": app,
+        }
+    )
+    response = FastAPIResponse()
+    _set_session_cookie(
+        request,
+        response,
+        SimpleNamespace(session_ttl_seconds=60),
+        "test-session",
+    )
+    assert ("Secure" in response.headers["set-cookie"]) is expected_secure
 
 
 def test_first_admin_login_me_and_logout(client: TestClient) -> None:

@@ -126,6 +126,35 @@ def test_active_build_and_release_entries_only_use_v2() -> None:
     assert violations == []
 
 
+def test_legacy_external_download_data_plane_stays_removed() -> None:
+    forbidden = (
+        "aiohttp.web",
+        "aiohttp_downloads",
+        "LeaseStreamingResponse",
+        "LeaseSendfileResponse",
+        "ReadLeaseManager",
+        "download_data_host",
+        "8002",
+    )
+    paths = [
+        *list((BACKEND_ROOT / "src").rglob("*.py")),
+        REPO_ROOT / "docker-compose.yml",
+    ]
+    violations = [
+        f"{path}:{token}"
+        for path in paths
+        for token in forbidden
+        if token in path.read_text(encoding="utf-8")
+    ]
+    assert violations == []
+    assert "X-Accel-Redirect" in (
+        BACKEND_ROOT / "src" / "aria2deck" / "api" / "download_headers.py"
+    ).read_text(encoding="utf-8")
+    assert "location /_aria2deck_content/" in (
+        REPO_ROOT / "deploy" / "nginx" / "templates" / "locations" / "aria2deck-locations.conf.template"
+    ).read_text(encoding="utf-8")
+
+
 def test_package_discovery_and_test_collection_are_scoped_to_v2() -> None:
     config = tomllib.loads((BACKEND_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert config["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == [

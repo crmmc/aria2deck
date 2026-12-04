@@ -111,12 +111,12 @@ def plan_reference_removal(
 
 
 def require_physical_deletable(
-    state: ContentDeletionState, reference_count: int, read_leases: int
+    state: ContentDeletionState, reference_count: int
 ) -> None:
     if state is not ContentDeletionState.PENDING_DELETE:
         raise DomainError(ErrorCode.INVALID_STATE, "内容尚未进入待删除状态")
-    if reference_count != 0 or read_leases != 0:
-        raise DomainError(ErrorCode.CONTENT_BUSY, "内容仍有引用或读取租约")
+    if reference_count != 0:
+        raise DomainError(ErrorCode.CONTENT_BUSY, "内容仍有引用")
 
 
 @dataclass(frozen=True, slots=True)

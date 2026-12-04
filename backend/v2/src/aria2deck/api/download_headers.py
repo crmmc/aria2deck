@@ -1,13 +1,14 @@
-"""下载响应头：库内下载、公开分享、临时链接三处出口共用同一构造。"""
+"""下载授权响应：应用给出内部 URI，Nginx 计算文件与 Range 响应头。"""
 
 from __future__ import annotations
 
 import re
 from urllib.parse import quote
 
+from fastapi import Response
+
 from ..application.library.models import DownloadTarget
 
-# 必须是 generic 类型：浏览器下载器扩展对 text/plain 等精确 MIME 反而更不愿接管。
 DOWNLOAD_CONTENT_TYPE = "application/octet-stream"
 
 
@@ -21,21 +22,20 @@ def content_disposition(name: str, *, fallback_id: int) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
-def download_headers(target: DownloadTarget, *, fallback_id: int) -> tuple[int, dict[str, str]]:
-    """返回 (status_code, headers)：Range 命中为 206 并带 Content-Range，否则 200。"""
-    headers = {
-        "Content-Disposition": content_disposition(target.display_name, fallback_id=fallback_id),
-        "Accept-Ranges": "bytes",
-        "Content-Type": DOWNLOAD_CONTENT_TYPE,
-    }
-    if target.range_spec is None:
-        headers["Content-Length"] = str(target.total_size)
-        return 200, headers
-    headers["Content-Length"] = str(target.range_spec.length)
-    headers["Content-Range"] = (
-        f"bytes {target.range_spec.start}-{target.range_spec.end}/{target.total_size}"
+def download_response(target: DownloadTarget, *, fallback_id: int) -> Response:
+    response = Response(
+        status_code=200,
+        headers={
+            "Content-Disposition": content_disposition(
+                target.display_name, fallback_id=fallback_id
+            ),
+            "Content-Type": DOWNLOAD_CONTENT_TYPE,
+            "X-Accel-Redirect": target.internal_uri,
+        },
     )
-    return 206, headers
+    # Starlette 为空 Response 自动补 Content-Length: 0。该头由 Nginx 按真实文件生成。
+    del response.headers["content-length"]
+    return response
 
 
 def _ascii_fallback(name: str, fallback_id: int) -> str:

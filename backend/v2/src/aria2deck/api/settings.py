@@ -50,7 +50,7 @@ async def read_settings(
 @router.patch(
     "/settings",
     response_model=SettingsResponse,
-    responses=error_responses(401, 403, 409, 422, 429, 500),
+    responses=error_responses(401, 403, 409, 422, 429, 500, 503),
 )
 async def update_settings(
     payload: SettingsUpdateRequest,

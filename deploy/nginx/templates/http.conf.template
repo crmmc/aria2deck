@@ -1,0 +1,6 @@
+server {
+    listen ${ARIA2DECK_LISTEN_PORT};
+    server_name _;
+    include /etc/nginx/conf.d/locations/aria2deck-locations.conf;
+    include /etc/nginx/aria2deck/download-locations.conf;
+}
