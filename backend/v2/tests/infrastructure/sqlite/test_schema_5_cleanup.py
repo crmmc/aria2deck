@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from aria2deck.infrastructure.sqlite import upgrade as upgrade_module
 from aria2deck.infrastructure.sqlite.bootstrap import (
@@ -779,3 +782,29 @@ def test_help_text_names_the_supported_chain_and_schema_5() -> None:
     assert "schema 5" in parser_text
     with pytest.raises(SystemExit):
         upgrade_module.main(["--help"])
+
+
+async def test_settings_read_failure_is_refused_and_closes_the_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """结构校验已通过后读设置仍失败（并发改库或磁盘 I/O）：必须拒绝并关掉连接。"""
+    closed: list[bool] = []
+
+    class _FailingDatabase:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        @asynccontextmanager
+        async def connection(self) -> AsyncIterator[object]:
+            raise SQLAlchemyError("disk I/O error")
+            yield  # pragma: no cover  # 生成器语法所需，永不执行
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(upgrade_module, "SQLiteDatabase", _FailingDatabase)
+
+    with pytest.raises(UpgradeRefused, match="无法读取系统配置"):
+        await upgrade_module._read_migration_settings(tmp_path / "v4.db")
+
+    assert closed == [True]
