@@ -57,6 +57,7 @@ class NginxConfigReloader(NginxReloader):
             logger.warning("Nginx 配置热重载失败 error_type=%s", type(error).__name__)
 
         failed_workers = self._worker_pids()
+        message = "下载连接配置热重载失败，请稍后重试"
         try:
             if previous is None:
                 self.path.unlink(missing_ok=True)
@@ -65,10 +66,12 @@ class NginxConfigReloader(NginxReloader):
             self.signal_sender(self.master_pid, signal.SIGHUP)
             await self._wait_for_new_worker(failed_workers)
         except (OSError, TimeoutError) as error:
-            logger.error("Nginx 旧配置恢复失败 error_type=%s", type(error).__name__)
-        raise DomainError(
-            ErrorCode.RECOVERY_UNSAFE, "下载连接配置热重载失败，请稍后重试"
-        ) from None
+            logger.error(
+                "Nginx 旧配置恢复失败，需要执行 deploy/nginx/restart.sh error_type=%s",
+                type(error).__name__,
+            )
+            message = "下载连接配置热重载失败，请执行 deploy/nginx/restart.sh 联动恢复"
+        raise DomainError(ErrorCode.RECOVERY_UNSAFE, message) from None
 
     def _write(self, content: str) -> None:
         temporary = self.path.with_name(self.path.name + ".tmp")

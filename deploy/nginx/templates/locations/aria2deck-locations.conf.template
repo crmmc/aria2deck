@@ -6,6 +6,13 @@ location /_aria2deck_content/ {
     error_page 403 = @content_not_found;
     error_page 404 = @content_not_found;
     error_page 416 = @content_range_error;
+    error_page 500 = @content_not_found;
+}
+
+location @request_too_large {
+    internal;
+    default_type application/json;
+    return 413 '{"error":{"code":"task_too_large","message":"请求体过大，最大支持 16 MiB"}}';
 }
 
 location @content_not_found {

@@ -11,7 +11,8 @@ class NginxReloader(Protocol):
 
 
 def _limit_rule(zone: str, value: int) -> str:
-    return "" if value == 0 else f"    limit_conn {zone} {value};\n"
+    # 与入口脚本 envsubst 保留的空白行一致，避免启动时多发一次 SIGHUP。
+    return "    \n" if value == 0 else f"    limit_conn {zone} {value};\n"
 
 
 def render_nginx_locations(config: Mapping[str, int]) -> str:

@@ -41,6 +41,7 @@ def test_nginx_locations_zero_values_are_unlimited_except_anonymous_pool() -> No
 
     assert "limit_conn" not in rendered
     assert rendered.count("return 429;") == 1
+    assert rendered.splitlines().count("    ") == 6
     assert rendered.count("include /etc/nginx/conf.d/locations/proxy.conf;") == 2
 
 

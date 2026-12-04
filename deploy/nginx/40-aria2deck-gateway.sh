@@ -20,6 +20,15 @@ case "${enabled}" in
             echo "TLS 证书或私钥不可读，请检查 ARIA2DECK_TLS_CERT_FILE 和 ARIA2DECK_TLS_KEY_FILE" >&2
             exit 1
         fi
+        key_mode="$(stat -c '%a' /etc/nginx/tls/key.pem)"
+        case "${key_mode}" in
+            400|600)
+                ;;
+            *)
+                echo "TLS 私钥权限必须是 0400 或 0600，请调整 ARIA2DECK_TLS_KEY_FILE 权限" >&2
+                exit 1
+                ;;
+        esac
         rm -f /etc/nginx/conf.d/http.conf
         ;;
     *)

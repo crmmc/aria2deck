@@ -1,17 +1,31 @@
 services:
+  aria2-init:
+    image: p3terx/aria2-pro@sha256:086d1a37c586edb07ec0fb956bf9edd89d1d38d138ad5309ff96d510c8c9a011
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "chown 1000:1000 /app/backend/downloads && chmod 0755 /app/backend/downloads"
+    volumes:
+      - ./data/downloads:/app/backend/downloads
+    restart: "no"
+
   aria2:
     image: p3terx/aria2-pro@sha256:086d1a37c586edb07ec0fb956bf9edd89d1d38d138ad5309ff96d510c8c9a011
     container_name: aria2
     restart: unless-stopped
+    depends_on:
+      aria2-init:
+        condition: service_completed_successfully
     environment:
-      - PUID=0
-      - PGID=0
+      - PUID=1000
+      - PGID=1000
       - "RPC_SECRET=${ARIA2DECK_ARIA2_RPC_SECRET:?ARIA2DECK_ARIA2_RPC_SECRET is required}"
       - RPC_PORT=6800
       - LISTEN_PORT=6888
     volumes:
       - ./data/aria2-config:/config
       - ./data/downloads:/app/backend/downloads
+      - ./data/downloads:/downloads
     ports:
       - "6888:6888"
       - "6888:6888/udp"

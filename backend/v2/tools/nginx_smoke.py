@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -287,15 +288,38 @@ def drain_connection(connection: socket.socket) -> None:
         pass
 
 
+def assert_rate_limit_json(
+    status: int, connection: socket.socket, initial_body: bytes
+) -> None:
+    if status != 429:
+        return
+    body = bytearray(initial_body)
+    while chunk := connection.recv(65536):
+        body.extend(chunk)
+    payload = json.loads(body)
+    assert payload == {
+        "error": {
+            "code": "rate_limited",
+            "message": "下载连接数已达上限，请稍后再试",
+        }
+    }, payload
+
+
 def assert_connection_statuses(paths: list[str], expected: list[int]) -> None:
     connections: list[socket.socket] = []
     statuses: list[int] = []
+    initial_bodies: list[bytes] = []
     try:
         for path in paths:
-            connection, status, _initial_body = start_request(path)
+            connection, status, initial_body = start_request(path)
             connections.append(connection)
             statuses.append(status)
+            initial_bodies.append(initial_body)
         assert statuses == expected, statuses
+        for connection, status, initial_body in zip(
+            connections, statuses, initial_bodies, strict=True
+        ):
+            assert_rate_limit_json(status, connection, initial_body)
     finally:
         for connection in connections:
             drain_connection(connection)
@@ -325,7 +349,8 @@ def delayed_connection_statuses(first_path: str, second_path: str, _attempt: int
                 return delayed_connection_statuses(first_path, second_path, _attempt + 1)
             raise AssertionError(f"第一条请求未进入暂存，status={first_status}")
         assert active_file.exists(), "代理尚未确认第一条授权响应"
-        second_connection, second_status, _ = start_request(second_path)
+        second_connection, second_status, second_initial_body = start_request(second_path)
+        assert_rate_limit_json(second_status, second_connection, second_initial_body)
         drain_connection(second_connection)
         second_connection.close()
         hold_file.unlink()
@@ -364,8 +389,31 @@ def verify_websocket(client: httpx.Client) -> bool:
     return True
 
 
+def verify_task_api_request_body(client: httpx.Client) -> dict[str, int]:
+    torrent = base64.b64encode(bytes(2 * 1024 * 1024)).decode()
+    rejected = expect(
+        client.post("/api/v2/tasks/torrent/preview", json={"torrent": torrent}),
+        422,
+    )
+    assert rejected.json()["error"]["code"] == "invalid_input"
+
+    oversized = expect(
+        client.post(
+            "/api/v2/tasks/torrent/preview",
+            json={"torrent": "A" * (17 * 1024 * 1024)},
+        ),
+        413,
+    )
+    assert oversized.json() == {
+        "error": {"code": "task_too_large", "message": "请求体过大，最大支持 16 MiB"}
+    }
+    return {"two_mib_torrent": 422, "over_sixteen_mib": 413}
+
+
 def verify_download_contract(client: httpx.Client, fixtures: dict[str, Any]) -> list[str]:
     expect(client.get("/api/health/ready"), 200)
+    request_body = verify_task_api_request_body(client)
+    assert request_body == {"two_mib_torrent": 422, "over_sixteen_mib": 413}
     assert verify_websocket(client)
     home = expect(client.get("/login"), 200)
     assert "<html" in home.text.lower()
@@ -440,7 +488,15 @@ def verify_download_contract(client: httpx.Client, fixtures: dict[str, Any]) -> 
             "exec", "-T", "app", "python", "-c", rename_program,
             str(container_backup), str(container_small),
         )
-    return ["http", "range", "head", "unicode", "errors", "path-security"]
+    return [
+        "http",
+        "range",
+        "head",
+        "unicode",
+        "errors",
+        "path-security",
+        "task-api-request-body",
+    ]
 
 
 def verify_reload_success(client: httpx.Client, fixtures: dict[str, Any]) -> dict[str, Any]:
@@ -511,7 +567,8 @@ def verify_share_limits(client: httpx.Client, fixtures: dict[str, Any]) -> dict[
         assert after == before + 1
         patch_limits(client, {**original, "anonymous_total_connections": 0})
         assert "return 429;" in read_nginx_locations()
-        connection, status, _initial_body = start_request(path)
+        connection, status, initial_body = start_request(path)
+        assert_rate_limit_json(status, connection, initial_body)
         connection.close()
         assert status == 429
         final = expect(client.get(f"/api/s/{code}/info"), 200).json()["download_count"]
@@ -540,15 +597,17 @@ def verify_share_limits(client: httpx.Client, fixtures: dict[str, Any]) -> dict[
         encoded_path = f"/api/s/{directory_code}/download?path=" + quote(
             "目录 一/大 文件.bin", safe=""
         )
+        same_path_statuses = delayed_connection_statuses(encoded_path, encoded_path)
+        assert same_path_statuses == [200, 429], same_path_statuses
         variant_statuses = delayed_connection_statuses(raw_path, encoded_path)
-        assert variant_statuses[0] == 200
-        assert variant_statuses[1] in {200, 429}
+        assert variant_statuses == [200, 200], variant_statuses
         return {
             "before": before,
             "after_rejected": after,
             "after_pool_disabled": final,
             "anonymous_per_ip": [200, 429],
             "encoded_path_variant": variant_statuses,
+            "same_encoded_path": same_path_statuses,
         }
     finally:
         patch_limits(client, original)

@@ -114,7 +114,7 @@ export ARIA2DECK_TLS_KEY_FILE=/absolute/path/privkey.pem
 make docker-up
 ```
 
-证书与私钥使用宿主机绝对路径，以只读方式挂载。需要修改 HTTPS 端口时，再设置 `ARIA2DECK_HTTPS_PORT`。`make docker-up` 会调用 `deploy/nginx/up.sh` 选择唯一发布端口。
+证书与私钥使用宿主机绝对路径，以只读方式挂载，私钥权限必须为 `0400` 或 `0600`。需要修改 HTTPS 端口时，再设置 `ARIA2DECK_HTTPS_PORT`。TLS 与自定义端口统一通过 `make docker-up` 或 `deploy/nginx/up.sh` 启动，由脚本选择唯一发布端口。
 
 生产环境使用 host 网络时，启动命令为：
 
@@ -131,6 +131,8 @@ bash deploy/nginx/restart.sh
 ```
 
 host 模式执行时，在上述脚本后追加同样的两个 `-f` 参数。系统设置中的六档下载连接限制由 Nginx 热重载生效，不重启容器。
+
+升级时 aria2 同时保留旧 `/downloads` 挂载，进行中的任务可以继续使用旧会话里保存的绝对路径。
 
 <br>
 
@@ -329,7 +331,7 @@ make dev-back
 make dev-front
 ```
 
-后端在 `8001` 提供完整服务（含前端构建产物）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。
+后端在 `8001` 提供完整服务（含前端构建产物）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。直连 8001 仅用于界面和 API 开发，文件下载验收需通过 Compose 的 Nginx 入口。
 
 本地运行产生的数据默认落在 `~/.local/share/aria2deck`（`v2.db` 与 `downloads/`），需要放在项目内时用 `ARIA2DECK_DATA_DIR` 指定。
 

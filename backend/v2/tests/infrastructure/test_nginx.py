@@ -60,11 +60,14 @@ async def test_failed_reload_restores_previous_file_and_signals_again(tmp_path: 
         await _reloader(path, processes).apply({"per_link_connections": 2})
 
     assert caught.value.code is ErrorCode.RECOVERY_UNSAFE
+    assert "restart.sh" not in str(caught.value)
     assert path.read_text() == "old\n"
     assert processes.signals == 2
 
 
-async def test_failed_restore_keeps_old_file_and_returns_503_error(tmp_path: Path) -> None:
+async def test_failed_restore_keeps_old_file_and_returns_503_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     path = tmp_path / "download-locations.conf"
     path.write_text("old\n")
     processes = FakeProcesses()
@@ -74,6 +77,8 @@ async def test_failed_restore_keeps_old_file_and_returns_503_error(tmp_path: Pat
         await _reloader(path, processes).apply({"per_link_connections": 2})
 
     assert caught.value.code is ErrorCode.RECOVERY_UNSAFE
+    assert "deploy/nginx/restart.sh" in str(caught.value)
+    assert "deploy/nginx/restart.sh" in caplog.text
     assert path.read_text() == "old\n"
     assert processes.signals == 2
 

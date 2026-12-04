@@ -155,6 +155,36 @@ def test_legacy_external_download_data_plane_stays_removed() -> None:
     ).read_text(encoding="utf-8")
 
 
+def test_nginx_preserves_request_body_and_file_error_contracts() -> None:
+    proxy = (
+        REPO_ROOT / "deploy" / "nginx" / "templates" / "locations" / "proxy.conf.template"
+    ).read_text(encoding="utf-8")
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    locations = (
+        REPO_ROOT / "deploy" / "nginx" / "templates" / "locations" / "aria2deck-locations.conf.template"
+    ).read_text(encoding="utf-8")
+
+    assert "client_max_body_size 16m;" in proxy
+    assert "error_page 413 = @request_too_large;" in nginx
+    assert "error_page 429 = @download_limited;" in nginx
+    assert "error_page 413" not in locations
+    assert '"code":"task_too_large"' in locations
+    assert "请求体过大，最大支持 16 MiB" in locations
+    assert "error_page 500 = @content_not_found;" in locations
+
+
+def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert "  aria2-init:" in compose
+    assert "      - PUID=1000" in compose
+    assert "      - PGID=1000" in compose
+    assert "      - PUID=0" not in compose
+    assert "      - PGID=0" not in compose
+    assert "      - ./data/downloads:/app/backend/downloads" in compose
+    assert "      - ./data/downloads:/downloads" in compose
+
+
 def test_package_discovery_and_test_collection_are_scoped_to_v2() -> None:
     config = tomllib.loads((BACKEND_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert config["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == [
