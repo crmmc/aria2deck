@@ -54,3 +54,4 @@ def test_nginx_locations_use_documented_defaults() -> None:
     assert "limit_conn anonymous_ip 4;" in rendered
     assert "limit_conn anonymous_file 2;" in rendered
     assert rendered.count("limit_conn download_total 100;") == 2
+    assert "error_page" not in rendered

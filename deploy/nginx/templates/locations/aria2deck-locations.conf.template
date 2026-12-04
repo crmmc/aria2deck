@@ -6,7 +6,7 @@ location /_aria2deck_content/ {
     error_page 403 = @content_not_found;
     error_page 404 = @content_not_found;
     error_page 416 = @content_range_error;
-    error_page 500 = @content_not_found;
+    error_page 500 = @content_internal_error;
 }
 
 location @request_too_large {
@@ -19,6 +19,12 @@ location @content_not_found {
     internal;
     default_type application/json;
     return 404 '{"error":{"code":"not_found","message":"文件不存在或已删除"}}';
+}
+
+location @content_internal_error {
+    internal;
+    default_type application/json;
+    return 500 '{"error":{"code":"internal_error","message":"服务器内部错误"}}';
 }
 
 location @content_range_error {

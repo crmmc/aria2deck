@@ -175,7 +175,6 @@ def test_pack_failure_progress_and_lifecycle(client: TestClient, app: FastAPI, s
             "/api/v2/packs",
             json={"items": [first[1]], "output_name": "renamed.zip", "delete_source": False},
         ).json()["id"]
-        _delay_pack_claim(settings, pack_id)
         client.patch(f"/api/v2/files/{first[1]}", json={"name": "moved.bin"})
     finally:
         client.portal.call(release_step_lock)

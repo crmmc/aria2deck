@@ -7,6 +7,9 @@ services:
       - "chown 1000:1000 /app/backend/downloads && chmod 0755 /app/backend/downloads"
     volumes:
       - ./data/downloads:/app/backend/downloads
+    tmpfs:
+      - /config
+      - /downloads
     restart: "no"
 
   aria2:

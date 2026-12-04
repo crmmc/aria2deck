@@ -165,18 +165,22 @@ def test_nginx_preserves_request_body_and_file_error_contracts() -> None:
     ).read_text(encoding="utf-8")
 
     assert "client_max_body_size 16m;" in proxy
+    assert "error_page" not in proxy
     assert "error_page 413 = @request_too_large;" in nginx
     assert "error_page 429 = @download_limited;" in nginx
     assert "error_page 413" not in locations
     assert '"code":"task_too_large"' in locations
     assert "请求体过大，最大支持 16 MiB" in locations
-    assert "error_page 500 = @content_not_found;" in locations
+    assert "error_page 500 = @content_internal_error;" in locations
+    assert '"code":"internal_error"' in locations
 
 
 def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
     assert "  aria2-init:" in compose
+    init = compose.split("  aria2-init:\n", 1)[1].split("\n  aria2:\n", 1)[0]
+    assert "    tmpfs:\n      - /config\n      - /downloads" in init
     assert "      - PUID=1000" in compose
     assert "      - PGID=1000" in compose
     assert "      - PUID=0" not in compose
