@@ -54,6 +54,29 @@ async def test_fresh_database_has_exact_target_tables_and_version(database: SQLi
     assert not hasattr(database, "migrate")
 
 
+async def test_fresh_database_has_no_dead_settings_or_read_leases(database: SQLiteDatabase) -> None:
+    """新建库直接就是 schema 5：死设置列、旧限流列名与读租约都不存在。"""
+    async with database.connection() as connection:
+        settings_columns = {
+            str(row[1])
+            for row in (await connection.execute(text("PRAGMA table_info(app_settings)"))).all()
+        }
+        content_columns = {
+            str(row[1])
+            for row in (await connection.execute(text("PRAGMA table_info(content_objects)"))).all()
+        }
+        content_ddl = (
+            await connection.execute(
+                text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_objects'")
+            )
+        ).scalar_one()
+    assert "hidden_file_extensions_json" not in settings_columns
+    assert "aria2_test_rate_limit" not in settings_columns
+    assert "aria2_connection_test_rate_limit" in settings_columns
+    assert "read_leases" not in content_columns
+    assert "ck_content_read_leases" not in str(content_ddl)
+
+
 async def test_opening_an_existing_valid_database_does_not_rewrite_it(tmp_path: Path) -> None:
     path = tmp_path / "v2.db"
     first = SQLiteDatabase(path)
@@ -168,7 +191,7 @@ async def test_fresh_database_defaults_new_accounts_to_active(database: SQLiteDa
         await connection.commit()
         status = (await connection.execute(text("SELECT status FROM users"))).scalar_one()
     assert status == "active"
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
 
 
 def test_users_status_column_is_required_with_active_default() -> None:

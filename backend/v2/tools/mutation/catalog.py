@@ -245,6 +245,24 @@ MUTANTS: tuple[Mutant, ...] = (
             "测试先冻结再插入 token，缺少该谓词会错误准入。"
         ),
     ),
+    Mutant(
+        name="schema5 异值冲突不拒绝",
+        path="src/aria2deck/infrastructure/sqlite/upgrade.py",
+        old=(
+            "        if canonical in converted and converted[canonical] != value:\n"
+            '            raise _refuse(f"下载连接数配置包含冲突字段：{key}")'
+        ),
+        new="        if False:\n            pass",
+        tests=("tests/infrastructure/sqlite/test_schema_5_cleanup.py",),
+        rationale=(
+            "旧键 authenticated_per_user_connections 与目标键 per_ip_connections 同时存在且值不同时，"
+            "迁移无法知道哪个是用户真实意图；去掉该保护会导致后出现者静默覆盖前一个值，"
+            "用户自定义的下载并发上限被无声改写成另一个数。"
+            "`test_invalid_settings_are_refused_before_the_backup_is_created` 的两个冲突参数"
+            "与 `test_any_source_version_rejects_conflicting_limits_before_the_backup` 断言"
+            "异值冲突必须在备份前报错且库字节不变，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。
