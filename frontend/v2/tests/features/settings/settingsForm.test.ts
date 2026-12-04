@@ -39,7 +39,7 @@ function settings(overrides: Partial<SettingsResponse> = {}): SettingsResponse {
     create_task_rate_limit: 60,
     create_torrent_rate_limit: 30,
     create_pack_rate_limit: 30,
-    aria2_test_rate_limit: 10,
+    aria2_connection_test_rate_limit: 10,
     rpc_rate_limit: 600,
     file_search_rate_limit: 120,
     create_share_rate_limit: 60,
@@ -352,5 +352,65 @@ describe("settings form semantic diff", () => {
       ok: false,
       error: "历史保留天数必须在 1 到 3650 之间",
     });
+  });
+});
+
+describe("限流与连接限制字段的真实语义", () => {
+  function field(key: string) {
+    const found = RATE_LIMIT_FIELDS.find((item) => item.key === key);
+    if (found === undefined) throw new Error(`缺少限流字段：${key}`);
+    return found;
+  }
+
+  function connectionField(key: string) {
+    const found = DOWNLOAD_CONNECTION_LIMIT_FIELDS.find((item) => item.key === key);
+    if (found === undefined) throw new Error(`缺少连接限制字段：${key}`);
+    return found;
+  }
+
+  it("describes the authenticated API limit across all authenticated requests", () => {
+    const target = field("authenticated_api_rate_limit");
+    expect(target.description).toContain("每分钟最大已登录 API 请求次数");
+    // 旧文案把它写成只覆盖查询，会让管理员以为写请求不受限。
+    expect(target.description).not.toContain("查询");
+  });
+
+  it("describes the public API limit across all anonymous public requests", () => {
+    const target = field("public_api_rate_limit");
+    expect(target.description).toContain("每分钟最大匿名公开请求次数");
+    expect(target.description).not.toContain("查询");
+  });
+
+  it("covers every public share entry point in the share access limit", () => {
+    const target = field("share_access_rate_limit");
+    expect(target.label).toBe("公开分享访问限流");
+    expect(target.description).toContain("分享信息");
+    expect(target.description).toContain("目录浏览");
+    expect(target.description).toContain("密码验证");
+    expect(target.description).toContain("下载");
+    // 旧标签只提密码验证，会让人以为浏览和下载不计数。
+    expect(target.label).not.toBe("分享密码验证限流");
+  });
+
+  it("describes the anonymous pool as extra capacity still capped by the total limit", () => {
+    const target = connectionField("anonymous_total_connections");
+    expect(target.description).toContain("匿名池");
+    expect(target.description).toContain("仍受系统总下载连接限制");
+  });
+
+  it("keeps the aria2 connection test rate limit on the renamed contract key", () => {
+    const target = field("aria2_connection_test_rate_limit");
+    expect(target.label).toBe("aria2 测试限流");
+    expect(target.description).toBe("每分钟最大连接测试次数");
+    // 旧的无语义列名不得再出现在前端契约里。
+    expect(RATE_LIMIT_FIELDS.map((item) => item.key)).not.toContain("aria2_test_rate_limit");
+  });
+
+  it("submits the renamed aria2 test limit under the new wire key", () => {
+    const result = buildUpdatePayload(form());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.aria2_connection_test_rate_limit).toBe(10);
+    expect(result.payload).not.toHaveProperty("aria2_test_rate_limit");
   });
 });

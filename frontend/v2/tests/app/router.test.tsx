@@ -63,7 +63,7 @@ function settingsBody(): Record<string, unknown> {
     create_task_rate_limit: 60,
     create_torrent_rate_limit: 30,
     create_pack_rate_limit: 30,
-    aria2_test_rate_limit: 10,
+    aria2_connection_test_rate_limit: 10,
     rpc_rate_limit: 600,
     file_search_rate_limit: 120,
     create_share_rate_limit: 60,

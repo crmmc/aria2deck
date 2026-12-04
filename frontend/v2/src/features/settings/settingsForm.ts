@@ -1,7 +1,7 @@
 import type { PackFormat, SettingsResponse, SettingsUpdateRequest } from "@/shared/api/types";
 
 /** 设置表单：数值字段以字符串编辑，保存时统一解析并校验（错误给中文内联）。
- *  只包含 V2 契约真实支持的字段；归档参考 独有控件（隐藏扩展名、旧连接数、WS 百分比抖动、
+ *  只包含 V2 契约真实支持的字段；归档参考独有控件（旧连接数、WS 百分比抖动、
  *  清空 aria2 Secret）按兼容清单 C02-C06 整块屏蔽，不在表单里留空字段。
  */
 
@@ -13,7 +13,7 @@ export type RateLimitKey =
   | "create_task_rate_limit"
   | "create_torrent_rate_limit"
   | "create_pack_rate_limit"
-  | "aria2_test_rate_limit"
+  | "aria2_connection_test_rate_limit"
   | "rpc_rate_limit"
   | "file_search_rate_limit"
   | "create_share_rate_limit";
@@ -41,19 +41,19 @@ export const RATE_LIMIT_FIELDS: RateLimitField[] = [
     id: "settings-rate-auth-api",
     key: "authenticated_api_rate_limit",
     label: "普通已登录 API 限流",
-    description: "每分钟最大查询请求次数",
+    description: "每分钟最大已登录 API 请求次数",
   },
   {
     id: "settings-rate-public-api",
     key: "public_api_rate_limit",
     label: "普通匿名公开 API 限流",
-    description: "每分钟最大公开查询次数",
+    description: "每分钟最大匿名公开请求次数",
   },
   {
     id: "settings-rate-share-access",
     key: "share_access_rate_limit",
-    label: "分享密码验证限流",
-    description: "每分钟最大密码验证次数",
+    label: "公开分享访问限流",
+    description: "每分钟最大公开分享访问次数（分享信息、目录浏览、密码验证与下载）",
   },
   {
     id: "settings-rate-create-task",
@@ -81,7 +81,7 @@ export const RATE_LIMIT_FIELDS: RateLimitField[] = [
   },
   {
     id: "settings-rate-aria2-test",
-    key: "aria2_test_rate_limit",
+    key: "aria2_connection_test_rate_limit",
     label: "aria2 测试限流",
     description: "每分钟最大连接测试次数",
   },
@@ -142,7 +142,8 @@ export const DOWNLOAD_CONNECTION_LIMIT_FIELDS: ConnectionLimitField[] = [
     id: "settings-conn-anon-total",
     key: "anonymous_total_connections",
     label: "匿名总连接数",
-    description: "匿名分享下载可占用的连接数总量，独立于已登录容量（0 = 全面拒绝匿名下载）",
+    description:
+      "额外的匿名池：匿名分享下载可占用的连接数总量，仍受系统总下载连接限制约束（0 = 全面拒绝匿名下载）",
   },
   {
     id: "settings-conn-anon-per-ip",
@@ -193,7 +194,7 @@ export type SettingsFormSetter = <K extends keyof SettingsForm>(
   value: SettingsForm[K],
 ) => void;
 
-/** 归档参考表单 reducer 结构保留：筛选掉隐藏扩展名相关 action 后只剩载入替换与单字段更新。 */
+/** 归档参考表单 reducer 结构保留：只剩载入替换与单字段更新两种 action。 */
 export function settingsFormReducer(state: SettingsForm, action: SettingsFormAction): SettingsForm {
   switch (action.type) {
     case "replace":

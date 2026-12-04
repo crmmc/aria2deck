@@ -404,7 +404,7 @@ export interface SettingsResponse {
   create_task_rate_limit: number;
   create_torrent_rate_limit: number;
   create_pack_rate_limit: number;
-  aria2_test_rate_limit: number;
+  aria2_connection_test_rate_limit: number;
   rpc_rate_limit: number;
   file_search_rate_limit: number;
   create_share_rate_limit: number;
