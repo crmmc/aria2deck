@@ -26,10 +26,6 @@ DEFAULT_DOWNLOAD_CONNECTION_LIMITS: tuple[tuple[str, int], ...] = (
     ("anonymous_per_ip_connections", 4),
     ("anonymous_per_file_connections", 2),
 )
-LEGACY_DOWNLOAD_CONNECTION_LIMIT_KEYS = {
-    "authenticated_per_user_connections": "per_ip_connections",
-    "authenticated_per_file_connections": "per_link_connections",
-}
 _RATE_LIMIT_FIELDS = (
     "account_security_rate_limit",
     "authenticated_api_rate_limit",
@@ -38,7 +34,7 @@ _RATE_LIMIT_FIELDS = (
     "create_task_rate_limit",
     "create_torrent_rate_limit",
     "create_pack_rate_limit",
-    "aria2_test_rate_limit",
+    "aria2_connection_test_rate_limit",
     "rpc_rate_limit",
     "file_search_rate_limit",
     "create_share_rate_limit",
@@ -53,7 +49,6 @@ class SystemSettings:
     aria2_rpc_url: str = "http://127.0.0.1:6800/jsonrpc"
     aria2_rpc_secret: str | None = field(default=None, repr=False)
     aria2_bt_stop_timeout_seconds: int = 300
-    hidden_file_extensions: tuple[str, ...] = ()
     pack_format: str = "zip"
     pack_compression_level: int = 6
     ws_reconnect_max_delay_seconds: int = 30
@@ -71,7 +66,7 @@ class SystemSettings:
     create_task_rate_limit: int = 60
     create_torrent_rate_limit: int = 30
     create_pack_rate_limit: int = 30
-    aria2_test_rate_limit: int = 10
+    aria2_connection_test_rate_limit: int = 10
     rpc_rate_limit: int = 600
     file_search_rate_limit: int = 120
     create_share_rate_limit: int = 60
@@ -153,19 +148,6 @@ def normalize_site_title(value: str) -> str:
     return value.strip() or DEFAULT_SITE_TITLE
 
 
-def normalize_extensions(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-    normalized: list[str] = []
-    for raw in values:
-        value = raw.strip().lower()
-        if value and not value.startswith("."):
-            value = "." + value
-        if not 2 <= len(value) <= 32 or any(character in value for character in (chr(47), chr(92), chr(0))):
-            raise DomainError(ErrorCode.INVALID_INPUT, "隐藏文件后缀无效")
-        if value not in normalized:
-            normalized.append(value)
-    return tuple(normalized)
-
-
 def normalize_string_list(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     normalized: list[str] = []
     for raw in values:
@@ -186,11 +168,6 @@ def apply_settings_patch(
         normalized.pop("aria2_rpc_secret")
     if "site_title" in normalized:
         normalized["site_title"] = normalize_site_title(str(normalized["site_title"]))
-    if "hidden_file_extensions" in normalized:
-        value = normalized["hidden_file_extensions"]
-        if not isinstance(value, list | tuple):
-            raise DomainError(ErrorCode.INVALID_INPUT, "隐藏文件后缀格式无效")
-        normalized["hidden_file_extensions"] = normalize_extensions(value)
     for name in ("tracker_fixed_list", "tracker_remote_urls"):
         if name in normalized:
             value = normalized[name]
@@ -219,17 +196,6 @@ def merge_trackers(*groups: tuple[str, ...]) -> tuple[str, ...]:
 def effective_download_limits(config: Mapping[str, int]) -> dict[str, int]:
     """补全下载并发上限：未配置的键回落到默认值。"""
     return {key: int(config.get(key, default)) for key, default in DEFAULT_DOWNLOAD_CONNECTION_LIMITS}
-
-
-def normalize_download_connection_limits(config: Mapping[str, int]) -> dict[str, int]:
-    """读取旧设置时映射到新口径，同键冲突时拒绝猜测优先级。"""
-    normalized: dict[str, int] = {}
-    for key, value in config.items():
-        canonical = LEGACY_DOWNLOAD_CONNECTION_LIMIT_KEYS.get(key, key)
-        if canonical in normalized and normalized[canonical] != value:
-            raise DomainError(ErrorCode.INVALID_INPUT, "下载连接数配置包含冲突字段")
-        normalized[canonical] = value
-    return normalized
 
 
 def parse_tracker_text(text: str) -> tuple[str, ...]:

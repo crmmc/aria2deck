@@ -72,6 +72,29 @@ def test_settings_contract_does_not_expose_hidden_file_extensions(
     assert rejected.json()["error"]["code"] == "invalid_input"
 
 
+def test_settings_contract_uses_the_renamed_aria2_connection_test_limit(
+    client: TestClient,
+) -> None:
+    """新列名可读写；旧的无语义列名不再出现在契约里也不可提交。"""
+    create_admin(client)
+    login(client)
+
+    current = client.get("/api/v2/settings")
+    assert current.status_code == 200
+    assert "aria2_connection_test_rate_limit" in current.json()
+    assert "aria2_test_rate_limit" not in current.json()
+
+    updated = client.patch(
+        "/api/v2/settings", json={"aria2_connection_test_rate_limit": 13}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["aria2_connection_test_rate_limit"] == 13
+
+    rejected = client.patch("/api/v2/settings", json={"aria2_test_rate_limit": 13})
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "invalid_input"
+
+
 class _FakeVersionPort:
     def __init__(self, outcome: tuple[str, list[str]] | Exception) -> None:
         self.outcome = outcome
@@ -151,7 +174,7 @@ def test_aria2_connection_test_is_rate_limited_per_user(
         _FakeVersionPort(("1.37.0", [])),
     )
     assert (
-        client.patch("/api/v2/settings", json={"aria2_test_rate_limit": 1}).status_code
+        client.patch("/api/v2/settings", json={"aria2_connection_test_rate_limit": 1}).status_code
         == 200
     )
 
@@ -189,7 +212,7 @@ def test_full_settings_round_trip_survives_restart(settings: Settings) -> None:
         "create_task_rate_limit": 61,
         "create_torrent_rate_limit": 31,
         "create_pack_rate_limit": 31,
-        "aria2_test_rate_limit": 11,
+        "aria2_connection_test_rate_limit": 11,
         "rpc_rate_limit": 601,
         "file_search_rate_limit": 121,
         "create_share_rate_limit": 61,

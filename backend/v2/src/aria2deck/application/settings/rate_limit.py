@@ -84,7 +84,7 @@ class RateLimiter:
     def check_aria2_test(self, *, user_id: int) -> None:
         self._check(
             ("aria2-test", str(user_id)),
-            self.settings().aria2_test_rate_limit,
+            self.settings().aria2_connection_test_rate_limit,
             _AUTHENTICATED_WINDOW_MS,
         )
 

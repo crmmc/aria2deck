@@ -136,7 +136,7 @@ class SettingsResponse(BaseModel):
     create_task_rate_limit: int
     create_torrent_rate_limit: int
     create_pack_rate_limit: int
-    aria2_test_rate_limit: int
+    aria2_connection_test_rate_limit: int
     rpc_rate_limit: int
     file_search_rate_limit: int
     create_share_rate_limit: int
@@ -168,7 +168,7 @@ class SettingsUpdateRequest(BaseModel):
     create_task_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
     create_torrent_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
     create_pack_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
-    aria2_test_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
+    aria2_connection_test_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
     rpc_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
     file_search_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
     create_share_rate_limit: int | None = Field(default=None, ge=1, le=1_000_000)
