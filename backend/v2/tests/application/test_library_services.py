@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
 
 import pytest
 from sqlalchemy import event, text
@@ -11,7 +10,6 @@ from sqlalchemy import event, text
 from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.library.download import LibraryDownloadService
-from aria2deck.application.library.leases import ReadLeaseManager
 from aria2deck.application.library.models import (
     LINK_MAX_MS,
     LinkRecord,
@@ -63,11 +61,6 @@ class FakeStore:
         target = self.root.joinpath(*storage_path.split("/"))
         return target if entry_relative_path is None else target / entry_relative_path
 
-    async def open_read_handle(
-        self, storage_path: str, entry_relative_path: str | None = None
-    ) -> IO[bytes]:
-        return self.physical_path(storage_path, entry_relative_path).open("rb")
-
     def on_disk(self, storage_path: str) -> bool:
         return self.root.joinpath(*storage_path.split("/")).exists()
 
@@ -82,23 +75,6 @@ class FakeStore:
             shutil.rmtree(target)
         elif target.exists():
             target.unlink()
-
-
-@dataclass
-class RaisingHandle:
-    def read(self, size: int = -1) -> bytes:
-        raise OSError("simulated read failure")
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class FailingStore(FakeStore):
-    async def open_read_handle(
-        self, storage_path: str, entry_relative_path: str | None = None
-    ) -> IO[bytes]:
-        handle = RaisingHandle()
-        return handle  # type: ignore[return-value]
 
 
 async def _setup(tmp_path: Path) -> tuple[SQLiteDatabase, FakeClock]:
@@ -199,9 +175,7 @@ async def _link_last_used(database: SQLiteDatabase, digest: str) -> int | None:
 
 def _make_services(
     database: SQLiteDatabase, clock: FakeClock, store: FakeStore
-) -> tuple[
-    LibraryQueryService, LibraryCommandService, ReadLeaseManager, LibraryDownloadService
-]:
+) -> tuple[LibraryQueryService, LibraryCommandService, LibraryDownloadService]:
     def uow_factory() -> SQLiteUnitOfWork:
         return SQLiteUnitOfWork(database)
 
@@ -225,16 +199,14 @@ def _make_services(
         lease_owner=DELETE_LEASE_OWNER,
         lease_ttl_ms=DELETE_LEASE_TTL_MS,
     )
-    leases = ReadLeaseManager(uow_factory=uow_factory, repository_factory=repository)
     download = LibraryDownloadService(
         uow_factory=uow_factory,
         repository_factory=repository,
         account_repository_factory=lambda uow: AccountRepository(uow.connection),  # type: ignore[attr-defined]
         link_repository_factory=lambda uow: DownloadLinkRepository(uow.connection),  # type: ignore[attr-defined]
-        leases=leases,
-        content_store=store,
+        clock_ms=clock,
     )
-    return queries, commands, leases, download
+    return queries, commands, download
 
 
 async def test_list_root_files_returns_views_total_and_quota(tmp_path: Path) -> None:
@@ -247,7 +219,7 @@ async def test_list_root_files_returns_views_total_and_quota(tmp_path: Path) -> 
     async with SQLiteUnitOfWork(database) as uow:
         await QuotaRepository(uow.connection).rebuild(user_id)
     store = FakeStore(tmp_path / "downloads")
-    queries, _, _, _ = _make_services(database, clock, store)
+    queries, _, _ = _make_services(database, clock, store)
     views, total, quota = await queries.list_root_files(user_id=user_id, page=1, page_size=10)
     assert total == 2
     assert [(view.display_name, view.size) for view in views] == [("file-1", 10), ("file-2", 10)]
@@ -268,7 +240,7 @@ async def test_browse_directory_builds_breadcrumbs_and_rejects_non_directories(
     _, dir_file = await _seed_directory(
         database, user_id, 2, [("", "child.bin", "file", 4), ("", "nested", "directory", 0), ("nested", "deep.bin", "file", 3)]
     )
-    queries, _, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+    queries, _, _ = _make_services(database, clock, FakeStore(tmp_path))
     entries, breadcrumbs, total = await queries.browse_directory(
         user_id=user_id, file_id=dir_file, path="", page=1, page_size=10
     )
@@ -305,7 +277,7 @@ async def test_search_validates_term_scope_and_isolates_users(tmp_path: Path) ->
         database, user_id, 2, [("", "docs", "directory", 0), ("docs", "REPORT-q1.txt", "file", 2)]
     )
     await _seed_file(database, other_id, 3, name="other-report")
-    queries, _, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+    queries, _, _ = _make_services(database, clock, FakeStore(tmp_path))
     with pytest.raises(DomainError) as caught:
         await queries.search(user_id=user_id, term="   ", scope_file_id=None)
     assert caught.value.code is ErrorCode.INVALID_INPUT
@@ -340,7 +312,7 @@ async def test_storage_listing_and_referencing_users(tmp_path: Path) -> None:
     store = FakeStore(tmp_path / "downloads")
     (tmp_path / "downloads" / "objects").mkdir(parents=True)
     (tmp_path / "downloads" / "objects" / "file-1").write_bytes(b"data")
-    queries, _, _, _ = _make_services(database, clock, store)
+    queries, _, _ = _make_services(database, clock, store)
     views, total = await queries.list_storage_files(page=1, page_size=10)
     assert total == 2
     on_disk_by_id = {view.content_id: view.on_disk for view in views}
@@ -363,7 +335,7 @@ async def test_rename_maps_repository_semantics(tmp_path: Path) -> None:
     user_id = await _create_user(database, "admin")
     _, file_id = await _seed_file(database, user_id, 1)
     await _seed_file(database, user_id, 2, name="taken")
-    _, commands, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+    _, commands, _ = _make_services(database, clock, FakeStore(tmp_path))
     view = await commands.rename(user_id=user_id, file_id=file_id, new_name="renamed.bin")
     assert (view.id, view.display_name) == (file_id, "renamed.bin")
     with pytest.raises(DomainError) as caught:
@@ -423,7 +395,7 @@ async def test_delete_user_file_decision_matrix(tmp_path: Path) -> None:
         )
         await QuotaRepository(uow.connection).rebuild(user_id)
     store = FakeStore(tmp_path / "downloads")
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     await commands.delete_user_file(user_id=user_id, file_id=owner_file)
     async with SQLiteUnitOfWork(database) as uow:
         record = await ContentRepository(uow.connection).get_object(shared_content)
@@ -479,7 +451,7 @@ async def test_storage_delete_orphans_reports_per_item_outcomes(tmp_path: Path) 
     referenced_content, _ = await _seed_file(database, user_id, 2)
     async with SQLiteUnitOfWork(database) as uow:
         await ContentRepository(uow.connection).remove_user_file(user_id=user_id, file_id=orphan_file)
-    _, commands, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+    _, commands, _ = _make_services(database, clock, FakeStore(tmp_path))
     outcomes = await commands.storage_delete_orphans(
         [orphan_content, referenced_content, 999, orphan_content]
     )
@@ -492,41 +464,13 @@ async def test_storage_delete_orphans_reports_per_item_outcomes(tmp_path: Path) 
     ]
 
 
-async def test_read_lease_manager_tracks_in_flight_and_floors_at_zero(tmp_path: Path) -> None:
-    database, clock = await _setup(tmp_path)
-    user_id = await _create_user(database, "admin")
-    content_id, _ = await _seed_file(database, user_id, 1)
-    _, _, leases, _ = _make_services(database, clock, FakeStore(tmp_path))
-    await leases.acquire(content_id)
-    await leases.acquire(content_id)
-    assert leases.in_flight(content_id) == 2
-    async with SQLiteUnitOfWork(database) as uow:
-        assert (await ContentRepository(uow.connection).get_object(content_id)).read_leases == 2
-    await leases.release(content_id)
-    await leases.release(content_id)
-    await leases.release(content_id)
-    assert leases.in_flight(content_id) == 0
-    async with SQLiteUnitOfWork(database) as uow:
-        assert (await ContentRepository(uow.connection).get_object(content_id)).read_leases == 0
-
-    async with SQLiteUnitOfWork(database) as uow:
-        await uow.connection.execute(
-            text("UPDATE content_objects SET deletion_state = 'pending_delete' WHERE id = :id"),
-            {"id": content_id},
-        )
-    with pytest.raises(DomainError) as caught:
-        await leases.acquire(content_id)
-    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
-    assert leases.in_flight(content_id) == 0
-
-
 def _write_store_file(root: Path, storage_path: str, payload: bytes) -> None:
     target = root.joinpath(*storage_path.split("/"))
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(payload)
 
 
-async def test_open_download_resolves_targets_ranges_and_ownership(tmp_path: Path) -> None:
+async def test_open_download_resolves_authorization_targets_and_ranges(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
     other_id = await _create_user(database, "other", admin=False)
@@ -540,45 +484,18 @@ async def test_open_download_resolves_targets_ranges_and_ownership(tmp_path: Pat
             text("UPDATE content_objects SET deletion_state = 'pending_delete' WHERE id = :id"),
             {"id": pending_content},
         )
-    root = tmp_path / "downloads"
-    _write_store_file(root, "objects/file-1", b"0123456789")
-    _write_store_file(root, "objects/directory-2/docs/child.bin", b"abcd")
-    store = FakeStore(root)
-    _, _, leases, download = _make_services(database, clock, store)
+    store = FakeStore(tmp_path / "downloads")
+    _, _, download = _make_services(database, clock, store)
 
     target = await download.open_download(user_id=user_id, file_id=file_id)
-    assert (target.display_name, target.total_size, target.range_spec) == ("file-1", 10, None)
-    assert target.physical_path == root / "objects" / "file-1"
-    await download.release(target)
+    assert (target.display_name, target.total_size) == ("file-1", 10)
+    assert target.internal_uri == "/_aria2deck_content/objects/file-1"
 
-    active_target = await download.open_download(user_id=user_id, file_id=file_id)
-    metadata_target = await download.open_download(
-        user_id=user_id, file_id=file_id, acquire_lease=False
-    )
-    assert metadata_target.lease_acquired is False
-    await download.release(metadata_target)
-    assert metadata_target.released is True
-    assert leases.in_flight(file_content) == 1
-    await download.release(active_target)
-    assert leases.in_flight(file_content) == 0
-
-    target = await download.open_download(
-        user_id=user_id, file_id=file_id, range_header="bytes=2-5"
-    )
-    assert target.range_spec is not None and (target.range_spec.start, target.range_spec.end) == (2, 5)
-    await download.release(target)
-
-    target = await download.open_download(
-        user_id=user_id, file_id=file_id, range_header="bytes=0-"
-    )
-    assert target.range_spec is not None and target.range_spec.length == 10
-    await download.release(target)
-
-    target = await download.open_download(
-        user_id=user_id, file_id=file_id, range_header="items=0-1"
-    )
-    assert target.range_spec is None
-    await download.release(target)
+    for range_header in ("bytes=2-5", "bytes=0-", "items=0-1"):
+        ranged = await download.open_download(
+            user_id=user_id, file_id=file_id, range_header=range_header
+        )
+        assert ranged.internal_uri == target.internal_uri
 
     with pytest.raises(DomainError) as caught:
         await download.open_download(
@@ -591,7 +508,7 @@ async def test_open_download_resolves_targets_ranges_and_ownership(tmp_path: Pat
     )
     assert (entry_target.display_name, entry_target.total_size) == ("child.bin", 4)
     assert entry_target.entry_relative_path == "docs/child.bin"
-    await download.release(entry_target)
+    assert entry_target.internal_uri == "/_aria2deck_content/objects/directory-2/docs/child.bin"
 
     for kwargs in (
         {"file_id": dir_file},
@@ -605,9 +522,20 @@ async def test_open_download_resolves_targets_ranges_and_ownership(tmp_path: Pat
     with pytest.raises(DomainError) as caught:
         await download.open_download(user_id=other_id, file_id=file_id)
     assert caught.value.code is ErrorCode.NOT_FOUND
-    _, _, leases = _make_services(database, clock, store)[:3]
-    assert leases.in_flight(file_content) == 0
-    assert leases.in_flight(dir_content) == 0
+
+    async with SQLiteUnitOfWork(database) as uow:
+        rows = (
+            await uow.connection.execute(
+                text(
+                    "SELECT id, next_delete_attempt_at_ms FROM content_objects "
+                    "WHERE id IN (:file_id, :dir_id, :pending_id) ORDER BY id"
+                ),
+                {"file_id": file_content, "dir_id": dir_content, "pending_id": pending_content},
+            )
+        ).all()
+    assert tuple(rows[0]) == (file_content, clock() + 60_000)
+    assert tuple(rows[1]) == (dir_content, clock() + 60_000)
+    assert tuple(rows[2]) == (pending_content, None)
 
 
 async def test_open_download_enforces_user_guard_in_same_transaction(tmp_path: Path) -> None:
@@ -619,13 +547,12 @@ async def test_open_download_enforces_user_guard_in_same_transaction(tmp_path: P
             await AccountRepository(uow.connection).get_user(user_id)
         ).credential_generation
     store = FakeStore(tmp_path / "downloads")
-    _, _, leases, download = _make_services(database, clock, store)
+    _, _, download = _make_services(database, clock, store)
 
     target = await download.open_download(
         user_id=user_id, file_id=file_id, expected_user=UserGuard(user_id, generation)
     )
     assert target.total_size == 10
-    await download.release(target)
 
     # 凭证代数不符（改密后）→ 401，与归属查询同一事务。
     with pytest.raises(DomainError) as caught:
@@ -655,11 +582,10 @@ async def test_open_download_enforces_user_guard_in_same_transaction(tmp_path: P
             user_id=user_id, file_id=file_id, expected_user=UserGuard(user_id, generation)
         )
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
-    assert leases.in_flight(content_id) == 0  # 准入失败不取读租约。
 
     # 不传 expected_user 时行为与现在完全一致：状态拦截交给会话层。
     target = await download.open_download(user_id=user_id, file_id=file_id)
-    await download.release(target)
+    assert target.internal_uri == "/_aria2deck_content/objects/file-1"
 
 
 async def test_open_download_slides_persisted_link_usage_in_the_same_transaction(
@@ -669,7 +595,7 @@ async def test_open_download_slides_persisted_link_usage_in_the_same_transaction
     user_id = await _create_user(database, "admin")
     content_id, file_id = await _seed_file(database, user_id, 1)
     store = FakeStore(tmp_path / "downloads")
-    _, _, leases, download = _make_services(database, clock, store)
+    _, _, download = _make_services(database, clock, store)
     async with SQLiteUnitOfWork(database) as uow:
         generation = (await AccountRepository(uow.connection).get_user(user_id)).credential_generation
     digest = await _seed_link(
@@ -692,7 +618,6 @@ async def test_open_download_slides_persisted_link_usage_in_the_same_transaction
     finally:
         event.remove(engine, "before_cursor_execute", listener)
     assert target.total_size == 10
-    await download.release(target)
     # 准入事务里顺手写回 last_used_ms：不新增独立事务，也不再 SELECT users。
     assert await _link_last_used(database, digest) == clock.now_ms
     assert not [
@@ -701,7 +626,6 @@ async def test_open_download_slides_persisted_link_usage_in_the_same_transaction
         if statement.lstrip().upper().startswith("SELECT") and "FROM users" in statement
     ]
     assert any("UPDATE download_link_tokens" in statement for statement in statements)
-    assert leases.in_flight(content_id) == 0
 
 
 async def test_open_download_rejects_revoked_or_idle_link_records(tmp_path: Path) -> None:
@@ -709,7 +633,7 @@ async def test_open_download_rejects_revoked_or_idle_link_records(tmp_path: Path
     user_id = await _create_user(database, "admin")
     content_id, file_id = await _seed_file(database, user_id, 1)
     store = FakeStore(tmp_path / "downloads")
-    _, _, leases, download = _make_services(database, clock, store)
+    _, _, download = _make_services(database, clock, store)
     async with SQLiteUnitOfWork(database) as uow:
         generation = (await AccountRepository(uow.connection).get_user(user_id)).credential_generation
 
@@ -735,7 +659,6 @@ async def test_open_download_rejects_revoked_or_idle_link_records(tmp_path: Path
         )
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
     assert await _link_last_used(database, stale) == clock.now_ms - 2 * LINK_MAX_MS
-    assert leases.in_flight(content_id) == 0
 
 
 async def test_open_download_rejects_existing_token_when_user_is_frozen(
@@ -744,7 +667,7 @@ async def test_open_download_rejects_existing_token_when_user_is_frozen(
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
     _, file_id = await _seed_file(database, user_id, 1)
-    _, _, _, download = _make_services(
+    _, _, download = _make_services(
         database, clock, FakeStore(tmp_path / "downloads")
     )
     async with SQLiteUnitOfWork(database) as uow:
@@ -776,7 +699,7 @@ async def test_open_download_keeps_404_when_guard_user_is_hard_deleted(
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
     _, file_id = await _seed_file(database, user_id, 1)
-    _, _, _, download = _make_services(
+    _, _, download = _make_services(
         database, clock, FakeStore(tmp_path / "downloads")
     )
     async with SQLiteUnitOfWork(database) as uow:
@@ -804,93 +727,6 @@ async def test_open_download_keeps_404_when_guard_user_is_hard_deleted(
     assert str(caught.value) == "用户不存在"
 
 
-async def test_iter_chunks_streams_exact_bytes_and_releases_on_completion(
-    tmp_path: Path,
-) -> None:
-    database, clock = await _setup(tmp_path)
-    user_id = await _create_user(database, "admin")
-    payload = bytes(range(256)) * 64  # 16 KiB，chunk_size 8 字节时强制分多块。
-    _, file_id = await _seed_file(database, user_id, 1)
-    root = tmp_path / "downloads"
-    _write_store_file(root, "objects/file-1", payload)
-    _, _, leases, download = _make_services(database, clock, FakeStore(root))
-    download.chunk_size = 8
-
-    target = await download.open_download(user_id=user_id, file_id=file_id)
-    assert target.range_spec is None
-    body = b"".join([chunk async for chunk in download.iter_chunks(target)])
-    assert body == payload
-    # 新契约：iter_chunks 不释放租约（释放只走响应层 releases= 的 ASGI finally）。
-    assert target.released is False
-    assert leases.in_flight(target.content_id) == 1
-    await download.release(target)
-    assert target.released is True
-    assert leases.in_flight(target.content_id) == 0
-
-    ranged = await download.open_download(
-        user_id=user_id, file_id=file_id, range_header="bytes=2-7"
-    )
-    assert ranged.range_spec is not None
-    window = b"".join([chunk async for chunk in download.iter_chunks(ranged)])
-    assert window == payload[2:8]
-    await download.release(ranged)
-
-    early = await download.open_download(user_id=user_id, file_id=file_id)
-    stream = download.iter_chunks(early)
-    async for _chunk in stream:
-        break  # 消费一个块后提前断开。
-    await stream.aclose()  # 关闭生成器只关句柄；租约由调用方（响应层）释放。
-    assert early.released is False
-    assert leases.in_flight(early.content_id) == 1
-    await download.release(early)  # 幂等：不重复释放。
-    assert early.released is True
-    assert leases.in_flight(early.content_id) == 0
-    await download.release(early)  # 二次调用不再减计数。
-    async with SQLiteUnitOfWork(database) as uow:
-        assert (await ContentRepository(uow.connection).get_object(early.content_id)).read_leases == 0
-
-
-async def test_iter_chunks_releases_lease_when_read_fails(tmp_path: Path) -> None:
-    database, clock = await _setup(tmp_path)
-    user_id = await _create_user(database, "admin")
-    _, file_id = await _seed_file(database, user_id, 1)
-    failing = FailingStore(tmp_path / "downloads")
-    _, _, leases, download = _make_services(database, clock, failing)
-    target = await download.open_download(user_id=user_id, file_id=file_id)
-    with pytest.raises(OSError):
-        async for _chunk in download.iter_chunks(target):
-            pass
-    # 读取失败不释放租约：调用方（响应层 ASGI finally）负责释放。
-    assert target.released is False
-    assert leases.in_flight(target.content_id) == 1
-    await download.release(target)
-    assert target.released is True
-    assert leases.in_flight(target.content_id) == 0
-
-
-async def test_iter_chunks_keeps_lease_when_open_fails(tmp_path: Path) -> None:
-    """物理文件缺失（ACTIVE 内容）：打开句柄失败后租约仍持有，必须由调用方释放——
-    生产路径由响应层 releases= 的 ASGI finally 统一释放（断开/异常/正常全覆盖）。"""
-    database, clock = await _setup(tmp_path)
-    user_id = await _create_user(database, "admin")
-    content_id, file_id = await _seed_file(database, user_id, 1)  # 不写物理文件。
-    _, _, leases, download = _make_services(database, clock, FakeStore(tmp_path / "downloads"))
-    target = await download.open_download(user_id=user_id, file_id=file_id)
-    assert leases.in_flight(content_id) == 1
-    async with SQLiteUnitOfWork(database) as uow:
-        assert (await ContentRepository(uow.connection).get_object(content_id)).read_leases == 1
-    with pytest.raises(OSError):
-        async for _chunk in download.iter_chunks(target):
-            pass
-    assert target.released is False
-    assert leases.in_flight(content_id) == 1
-    await download.release(target)
-    assert target.released is True
-    assert leases.in_flight(content_id) == 0
-    async with SQLiteUnitOfWork(database) as uow:
-        assert (await ContentRepository(uow.connection).get_object(content_id)).read_leases == 0
-
-
 async def test_deletion_worker_executes_full_chain_from_pending(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
@@ -906,7 +742,7 @@ async def test_deletion_worker_executes_full_chain_from_pending(tmp_path: Path) 
         owner=DELETE_LEASE_OWNER,
         lease_ttl_ms=DELETE_LEASE_TTL_MS,
     )
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     await worker.step_once()
     assert store.deleted == ["objects/file-1"]
@@ -918,29 +754,33 @@ async def test_deletion_worker_executes_full_chain_from_pending(tmp_path: Path) 
     await worker.step_once()  # 收敛后无候选，重复执行无副作用。
 
 
-async def test_deletion_worker_resumes_tombstoned_and_skips_busy(tmp_path: Path) -> None:
+async def test_deletion_worker_resumes_tombstoned_and_skips_handoff(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
     tombstoned_content, tombstoned_file = await _seed_file(database, user_id, 1)
-    leased_content, leased_file = await _seed_file(database, user_id, 2)
+    handoff_content, handoff_file = await _seed_file(database, user_id, 2)
     referenced_content, referenced_file = await _seed_file(database, user_id, 3)
     root = tmp_path / "downloads"
     _write_store_file(root, "objects/file-1", b"gone")
     _write_store_file(root, "objects/file-2", b"busy")
     _write_store_file(root, "objects/file-3", b"kept")
     store = FakeStore(root)
-    _, commands, _, _ = _make_services(database, clock, store)
-    # 读租约必须在认领前建立（pending 内容拒绝新读取）。
-    async with SQLiteUnitOfWork(database) as uow:
-        await ContentRepository(uow.connection).acquire_read_lease(leased_content)
+    _, commands, _ = _make_services(database, clock, store)
     await commands.delete_user_file(user_id=user_id, file_id=tombstoned_file)
-    await commands.delete_user_file(user_id=user_id, file_id=leased_file)
+    await commands.delete_user_file(user_id=user_id, file_id=handoff_file)
     await commands.delete_user_file(user_id=user_id, file_id=referenced_file)
     async with SQLiteUnitOfWork(database) as uow:
-        await ContentRepository(uow.connection).write_tombstone(
+        repository = ContentRepository(uow.connection)
+        await repository.write_tombstone(
             tombstoned_content, owner=DELETE_LEASE_OWNER, now_ms=clock()
         )
-        # 认领后出现新引用（竞态残留）：安全保留。
+        await uow.connection.execute(
+            text(
+                "UPDATE content_objects SET next_delete_attempt_at_ms = :deadline "
+                "WHERE id = :id"
+            ),
+            {"deadline": clock() + 60_000, "id": handoff_content},
+        )
         await uow.connection.execute(
             text(
                 "INSERT INTO user_files (user_id, content_id, display_name, created_at_ms) "
@@ -960,7 +800,7 @@ async def test_deletion_worker_resumes_tombstoned_and_skips_busy(tmp_path: Path)
     assert store.deleted == ["objects/file-1"]
     async with SQLiteUnitOfWork(database) as uow:
         repository = ContentRepository(uow.connection)
-        assert (await repository.get_object(leased_content)).deletion_state is ContentDeletionState.PENDING_DELETE
+        assert (await repository.get_object(handoff_content)).deletion_state is ContentDeletionState.PENDING_DELETE
         assert (await repository.get_object(referenced_content)).deletion_state is ContentDeletionState.PENDING_DELETE
     assert (root / "objects" / "file-2").exists()
     assert (root / "objects" / "file-3").exists()
@@ -972,7 +812,7 @@ async def test_deletion_worker_backoff_sequence_and_reset(tmp_path: Path) -> Non
     content_id, file_id = await _seed_file(database, user_id, 1)
     store = FakeStore(tmp_path / "downloads")
     store.fail_deletes = True
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
@@ -1016,7 +856,7 @@ async def test_deletion_worker_finalizes_pack_output_and_marks_history(tmp_path:
     async with SQLiteUnitOfWork(database) as uow:
         await QuotaRepository(uow.connection).rebuild(user_id)
         assert await QuotaRepository(uow.connection).get(user_id) == Quota(1000, len(payload), 0)
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
 
     def make_worker() -> ContentDeletionWorker:
         return ContentDeletionWorker(
@@ -1065,7 +905,7 @@ async def test_deletion_worker_skips_when_lease_owned_elsewhere(tmp_path: Path) 
     user_id = await _create_user(database, "admin")
     content_id, file_id = await _seed_file(database, user_id, 1)
     store = FakeStore(tmp_path / "downloads")
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     clock.advance(DELETE_LEASE_TTL_MS + 1)  # 本方租约到期，他方才可抢占。
     async with SQLiteUnitOfWork(database) as uow:
@@ -1114,7 +954,7 @@ async def test_delete_user_file_tolerates_unclaimable_content(tmp_path: Path) ->
             {"id": content_id},
         )
         await QuotaRepository(uow.connection).rebuild(user_id)
-    _, commands, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+    _, commands, _ = _make_services(database, clock, FakeStore(tmp_path))
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     async with SQLiteUnitOfWork(database) as uow:
         repository = ContentRepository(uow.connection)
@@ -1132,7 +972,7 @@ async def test_deletion_worker_skips_when_reference_reappears_between_steps(
     user_id = await _create_user(database, "admin")
     content_id, file_id = await _seed_file(database, user_id, 1)
     store = FakeStore(tmp_path / "downloads")
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     async with SQLiteUnitOfWork(database) as uow:
         candidates = await ContentRepository(uow.connection).list_deletion_candidates(
@@ -1160,33 +1000,13 @@ async def test_deletion_worker_skips_when_reference_reappears_between_steps(
     assert record.deletion_state is ContentDeletionState.PENDING_DELETE
 
 
-async def test_iter_chunks_stops_at_physical_short_read(tmp_path: Path) -> None:
-    # 记录大小与物理文件不一致（截断/篡改）：区间读取提前命中 EOF，按已读字节返回。
-    database, clock = await _setup(tmp_path)
-    user_id = await _create_user(database, "admin")
-    _, file_id = await _seed_file(database, user_id, 1)  # 记录大小 10。
-    root = tmp_path / "downloads"
-    _write_store_file(root, "objects/file-1", b"abcd")  # 物理只有 4 字节。
-    _, _, leases, download = _make_services(database, clock, FakeStore(root))
-    target = await download.open_download(
-        user_id=user_id, file_id=file_id, range_header="bytes=0-9"
-    )
-    assert target.range_spec is not None
-    body = b"".join([chunk async for chunk in download.iter_chunks(target)])
-    assert body == b"abcd"
-    assert target.released is False
-    assert leases.in_flight(target.content_id) == 1
-    await download.release(target)
-    assert leases.in_flight(target.content_id) == 0
-
-
 async def test_browse_empty_directory_returns_no_items_with_real_total(
     tmp_path: Path,
 ) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
     _, dir_file = await _seed_directory(database, user_id, 1, [])
-    queries, _, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+    queries, _, _ = _make_services(database, clock, FakeStore(tmp_path))
     entries, breadcrumbs, total = await queries.browse_directory(
         user_id=user_id, file_id=dir_file, path="", page=1, page_size=10
     )
@@ -1203,7 +1023,7 @@ async def test_content_key_is_released_after_finalize(tmp_path: Path) -> None:
     root = tmp_path / "downloads"
     _write_store_file(root, "objects/file-1", b"again")
     store = FakeStore(root)
-    _, commands, _, _ = _make_services(database, clock, store)
+    _, commands, _ = _make_services(database, clock, store)
     async with SQLiteUnitOfWork(database) as uow:
         repository = ContentRepository(uow.connection)
         with pytest.raises(DomainError) as caught:  # 删除前：同 content_key 仍被占用。

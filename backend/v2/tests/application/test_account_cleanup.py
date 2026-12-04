@@ -1079,8 +1079,12 @@ async def test_reused_pack_id_after_final_delete_keeps_new_round_state(
     assert inner_control.register(new_pack, writer_task, new_event) is True
 
     barrier.release.set()
-    assert await task_b == CleanupReport(deleted=1, busy=0, failed=0)
-    assert (await task_a).failed == 0
+    report_b = await task_b
+    report_a = await task_a
+    # 等待中的 A 可能先提交最终删除；两轮合计只能删除一次。
+    assert report_b.deleted + report_a.deleted == 1
+    assert report_b.busy == report_b.failed == 0
+    assert report_a.busy == report_a.failed == 0
 
     assert new_part.exists() and new_part.read_bytes() == b"new"
     assert not new_event.is_set(), "旧轮次不得请求取消新任务"

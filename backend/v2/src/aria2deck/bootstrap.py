@@ -11,14 +11,11 @@ from functools import partial
 from pathlib import Path
 from typing import cast
 
-from aiohttp.web import AppRunner, TCPSite
 from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .api.accounts import router as accounts_router
-from .api.aiohttp_buffer import buffer_factory
-from .api.aiohttp_downloads import DownloadDataPlane, create_download_application
 from .api.aria2_rpc import router as aria2_rpc_router
 from .api.downloads import router as downloads_router
 from .api.errors import install_error_handlers
@@ -62,7 +59,6 @@ from .application.library.deletion import ContentDeletionWorker
 from .application.library.disk_scan import DiskAdmissionQueue, DiskOrphanService
 from .application.library.download import LibraryDownloadService
 from .application.library.download_links import DownloadLinkService, DownloadLinkStore
-from .application.library.leases import ReadLeaseManager
 from .application.library.link_janitor import (
     POLL_INTERVAL_SECONDS as link_janitor_poll_default,
 )
@@ -81,7 +77,6 @@ from .application.packs.source_cleanup import (
 )
 from .application.packs.source_cleanup import SourceCleanupWorker
 from .application.ports import RevocationReason, SessionRevocation, UnitOfWork
-from .application.settings.download_limit import DownloadConnectionLimiter
 from .application.settings.rate_limit import RateLimiter
 from .application.settings.service import SettingsService
 from .application.settings.trackers import TrackerService
@@ -101,6 +96,7 @@ from .infrastructure.config import Settings
 from .infrastructure.content_store import DownloadContentStore
 from .infrastructure.http import SafeHttpClient
 from .infrastructure.instance_lock import InstanceLock
+from .infrastructure.nginx import NginxConfigReloader
 from .infrastructure.observations import InMemoryDownloadObservations
 from .infrastructure.pack_writer import PackWriterControl
 from .infrastructure.security import CredentialManager
@@ -193,6 +189,11 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         repository_factory=settings_repository,
         clock_ms=_clock_ms,
         aria2_version=submission_backend,
+        nginx=(
+            NginxConfigReloader(config.nginx_locations_file)
+            if config.nginx_locations_file is not None
+            else None
+        ),
     )
     download_cleanup = DownloadUserCleanup(
         uow_factory=uow_factory,
@@ -224,7 +225,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         revocation_bus=session_revocations,
     )
     rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
-    download_connections = DownloadConnectionLimiter(settings=settings_service.current)
     safe_http = SafeHttpClient()
     tracker_service = TrackerService(
         uow_factory=uow_factory,
@@ -331,14 +331,11 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         lease_owner=DELETE_LEASE_OWNER,
         lease_ttl_ms=DELETE_LEASE_TTL_MS,
     )
-    read_leases = ReadLeaseManager(uow_factory=uow_factory, repository_factory=content_repository)
     library_download = LibraryDownloadService(
         uow_factory=uow_factory,
         repository_factory=content_repository,
         account_repository_factory=account_repository,
         link_repository_factory=link_repository,
-        leases=read_leases,
-        content_store=content_store,
     )
     library_deletion = ContentDeletionWorker(
         uow_factory=uow_factory,
@@ -460,9 +457,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         repository_factory=lambda uow: ShareRepository(cast(AsyncConnection, uow.connection)),
         content_repository_factory=content_repository,
         tokens=share_tokens,
-        leases=read_leases,
-        content_paths=content_store,
-        streamer=library_download,
         clock_ms=_clock_ms,
     )
     health_service = HealthService(
@@ -471,14 +465,11 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         supervisor=supervisor,
     )
 
-    download_fallback_factory = buffer_factory(config.download_buffer_budget_bytes)
-
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         config.ensure_directories()
         instance_lock = InstanceLock(config.instance_lock_path)
         instance_lock.acquire()
-        download_runner: AppRunner | None = None
         try:
             await initialize_database(
                 database,
@@ -493,50 +484,17 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
             )
             await settings_service.initialize()
             await download_recovery.recover()
-            async with uow_factory() as uow:
-                reset_leases = await content_repository(uow).reset_all_read_leases()
-            logger.info("启动读租约复位 count=%s", reset_leases)
             app.state.readiness_check = health_service.is_ready
             app.state.readiness_details = health_service.errors
             await supervisor.start()
-            download_app = create_download_application(
-                DownloadDataPlane(
-                    library_download=library_download,
-                    download_links=download_links,
-                    public_shares=public_shares,
-                    connections=download_connections,
-                    rate_limiter=rate_limiter,
-                    forwarded_allow_ips=config.forwarded_allow_ips,
-                    fallback_factory=download_fallback_factory,
-                )
-            )
-            download_runner = AppRunner(
-                download_app,
-                access_log=None,
-                shutdown_timeout=4,
-                handle_signals=False,
-            )
-            await download_runner.setup()
-            download_site = TCPSite(
-                download_runner,
-                host=config.download_data_host,
-                port=config.download_data_port,
-            )
-            await download_site.start()
-            app.state.download_data_addresses = tuple(download_runner.addresses)
             yield
         finally:
             app.state.readiness_check = None
             app.state.readiness_details = None
-            app.state.download_data_addresses = ()
-            try:
-                if download_runner is not None:
-                    await download_runner.cleanup()
-            finally:
-                await supervisor.stop()
-                await ws_service.shutdown()
-                await database.close()
-                instance_lock.release()
+            await supervisor.stop()
+            await ws_service.shutdown()
+            await database.close()
+            instance_lock.release()
 
     @dataclass(frozen=True)
     class RpcCorsSettings:
@@ -571,8 +529,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.tracker_service = tracker_service
     app.state.download_observations = observations
     app.state.settings_service = settings_service
+    app.state.nginx_reloader = settings_service.nginx
     app.state.rate_limiter = rate_limiter
-    app.state.download_connections = download_connections
     app.state.supervisor = supervisor
     app.state.connectivity = connectivity
     app.state.machine_stats = machine_stats
@@ -594,8 +552,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.session_revocations = session_revocations
     app.state.readiness_check = None
     app.state.readiness_details = None
-    app.state.download_data_addresses = ()
-    app.state.download_buffer_factory = download_fallback_factory
     install_error_handlers(app)
     app.include_router(aria2_rpc_router)
     app.include_router(accounts_router)

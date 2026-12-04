@@ -68,6 +68,7 @@ PUBLIC_ENDPOINTS: dict[tuple[str, str], str] = {
     ("POST", "/api/s/{code}/verify"): "公开分享：提交分享密码换取访问令牌",
     ("GET", "/api/s/{code}/entries"): "公开分享：目录浏览；目录分享需令牌",
     ("GET", "/api/s/{code}/download"): "公开分享：下载；有密码时需 Bearer 令牌",
+    ("HEAD", "/api/s/{code}/download"): "公开分享的轻量 HEAD，复用同一访问令牌且不计下载次数",
     (
         "GET",
         "/api/v2/dl/{token}/{filename}",

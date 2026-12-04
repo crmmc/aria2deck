@@ -99,15 +99,14 @@ def test_reference_removal_rejects_impossible_count() -> None:
         plan_reference_removal(reference_count=0, pending_pack_sources=False)
 
 
-def test_physical_delete_requires_pending_zero_references_and_drained_leases() -> None:
-    require_physical_deletable(ContentDeletionState.PENDING_DELETE, 0, 0)
-    for state, references, leases, code in [
-        (ContentDeletionState.ACTIVE, 0, 0, ErrorCode.INVALID_STATE),
-        (ContentDeletionState.PENDING_DELETE, 1, 0, ErrorCode.CONTENT_BUSY),
-        (ContentDeletionState.PENDING_DELETE, 0, 1, ErrorCode.CONTENT_BUSY),
+def test_physical_delete_requires_pending_and_zero_references() -> None:
+    require_physical_deletable(ContentDeletionState.PENDING_DELETE, 0)
+    for state, references, code in [
+        (ContentDeletionState.ACTIVE, 0, ErrorCode.INVALID_STATE),
+        (ContentDeletionState.PENDING_DELETE, 1, ErrorCode.CONTENT_BUSY),
     ]:
         with pytest.raises(DomainError) as caught:
-            require_physical_deletable(state, references, leases)
+            require_physical_deletable(state, references)
         assert caught.value.code is code
 
 

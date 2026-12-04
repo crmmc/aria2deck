@@ -101,8 +101,8 @@ export const RATE_LIMIT_FIELDS: RateLimitField[] = [
 
 export type ConnectionLimitKey =
   | "total_connections"
-  | "authenticated_per_user_connections"
-  | "authenticated_per_file_connections"
+  | "per_link_connections"
+  | "per_ip_connections"
   | "anonymous_total_connections"
   | "anonymous_per_ip_connections"
   | "anonymous_per_file_connections";
@@ -128,15 +128,15 @@ export const DOWNLOAD_CONNECTION_LIMIT_FIELDS: ConnectionLimitField[] = [
   },
   {
     id: "settings-conn-user-max",
-    key: "authenticated_per_user_connections",
-    label: "已登录单用户最大并发",
-    description: "单个已登录用户的并发下载连接数上限（0 = 不限制）",
+    key: "per_ip_connections",
+    label: "单下载来源 IP 最大并发",
+    description: "同一来源 IP 的认证下载连接数上限（0 = 不限制）",
   },
   {
     id: "settings-conn-auth-per-file",
-    key: "authenticated_per_file_connections",
-    label: "已登录单文件最大并发",
-    description: "同一已登录用户对同一文件的并发下载连接数上限（0 = 不限制）",
+    key: "per_link_connections",
+    label: "单下载链接最大并发",
+    description: "同一临时下载链接的并发连接数上限（0 = 不限制）",
   },
   {
     id: "settings-conn-anon-total",
@@ -154,7 +154,7 @@ export const DOWNLOAD_CONNECTION_LIMIT_FIELDS: ConnectionLimitField[] = [
     id: "settings-conn-anon-per-file",
     key: "anonymous_per_file_connections",
     label: "匿名单文件最大并发",
-    description: "同一匿名来源对同一文件的并发下载连接数上限（0 = 不限制）",
+    description: "同一匿名来源对同一分享路径的并发下载连接数上限（0 = 不限制）",
   },
 ];
 

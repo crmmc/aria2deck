@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import ColumnElement, Row, and_, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, Row, and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -108,7 +108,6 @@ class ContentRepository:
             storage_path=str(row.storage_path),
             digest=str(row.digest),
             deletion_state=ContentDeletionState(row.deletion_state),
-            read_leases=int(row.read_leases),
             delete_lease_owner=row.delete_lease_owner,
             delete_lease_expires_at_ms=(
                 None
@@ -239,6 +238,26 @@ class ContentRepository:
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "用户文件不存在")
         return self._user_file(row)
+
+    async def register_download_handoff(
+        self, content_id: int, *, now_ms: int, grace_ms: int
+    ) -> None:
+        handoff_until_ms = now_ms + grace_ms
+        current = content_objects.c.next_delete_attempt_at_ms
+        result = await self.connection.execute(
+            update(content_objects)
+            .where(content_objects.c.id == content_id)
+            .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
+            .values(
+                next_delete_attempt_at_ms=case(
+                    (or_(current.is_(None), current < handoff_until_ms), handoff_until_ms),
+                    else_=current,
+                ),
+                updated_at_ms=now_ms,
+            )
+        )
+        if result.rowcount != 1:
+            raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "内容正在删除，不能下载")
 
     async def rename_user_file(self, *, user_id: int, file_id: int, new_name: str) -> None:
         name = validate_display_name(new_name)
@@ -528,40 +547,6 @@ class ContentRepository:
         truncated = len(hits) > SEARCH_LIMIT
         return hits[:SEARCH_LIMIT], truncated
 
-    async def acquire_read_lease(self, content_id: int) -> None:
-        result = await self.connection.execute(
-            update(content_objects)
-            .where(content_objects.c.id == content_id)
-            .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
-            .values(read_leases=content_objects.c.read_leases + 1)
-        )
-        if result.rowcount == 1:
-            return
-        exists = (
-            await self.connection.execute(
-                select(content_objects.c.id).where(content_objects.c.id == content_id)
-            )
-        ).first()
-        if exists is None:
-            raise DomainError(ErrorCode.NOT_FOUND, "内容对象不存在")
-        raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "内容正在删除，不能开始新读取")
-
-    async def release_read_lease(self, content_id: int) -> None:
-        await self.connection.execute(
-            update(content_objects)
-            .where(content_objects.c.id == content_id)
-            .where(content_objects.c.read_leases > 0)
-            .values(read_leases=content_objects.c.read_leases - 1)
-        )
-
-    async def reset_all_read_leases(self) -> int:
-        result = await self.connection.execute(
-            update(content_objects)
-            .where(content_objects.c.read_leases > 0)
-            .values(read_leases=0)
-        )
-        return int(result.rowcount)
-
     async def claim_orphan_delete(
         self,
         content_id: int,
@@ -620,7 +605,6 @@ class ContentRepository:
                     content_objects.c.deletion_state,
                     content_objects.c.storage_path,
                     content_objects.c.tombstone_path,
-                    content_objects.c.read_leases,
                     references.label("reference_count"),
                 ).where(
                     or_(
@@ -631,6 +615,10 @@ class ContentRepository:
                                 content_objects.c.delete_lease_owner == owner,
                                 content_objects.c.delete_lease_owner.is_(None),
                                 content_objects.c.delete_lease_expires_at_ms <= now_ms,
+                            ),
+                            or_(
+                                content_objects.c.next_delete_attempt_at_ms.is_(None),
+                                content_objects.c.next_delete_attempt_at_ms <= now_ms,
                             ),
                         ),
                     )
@@ -643,7 +631,6 @@ class ContentRepository:
                 deletion_state=ContentDeletionState(row.deletion_state),
                 storage_path=str(row.storage_path),
                 tombstone_path=row.tombstone_path,
-                read_leases=int(row.read_leases),
                 reference_count=int(row.reference_count),
             )
             for row in rows
@@ -671,6 +658,12 @@ class ContentRepository:
                 )
             )
             .where(~select(user_files.c.id).where(user_files.c.content_id == content_id).exists())
+            .where(
+                or_(
+                    content_objects.c.next_delete_attempt_at_ms.is_(None),
+                    content_objects.c.next_delete_attempt_at_ms <= now_ms,
+                )
+            )
             .values(
                 delete_lease_owner=lease_owner,
                 delete_lease_expires_at_ms=now_ms + lease_ttl_ms,
@@ -687,6 +680,12 @@ class ContentRepository:
             .where(~select(user_files.c.id).where(user_files.c.content_id == content_id).exists())
             .where(content_objects.c.delete_lease_owner == owner)
             .where(content_objects.c.delete_lease_expires_at_ms > now_ms)
+            .where(
+                or_(
+                    content_objects.c.next_delete_attempt_at_ms.is_(None),
+                    content_objects.c.next_delete_attempt_at_ms <= now_ms,
+                )
+            )
             .values(
                 deletion_state=ContentDeletionState.TOMBSTONED,
                 tombstone_path=content_objects.c.storage_path,
@@ -754,7 +753,6 @@ class ContentRepository:
             content_objects.c.size,
             content_objects.c.storage_path,
             content_objects.c.deletion_state,
-            content_objects.c.read_leases,
             content_objects.c.created_at_ms,
             content_objects.c.updated_at_ms,
             references.label("reference_count"),
@@ -777,7 +775,6 @@ class ContentRepository:
                 storage_path=str(row.storage_path),
                 deletion_state=ContentDeletionState(row.deletion_state),
                 reference_count=int(row.reference_count),
-                read_leases=int(row.read_leases),
                 created_at_ms=int(row.created_at_ms),
                 updated_at_ms=int(row.updated_at_ms),
             )

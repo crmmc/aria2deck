@@ -80,7 +80,7 @@ async def test_verify_reports_drift_and_rebuild_restores_read_model(tmp_path: Pa
     assert rebuilt_diff == EntryDiff((), (), ())
     assert rebuilt_diff.clean is True
 
-    queries, _, _, _ = _make_services(database, clock, DownloadContentStore(root))  # type: ignore[arg-type]
+    queries, _, _ = _make_services(database, clock, DownloadContentStore(root))  # type: ignore[arg-type]
     docs_entries, _, total = await queries.browse_directory(
         user_id=user_id, file_id=dir_file, path="docs", page=1, page_size=10
     )

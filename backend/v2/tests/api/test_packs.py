@@ -163,12 +163,21 @@ def test_pack_failure_progress_and_lifecycle(client: TestClient, app: FastAPI, s
     _, user_id = _setup_two_users(client)
     first = seed_file(settings, user_id=user_id, index=1, payload=b"a" * 10)
     # 确定性失败：领取前改名使快照失配。
-    pack_id = client.post(
-        "/api/v2/packs",
-        json={"items": [first[1]], "output_name": "renamed.zip", "delete_source": False},
-    ).json()["id"]
-    _delay_pack_claim(settings, pack_id)
-    client.patch(f"/api/v2/files/{first[1]}", json={"name": "moved.bin"})
+    # 持有真实步进锁，覆盖创建到改名的完整窗口；worker 只能在快照变更后领取。
+    dispatcher = app.state.pack_dispatcher
+    client.portal.call(dispatcher._step_lock.acquire)
+
+    async def release_step_lock() -> None:
+        dispatcher._step_lock.release()
+
+    try:
+        pack_id = client.post(
+            "/api/v2/packs",
+            json={"items": [first[1]], "output_name": "renamed.zip", "delete_source": False},
+        ).json()["id"]
+        client.patch(f"/api/v2/files/{first[1]}", json={"name": "moved.bin"})
+    finally:
+        client.portal.call(release_step_lock)
     view = _wait_pack_then_verify_api(client, settings, pack_id, ("failed",))
     assert view["error_code"] == "invalid_state"
     # 失败原因必须是中文文案，内部代号只留在 error_code 字段供排障。

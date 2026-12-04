@@ -25,7 +25,6 @@ def _settings(tmp_path: Path) -> Settings:
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=True,
-        download_data_port=0,
     )
 
 

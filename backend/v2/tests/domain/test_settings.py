@@ -11,6 +11,7 @@ from aria2deck.domain.settings import (
     SECRET_MASK,
     SystemSettings,
     apply_settings_patch,
+    normalize_download_connection_limits,
     normalize_extensions,
     normalize_site_title,
     normalize_string_list,
@@ -100,6 +101,24 @@ def test_download_connection_limits_accept_zero_as_disabled() -> None:
     limits = {key: 0 for key in DOWNLOAD_CONNECTION_LIMIT_KEYS}
     settings = SystemSettings(download_connection_limits=limits)
     assert settings.download_connection_limits == limits
+
+
+def test_legacy_connection_limits_map_without_losing_custom_values() -> None:
+    assert normalize_download_connection_limits(
+        {
+            "authenticated_per_user_connections": 7,
+            "authenticated_per_file_connections": 3,
+            "anonymous_total_connections": 9,
+        }
+    ) == {
+        "per_ip_connections": 7,
+        "per_link_connections": 3,
+        "anonymous_total_connections": 9,
+    }
+    with pytest.raises(DomainError):
+        normalize_download_connection_limits(
+            {"authenticated_per_user_connections": 7, "per_ip_connections": 8}
+        )
 
 
 @pytest.mark.parametrize(

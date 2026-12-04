@@ -130,7 +130,7 @@ docker-build:
 	docker build -t aria2-controler .
 
 docker-up:
-	docker compose up -d
+	bash deploy/nginx/up.sh
 
 docker-down:
 	docker compose down

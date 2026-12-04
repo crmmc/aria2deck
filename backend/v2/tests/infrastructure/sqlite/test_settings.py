@@ -75,6 +75,28 @@ async def test_settings_repository_rejects_corrupt_json_shapes(
         assert caught.value.code is ErrorCode.INVALID_STATE
 
 
+async def test_settings_repository_maps_legacy_connection_keys(
+    database: SQLiteDatabase,
+) -> None:
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            update(app_settings).values(
+                download_connection_limits_json=(
+                    '{"authenticated_per_user_connections":7,'
+                    '"authenticated_per_file_connections":3,'
+                    '"anonymous_total_connections":9}'
+                )
+            )
+        )
+        settings = await repository(uow).get_settings()
+
+    assert settings.download_connection_limits == {
+        "per_ip_connections": 7,
+        "per_link_connections": 3,
+        "anonymous_total_connections": 9,
+    }
+
+
 async def test_new_database_initial_settings_require_an_encryptor(tmp_path: Path) -> None:
     database = SQLiteDatabase(tmp_path / "new.db")
     try:

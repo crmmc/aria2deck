@@ -7,7 +7,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ....domain.errors import DomainError, ErrorCode
-from ....domain.settings import SystemSettings
+from ....domain.settings import SystemSettings, normalize_download_connection_limits
 from ...security import CredentialManager
 from ..schema import app_settings
 
@@ -28,7 +28,7 @@ def _connection_limits(value: object) -> dict[str, int]:
         if not isinstance(key, str) or not isinstance(item, int):
             raise DomainError(ErrorCode.INVALID_STATE, "配置中的连接数数据无效")
         result[key] = item
-    return result
+    return normalize_download_connection_limits(result)
 
 
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from urllib.parse import quote
 
-from ...domain.content import ContentDeletionState, ContentKind, RangeSpec
+from ...domain.content import ContentDeletionState, ContentKind
 
 # 临时下载链接的有效期语义：静置 30 分钟失效，签发后最晚 12 小时失效。
 LINK_IDLE_MS = 30 * 60 * 1000
@@ -32,7 +32,6 @@ class ContentRecord:
     storage_path: str
     digest: str
     deletion_state: ContentDeletionState
-    read_leases: int = 0
     delete_lease_owner: str | None = None
     delete_lease_expires_at_ms: int | None = None
     tombstone_path: str | None = None
@@ -97,7 +96,6 @@ class StorageObjectRecord:
     storage_path: str
     deletion_state: ContentDeletionState
     reference_count: int
-    read_leases: int
     created_at_ms: int
     updated_at_ms: int
 
@@ -116,7 +114,6 @@ class DeletionCandidate:
     deletion_state: ContentDeletionState
     storage_path: str
     tombstone_path: str | None
-    read_leases: int
     reference_count: int
 
 
@@ -209,16 +206,19 @@ class UserGuard:
     verified_at_ms: int | None = None
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class DownloadTarget:
-    """Resolved download with an acquired read lease; release exactly once."""
+    """一次已完成准入、等待 Nginx 接管正文的下载目标。"""
 
     content_id: int
     storage_path: str
     entry_relative_path: str | None
-    physical_path: Path
     display_name: str
     total_size: int
-    range_spec: RangeSpec | None
-    lease_acquired: bool = True
-    released: bool = False
+
+    @property
+    def internal_uri(self) -> str:
+        relative = self.storage_path
+        if self.entry_relative_path is not None:
+            relative = f"{relative}/{self.entry_relative_path}"
+        return f"/_aria2deck_content/{quote(relative, safe='/')}"

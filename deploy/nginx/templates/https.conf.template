@@ -1,0 +1,10 @@
+server {
+    listen ${ARIA2DECK_LISTEN_PORT} ssl;
+    http2 on;
+    server_name ${ARIA2DECK_DOMAIN};
+    ssl_certificate /etc/nginx/tls/cert.pem;
+    ssl_certificate_key /etc/nginx/tls/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    include /etc/nginx/conf.d/locations/aria2deck-locations.conf;
+    include /etc/nginx/aria2deck/download-locations.conf;
+}

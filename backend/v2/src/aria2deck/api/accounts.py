@@ -68,7 +68,7 @@ def _set_session_cookie(
         session_id,
         max_age=service.session_ttl_seconds,
         httponly=True,
-        secure=cast(bool, request.app.state.cookie_secure),
+        secure=cast(bool, request.app.state.cookie_secure) and request.url.scheme == "https",
         samesite="lax",
         path="/",
     )

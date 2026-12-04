@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -181,7 +181,7 @@ def test_full_settings_round_trip_survives_restart(settings: Settings) -> None:
         "tracker_fixed_list": ["udp://tracker.example:80", "", "udp://tracker.example:80"],
         "tracker_remote_urls": ["https://example.com/trackers.txt"],
         "tracker_refresh_interval_minutes": 5,
-        "download_connection_limits": {"authenticated_per_user_connections": 16, "anonymous_per_ip_connections": 8},
+        "download_connection_limits": {"per_ip_connections": 16, "anonymous_per_ip_connections": 8},
         "account_security_rate_limit": 11,
         "authenticated_api_rate_limit": 601,
         "public_api_rate_limit": 301,
@@ -250,6 +250,7 @@ def test_masked_and_null_secret_never_erase_existing_secret(client: TestClient) 
         {"aria2_rpc_url": "http://[::1"},
         {"hidden_file_extensions": [""]},
         {"download_connection_limits": {"HTTP": 1}},
+        {"download_connection_limits": {"authenticated_per_user_connections": 1}},
         {"pack_format": "7z"},
         {"extra": True},
     ],
@@ -287,6 +288,108 @@ def test_failed_settings_save_is_not_reported_as_success(
         }
         assert client.get("/api/v2/settings").json() == before
         assert app.state.settings_service.current().site_title == before["site_title"]
+
+
+class _FakeNginx:
+    def __init__(self, *, fail_at: frozenset[int] = frozenset()) -> None:
+        self.calls: list[dict[str, int]] = []
+        self.fail_at = fail_at
+
+    async def apply(self, limits: Mapping[str, int]) -> None:
+        self.calls.append(dict(limits))
+        if len(self.calls) in self.fail_at:
+            raise DomainError(ErrorCode.RECOVERY_UNSAFE, "模拟热重载失败")
+
+
+def test_initialize_reloads_persisted_nginx_limits(app: FastAPI) -> None:
+    async def exercise() -> None:
+        async with app.router.lifespan_context(app):
+            nginx = _FakeNginx()
+            app.state.settings_service.nginx = nginx
+            await app.state.settings_service.initialize()
+            assert nginx.calls[-1]["per_link_connections"] == 8
+            assert nginx.calls[-1]["per_ip_connections"] == 16
+
+    asyncio.run(exercise())
+
+
+def test_initialize_failure_preserves_the_last_accepted_settings(app: FastAPI) -> None:
+    async def exercise() -> None:
+        async with app.router.lifespan_context(app):
+            before = app.state.settings_service.current()
+            app.state.settings_service.nginx = _FakeNginx(fail_at=frozenset({1}))
+            with pytest.raises(DomainError) as caught:
+                await app.state.settings_service.initialize()
+            assert caught.value.code is ErrorCode.RECOVERY_UNSAFE
+            assert app.state.settings_service.current() == before
+
+    asyncio.run(exercise())
+
+
+def test_settings_update_reloads_only_changed_download_limits(
+    app: FastAPI, client: TestClient
+) -> None:
+    create_admin(client)
+    login(client)
+    nginx = _FakeNginx()
+    app.state.settings_service.nginx = nginx
+
+    response = client.patch(
+        "/api/v2/settings", json={"download_connection_limits": {"per_ip_connections": 7}}
+    )
+    assert response.status_code == 200
+    assert nginx.calls[-1]["per_ip_connections"] == 7
+    call_count = len(nginx.calls)
+    assert client.patch("/api/v2/settings", json={"site_title": "No reload"}).status_code == 200
+    assert len(nginx.calls) == call_count
+
+
+def test_failed_nginx_reload_returns_503_without_saving(
+    app: FastAPI, client: TestClient
+) -> None:
+    create_admin(client)
+    login(client)
+    before = client.get("/api/v2/settings").json()
+    app.state.settings_service.nginx = _FakeNginx(fail_at=frozenset({1}))
+
+    response = client.patch(
+        "/api/v2/settings", json={"download_connection_limits": {"per_ip_connections": 7}}
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "recovery_unsafe"
+    assert client.get("/api/v2/settings").json() == before
+    assert app.state.settings_service.current().download_connection_limits == before[
+        "download_connection_limits"
+    ]
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_database_failure_rolls_back_applied_nginx_limits(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    rollback_fails: bool,
+) -> None:
+    app = create_app(settings=settings)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        create_admin(client)
+        login(client)
+        before = client.get("/api/v2/settings").json()
+        nginx = _FakeNginx(fail_at=frozenset({2}) if rollback_fails else frozenset())
+        app.state.settings_service.nginx = nginx
+
+        async def fail_save(*args: object, **kwargs: object) -> None:
+            raise SQLAlchemyError("simulated database failure")
+
+        monkeypatch.setattr(SettingsRepository, "save_settings", fail_save)
+        response = client.patch(
+            "/api/v2/settings", json={"download_connection_limits": {"per_ip_connections": 7}}
+        )
+
+        assert response.status_code == (503 if rollback_fails else 500)
+        assert nginx.calls[0]["per_ip_connections"] == 7
+        assert nginx.calls[1]["per_ip_connections"] == 16
+        assert client.get("/api/v2/settings").json() == before
 
 
 def test_concurrent_settings_patches_do_not_lose_fields(app: FastAPI) -> None:

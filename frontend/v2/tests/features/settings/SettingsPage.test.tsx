@@ -495,7 +495,7 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
     const saved = settings({
       download_connection_limits: {
         total_connections: 100,
-        authenticated_per_user_connections: 8,
+        per_ip_connections: 8,
         anonymous_per_ip_connections: 3,
       },
     });
@@ -515,7 +515,7 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
     expect(bodies).toEqual([{
       download_connection_limits: {
         total_connections: 101,
-        authenticated_per_user_connections: 8,
+        per_ip_connections: 8,
         anonymous_per_ip_connections: 3,
       },
     }]);

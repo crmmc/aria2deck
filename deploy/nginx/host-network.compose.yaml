@@ -1,0 +1,14 @@
+services:
+  gateway:
+    network_mode: host
+    ports: !reset []
+
+  app:
+    environment:
+      ARIA2DECK_HOST: "127.0.0.1"
+      ARIA2DECK_INTERNAL_BASE_URL: "http://127.0.0.1:8001"
+      ARIA2DECK_ARIA2_RPC_URL: "http://127.0.0.1:6800/jsonrpc"
+
+  aria2:
+    network_mode: host
+    ports: !reset []

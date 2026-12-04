@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from starlette.requests import Request
 
-from aria2deck.application.library.models import DownloadTarget
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login, portal_client
@@ -172,71 +169,77 @@ def test_browse_and_query_token_ignored(client: TestClient, settings) -> None:
     assert cross.status_code == 401, "令牌绑定单一分享码"
 
 
-def test_download_matrix_headers_and_token_semantics(client: TestClient, settings) -> None:
+def test_download_matrix_authorization_and_token_semantics(client: TestClient, settings) -> None:
     user_id = _setup(client)
     payload = b"0123456789"
     file_id = seed_file(settings, user_id=user_id, index=1, payload=payload)[1]
     dir_file = _seed_directory(settings, user_id, 3)
-    code = _make_share(client, file_id, max_downloads=4)  # 非 bytes 回退也是完整实体，计入计数。
+    code = _make_share(client, file_id, max_downloads=4)
     dir_code = _make_share(client, dir_file)
     anon = portal_client(client)
 
-    # 无密码分享：凭分享码直接下载（无任何 token）。
-    full = anon.get(f"/api/s/{code}/download")
-    assert full.status_code == 200
-    assert full.content == payload
-    assert full.headers["content-length"] == "10"
-    assert full.headers["accept-ranges"] == "bytes"
-    assert full.headers["content-disposition"].startswith("attachment;")
-
-    partial = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=2-4"})
-    assert partial.status_code == 206
-    assert partial.content == payload[2:5]
-    assert partial.headers["content-range"] == "bytes 2-4/10"
-
-    suffix = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=-3"})
-    assert suffix.status_code == 206 and suffix.content == payload[-3:]
-
-    fallback = anon.get(f"/api/s/{code}/download", headers={"Range": "items=0-1"})
-    assert fallback.status_code == 200 and fallback.content == payload
+    for range_header in (None, "bytes=2-4", "bytes=-3", "items=0-1"):
+        response = anon.get(
+            f"/api/s/{code}/download",
+            headers={} if range_header is None else {"Range": range_header},
+        )
+        assert response.status_code == 200
+        assert response.content == b""
+        assert response.headers["x-accel-redirect"] == "/_aria2deck_content/objects/file-1"
+        assert "content-length" not in response.headers
+        assert "content-range" not in response.headers
+        assert response.headers["content-disposition"].startswith("attachment;")
 
     invalid = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=99-"})
     assert invalid.status_code == 416
     assert invalid.json()["error"]["code"] == "range_not_satisfiable"
 
-    # 有密码分享的 token 语义：无 token 401；query token 一律忽略（含真实值）；
-    # 错误表单 token 401；正确 token 表单通道 200。
     guarded_id = seed_file(settings, user_id=user_id, index=4, payload=b"g")[1]
     guarded = _make_share(client, guarded_id, password=PASSWORD, max_downloads=3)
     assert anon.get(f"/api/s/{guarded}/download").status_code == 401
     token = anon.post(f"/api/s/{guarded}/verify", json={"password": PASSWORD}).json()[
         "access_token"
     ]
-    assert (
-        anon.get(f"/api/s/{guarded}/download", params={"token": token}).status_code == 401
-    ), "query token 必须被忽略"
+    assert anon.get(f"/api/s/{guarded}/download", params={"token": token}).status_code == 401
     guarded_get = anon.get(
         f"/api/s/{guarded}/download", headers={"Authorization": f"Bearer {token}"}
     )
-    assert guarded_get.status_code == 200 and guarded_get.content == b"g"
+    assert guarded_get.status_code == 200
+    assert guarded_get.headers["x-accel-redirect"] == "/_aria2deck_content/objects/file-4"
 
-    # 目录内条目下载 + 目录整体拒绝（无密码分享直接访问）。
     entry = anon.get(
         f"/api/s/{dir_code}/download",
         params={"path": "docs/child.bin"},
         headers={"Range": "bytes=1-2"},
     )
-    assert entry.status_code == 206 and entry.content == b"bc"
+    assert entry.status_code == 200
+    assert entry.headers["x-accel-redirect"] == "/_aria2deck_content/objects/directory-3/docs/child.bin"
     assert anon.get(f"/api/s/{dir_code}/download").status_code == 422
 
-    # 计数：完整（200 全量 + 全文件 206 + 表单）逐次计入，达上限后 410。
     whole = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=0-"})
-    assert whole.status_code == 206 and whole.content == payload
+    assert whole.status_code == 200
     third = anon.get(f"/api/s/{code}/download")
     assert third.status_code == 200
     exhausted = anon.get(f"/api/s/{code}/download")
     assert exhausted.status_code == 410
     assert exhausted.json()["error"]["code"] == "share_exhausted"
+
+
+def test_public_head_has_the_same_authorization_without_counting_download(
+    client: TestClient, settings
+) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=5, payload=b"head")[1]
+    code = _make_share(client, file_id, max_downloads=1)
+    anon = portal_client(client)
+
+    head = anon.head(f"/api/s/{code}/download", headers={"Range": "bytes=1-2"})
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["x-accel-redirect"] == "/_aria2deck_content/objects/file-5"
+    assert anon.get(f"/api/s/{code}/info").json()["download_count"] == 0
+    assert anon.get(f"/api/s/{code}/download").status_code == 200
+    assert anon.get(f"/api/s/{code}/download").status_code == 410
 
 
 def test_public_rate_limit_covers_every_share_route(client: TestClient, settings) -> None:
@@ -364,222 +367,6 @@ def test_deleted_file_share_keeps_snapshot_shell_and_blocks_access(
     # 拥有者列表保留创建时快照外壳与失效状态。
     assert item["file_name"] == "gone.bin"
     assert item["status"] == "unavailable"
-
-
-class _ShareDisconnectLease:
-    def __init__(self, calls: list[str]) -> None:
-        self._calls = calls
-
-    async def release(self) -> None:
-        self._calls.append("connection")
-
-
-class _ShareDisconnectLimiter:
-    def __init__(self, lease: _ShareDisconnectLease) -> None:
-        self._lease = lease
-
-    def check_public(self, ip: str) -> None:  # noqa: ARG002  # 假件不校验
-        return None
-
-    def check_share_access(self, ip: str) -> None:  # noqa: ARG002  # 假件不校验
-        return None
-
-    async def acquire_anonymous(self, *, client_ip: str, file_key: str) -> _ShareDisconnectLease:  # noqa: ARG002, E501
-        return self._lease
-
-
-class _ShareDisconnectService:
-    """直连 download_share 的假服务：download 返回真实 PublicShareDownload（携带 target）。"""
-
-    def __init__(self, calls: list[str], chunks: list[bytes]) -> None:
-        self._calls = calls
-        self._chunks = chunks
-
-    async def check_access(self, code: str, token: str | None):  # noqa: ARG002
-        from types import SimpleNamespace
-
-        return SimpleNamespace(content_key="content-key")
-
-    async def download(
-        self, code: str, token: str | None, path: str | None, range_header: str | None  # noqa: ARG002, E501
-    ):
-        from pathlib import Path
-
-        from aria2deck.application.shares.models import PublicShareDownload
-        from aria2deck.domain.shares import DownloadDecision
-
-        decision = DownloadDecision(start=0, end=sum(len(c) for c in self._chunks) - 1, status_code=200, count_download=True)
-        physical = Path("/nonexistent/share-disconnect.bin")
-        return PublicShareDownload(
-            decision=decision,
-            content_id=7,
-            storage_path="objects/share-disconnect.bin",
-            entry_relative_path=None,
-            physical_path=physical,
-            display_name="share-disconnect.bin",
-            total_size=decision.content_length,
-            target=DownloadTarget(
-                content_id=7,
-                storage_path="objects/share-disconnect.bin",
-                entry_relative_path=None,
-                physical_path=physical,
-                display_name="share-disconnect.bin",
-                total_size=decision.content_length,
-                range_spec=None,
-            ),
-        )
-
-    def iter_chunks(self, target):  # noqa: ARG002
-        async def _generate():
-            for chunk in self._chunks:
-                yield chunk
-
-        return _generate()
-
-    async def release(self, result) -> None:  # noqa: ARG002
-        self._calls.append("content")
-
-
-def _share_request() -> Request:
-    return Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "path": "/api/s/code/download",
-            "client": ("127.0.0.1", 50000),
-            "headers": [],
-        }
-    )
-
-
-async def test_share_download_releases_read_lease_when_client_disconnects_mid_stream() -> None:
-    """回归（变异测试发现）：分享下载路径的读租约释放此前零测试保护。
-
-    把 public_shares.py 的 releases= 改回只放连接租约，全量测试仍绿——
-    该断言锁住分享路径（GET 入口）与文件路径同级的释放契约。
-    """
-    import pytest
-    from starlette.requests import ClientDisconnect
-
-    from aria2deck.api.public_shares import download_share
-
-    calls: list[str] = []
-    service = _ShareDisconnectService(calls, [b"chunk-1", b"chunk-2", b"chunk-3"])
-    lease = _ShareDisconnectLease(calls)
-    response = await download_share(
-        request=_share_request(),
-        code="code",
-        path=None,
-        range_header=None,
-        authorization=None,
-        limiter=_ShareDisconnectLimiter(lease),
-        service=service,
-        connections=_ShareDisconnectLimiter(lease),
-    )
-
-    bodies = 0
-
-    async def send(message: dict) -> None:
-        nonlocal bodies
-        if message["type"] == "http.response.body" and message.get("body"):
-            bodies += 1
-            if bodies == 2:
-                raise ClientDisconnect()
-
-    async def receive() -> dict:
-        return {"type": "http.disconnect"}
-
-    with pytest.raises(ClientDisconnect):
-        await response({"type": "http"}, receive, send)
-
-    assert set(calls) == {"content", "connection"}
-
-
-async def test_share_download_releases_read_lease_on_normal_completion() -> None:
-    from aria2deck.api.public_shares import download_share
-
-    calls: list[str] = []
-    service = _ShareDisconnectService(calls, [b"chunk-1"])
-    lease = _ShareDisconnectLease(calls)
-    response = await download_share(
-        request=_share_request(),
-        code="code",
-        path=None,
-        range_header=None,
-        authorization=None,
-        limiter=_ShareDisconnectLimiter(lease),
-        service=service,
-        connections=_ShareDisconnectLimiter(lease),
-    )
-    sent: list[dict] = []
-
-    async def send(message: dict) -> None:
-        sent.append(message)
-
-    receive_calls = 0
-
-    async def receive() -> dict:
-        nonlocal receive_calls
-        receive_calls += 1
-        if receive_calls >= 2:
-            return {"type": "http.disconnect"}
-        return {"type": "http.request"}
-
-    await response({"type": "http"}, receive, send)
-
-    assert set(calls) == {"content", "connection"}
-
-
-async def test_share_release_is_exactly_once_for_repeated_calls() -> None:
-    """评审发现：_as_target 每次新建 target 时 double-release 会吃掉他人租约。
-
-    PublicShareDownload 携带同一个 target，release 透传同一对象，
-    由 DownloadTarget.released（真实语义见 test_library_services 幂等用例）挡第二次。
-    """
-    from aria2deck.application.shares.access import PublicShareService
-    from aria2deck.application.shares.models import PublicShareDownload
-    from aria2deck.domain.shares import DownloadDecision
-
-    calls: list[str] = []
-    seen: list[DownloadTarget] = []
-
-    class _RecordingStreamer:
-        """按 LibraryDownloadService.release 的真实契约记账：released 标志恰好一次。"""
-
-        async def release(self, target: DownloadTarget) -> None:
-            seen.append(target)
-            if target.released:
-                return
-            target.released = True
-            calls.append("content")
-
-    service = PublicShareService.__new__(PublicShareService)  # 仅借用 release 方法
-    service.streamer = _RecordingStreamer()  # type: ignore[attr-defined]
-
-    decision = DownloadDecision(start=0, end=0, status_code=200, count_download=True)
-    result = PublicShareDownload(
-        decision=decision,
-        content_id=7,
-        storage_path="objects/share-once.bin",
-        entry_relative_path=None,
-        physical_path=Path("/nonexistent/share-once.bin"),
-        display_name="share-once.bin",
-        total_size=1,
-        target=DownloadTarget(
-            content_id=7,
-            storage_path="objects/share-once.bin",
-            entry_relative_path=None,
-            physical_path=Path("/nonexistent/share-once.bin"),
-            display_name="share-once.bin",
-            total_size=1,
-            range_spec=None,
-        ),
-    )
-
-    await service.release(result)
-    await service.release(result)
-    assert seen[0] is seen[1]  # 两次释放透传同一个 target，幂等标志才能生效
-    assert calls == ["content"]  # 第二次调用被 released 标志挡下，不重复扣租约
 
 
 def test_bearer_header_with_non_bearer_scheme_is_ignored(client: TestClient, settings) -> None:

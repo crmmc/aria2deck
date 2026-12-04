@@ -213,17 +213,25 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
-        name="library-download-performance HEAD误释放GET租约",
-        path="src/aria2deck/application/library/download.py",
-        old=(
-            "        if target.lease_acquired:\n"
-            "            await self.leases.release(target.content_id)"
-        ),
-        new="        await self.leases.release(target.content_id)",
-        tests=("tests/application/test_library_services.py",),
+        name="nginx-download 内部目录路径丢失",
+        path="src/aria2deck/application/library/models.py",
+        old="        if self.entry_relative_path is not None:",
+        new="        if False:",
+        tests=("tests/application/test_library_services.py", "tests/api/test_download_links.py"),
         rationale=(
-            "HEAD 不持有内容读租约，误释放会让并发中的 GET 失去删除保护。"
-            "测试在 GET 租约仍活跃时释放 HEAD 目标，必须保持计数为 1。"
+            "目录条目的真实文件位于对象根目录下的相对路径。丢失该段会让 Nginx 打开目录而非文件，"
+            "应用与 API 测试都断言了完整内部 URI，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="nginx-download 交接期限退化为当前时间",
+        path="src/aria2deck/infrastructure/sqlite/repositories/content.py",
+        old="        handoff_until_ms = now_ms + grace_ms",
+        new="        handoff_until_ms = now_ms",
+        tests=("tests/application/test_library_recovery.py",),
+        rationale=(
+            "交接期限退化为当前时间会让授权到 Nginx 打开文件之间失去保护，"
+            "恢复测试要求登记后在到期前保留、到期后回收，因此必须变红。"
         ),
     ),
     Mutant(

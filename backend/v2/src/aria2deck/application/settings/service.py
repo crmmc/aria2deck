@@ -8,9 +8,15 @@ from typing import Protocol
 
 from ...domain.accounts import Permission, authorize_admin_session
 from ...domain.errors import DomainError, ErrorCode
-from ...domain.settings import SECRET_MASK, SystemSettings, apply_settings_patch
+from ...domain.settings import (
+    SECRET_MASK,
+    SystemSettings,
+    apply_settings_patch,
+    effective_download_limits,
+)
 from ..accounts.models import Principal
 from ..ports import SettingsRepositoryPort, UnitOfWork
+from .nginx import NginxReloader
 
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 RepositoryFactory = Callable[[UnitOfWork], SettingsRepositoryPort]
@@ -37,11 +43,13 @@ class SettingsService:
         repository_factory: RepositoryFactory,
         clock_ms: Callable[[], int],
         aria2_version: Aria2VersionPort | None = None,
+        nginx: NginxReloader | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
         self.clock_ms = clock_ms
         self.aria2_version = aria2_version
+        self.nginx = nginx
         self._current: SystemSettings | None = None
         self._lock = asyncio.Lock()
 
@@ -49,6 +57,8 @@ class SettingsService:
         async with self._lock:
             async with self.uow_factory() as uow:
                 settings = await self.repository_factory(uow).get_settings()
+            if self.nginx is not None:
+                await self.nginx.apply(effective_download_limits(settings.download_connection_limits))
             self._current = settings
 
     def current(self) -> SystemSettings:
@@ -74,7 +84,29 @@ class SettingsService:
                 updated = replace(
                     apply_settings_patch(current, changes), updated_at_ms=self.clock_ms()
                 )
-                await repository.save_settings(updated)
+            reloaded = False
+            try:
+                if self.nginx is not None and effective_download_limits(
+                    current.download_connection_limits
+                ) != effective_download_limits(updated.download_connection_limits):
+                    await self.nginx.apply(
+                        effective_download_limits(updated.download_connection_limits)
+                    )
+                    reloaded = True
+                async with self.uow_factory() as uow:
+                    await self.repository_factory(uow).save_settings(updated)
+            except BaseException:
+                if reloaded and self.nginx is not None:
+                    try:
+                        await self.nginx.apply(
+                            effective_download_limits(current.download_connection_limits)
+                        )
+                    except DomainError:
+                        raise DomainError(
+                            ErrorCode.RECOVERY_UNSAFE,
+                            "下载连接配置回滚失败，请检查 Nginx 状态",
+                        ) from None
+                raise
             self._current = updated
             return updated
 
