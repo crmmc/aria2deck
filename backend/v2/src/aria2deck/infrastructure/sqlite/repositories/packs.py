@@ -190,6 +190,7 @@ class PackRepository:
                     )
                 )
                 .where(pack_jobs.c.status == PackStatus.PACKING)
+                .where(_dispatch_indexed())
                 .order_by(pack_jobs.c.id)
             )
         ).all()
