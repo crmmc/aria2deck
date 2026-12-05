@@ -7,7 +7,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ....domain.errors import DomainError, ErrorCode
-from ....domain.settings import SystemSettings, normalize_download_connection_limits
+from ....domain.settings import SystemSettings
 from ...security import CredentialManager
 from ..schema import app_settings
 
@@ -20,6 +20,7 @@ def _string_tuple(value: object) -> tuple[str, ...]:
 
 
 def _connection_limits(value: object) -> dict[str, int]:
+    """只负责 JSON 形状与整数读取；六个允许键与 0..1000 范围由 SystemSettings 校验。"""
     parsed: object = json.loads(str(value))
     if not isinstance(parsed, dict):
         raise DomainError(ErrorCode.INVALID_STATE, "配置中的连接数数据无效")
@@ -28,7 +29,7 @@ def _connection_limits(value: object) -> dict[str, int]:
         if not isinstance(key, str) or not isinstance(item, int):
             raise DomainError(ErrorCode.INVALID_STATE, "配置中的连接数数据无效")
         result[key] = item
-    return normalize_download_connection_limits(result)
+    return result
 
 
 
@@ -50,7 +51,6 @@ class SettingsRepository:
             aria2_rpc_url=str(row["aria2_rpc_url"]),
             aria2_rpc_secret=secret,
             aria2_bt_stop_timeout_seconds=int(cast(int, row["aria2_bt_stop_timeout_seconds"])),
-            hidden_file_extensions=_string_tuple(row["hidden_file_extensions_json"]),
             pack_format=str(row["pack_format"]),
             pack_compression_level=int(cast(int, row["pack_compression_level"])),
             ws_reconnect_max_delay_seconds=int(cast(int, row["ws_reconnect_max_delay_seconds"])),
@@ -68,7 +68,7 @@ class SettingsRepository:
             create_task_rate_limit=int(cast(int, row["create_task_rate_limit"])),
             create_torrent_rate_limit=int(cast(int, row["create_torrent_rate_limit"])),
             create_pack_rate_limit=int(cast(int, row["create_pack_rate_limit"])),
-            aria2_test_rate_limit=int(cast(int, row["aria2_test_rate_limit"])),
+            aria2_connection_test_rate_limit=int(cast(int, row["aria2_connection_test_rate_limit"])),
             rpc_rate_limit=int(cast(int, row["rpc_rate_limit"])),
             file_search_rate_limit=int(cast(int, row["file_search_rate_limit"])),
             create_share_rate_limit=int(cast(int, row["create_share_rate_limit"])),
@@ -90,7 +90,6 @@ class SettingsRepository:
                     self.credentials.encrypt(secret) if secret is not None else None
                 ),
                 aria2_bt_stop_timeout_seconds=settings.aria2_bt_stop_timeout_seconds,
-                hidden_file_extensions_json=self._json(settings.hidden_file_extensions),
                 pack_format=settings.pack_format,
                 pack_compression_level=settings.pack_compression_level,
                 ws_reconnect_max_delay_seconds=settings.ws_reconnect_max_delay_seconds,
@@ -108,7 +107,7 @@ class SettingsRepository:
                 create_task_rate_limit=settings.create_task_rate_limit,
                 create_torrent_rate_limit=settings.create_torrent_rate_limit,
                 create_pack_rate_limit=settings.create_pack_rate_limit,
-                aria2_test_rate_limit=settings.aria2_test_rate_limit,
+                aria2_connection_test_rate_limit=settings.aria2_connection_test_rate_limit,
                 rpc_rate_limit=settings.rpc_rate_limit,
                 file_search_rate_limit=settings.file_search_rate_limit,
                 create_share_rate_limit=settings.create_share_rate_limit,

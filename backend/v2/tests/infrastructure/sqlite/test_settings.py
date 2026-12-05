@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,7 +30,6 @@ async def test_settings_repository_encrypts_and_restores_all_values(
         SystemSettings(),
         site_title="V2",
         aria2_rpc_secret=RPC_VALUE,
-        hidden_file_extensions=(".tmp",),
         tracker_fixed_list=("udp://tracker.example",),
         download_connection_limits={"total_connections": 4},
         updated_at_ms=123,
@@ -59,7 +59,6 @@ async def test_settings_repository_rejects_missing_singleton(database: SQLiteDat
 @pytest.mark.parametrize(
     "column,value",
     [
-        ("hidden_file_extensions_json", "{}"),
         ("tracker_fixed_list_json", '["valid", 1]'),
         ("download_connection_limits_json", "[]"),
         ("download_connection_limits_json", '{"http": "4"}'),
@@ -75,26 +74,43 @@ async def test_settings_repository_rejects_corrupt_json_shapes(
         assert caught.value.code is ErrorCode.INVALID_STATE
 
 
-async def test_settings_repository_maps_legacy_connection_keys(
-    database: SQLiteDatabase,
+@pytest.mark.parametrize(
+    "legacy_key",
+    ["authenticated_per_user_connections", "authenticated_per_file_connections"],
+)
+async def test_settings_repository_rejects_legacy_connection_keys(
+    database: SQLiteDatabase, legacy_key: str
 ) -> None:
+    """旧键只能由 schema 5 迁移转换；仓储读取到旧键必须报错，不得静默接受。"""
     async with SQLiteUnitOfWork(database) as uow:
         await uow.connection.execute(
             update(app_settings).values(
-                download_connection_limits_json=(
-                    '{"authenticated_per_user_connections":7,'
-                    '"authenticated_per_file_connections":3,'
-                    '"anonymous_total_connections":9}'
-                )
+                download_connection_limits_json=json.dumps({legacy_key: 7})
             )
         )
-        settings = await repository(uow).get_settings()
+        with pytest.raises(DomainError) as caught:
+            await repository(uow).get_settings()
+        assert caught.value.code is ErrorCode.INVALID_INPUT
 
-    assert settings.download_connection_limits == {
-        "per_ip_connections": 7,
-        "per_link_connections": 3,
-        "anonymous_total_connections": 9,
-    }
+
+async def test_settings_repository_round_trips_the_aria2_connection_test_limit(
+    database: SQLiteDatabase,
+) -> None:
+    """新的 aria2 测试限流列名必须能读能写，值保持原样。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        await repository(uow).save_settings(
+            replace(SystemSettings(), aria2_connection_test_rate_limit=17)
+        )
+    async with SQLiteUnitOfWork(database) as uow:
+        settings = await repository(uow).get_settings()
+    assert settings.aria2_connection_test_rate_limit == 17
+    async with database.connection() as connection:
+        stored = (
+            await connection.execute(
+                text("SELECT aria2_connection_test_rate_limit FROM app_settings")
+            )
+        ).scalar_one()
+    assert stored == 17
 
 
 async def test_new_database_initial_settings_require_an_encryptor(tmp_path: Path) -> None:

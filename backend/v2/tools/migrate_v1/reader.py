@@ -88,7 +88,7 @@ class V1Settings:
     create_task_rate_limit: int
     create_torrent_rate_limit: int
     create_pack_rate_limit: int
-    aria2_test_rate_limit: int
+    aria2_connection_test_rate_limit: int
     rpc_rate_limit: int
     file_search_rate_limit: int
     create_share_rate_limit: int
@@ -279,7 +279,7 @@ def _read_settings(connection: sqlite3.Connection) -> V1Settings:
         create_task_rate_limit=_int(row, "rate_limit_create_task"),
         create_torrent_rate_limit=_int(row, "rate_limit_create_torrent"),
         create_pack_rate_limit=_int(row, "rate_limit_create_pack"),
-        aria2_test_rate_limit=_int(row, "rate_limit_aria2_test"),
+        aria2_connection_test_rate_limit=_int(row, "rate_limit_aria2_test"),
         rpc_rate_limit=_int(row, "rate_limit_rpc"),
         file_search_rate_limit=_int(row, "rate_limit_file_search"),
         create_share_rate_limit=_int(row, "rate_limit_create_share"),

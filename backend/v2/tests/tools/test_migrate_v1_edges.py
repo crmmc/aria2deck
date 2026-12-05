@@ -314,24 +314,6 @@ def test_negative_download_count_is_skipped(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- 设置映射边界
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("not json", ()),
-        ("[]", ()),
-        ('[".a", 5]', ()),
-    ],
-)
-def test_hidden_extensions_with_bad_payload_falls_back_to_empty(
-    tmp_path: Path, raw: str, expected: tuple[str, ...]
-) -> None:
-    layout = _sample(tmp_path)
-    snapshot = read_snapshot(layout.database)
-    patched = dataclasses.replace(snapshot.settings, hidden_file_extensions_json=raw)
-
-    assert map_settings(patched).settings.hidden_file_extensions == expected
-
-
 @pytest.mark.parametrize("jitter", ["1.5", "-0.2"])
 def test_jitter_outside_ratio_range_becomes_one_second(
     tmp_path: Path, jitter: str

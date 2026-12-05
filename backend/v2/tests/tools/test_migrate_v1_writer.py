@@ -316,7 +316,10 @@ def test_settings_columns_match_v1(v1_sample: SampleLayout, migrated) -> None:
     assert settings["min_free_disk"] == snapshot.settings.min_free_disk_bytes
     assert settings["authenticated_api_rate_limit"] == snapshot.settings.authenticated_api_rate_limit
     assert settings["account_security_rate_limit"] == snapshot.settings.account_security_rate_limit
-    assert settings["aria2_test_rate_limit"] == snapshot.settings.aria2_test_rate_limit
+    assert (
+        settings["aria2_connection_test_rate_limit"]
+        == snapshot.settings.aria2_connection_test_rate_limit
+    )
     assert settings["ws_reconnect_max_delay_seconds"] == 30
     assert settings["ws_reconnect_jitter_seconds"] == 15
     assert settings["ws_reconnect_factor"] == 3
@@ -328,7 +331,8 @@ def test_settings_columns_match_v1(v1_sample: SampleLayout, migrated) -> None:
     assert json.loads(str(settings["tracker_remote_urls_json"])) == [
         "https://tracker.three/list"
     ]
-    assert json.loads(str(settings["hidden_file_extensions_json"])) == [".part"]
+    # 隐藏扩展名没有消费者：V1 的原始值只作为丢弃事实出现在报告里，不写进 V2 库。
+    assert "hidden_file_extensions_json" not in settings
     assert settings["aria2_rpc_secret_ciphertext"] is None
     assert mapped.fallbacks == ()
 
@@ -352,6 +356,19 @@ def test_dropped_settings_are_listed(v1_sample: SampleLayout) -> None:
     assert "rate_limit_anonymous_download" in outcome.dropped
     assert "download_total_connections" in outcome.dropped
     assert "aria2_rpc_secret" in outcome.dropped
+
+
+def test_hidden_file_extensions_are_recorded_as_dropped(
+    v1_sample: SampleLayout, migrated
+) -> None:
+    """V1 的隐藏扩展名在报告里留下丢弃事实，但不会进入 V2 设置或数据库列。"""
+    _, mapped, _, _, observed = migrated
+    outcome = map_settings(read_snapshot(v1_sample.database).settings)
+
+    assert "hidden_file_extensions_json" in outcome.dropped
+    assert not hasattr(outcome.settings, "hidden_file_extensions")
+    assert "hidden_file_extensions_json" not in observed.settings
+    assert mapped.settings == outcome.settings
 
 
 @pytest.mark.parametrize(
@@ -447,7 +464,6 @@ def test_written_content_objects_are_active(
                                 content_objects.c.size,
                                 content_objects.c.storage_path,
                                 content_objects.c.deletion_state,
-                                content_objects.c.read_leases,
                             )
                         )
                     ).all()
@@ -460,7 +476,6 @@ def test_written_content_objects_are_active(
         assert str(row[0]) == f"{row[1]}:{row[2]}"
         assert str(row[4]) == f"objects/{row[1]}-{row[2]}"
         assert row[5] == "active"
-        assert row[6] == 0
         assert content_identity(ContentKind(str(row[1])), str(row[2]))
 
 # ------------------------------------- 引导管理员的真实密码（迁移后唯一能登录的入口）

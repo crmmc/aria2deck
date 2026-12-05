@@ -31,12 +31,15 @@ from aria2deck.infrastructure.sqlite.upgrade import (
     _released_schema_3,
     upgrade_database,
 )
+from tests.infrastructure.sqlite.released_schema import build_released_schema_3
 
 FIXED_TIME = datetime(2026, 12, 2, 3, 0, tzinfo=UTC)
 TOKENS = "download_link_tokens"
 DIGEST = "ab" * 32
 OTHER_DIGEST = "cd" * 32
 REAL_HASH = "pbkdf2_sha256$120000$00112233445566778899aabbccddeeff$" + "11" * 32
+CONTENT_OBJECTS = "content_objects"
+APP_SETTINGS = "app_settings"
 
 
 def rows(path: Path, sql: str, parameters: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
@@ -360,22 +363,10 @@ async def test_purge_removes_expired_rows_and_keeps_live_ones(database: SQLiteDa
 
 
 async def make_schema_3(path: Path, *, seeded: bool = True) -> Path:
-    """全新库去掉 schema 4 的 token 表与撤销触发器并把版本写回 3。"""
-    database = SQLiteDatabase(path)
-    try:
-        await initialize_database(database)
-    finally:
-        await database.close()
+    """按已发布 schema 3 结构建库，灌入真实行；不再从当前新库减对象推导。"""
+    build_released_schema_3(path)
     if seeded:
         seed_schema_3(path)
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute("DROP TRIGGER trg_download_link_tokens_revocation")
-        connection.execute(f"DROP TABLE {TOKENS}")  # noqa: S608  # 内部常量
-        connection.execute("UPDATE schema_meta SET schema_version = 3")
-        connection.commit()
-    finally:
-        connection.close()
     return path
 
 
@@ -408,19 +399,20 @@ def seed_schema_3(path: Path) -> None:
         connection.close()
 
 
-async def test_released_schema_3_is_the_target_structure_without_token_objects() -> None:
+async def test_released_schema_3_is_the_chain_result_of_step_three(tmp_path: Path) -> None:
+    """快照必须锚在真实已发布链上：跑完 2→3 的结构就是它，而不是由当前目标减对象推导。"""
     released = await _released_schema_3()
-    target = await _expected_snapshot()
-    assert set(target.tables) - set(released.tables) == {TOKENS}
-    assert set(target.indexes) - set(released.indexes) == {
-        "ix_download_link_tokens_user",
-        "sqlite_autoindex_download_link_tokens_1",
-    }
-    assert set(target.triggers) - set(released.triggers) == {
-        "trg_download_link_tokens_revocation"
-    }
-    for name, table in released.tables.items():
-        assert table == target.tables[name]
+    from tests.infrastructure.sqlite.test_manifest_upgrade import make_schema_2
+
+    path = await make_schema_2(tmp_path / "v2.db", seeded=False)
+    await upgrade_module._apply_step(path, upgrade_module._apply_schema_3)
+
+    assert await snapshot_of(path) == released
+    # 3→4 的新对象在 schema 3 里确实不存在；4→5 的清理也不属于这一版。
+    assert TOKENS not in released.tables
+    assert all(TOKENS not in sql for sql in released.triggers.values())
+    assert "read_leases" in released.tables[CONTENT_OBJECTS].sql
+    assert "hidden_file_extensions_json" in released.tables[APP_SETTINGS].sql
 
 
 async def test_schema_3_matches_a_generated_schema_3_database(tmp_path: Path) -> None:
@@ -436,12 +428,12 @@ async def test_schema_3_library_upgrades_to_4_without_touching_existing_rows(tmp
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 4
+    assert report.version == SCHEMA_VERSION == 5
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.backup_path.name == "v2-pre-status-upgrade-20261202T030000Z.db"
     assert rows(report.backup_path, "SELECT schema_version FROM schema_meta") == [(3,)]
     assert TOKENS not in table_names(report.backup_path)
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
     assert rows(path, "SELECT id, username, password_hash, quota_bytes FROM users") == before_users
     assert rows(path, "SELECT display_name FROM user_files") == [("a.bin",)]
     assert rows(path, "SELECT COUNT(*) FROM download_link_tokens") == [(0,)]
@@ -464,7 +456,7 @@ async def test_repeating_the_upgrade_never_applies_step_four_twice(tmp_path: Pat
 
     assert second.changed is False
     assert second.backup_path is None
-    assert second.version == 4
+    assert second.version == 5
     assert len(backup_paths(path)) == 1
     assert table_names(path).count(TOKENS) == 1
     assert rows(
@@ -541,10 +533,10 @@ async def test_failed_step_four_rolls_back_and_leaves_a_valid_schema_3(
     assert await snapshot_of(path) == released
     assert len(backup_paths(path)) == 1
 
-    # 修好之后再跑一次只补做 3→4，不需要重来。
+    # 修好之后再跑一次只补做 3→4→5，不需要重来。
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
     assert TOKENS in table_names(path)
 
 
@@ -573,7 +565,7 @@ async def test_failed_step_four_after_step_three_leaves_a_valid_schema_3(
 
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
     assert TOKENS in table_names(path)
 
 

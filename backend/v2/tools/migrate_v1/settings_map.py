@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -17,6 +16,7 @@ from .reader import V1Settings
 # V1 有、V2 已移除的设置项：只记录名字，不迁移。
 DROPPED_V1_SETTINGS: tuple[str, ...] = (
     "aria2_rpc_secret",
+    "hidden_file_extensions_json",
     "rate_limit_authenticated_download",
     "rate_limit_anonymous_download",
     "download_total_connections",
@@ -40,7 +40,7 @@ RENAMED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("rate_limit_create_task", "create_task_rate_limit"),
     ("rate_limit_create_torrent", "create_torrent_rate_limit"),
     ("rate_limit_create_pack", "create_pack_rate_limit"),
-    ("rate_limit_aria2_test", "aria2_test_rate_limit"),
+    ("rate_limit_aria2_test", "aria2_connection_test_rate_limit"),
     ("rate_limit_rpc", "rpc_rate_limit"),
     ("rate_limit_file_search", "file_search_rate_limit"),
     ("rate_limit_create_share", "create_share_rate_limit"),
@@ -68,16 +68,6 @@ def split_trackers(raw: str) -> tuple[str, ...]:
         if value and value not in values:
             values.append(value)
     return tuple(values)
-
-
-def _hidden_extensions(raw: str) -> tuple[str, ...]:
-    try:
-        parsed: object = json.loads(raw)
-    except json.JSONDecodeError:
-        return ()
-    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-        return ()
-    return tuple(parsed)
 
 
 def _jitter_seconds(raw: str, max_delay: int) -> int:
@@ -119,7 +109,6 @@ def map_settings(v1: V1Settings) -> SettingsOutcome:
         "min_free_disk": v1.min_free_disk_bytes,
         "aria2_rpc_url": v1.aria2_rpc_url,
         "aria2_bt_stop_timeout_seconds": v1.aria2_bt_stop_timeout_seconds,
-        "hidden_file_extensions": _hidden_extensions(v1.hidden_file_extensions_json),
         "pack_format": v1.pack_format,
         "pack_compression_level": v1.pack_compression_level,
         "ws_reconnect_max_delay_seconds": max_delay,
@@ -136,7 +125,7 @@ def map_settings(v1: V1Settings) -> SettingsOutcome:
         "create_task_rate_limit": v1.create_task_rate_limit,
         "create_torrent_rate_limit": v1.create_torrent_rate_limit,
         "create_pack_rate_limit": v1.create_pack_rate_limit,
-        "aria2_test_rate_limit": v1.aria2_test_rate_limit,
+        "aria2_connection_test_rate_limit": v1.aria2_connection_test_rate_limit,
         "rpc_rate_limit": v1.rpc_rate_limit,
         "file_search_rate_limit": v1.file_search_rate_limit,
         "create_share_rate_limit": v1.create_share_rate_limit,

@@ -11,8 +11,6 @@ from aria2deck.domain.settings import (
     SECRET_MASK,
     SystemSettings,
     apply_settings_patch,
-    normalize_download_connection_limits,
-    normalize_extensions,
     normalize_site_title,
     normalize_string_list,
 )
@@ -103,22 +101,15 @@ def test_download_connection_limits_accept_zero_as_disabled() -> None:
     assert settings.download_connection_limits == limits
 
 
-def test_legacy_connection_limits_map_without_losing_custom_values() -> None:
-    assert normalize_download_connection_limits(
-        {
-            "authenticated_per_user_connections": 7,
-            "authenticated_per_file_connections": 3,
-            "anonymous_total_connections": 9,
-        }
-    ) == {
-        "per_ip_connections": 7,
-        "per_link_connections": 3,
-        "anonymous_total_connections": 9,
-    }
-    with pytest.raises(DomainError):
-        normalize_download_connection_limits(
-            {"authenticated_per_user_connections": 7, "per_ip_connections": 8}
-        )
+@pytest.mark.parametrize(
+    "legacy_key",
+    ["authenticated_per_user_connections", "authenticated_per_file_connections"],
+)
+def test_runtime_rejects_legacy_connection_limit_keys(legacy_key: str) -> None:
+    """旧连接键已不属于运行时契约：它们只能由 schema 5 迁移转换，运行期必须按未知字段拒绝。"""
+    with pytest.raises(DomainError) as caught:
+        SystemSettings(download_connection_limits={legacy_key: 7})
+    assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
 @pytest.mark.parametrize(
@@ -131,7 +122,7 @@ def test_legacy_connection_limits_map_without_losing_custom_values() -> None:
         "create_task_rate_limit",
         "create_torrent_rate_limit",
         "create_pack_rate_limit",
-        "aria2_test_rate_limit",
+        "aria2_connection_test_rate_limit",
         "rpc_rate_limit",
         "file_search_rate_limit",
         "create_share_rate_limit",
@@ -166,15 +157,16 @@ def test_valid_boundaries_and_urls_are_accepted() -> None:
 def test_normalizers_are_deterministic_and_preserve_order() -> None:
     assert normalize_site_title("  ") == DEFAULT_SITE_TITLE
     assert normalize_site_title("  Title  ") == "Title"
-    assert normalize_extensions((" TMP ", ".part", ".tmp")) == (".tmp", ".part")
     assert normalize_string_list([" first ", "", "second", "first"]) == ("first", "second")
     assert normalize_string_list(("second", "first")) == ("second", "first")
 
 
-@pytest.mark.parametrize("value", ["a/b", "a\\b", "a\x00b", ".", "x" * 33])
-def test_extension_normalizer_rejects_path_like_values(value: str) -> None:
-    with pytest.raises(DomainError):
-        normalize_extensions([value])
+def test_hidden_file_extensions_no_longer_exist_in_the_runtime_contract() -> None:
+    """没有消费者的隐藏扩展名已从领域模型删除：任何入口都不能再接受它。"""
+    assert "hidden_file_extensions" not in SystemSettings.__dataclass_fields__
+    with pytest.raises(DomainError) as caught:
+        apply_settings_patch(SystemSettings(), {"hidden_file_extensions": [".tmp"]})
+    assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
 def test_patch_normalizes_values_and_preserves_masked_secret() -> None:
@@ -185,7 +177,6 @@ def test_patch_normalizes_values_and_preserves_masked_secret() -> None:
         {
             "site_title": "  ",
             "aria2_rpc_secret": SECRET_MASK,
-            "hidden_file_extensions": ["TMP"],
             "tracker_fixed_list": [
                 "udp://one.example",
                 "udp://one.example",
@@ -198,7 +189,6 @@ def test_patch_normalizes_values_and_preserves_masked_secret() -> None:
 
     assert updated.site_title == DEFAULT_SITE_TITLE
     assert updated.aria2_rpc_secret == RPC_TEST_VALUE
-    assert updated.hidden_file_extensions == (".tmp",)
     assert updated.tracker_fixed_list == ("udp://one.example", "udp://two.example")
     assert updated.max_task_size == current.max_task_size
     assert apply_settings_patch(current, {}) == current
@@ -208,7 +198,7 @@ def test_patch_normalizes_values_and_preserves_masked_secret() -> None:
     "changes",
     [
         {"unknown": 1},
-        {"hidden_file_extensions": ".tmp"},
+        {"hidden_file_extensions": [".tmp"]},
         {"tracker_fixed_list": "udp://tracker.example"},
         {"tracker_remote_urls": "https://example.com/list"},
     ],

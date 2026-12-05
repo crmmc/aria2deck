@@ -20,7 +20,7 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 metadata = MetaData()
 
 schema_meta = Table(
@@ -103,7 +103,6 @@ app_settings = Table(
     Column("aria2_rpc_url", Text, nullable=False, default="http://127.0.0.1:6800/jsonrpc"),
     Column("aria2_rpc_secret_ciphertext", Text),
     Column("aria2_bt_stop_timeout_seconds", Integer, nullable=False, default=300),
-    Column("hidden_file_extensions_json", Text, nullable=False, default="[]"),
     Column("pack_format", Text, nullable=False, default="zip"),
     Column("pack_compression_level", Integer, nullable=False, default=6),
     Column("ws_reconnect_max_delay_seconds", Integer, nullable=False, default=30),
@@ -121,7 +120,7 @@ app_settings = Table(
     Column("create_task_rate_limit", Integer, nullable=False, default=60),
     Column("create_torrent_rate_limit", Integer, nullable=False, default=30),
     Column("create_pack_rate_limit", Integer, nullable=False, default=30),
-    Column("aria2_test_rate_limit", Integer, nullable=False, default=10),
+    Column("aria2_connection_test_rate_limit", Integer, nullable=False, default=10),
     Column("rpc_rate_limit", Integer, nullable=False, default=600),
     Column("file_search_rate_limit", Integer, nullable=False, default=120),
     Column("create_share_rate_limit", Integer, nullable=False, default=60),
@@ -248,7 +247,6 @@ content_objects = Table(
     Column("size", BigInteger, nullable=False),
     Column("storage_path", Text, nullable=False),
     Column("deletion_state", Text, nullable=False, default="active"),
-    Column("read_leases", Integer, nullable=False, default=0),
     Column("delete_lease_owner", Text),
     Column("delete_lease_expires_at_ms", BigInteger),
     Column("delete_retry_count", Integer, nullable=False, default=0),
@@ -267,7 +265,6 @@ content_objects = Table(
         "deletion_state IN ('active', 'pending_delete', 'tombstoned')",
         name="ck_content_deletion_state",
     ),
-    CheckConstraint("read_leases >= 0", name="ck_content_read_leases"),
     CheckConstraint("delete_retry_count >= 0", name="ck_content_delete_retry"),
     CheckConstraint(
         "(delete_lease_owner IS NULL) = (delete_lease_expires_at_ms IS NULL)",

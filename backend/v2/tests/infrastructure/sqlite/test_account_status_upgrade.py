@@ -20,7 +20,6 @@ from aria2deck.infrastructure.sqlite.bootstrap import (
     SchemaSnapshot,
     _expected_snapshot,
     _snapshot,
-    initialize_database,
     validate_database,
 )
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
@@ -32,6 +31,7 @@ from aria2deck.infrastructure.sqlite.upgrade import (
     UpgradeRefused,
     upgrade_database,
 )
+from tests.infrastructure.sqlite.released_schema import build_released_schema_1
 from tools.migrate_v1.planner import PLACEHOLDER_PASSWORD
 
 FIXED_TIME = datetime(2026, 11, 26, 8, 30, tzinfo=UTC)
@@ -51,33 +51,8 @@ USERS = (
 
 
 async def _fresh(path: Path) -> None:
-    database = SQLiteDatabase(path)
-    await initialize_database(database)
-    await database.close()
-
-
-def _downgrade_to_schema_1(path: Path) -> None:
-    """把全新库改写成上一版真实结构：去掉 users.status 与 schema 3/4 新表，并把版本写回 1。"""
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute("DROP TRIGGER trg_download_link_tokens_revocation")
-        connection.execute("DROP TABLE download_link_tokens")
-        connection.execute("DROP TABLE attempt_manifests")
-        connection.execute(
-            "CREATE TABLE _users_copy AS SELECT id, username, username_key, password_hash, "
-            "is_admin, quota_bytes, is_initial_password, rpc_secret_ciphertext, "
-            "rpc_secret_prefix, credential_generation, pending_delete, delete_lease_owner, "
-            "delete_lease_expires_at_ms, delete_retry_count, created_at_ms, updated_at_ms "
-            "FROM users"
-        )
-        connection.execute("DROP TABLE users")
-        connection.execute(RELEASED_USERS_DDL)
-        connection.execute("INSERT INTO users SELECT * FROM _users_copy")
-        connection.execute("DROP TABLE _users_copy")
-        connection.execute("UPDATE schema_meta SET schema_version = 1")
-        connection.commit()
-    finally:
-        connection.close()
+    """按已发布 schema 1 的 DDL 原文建库：不由当前新库减对象推导。"""
+    build_released_schema_1(path)
 
 
 async def make_schema_1(path: Path, *, seed_library: bool = False) -> Path:
@@ -85,11 +60,12 @@ async def make_schema_1(path: Path, *, seed_library: bool = False) -> Path:
     connection = sqlite3.connect(path)
     try:
         for index, (username, password_hash, is_admin) in enumerate(USERS, start=1):
+            # schema 1 的 users 没有 status 列，账号状态由 1→2 迁移回填。
             connection.execute(
                 "INSERT INTO users (username, username_key, password_hash, is_admin, "
                 "quota_bytes, is_initial_password, credential_generation, pending_delete, "
-                "delete_retry_count, created_at_ms, updated_at_ms, status) "
-                "VALUES (?, ?, ?, ?, ?, 0, ?, 0, 0, 10, 10, 'active')",
+                "delete_retry_count, created_at_ms, updated_at_ms) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, 0, 0, 10, 10)",
                 (username, username, password_hash, is_admin, 1000 + index, index + 1),
             )
             connection.execute(
@@ -125,7 +101,6 @@ async def make_schema_1(path: Path, *, seed_library: bool = False) -> Path:
         connection.commit()
     finally:
         connection.close()
-    _downgrade_to_schema_1(path)
     return path
 
 
@@ -223,7 +198,7 @@ async def test_upgrade_backs_up_and_locks_only_placeholder_accounts(tmp_path: Pa
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 4
+    assert report.version == SCHEMA_VERSION == 5
     assert (report.active_accounts, report.locked_accounts) == (2, 1)
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.backup_path.name == "v2-pre-status-upgrade-20261126T083000Z.db"
@@ -238,8 +213,8 @@ async def test_upgrade_backs_up_and_locks_only_placeholder_accounts(tmp_path: Pa
         ("placeholder", "locked"),
         ("changed", "active"),
     ]
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(4,)]
-    # schema 1 库走 1→2→3→4 三级：账号状态回填与 schema 3 新表都要到位。
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    # schema 1 库走 1→2→3→4→5：账号状态回填、schema 3/4 新表与 schema 5 清理都要到位。
     assert rows(
         path, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attempt_manifests'"
     ) == [(1,)]
@@ -386,7 +361,7 @@ def test_cli_reports_counts_and_refusals(
     assert "逐个重置密码" in first_run
 
     assert upgrade_module.main([]) == 0
-    assert "已是 schema 4" in capsys.readouterr().out
+    assert "已是 schema 5" in capsys.readouterr().out
 
     missing = tmp_path / "missing.db"
     monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(missing))
@@ -674,7 +649,7 @@ def test_module_entry_point_prints_usage() -> None:
     assert result.returncode == 0
     assert "aria2deck.infrastructure.sqlite.upgrade" in result.stdout
     assert "ARIA2DECK_DATABASE_PATH" in result.stdout
-    assert "schema 2" in result.stdout
+    assert "schema 5" in result.stdout
 
 
 async def _schema_1_with_real_hashes(path: Path) -> Path:
@@ -688,8 +663,8 @@ async def _schema_1_with_real_hashes(path: Path) -> Path:
             connection.execute(
                 "INSERT INTO users (username, username_key, password_hash, is_admin, "
                 "quota_bytes, is_initial_password, credential_generation, pending_delete, "
-                "delete_retry_count, created_at_ms, updated_at_ms, status) "
-                "VALUES (?, ?, ?, ?, 1000, 0, 1, 0, 0, 10, 10, 'active')",
+                "delete_retry_count, created_at_ms, updated_at_ms) "
+                "VALUES (?, ?, ?, ?, 1000, 0, 1, 0, 0, 10, 10)",
                 (username, username, password_hash, index == 1),
             )
             connection.execute(
@@ -700,5 +675,4 @@ async def _schema_1_with_real_hashes(path: Path) -> Path:
         connection.commit()
     finally:
         connection.close()
-    _downgrade_to_schema_1(path)
     return path
