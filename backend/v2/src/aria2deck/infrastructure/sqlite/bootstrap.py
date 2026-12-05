@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from sqlalchemy import Result, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -204,6 +205,22 @@ async def validate_database(database: SQLiteDatabase) -> None:
         raise _mismatch()
     if len(tracker_count) != 1 or tracker_count[0][0] != 1:
         raise _mismatch()
+
+
+async def database_is_ready(database: SQLiteDatabase) -> bool:
+    """运行期就绪探测：只确认 schema_meta 单行可读。
+
+    结构验收走 `validate_database`，它要重建内存目标库并逐表逐索引比对，
+    成本在百毫秒级；放在启动与迁移里执行，健康检查每 2 秒一次只需要知道数据库可读。
+    """
+    try:
+        async with database.connection() as connection:
+            result = await connection.execute(
+                select(schema_meta.c.id).where(schema_meta.c.id == 1)
+            )
+            return result.first() is not None
+    except (DomainError, SQLAlchemyError):
+        return False
 
 
 async def initialize_database(

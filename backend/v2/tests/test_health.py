@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from aria2deck.api.health import ready
@@ -15,7 +15,10 @@ from aria2deck.bootstrap import _database_is_ready, create_app
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.instance_lock import InstanceLock
-from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
+from aria2deck.infrastructure.sqlite.bootstrap import (
+    database_is_ready,
+    initialize_database,
+)
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 
 
@@ -52,6 +55,32 @@ def test_lifespan_releases_the_database(tmp_path: Path, monkeypatch: pytest.Monk
         assert settings.database_path.is_file()
 
     assert [database.path for database in closed] == [settings.database_path]
+
+
+def test_lifespan_closes_the_aria2_session_before_the_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """关闭顺序：worker 停 → aria2 会话关 → 数据库关 → 实例锁释放。"""
+    from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+
+    order: list[str] = []
+    original_backend_close = Aria2SubmissionClient.close
+    original_database_close = SQLiteDatabase.close
+
+    async def close_backend(client: Aria2SubmissionClient) -> None:
+        order.append("aria2")
+        await original_backend_close(client)
+
+    async def close_database(database: SQLiteDatabase) -> None:
+        order.append("database")
+        await original_database_close(database)
+
+    monkeypatch.setattr(Aria2SubmissionClient, "close", close_backend)
+    monkeypatch.setattr(SQLiteDatabase, "close", close_database)
+    with TestClient(create_app(settings=_settings(tmp_path))) as client:
+        assert client.get("/api/health/ready").status_code == 200
+
+    assert order == ["aria2", "database"]
 
 
 def test_structural_drift_blocks_application_startup(tmp_path: Path) -> None:
@@ -102,7 +131,9 @@ def test_corrupt_database_blocks_application_startup(tmp_path: Path) -> None:
             pass
 
 
-def test_runtime_schema_drift_makes_ready_fail_but_live_stays_up(tmp_path: Path) -> None:
+def test_runtime_index_drop_keeps_ready_up(tmp_path: Path) -> None:
+    """结构验收只在启动与迁移执行：运行中删掉索引不再让 ready 变红，live 照旧。"""
+
     async def exercise() -> None:
         settings = _settings(tmp_path)
         app = create_app(settings=settings)
@@ -115,13 +146,13 @@ def test_runtime_schema_drift_makes_ready_fail_but_live_stays_up(tmp_path: Path)
                     await connection.execute(text("DROP INDEX uq_download_attempts_live_resource"))
                     await connection.commit()
                 await database.close()
-                ready = await client.get("/api/health/ready")
+                still_ready = await client.get("/api/health/ready")
                 live = await client.get("/api/health/live")
 
         assert initial.status_code == 200
         assert initial.json() == {"ok": True}
-        assert ready.status_code == 503
-        assert ready.json() == {"ok": False, "errors": ["数据库不可用"]}
+        assert still_ready.status_code == 200
+        assert still_ready.json() == {"ok": True}
         assert live.status_code == 200
         assert live.json() == {"ok": True}
         assert app.state.readiness_check is None
@@ -129,9 +160,9 @@ def test_runtime_schema_drift_makes_ready_fail_but_live_stays_up(tmp_path: Path)
     asyncio.run(exercise())
 
 
-def test_database_readiness_check_accepts_valid_schema_and_rejects_drift(
-    tmp_path: Path,
-) -> None:
+def test_database_readiness_check_ignores_structural_drift(tmp_path: Path) -> None:
+    """`database_is_ready` 只确认 schema_meta 可读，不比对表、列与索引。"""
+
     async def exercise() -> None:
         database = SQLiteDatabase(_settings(tmp_path).database_path)
         await initialize_database(database)
@@ -139,8 +170,88 @@ def test_database_readiness_check_accepts_valid_schema_and_rejects_drift(
         async with database.connection() as connection:
             await connection.execute(text("DROP INDEX uq_download_attempts_live_resource"))
             await connection.commit()
-        assert not await _database_is_ready(database)
+        assert await _database_is_ready(database)
         await database.close()
+
+    asyncio.run(exercise())
+
+
+def test_readiness_check_executes_only_the_lightweight_schema_read(
+    tmp_path: Path,
+) -> None:
+    """一次就绪探测只允许一条数据库语句：完整结构校验是每 2 秒一次的高 CPU 根因。"""
+
+    async def exercise() -> None:
+        database = SQLiteDatabase(_settings(tmp_path).database_path)
+        await initialize_database(database)
+        # 预热连接池：物理连接建立时执行的 PRAGMA 与就绪探测无关。
+        async with database.connection() as connection:
+            await connection.execute(text("SELECT 1"))
+        statements: list[str] = []
+
+        def record(conn: object, cursor: object, statement: str, *args: object) -> None:
+            statements.append(" ".join(statement.split()).lower())
+
+        event.listen(database.engine.sync_engine, "before_cursor_execute", record)
+        try:
+            assert await _database_is_ready(database)
+        finally:
+            event.remove(database.engine.sync_engine, "before_cursor_execute", record)
+        await database.close()
+
+        assert len(statements) == 1
+        assert "schema_meta" in statements[0]
+        assert "sqlite_master" not in statements[0]
+        assert "pragma_" not in statements[0]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP TABLE schema_meta",
+        "DELETE FROM schema_meta",
+        "DROP INDEX ix_content_objects_pending_delete",
+    ],
+)
+def test_readiness_check_fails_closed_only_when_the_row_is_unreadable(
+    tmp_path: Path, damage: str
+) -> None:
+    async def exercise() -> None:
+        database = SQLiteDatabase(_settings(tmp_path).database_path)
+        await initialize_database(database)
+        async with database.connection() as connection:
+            await connection.execute(text(damage))
+            await connection.commit()
+        available = await database_is_ready(database)
+        await database.close()
+
+        # 表被删或单行被删都无法读到 schema_meta 行；删索引不影响可读性。
+        assert available is ("DROP INDEX ix_content_objects_pending_delete" in damage)
+
+    asyncio.run(exercise())
+
+
+def test_ready_reports_503_when_the_database_cannot_be_read(tmp_path: Path) -> None:
+    """数据库读不出来时 ready 必须 503，而不是因为「不做结构验收」就放行。"""
+
+    async def exercise() -> None:
+        settings = _settings(tmp_path)
+        app = create_app(settings=settings)
+        async with app.router.lifespan_context(app):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                assert (await client.get("/api/health/ready")).status_code == 200
+                database = SQLiteDatabase(settings.database_path)
+                async with database.connection() as connection:
+                    await connection.execute(text("DROP TABLE schema_meta"))
+                    await connection.commit()
+                await database.close()
+                unreadable = await client.get("/api/health/ready")
+
+        assert unreadable.status_code == 503
+        assert unreadable.json() == {"ok": False, "errors": ["数据库不可用"]}
 
     asyncio.run(exercise())
 
