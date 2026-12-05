@@ -284,6 +284,30 @@ MUTANTS: tuple[Mutant, ...] = (
             "分支测试固定了墓碑必须进入候选，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="pack_shape_index_unusable",
+        path="src/aria2deck/infrastructure/sqlite/repositories/packs.py",
+        old=(
+            "    return pack_jobs.c.status.in_(\n"
+            "        [\n"
+            "            bindparam(f\"dispatch_status_{index}\", status.value, type_=String, "
+            "literal_execute=True)\n"
+            "            for index, status in enumerate((PackStatus.PENDING, PackStatus.PACKING))\n"
+            "        ]\n"
+            "    )"
+        ),
+        new="    return pack_jobs.c.status.is_not(None)",
+        tests=(
+            "tests/infrastructure/sqlite/test_sqlite_packs.py",
+            "tests/infrastructure/sqlite/test_schema_6_indexes.py",
+        ),
+        rationale=(
+            "这处合取项存在的唯一目的就是让 SQLite 认出查询落在 ix_pack_jobs_dispatch 的部分索引"
+            "谓词内。换成 status IS NOT NULL 后条件恒为真、候选集合完全不变，功能测试照样绿，"
+            "但计划退回 SCAN pack_jobs，忙检与认领每秒各扫一次全表——这正是最初那版实现的问题。"
+            "新测试对仓储真正下发的语句与参数做 EXPLAIN 并断言命中该索引，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。

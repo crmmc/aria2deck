@@ -6,6 +6,8 @@ from sqlalchemy import (
     ColumnElement,
     LargeBinary,
     Row,
+    String,
+    bindparam,
     case,
     cast,
     delete,
@@ -61,13 +63,21 @@ def _due(now_ms: int) -> ColumnElement[bool]:
 
 
 def _dispatch_indexed() -> ColumnElement[bool]:
-    """复述 `ix_pack_jobs_dispatch` 的部分索引条件。
+    """以字面量复述 `ix_pack_jobs_dispatch` 的部分索引条件。
 
-    SQLite 只有在查询 WHERE 蕴含索引的 WHERE 时才用部分索引；`status = 'packing'`
-    单独出现无法证明落在 `status IN ('pending','packing')` 之内，计划退化为全表扫描。
-    这里加的是恒真的合取项，候选集合不变。
+    SQLite 只在查询条件能证明蕴含索引 WHERE 时才用部分索引，这里有两层要求：
+    `status = 'packing'` 单独出现不足以证明落在 `status IN ('pending','packing')` 之内，
+    必须补一条恒真合取项；这条合取项的 IN 列表又必须以字面量下发，绑定参数形式
+    （`IN (?, ?)`）不满足谓词精确匹配，计划照样退化为 `SCAN pack_jobs`。
+
+    合取值取自 PackStatus 常量而非外部输入，转义由 SQLAlchemy 的 literal_execute 负责。
     """
-    return pack_jobs.c.status.in_((PackStatus.PENDING, PackStatus.PACKING))
+    return pack_jobs.c.status.in_(
+        [
+            bindparam(f"dispatch_status_{index}", status.value, type_=String, literal_execute=True)
+            for index, status in enumerate((PackStatus.PENDING, PackStatus.PACKING))
+        ]
+    )
 
 
 def _no_packing_exists() -> ColumnElement[bool]:

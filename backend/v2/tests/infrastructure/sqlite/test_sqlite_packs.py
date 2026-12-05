@@ -17,6 +17,7 @@ from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
+from .query_plan import capture, explain, full_scans, matching
 from .test_accounts_quota import HASH, create_user
 
 SNAPSHOT = PackSourceSnapshot(1, 1, "file:" + HASH, "source", 1, 100)
@@ -725,3 +726,80 @@ async def test_prepared_and_complete_reject_an_output_over_the_frozen_budget(dat
     assert job.status is PackStatus.PACKING
     assert job.output_content_id is None
     assert objects == 0, "超预算结算不得创建内容对象"
+
+
+# 规模要大到计划器确实会评估索引：行数太少时无论有没有部分索引都直接扫完全表。
+_SCALED_PACKS = 2000
+
+
+async def _seed_scaled_pack_jobs(database: SQLiteDatabase, *, packing: bool) -> None:
+    """灌入混合状态的打包任务，pending 一律已到期。
+
+    `packing` 决定库里是否存在正在打包的任务：忙检在两种情况下都会执行，
+    计划必须走 `ix_pack_jobs_dispatch`。
+    """
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.exec_driver_sql(
+            "INSERT INTO pack_jobs (owner_id, status, step_progress, pack_format, output_name, "
+            "source_size, reserved_bytes, physical_reserved_bytes, delete_source, "
+            "cleanup_pending, retry_count, next_attempt_at_ms, created_at_ms, updated_at_ms) "
+            "WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total) "
+            "SELECT 1, CASE WHEN v % 2 = 0 THEN 'pending' "
+            "WHEN :packing = 1 AND v % 97 = 1 THEN 'packing' ELSE 'failed' END, "
+            "0, 'zip', 'job-' || v || '.zip', 1, 1, 1, 0, 0, 0, NULL, 1, 1 FROM seq",
+            {"total": _SCALED_PACKS, "packing": 1 if packing else 0},
+        )
+
+
+@pytest.mark.parametrize("packing", [False, True], ids=["no-packing", "with-packing"])
+async def test_pack_dispatch_queries_use_the_dispatch_partial_index(
+    database: SQLiteDatabase, packing: bool
+) -> None:
+    """忙检、认领候选与认领更新都走 `ix_pack_jobs_dispatch`，且不出现整表扫描。
+
+    部分索引要求查询谓词与索引谓词精确匹配。`status IN (?, ?)` 这种绑定列表不匹配
+    `status IN ('pending','packing')`，计划会退化为 `SCAN pack_jobs`；这里对仓储真正
+    下发的语句与参数做 EXPLAIN，因此能发现只在编译期看起来对的写法。
+    """
+    await _seed_user(database)
+    await _seed_scaled_pack_jobs(database, packing=packing)
+    claimed: list[int | None] = []
+
+    async def run() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            claimed.append(await PackRepository(uow.connection).claim_next_pending(now_ms=10_000))
+
+    statements = matching(await capture(database, run), "pack_jobs")
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+
+    # 有 packing 时忙检就返回 None，只有一条语句；否则是忙检 + 候选 + 认领更新三条。
+    assert len(plans) == (1 if packing else 3), [plan[0] for plan in plans]
+    assert claimed == ([None] if packing else [2]), claimed
+    for plan in plans:
+        assert any("ix_pack_jobs_dispatch" in line for line in plan), plan
+        assert full_scans(plan) == [], plan
+    if not packing:
+        # 认领保留 ORDER BY id 以维持「最老到期任务优先」，代价是多一层临时排序。
+        assert any("TEMP B-TREE FOR ORDER BY" in line for line in plans[1]), plans[1]
+
+
+async def test_claim_next_pending_picks_the_oldest_due_id(database) -> None:
+    """多个到期候选里认领 id 最小的那个，与到期时间无关。"""
+    owner = await _seed_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+        job_ids = [
+            await repo.create_job(
+                owner_id=owner, output_name=f"{name}.zip", pack_format="zip", source_size=1,
+                reserved_bytes=1, physical_reserved_bytes=1, delete_source=False, now_ms=1,
+            )
+            for name in ("a", "b", "c")
+        ]
+        for job_id, due in zip(job_ids, (900, 100, 500), strict=True):
+            await uow.connection.execute(
+                text("UPDATE pack_jobs SET next_attempt_at_ms = :due WHERE id = :id"),
+                {"due": due, "id": job_id},
+            )
+        # 全部到期：id 最小者胜出，哪怕它不是最先到期的。
+        assert await repo.claim_next_pending(now_ms=1_000) == job_ids[0]

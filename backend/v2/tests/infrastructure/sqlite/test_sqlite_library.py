@@ -19,6 +19,7 @@ from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
+from .query_plan import capture, explain, full_scans, matching
 from .test_accounts_quota import create_user
 
 
@@ -942,44 +943,56 @@ async def test_deletion_candidates_cover_every_documented_branch(
     assert 1 not in {item.content_id for item in later}
 
 
+# 规模要大到计划器确实会评估索引：行数太少时无论有没有部分索引都直接扫完全表，
+# 计划与索引无关，测试就失去意义。
+_SCALED_OBJECTS = 4000
+
+
+async def _seed_scaled_objects(database: SQLiteDatabase) -> None:
+    """灌入混合删除状态的内容对象：绝大多数 active，少量墓碑与待删除。
+
+    生产型分布就是这种形状：候选只占总量的一小部分，全表扫描要为每一行付代价。
+    """
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.exec_driver_sql(
+            "INSERT INTO content_objects (content_key, kind, digest, size, storage_path, "
+            "deletion_state, delete_retry_count, tombstone_path, created_at_ms, updated_at_ms) "
+            "WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total) "
+            "SELECT 'key-' || v, 'file', printf('%064x', v), 10, 'objects/' || v, "
+            "CASE WHEN v % 50 = 0 THEN 'tombstoned' "
+            "WHEN v % 25 = 0 THEN 'pending_delete' ELSE 'active' END, "
+            "0, CASE WHEN v % 50 = 0 THEN 'trash/' || v ELSE NULL END, 1, 1 FROM seq",
+            {"total": _SCALED_OBJECTS},
+        )
+
+
 async def test_deletion_candidate_queries_use_partial_indexes(
     database: SQLiteDatabase,
 ) -> None:
-    """两段查询各自命中自己的部分索引：EXPLAIN 不允许出现整表扫描。"""
-    await _seed_deletion_states(database)
-    async with SQLiteUnitOfWork(database) as uow:
-        repository = ContentRepository(uow.connection)
-        await repository.list_deletion_candidates(owner="worker-a", now_ms=10_000)
-        plan_rows = (
-            await uow.connection.execute(
-                text(
-                    "EXPLAIN QUERY PLAN SELECT content_objects.id, content_objects.deletion_state "
-                    "FROM content_objects WHERE content_objects.deletion_state = 'tombstoned'"
-                )
-            )
-        ).all()
-        pending_plan = (
-            await uow.connection.execute(
-                text(
-                    "EXPLAIN QUERY PLAN SELECT content_objects.id, content_objects.deletion_state "
-                    "FROM content_objects WHERE content_objects.deletion_state = 'pending_delete' "
-                    "AND (content_objects.next_delete_attempt_at_ms IS NULL "
-                    "OR content_objects.next_delete_attempt_at_ms <= :now_ms)"
-                ),
-                {"now_ms": 10_000},
-            )
-        ).all()
+    """用仓储真正下发的语句验计划：两段各命中自己的部分索引，不出现整表扫描。"""
+    await _seed_scaled_objects(database)
 
-    tombstone_plan = [str(row[3]) for row in plan_rows]
-    pending_plan_text = [str(row[3]) for row in pending_plan]
+    async def run() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            await ContentRepository(uow.connection).list_deletion_candidates(
+                owner="worker-a", now_ms=10_000
+            )
+
+    statements = matching(await capture(database, run), "FROM content_objects")
+    assert len(statements) == 2, [statement for statement, _ in statements]
+
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+
+    tombstone_plan, pending_plan = plans
+    assert any("ix_content_objects_tombstoned" in line for line in tombstone_plan), tombstone_plan
     assert any(
-        "ix_content_objects_tombstoned" in line for line in tombstone_plan
-    ), tombstone_plan
-    assert any(
-        "ix_content_objects_pending_delete" in line for line in pending_plan_text
-    ), pending_plan_text
-    assert not any(
-        line.strip().startswith("SCAN content_objects\n")
-        or line.strip() == "SCAN content_objects"
-        for line in tombstone_plan + pending_plan_text
-    ), (tombstone_plan, pending_plan_text)
+        "ix_content_objects_pending_delete" in line for line in pending_plan
+    ), pending_plan
+    # 部分索引上的 `SCAN ... USING INDEX` 只遍历那一小段；裸 SCAN 才是逐行全表。
+    assert full_scans(tombstone_plan + pending_plan) == [], plans
+    # 两个分支仍用绑定参数传状态（单值等值可以匹配部分索引谓词），
+    # 命中索引靠的是查询形状，不是把值拼进 SQL。
+    for sql, parameters in statements:
+        assert "tombstoned" not in sql and "pending_delete" not in sql, sql
+        assert {"tombstoned", "pending_delete"} & set(parameters), (sql, parameters)

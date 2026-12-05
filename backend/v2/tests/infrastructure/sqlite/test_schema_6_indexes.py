@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.infrastructure.sqlite import upgrade as upgrade_module
 from aria2deck.infrastructure.sqlite.bootstrap import (
@@ -21,13 +23,19 @@ from aria2deck.infrastructure.sqlite.bootstrap import (
     validate_database,
 )
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.schema import SCHEMA_VERSION, index_statement
+from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from aria2deck.infrastructure.sqlite.upgrade import (
     RELEASED_SCHEMA_5_DDL,
     UpgradeRefused,
     _released_schema_5,
     upgrade_database,
 )
+
+from .query_plan import capture, explain, full_scans
 
 FIXED_TIME = datetime(2026, 12, 6, 2, 15, tzinfo=UTC)
 TOMBSTONE_INDEX = "ix_content_objects_tombstoned"
@@ -366,39 +374,99 @@ async def test_step_six_refuses_when_foreign_keys_are_already_broken(
     assert await snapshot_of(path) == await _released_schema_5()
 
 
-# ---------- 索引确实被计划器选中 ----------
+# ---------- 升级后的索引确实被真实仓储语句选中 ----------
+
+# 规模要大到计划器确实会评估索引：行数太少时无论有没有部分索引都直接扫完全表。
+_SCALED_ROWS = 4000
+
+_SEED_SQL = """
+INSERT INTO content_objects (content_key, kind, digest, size, storage_path,
+    deletion_state, delete_retry_count, tombstone_path, created_at_ms, updated_at_ms)
+WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total)
+SELECT 'scaled-' || v, 'file', printf('%064x', v + 100000), 10, 'objects/scaled-' || v,
+       CASE WHEN v % 50 = 0 THEN 'tombstoned'
+            WHEN v % 25 = 0 THEN 'pending_delete' ELSE 'active' END,
+       0, CASE WHEN v % 50 = 0 THEN 'trash/scaled-' || v ELSE NULL END, 10, 10
+FROM seq;
+
+INSERT INTO users (username, username_key, password_hash, is_admin, quota_bytes,
+    is_initial_password, status, credential_generation, pending_delete,
+    delete_retry_count, created_at_ms, updated_at_ms)
+WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total)
+SELECT 'scaled-user-' || v, 'scaled-user-' || v, 'hash', 0, 5000, 0, 'active', 1,
+       CASE WHEN v % 7 = 0 THEN 1 ELSE 0 END, 0, 10, 10
+FROM seq;
+
+INSERT INTO pack_jobs (owner_id, status, step_progress, pack_format, output_name,
+    source_size, reserved_bytes, physical_reserved_bytes, delete_source,
+    cleanup_pending, retry_count, next_attempt_at_ms, created_at_ms, updated_at_ms)
+WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total)
+SELECT 1, CASE WHEN v % 2 = 0 THEN 'pending' ELSE 'failed' END,
+       0, 'zip', 'job-' || v || '.zip', 1, 1, 1, 0, 0, 0, NULL, 10, 10
+FROM seq;
+"""
 
 
-@pytest.mark.parametrize(
-    "label,statement,expected_index",
-    [
-        (
-            "tombstoned",
-            "SELECT id FROM content_objects WHERE deletion_state = 'tombstoned'",
-            TOMBSTONE_INDEX,
-        ),
-        (
-            "pending_delete",
-            "SELECT id FROM content_objects WHERE deletion_state = 'pending_delete' "
-            "AND next_delete_attempt_at_ms <= 100",
-            PENDING_INDEX,
-        ),
-        (
-            "pending_users",
-            "SELECT id FROM users WHERE pending_delete IS 1 ORDER BY id LIMIT 16",
-            USERS_INDEX,
-        ),
-    ],
-)
-async def test_new_indexes_are_used_by_their_queries(
-    tmp_path: Path, label: str, statement: str, expected_index: str
-) -> None:
-    path = make_schema_5(tmp_path / f"{label}.db")
+def _seed_scaled(path: Path) -> None:
+    """按生产型分布灌数据：候选只占总量一小部分，全表扫描要为绝大多数无关行付代价。"""
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(_SEED_SQL.replace(":total", str(_SCALED_ROWS)))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+async def _plans_of_real_statements(
+    database: SQLiteDatabase, repository_statement: Callable[[AsyncConnection], Awaitable[object]]
+) -> list[str]:
+    """跑一次真实仓储方法，返回它下发的每条语句的执行计划。"""
+
+    async def run() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            await repository_statement(uow.connection)
+
+    statements = await capture(database, run)
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+    return [line for plan in plans for line in plan]
+
+
+async def test_upgraded_indexes_are_used_by_real_repository_queries(tmp_path: Path) -> None:
+    """迁移交付的索引必须对运行期真实语句生效，且这些查询都不再整表扫描。
+
+    手写简化 SQL 做 EXPLAIN 会掩盖运行期实际绑定了什么：部分索引要求查询谓词与
+    索引谓词精确匹配，`IN (?, ?)` 这种绑定列表不匹配字面量谓词。因此这里升级一份
+    schema 5 库、灌入生产型分布，再对仓储真正下发的语句与参数做 EXPLAIN。
+    """
+    path = make_schema_5(tmp_path / "v5.db")
     await upgrade_database(path, now=FIXED_TIME)
+    _seed_scaled(path)
 
-    plan = rows(path, "EXPLAIN QUERY PLAN " + statement)
+    database = SQLiteDatabase(path)
+    try:
+        deletion = await _plans_of_real_statements(
+            database,
+            lambda connection: ContentRepository(connection).list_deletion_candidates(
+                owner="worker-a", now_ms=10_000
+            ),
+        )
+        pending_users = await _plans_of_real_statements(
+            database, lambda connection: AccountRepository(connection).list_pending_users()
+        )
+        pack_dispatch = await _plans_of_real_statements(
+            database,
+            lambda connection: PackRepository(connection).claim_next_pending(now_ms=10_000),
+        )
+    finally:
+        await database.close()
 
-    assert any(expected_index in str(row[-1]) for row in plan), (label, plan)
+    assert any(TOMBSTONE_INDEX in line for line in deletion), deletion
+    assert any(PENDING_INDEX in line for line in deletion), deletion
+    assert any(USERS_INDEX in line for line in pending_users), pending_users
+    assert any("ix_pack_jobs_dispatch" in line for line in pack_dispatch), pack_dispatch
+    for plan in (deletion, pending_users, pack_dispatch):
+        assert full_scans(plan) == [], plan
 
 
 async def test_tombstoned_query_no_longer_scans_the_whole_table(tmp_path: Path) -> None:
