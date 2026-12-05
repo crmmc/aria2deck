@@ -198,7 +198,7 @@ async def test_upgrade_backs_up_and_locks_only_placeholder_accounts(tmp_path: Pa
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 5
+    assert report.version == SCHEMA_VERSION == 6
     assert (report.active_accounts, report.locked_accounts) == (2, 1)
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.backup_path.name == "v2-pre-status-upgrade-20261126T083000Z.db"
@@ -213,7 +213,7 @@ async def test_upgrade_backs_up_and_locks_only_placeholder_accounts(tmp_path: Pa
         ("placeholder", "locked"),
         ("changed", "active"),
     ]
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     # schema 1 库走 1→2→3→4→5：账号状态回填、schema 3/4 新表与 schema 5 清理都要到位。
     assert rows(
         path, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attempt_manifests'"
@@ -361,7 +361,7 @@ def test_cli_reports_counts_and_refusals(
     assert "逐个重置密码" in first_run
 
     assert upgrade_module.main([]) == 0
-    assert "已是 schema 5" in capsys.readouterr().out
+    assert "已是 schema 6" in capsys.readouterr().out
 
     missing = tmp_path / "missing.db"
     monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(missing))
@@ -649,7 +649,7 @@ def test_module_entry_point_prints_usage() -> None:
     assert result.returncode == 0
     assert "aria2deck.infrastructure.sqlite.upgrade" in result.stdout
     assert "ARIA2DECK_DATABASE_PATH" in result.stdout
-    assert "schema 5" in result.stdout
+    assert "schema 6" in result.stdout
 
 
 async def _schema_1_with_real_hashes(path: Path) -> Path:

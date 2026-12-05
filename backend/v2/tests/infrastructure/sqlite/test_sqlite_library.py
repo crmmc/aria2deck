@@ -779,3 +779,207 @@ async def test_cleanup_user_claims_orphans_with_delete_lease(database: SQLiteDat
     assert record.deletion_state is ContentDeletionState.PENDING_DELETE
     assert record.delete_lease_owner == DELETE_LEASE_OWNER
     assert record.delete_lease_expires_at_ms == 100 + DELETE_LEASE_TTL_MS
+
+
+# --- 删除候选拆分：tombstoned / pending_delete 各走自己的部分索引 ---
+
+# 旧实现用一条 OR 查询。这里保留它的原文作为等价基准：拆分后的两段结果并集必须与它一致。
+_LEGACY_OR_CANDIDATES = """
+SELECT content_objects.id, content_objects.deletion_state, content_objects.storage_path,
+       content_objects.tombstone_path,
+       (SELECT count(*) FROM user_files
+        WHERE user_files.content_id = content_objects.id) AS reference_count
+FROM content_objects
+WHERE content_objects.deletion_state = 'tombstoned'
+   OR (content_objects.deletion_state = 'pending_delete'
+       AND (content_objects.delete_lease_owner = :owner
+            OR content_objects.delete_lease_owner IS NULL
+            OR content_objects.delete_lease_expires_at_ms <= :now_ms)
+       AND (content_objects.next_delete_attempt_at_ms IS NULL
+            OR content_objects.next_delete_attempt_at_ms <= :now_ms))
+ORDER BY content_objects.id
+"""
+
+
+async def _seed_deletion_states(database: SQLiteDatabase) -> None:
+    """覆盖候选判定的每个分支：两种非活跃状态 × 引用 × 租约 × 交接期限。
+
+    全部建行都在同一个工作单元里：池只有 2 条连接，嵌套 UoW 会自锁。
+    """
+    now_ms = 10_000
+    user_id = await create_user(database, "candidate-owner")
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = ContentRepository(uow.connection)
+
+        async def make(index: int) -> int:
+            return await repository.create_object(
+                kind="file",
+                digest=_digest(index),
+                size=10,
+                storage_path=f"objects/{index}",
+                now_ms=now_ms,
+            )
+
+        # active 且无引用：不在候选集合里，只作对照。
+        active_id = await make(1)
+        assert active_id == 1
+        held_lease = await make(2)
+        free_lease = await make(3)
+        expired_lease = await make(4)
+        other_owner = await make(5)
+        referenced = await make(6)
+        handoff = await make(7)
+        tombstoned = await make(8)
+        tombstoned_with_handoff = await make(9)
+        await repository.add_user_file(
+            user_id=user_id, content_id=referenced, display_name="kept.bin", now_ms=now_ms
+        )
+        for content_id, owner, ttl in (
+            (held_lease, "worker-a", 60_000),
+            (free_lease, "worker-a", 60_000),
+            (expired_lease, "worker-a", 1),
+            (other_owner, "worker-b", 60_000),
+            (handoff, "worker-a", 60_000),
+            (tombstoned, "worker-a", 60_000),
+            (tombstoned_with_handoff, "worker-a", 60_000),
+        ):
+            assert await repository.claim_orphan_delete(
+                content_id, now_ms=now_ms, lease_owner=owner, lease_ttl_ms=ttl
+            )
+        # 有引用的内容 claim_orphan_delete 会拒绝（引用未排空），直接落状态模拟「已排空后又被引用」。
+        await uow.connection.execute(
+            text(
+                "UPDATE content_objects SET deletion_state = 'pending_delete', "
+                "delete_lease_owner = 'worker-a', delete_lease_expires_at_ms = :expires "
+                "WHERE id = :id"
+            ),
+            {"expires": now_ms + 60_000, "id": referenced},
+        )
+        assert await repository.write_tombstone(tombstoned, owner="worker-a", now_ms=now_ms)
+        assert await repository.write_tombstone(
+            tombstoned_with_handoff, owner="worker-a", now_ms=now_ms
+        )
+
+    # 用一个独立的短工作单元调整租约与交接期限，避开嵌套 UoW。
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text(
+                "UPDATE content_objects SET delete_lease_owner = NULL, "
+                "delete_lease_expires_at_ms = NULL WHERE id = :id"
+            ),
+            {"id": free_lease},
+        )
+        await uow.connection.execute(
+            text("UPDATE content_objects SET next_delete_attempt_at_ms = :due WHERE id IN (:a, :b)"),
+            {"due": now_ms + 60_000, "a": handoff, "b": tombstoned_with_handoff},
+        )
+
+
+@pytest.mark.parametrize("owner", ["worker-a", "worker-b", "worker-c"])
+@pytest.mark.parametrize("now_ms", [10_000, 10_500, 20_000])
+async def test_deletion_candidates_match_the_legacy_or_query(
+    database: SQLiteDatabase, owner: str, now_ms: int
+) -> None:
+    """拆分只改查询形状：同一份数据、同一组参数下候选集合必须与旧 OR 查询完全一致。"""
+    await _seed_deletion_states(database)
+
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = ContentRepository(uow.connection)
+        actual = await repository.list_deletion_candidates(owner=owner, now_ms=now_ms)
+        legacy_rows = (
+            await uow.connection.execute(
+                text(_LEGACY_OR_CANDIDATES), {"owner": owner, "now_ms": now_ms}
+            )
+        ).mappings().all()
+
+    actual_view = sorted(
+        (item.content_id, item.deletion_state.value, item.reference_count, item.tombstone_path)
+        for item in actual
+    )
+    legacy_view = sorted(
+        (
+            int(row["id"]),
+            str(row["deletion_state"]),
+            int(row["reference_count"]),
+            row["tombstone_path"],
+        )
+        for row in legacy_rows
+    )
+    assert actual_view == legacy_view
+
+
+async def test_deletion_candidates_cover_every_documented_branch(
+    database: SQLiteDatabase,
+) -> None:
+    """固定每个分支的期望归属，避免等价测试因两侧同时退化而失效。"""
+    await _seed_deletion_states(database)
+
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = ContentRepository(uow.connection)
+        # worker-a 在自己租约未过期时就看得到：自己持有（2）、他人持有但已过期（4）、
+        # 无人持有（3）、两个墓碑（8、9）；7 号交接期限 now+60s 未到，不进入候选。
+        owned = await repository.list_deletion_candidates(owner="worker-a", now_ms=10_000)
+        # worker-c 只能看无人持有（3）与墓碑（8、9）；2、5 号租约未过期且不是它的。
+        other = await repository.list_deletion_candidates(owner="worker-c", now_ms=10_000)
+        # 4 号租约 ttl=1，过期后任何人可接手。
+        after_expiry = await repository.list_deletion_candidates(
+            owner="worker-c", now_ms=10_002
+        )
+
+    assert sorted(item.content_id for item in owned) == [2, 3, 4, 6, 8, 9]
+    assert sorted(item.content_id for item in other) == [3, 8, 9]
+    assert sorted(item.content_id for item in after_expiry) == [3, 4, 8, 9]
+    # 引用计数是删除判定的输入：6 号仍有 user_files 引用，必须报 1 而不是恒为 0。
+    referenced = next(item for item in owned if item.content_id == 6)
+    assert referenced.reference_count == 1
+    assert all(item.reference_count == 0 for item in owned if item.content_id != 6)
+    # 7 号交接期限未到，只有在期限后一轮才出现。
+    async with SQLiteUnitOfWork(database) as uow:
+        later = await ContentRepository(uow.connection).list_deletion_candidates(
+            owner="worker-a", now_ms=70_000
+        )
+    assert 7 in {item.content_id for item in later}
+    assert 1 not in {item.content_id for item in later}
+
+
+async def test_deletion_candidate_queries_use_partial_indexes(
+    database: SQLiteDatabase,
+) -> None:
+    """两段查询各自命中自己的部分索引：EXPLAIN 不允许出现整表扫描。"""
+    await _seed_deletion_states(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = ContentRepository(uow.connection)
+        await repository.list_deletion_candidates(owner="worker-a", now_ms=10_000)
+        plan_rows = (
+            await uow.connection.execute(
+                text(
+                    "EXPLAIN QUERY PLAN SELECT content_objects.id, content_objects.deletion_state "
+                    "FROM content_objects WHERE content_objects.deletion_state = 'tombstoned'"
+                )
+            )
+        ).all()
+        pending_plan = (
+            await uow.connection.execute(
+                text(
+                    "EXPLAIN QUERY PLAN SELECT content_objects.id, content_objects.deletion_state "
+                    "FROM content_objects WHERE content_objects.deletion_state = 'pending_delete' "
+                    "AND (content_objects.next_delete_attempt_at_ms IS NULL "
+                    "OR content_objects.next_delete_attempt_at_ms <= :now_ms)"
+                ),
+                {"now_ms": 10_000},
+            )
+        ).all()
+
+    tombstone_plan = [str(row[3]) for row in plan_rows]
+    pending_plan_text = [str(row[3]) for row in pending_plan]
+    assert any(
+        "ix_content_objects_tombstoned" in line for line in tombstone_plan
+    ), tombstone_plan
+    assert any(
+        "ix_content_objects_pending_delete" in line for line in pending_plan_text
+    ), pending_plan_text
+    assert not any(
+        line.strip().startswith("SCAN content_objects\n")
+        or line.strip() == "SCAN content_objects"
+        for line in tombstone_plan + pending_plan_text
+    ), (tombstone_plan, pending_plan_text)

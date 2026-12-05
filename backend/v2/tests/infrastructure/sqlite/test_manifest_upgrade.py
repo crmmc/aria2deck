@@ -212,7 +212,7 @@ async def test_v2_library_upgrades_to_v3_without_touching_existing_rows(tmp_path
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 5
+    assert report.version == SCHEMA_VERSION == 6
     assert (report.active_accounts, report.locked_accounts) == (2, 0)
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.backup_path.name == "v2-pre-status-upgrade-20261127T020000Z.db"
@@ -227,7 +227,7 @@ async def test_v2_library_upgrades_to_v3_without_touching_existing_rows(tmp_path
     } == before_counts
     assert after_counts[MANIFESTS] == 0
     assert after_counts[LINK_TOKENS] == 0
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert rows(
         path,
         "SELECT id, username, password_hash, quota_bytes, status FROM users ORDER BY id",
@@ -304,9 +304,9 @@ async def test_repeating_the_upgrade_never_applies_step_three_twice(tmp_path: Pa
 
     assert second.changed is False
     assert second.backup_path is None
-    assert second.version == 5
+    assert second.version == 6
     assert len(backups(path)) == 1
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     # 幂等重跑既不重复建表，也不丢表里的数据。
     assert rows(path, "SELECT COUNT(*) FROM sqlite_master WHERE name = ?", (MANIFESTS,)) == [(1,)]
     assert table_names(path).count(MANIFESTS) == 1
@@ -385,7 +385,7 @@ async def test_failed_step_three_rolls_back_and_leaves_a_valid_schema_2(
     # 修好之后再跑一次只补做 2→3→4→5，不需要重来。
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert MANIFESTS in table_names(path)
     assert LINK_TOKENS in table_names(path)
 
@@ -411,7 +411,7 @@ async def test_step_three_detects_pre_existing_foreign_key_damage(tmp_path: Path
     assert rows(path, "SELECT schema_version FROM schema_meta") == [(2,)]
 
 
-def test_cli_reports_schema_5(
+def test_cli_reports_the_current_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = asyncio.run(make_schema_2(tmp_path / "v2.db"))
@@ -420,10 +420,10 @@ def test_cli_reports_schema_5(
     assert upgrade_module.main([]) == 0
     first = capsys.readouterr().out
     assert "升级前备份" in first
-    assert "数据库已升级到 schema 5。" in first
-    assert "schema 版本: 5" in first
+    assert "数据库已升级到 schema 6。" in first
+    assert "schema 版本: 6" in first
 
     assert upgrade_module.main([]) == 0
     second = capsys.readouterr().out
-    assert "数据库已是 schema 5，无需升级。" in second
+    assert "数据库已是 schema 6，无需升级。" in second
     assert "升级前备份" not in second

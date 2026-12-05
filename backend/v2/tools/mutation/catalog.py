@@ -263,6 +263,27 @@ MUTANTS: tuple[Mutant, ...] = (
             "异值冲突必须在备份前报错且库字节不变，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="删除候选丢失墓碑分支",
+        path="src/aria2deck/infrastructure/sqlite/repositories/content.py",
+        old=(
+            "        tombstoned = (\n"
+            "            await self.connection.execute(\n"
+            "                select(*columns).where(\n"
+            "                    content_objects.c.deletion_state == ContentDeletionState.TOMBSTONED\n"
+            "                )\n"
+            "            )\n"
+            "        ).all()"
+        ),
+        new="        tombstoned = ()",
+        tests=("tests/infrastructure/sqlite/test_sqlite_library.py",),
+        rationale=(
+            "拆分 OR 查询后 tombstoned 与 pending_delete 是两条独立分支：丢掉墓碑分支后，"
+            "已写墓碑的内容永远不会被 finalize，物理文件与 content_objects 行都留在盘上，"
+            "删除状态机卡在 tombstoned。等价测试把新实现的结果与旧 OR 查询逐行比对，"
+            "分支测试固定了墓碑必须进入候选，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。

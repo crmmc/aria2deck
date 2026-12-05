@@ -60,8 +60,23 @@ def _due(now_ms: int) -> ColumnElement[bool]:
     )
 
 
+def _dispatch_indexed() -> ColumnElement[bool]:
+    """复述 `ix_pack_jobs_dispatch` 的部分索引条件。
+
+    SQLite 只有在查询 WHERE 蕴含索引的 WHERE 时才用部分索引；`status = 'packing'`
+    单独出现无法证明落在 `status IN ('pending','packing')` 之内，计划退化为全表扫描。
+    这里加的是恒真的合取项，候选集合不变。
+    """
+    return pack_jobs.c.status.in_((PackStatus.PENDING, PackStatus.PACKING))
+
+
 def _no_packing_exists() -> ColumnElement[bool]:
-    return not_(select(pack_jobs.c.id).where(pack_jobs.c.status == PackStatus.PACKING).exists())
+    return not_(
+        select(pack_jobs.c.id)
+        .where(pack_jobs.c.status == PackStatus.PACKING)
+        .where(_dispatch_indexed())
+        .exists()
+    )
 
 
 class PackRepository:
@@ -296,7 +311,10 @@ class PackRepository:
         """Claim the oldest due pending job; a global packing job blocks new claims."""
         busy = (
             await self.connection.execute(
-                select(pack_jobs.c.id).where(pack_jobs.c.status == PackStatus.PACKING).limit(1)
+                select(pack_jobs.c.id)
+                .where(pack_jobs.c.status == PackStatus.PACKING)
+                .where(_dispatch_indexed())
+                .limit(1)
             )
         ).first()
         if busy is not None:
@@ -305,7 +323,9 @@ class PackRepository:
             await self.connection.execute(
                 select(pack_jobs.c.id)
                 .where(pack_jobs.c.status == PackStatus.PENDING)
+                .where(_dispatch_indexed())
                 .where(_due(now_ms))
+                # 保留 ORDER BY id：去掉它会改变多个到期候选之间的选取顺序。
                 .order_by(pack_jobs.c.id)
                 .limit(1)
             )

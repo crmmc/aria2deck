@@ -428,12 +428,12 @@ async def test_schema_3_library_upgrades_to_4_without_touching_existing_rows(tmp
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 5
+    assert report.version == SCHEMA_VERSION == 6
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.backup_path.name == "v2-pre-status-upgrade-20261202T030000Z.db"
     assert rows(report.backup_path, "SELECT schema_version FROM schema_meta") == [(3,)]
     assert TOKENS not in table_names(report.backup_path)
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert rows(path, "SELECT id, username, password_hash, quota_bytes FROM users") == before_users
     assert rows(path, "SELECT display_name FROM user_files") == [("a.bin",)]
     assert rows(path, "SELECT COUNT(*) FROM download_link_tokens") == [(0,)]
@@ -456,7 +456,7 @@ async def test_repeating_the_upgrade_never_applies_step_four_twice(tmp_path: Pat
 
     assert second.changed is False
     assert second.backup_path is None
-    assert second.version == 5
+    assert second.version == 6
     assert len(backup_paths(path)) == 1
     assert table_names(path).count(TOKENS) == 1
     assert rows(
@@ -536,7 +536,7 @@ async def test_failed_step_four_rolls_back_and_leaves_a_valid_schema_3(
     # 修好之后再跑一次只补做 3→4→5，不需要重来。
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert TOKENS in table_names(path)
 
 
@@ -565,7 +565,7 @@ async def test_failed_step_four_after_step_three_leaves_a_valid_schema_3(
 
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert TOKENS in table_names(path)
 
 

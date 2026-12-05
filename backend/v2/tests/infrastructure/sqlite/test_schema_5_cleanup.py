@@ -375,9 +375,9 @@ async def test_schema_4_upgrades_to_5_preserving_every_business_row(tmp_path: Pa
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == SCHEMA_VERSION == 5
+    assert report.version == SCHEMA_VERSION == 6
     assert (report.active_accounts, report.locked_accounts) == (1, 1)
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert rows(
         path, f'SELECT * FROM "{CONTENT_OBJECTS}" ORDER BY id'  # noqa: S608  # 内部常量表名
     ) == content_without_read_leases
@@ -489,9 +489,9 @@ async def test_repeating_the_upgrade_never_applies_step_five_twice(tmp_path: Pat
 
     assert second.changed is False
     assert second.backup_path is None
-    assert second.version == 5
+    assert second.version == 6
     assert len(backups(path)) == 1
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert stored_limits(path) == NEW_LIMITS
 
 
@@ -653,7 +653,7 @@ async def test_failure_after_the_content_copy_rolls_back_and_reruns(
 
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert "read_leases" not in column_names(path, CONTENT_OBJECTS)
 
 
@@ -679,7 +679,7 @@ async def test_step_five_failure_after_step_four_leaves_a_valid_schema_4(
 
     report = await upgrade_database(path, now=FIXED_TIME)
     assert report.changed is True
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert "read_leases" not in column_names(path, CONTENT_OBJECTS)
 
 
@@ -710,16 +710,18 @@ async def test_pre_existing_foreign_key_damage_is_refused_inside_the_transaction
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4])
-async def test_every_source_version_reaches_schema_5(tmp_path: Path, version: int) -> None:
+async def test_every_source_version_reaches_the_current_schema(
+    tmp_path: Path, version: int
+) -> None:
     path = await source_version_database(tmp_path / f"v{version}.db", version)
 
     report = await upgrade_database(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.version == 5
+    assert report.version == SCHEMA_VERSION == 6
     assert report.backup_path is not None
     assert rows(report.backup_path, "SELECT schema_version FROM schema_meta") == [(version,)]
-    assert rows(path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert rows(path, "SELECT schema_version FROM schema_meta") == [(6,)]
     assert await snapshot_of(path) == await _expected_snapshot()
     assert "read_leases" not in column_names(path, CONTENT_OBJECTS)
     database = SQLiteDatabase(path)
@@ -759,7 +761,7 @@ async def test_upgraded_database_accepts_settings_writes_after_a_restart(tmp_pat
         await database.close()
 
 
-def test_cli_describes_the_schema_5_chain(
+def test_cli_describes_the_current_schema_chain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = make_schema_4(tmp_path / "v4.db")
@@ -768,18 +770,18 @@ def test_cli_describes_the_schema_5_chain(
     assert upgrade_module.main([]) == 0
     first = capsys.readouterr().out
     assert "升级前备份" in first
-    assert "数据库已升级到 schema 5。" in first
-    assert "schema 版本: 5" in first
+    assert "数据库已升级到 schema 6。" in first
+    assert "schema 版本: 6" in first
 
     assert upgrade_module.main([]) == 0
     second = capsys.readouterr().out
-    assert "数据库已是 schema 5，无需升级。" in second
+    assert "数据库已是 schema 6，无需升级。" in second
     assert "升级前备份" not in second
 
 
-def test_help_text_names_the_supported_chain_and_schema_5() -> None:
+def test_help_text_names_the_supported_chain_and_current_schema() -> None:
     parser_text = upgrade_module.__doc__ or ""
-    assert "schema 5" in parser_text
+    assert "schema 6" in parser_text
     with pytest.raises(SystemExit):
         upgrade_module.main(["--help"])
 

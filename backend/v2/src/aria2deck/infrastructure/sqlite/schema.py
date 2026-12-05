@@ -20,7 +20,7 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 metadata = MetaData()
 
 schema_meta = Table(
@@ -489,6 +489,14 @@ Index(
     content_objects.c.next_delete_attempt_at_ms,
     sqlite_where=content_objects.c.deletion_state == "pending_delete",
 )
+# 删除 worker 每秒查一次候选：tombstoned 与 pending_delete 各走自己的部分索引，
+# 否则前导 OR 会让两者都退化为全表扫描。索引列取 deletion_state，让计划器把等值条件
+# 当作 SEARCH 而非整段索引 SCAN（只列 id 时即便部分索引更小，规划器也只能顺序扫）。
+Index(
+    "ix_content_objects_tombstoned",
+    content_objects.c.deletion_state,
+    sqlite_where=content_objects.c.deletion_state == "tombstoned",
+)
 Index(
     "ix_pack_jobs_dispatch",
     pack_jobs.c.status,
@@ -497,6 +505,11 @@ Index(
 )
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
 Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
+Index(
+    "ix_users_pending_delete",
+    users.c.id,
+    sqlite_where=users.c.pending_delete.is_(True),
+)
 
 # 冻结/锁定/待删除/凭证代数变化必须与用户行同事务撤销：解冻或重启都不能复活旧链接。
 # 只挂在三列的 UPDATE 上，配额、显示名等无关改动不误删。

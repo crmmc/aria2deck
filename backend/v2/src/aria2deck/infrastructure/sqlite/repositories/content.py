@@ -597,31 +597,42 @@ class ContentRepository:
     async def list_deletion_candidates(
         self, *, owner: str, now_ms: int
     ) -> list[DeletionCandidate]:
+        """tombstoned 与 pending_delete 分开查：单条 OR 会让两个部分索引都失效。
+
+        `deletion_state = 'tombstoned' OR (deletion_state = 'pending_delete' AND ...)` 的前导 OR
+        使优化器无法使用任一条件索引，退化为 `SCAN content_objects` 并对每行做一次关联计数；
+        这条查询每秒执行一次。拆开后两条各自命中自己的部分索引
+        （`ix_content_objects_tombstoned` / `ix_content_objects_pending_delete`），
+        候选集合与旧实现一致：两者互斥的删除状态取并集。
+        """
         references = self._reference_count_subquery()
-        rows = (
+        columns = (
+            content_objects.c.id,
+            content_objects.c.deletion_state,
+            content_objects.c.storage_path,
+            content_objects.c.tombstone_path,
+            references.label("reference_count"),
+        )
+        tombstoned = (
             await self.connection.execute(
-                select(
-                    content_objects.c.id,
-                    content_objects.c.deletion_state,
-                    content_objects.c.storage_path,
-                    content_objects.c.tombstone_path,
-                    references.label("reference_count"),
-                ).where(
+                select(*columns).where(
+                    content_objects.c.deletion_state == ContentDeletionState.TOMBSTONED
+                )
+            )
+        ).all()
+        pending = (
+            await self.connection.execute(
+                select(*columns).where(
+                    content_objects.c.deletion_state == ContentDeletionState.PENDING_DELETE,
                     or_(
-                        content_objects.c.deletion_state == ContentDeletionState.TOMBSTONED,
-                        and_(
-                            content_objects.c.deletion_state == ContentDeletionState.PENDING_DELETE,
-                            or_(
-                                content_objects.c.delete_lease_owner == owner,
-                                content_objects.c.delete_lease_owner.is_(None),
-                                content_objects.c.delete_lease_expires_at_ms <= now_ms,
-                            ),
-                            or_(
-                                content_objects.c.next_delete_attempt_at_ms.is_(None),
-                                content_objects.c.next_delete_attempt_at_ms <= now_ms,
-                            ),
-                        ),
-                    )
+                        content_objects.c.delete_lease_owner == owner,
+                        content_objects.c.delete_lease_owner.is_(None),
+                        content_objects.c.delete_lease_expires_at_ms <= now_ms,
+                    ),
+                    or_(
+                        content_objects.c.next_delete_attempt_at_ms.is_(None),
+                        content_objects.c.next_delete_attempt_at_ms <= now_ms,
+                    ),
                 )
             )
         ).all()
@@ -633,7 +644,9 @@ class ContentRepository:
                 tombstone_path=row.tombstone_path,
                 reference_count=int(row.reference_count),
             )
-            for row in rows
+            # 按 content_id 归并：旧实现是一条 `SCAN content_objects`，输出天然是 rowid 升序，
+            # 而处理顺序决定同一轮内的物理删除次序，必须保持不变。
+            for row in sorted((*tombstoned, *pending), key=lambda item: int(item.id))
         ]
 
     async def acquire_or_reclaim(
