@@ -1,6 +1,8 @@
 server {
     listen ${ARIA2DECK_LISTEN_PORT} ssl;
+    listen ${ARIA2DECK_LISTEN_PORT} quic reuseport;
     http2 on;
+    add_header Alt-Svc 'h3=":${ARIA2DECK_LISTEN_PORT}"; ma=86400' always;
     server_name ${ARIA2DECK_DOMAIN};
     ssl_certificate /etc/nginx/tls/cert.pem;
     ssl_certificate_key /etc/nginx/tls/key.pem;

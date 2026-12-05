@@ -116,6 +116,8 @@ make docker-up
 
 证书与私钥使用宿主机绝对路径，以只读方式挂载，私钥权限必须为 `0400` 或 `0600`。需要修改 HTTPS 端口时，再设置 `ARIA2DECK_HTTPS_PORT`。TLS 与自定义端口统一通过 `make docker-up` 或 `deploy/nginx/up.sh` 启动，由脚本选择唯一发布端口。
 
+TLS 入口在同一端口同时支持 HTTP/2 与 HTTP/3（QUIC），并通过 `Alt-Svc` 向客户端宣告。默认桥接模式为该端口同时发布 TCP 与 UDP 映射，host 网络模式由 Nginx 直接监听宿主机端口。除在宿主机防火墙放行同一端口的 TCP 与 UDP 之外，不需要其他应用配置；UDP 未放行时客户端自动继续使用 HTTP/2 或 HTTP/1.1。
+
 生产环境使用 host 网络时，启动命令为：
 
 ```bash

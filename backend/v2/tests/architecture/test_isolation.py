@@ -175,6 +175,57 @@ def test_nginx_preserves_request_body_and_file_error_contracts() -> None:
     assert '"code":"internal_error"' in locations
 
 
+def _gateway_service(compose: str) -> str:
+    return compose.split("\n  gateway:\n", 1)[1].split("\n  app:\n", 1)[0]
+
+
+def _gateway_published_ports(compose: str) -> list[str]:
+    block = _gateway_service(compose).split("\n    ports:\n", 1)[1]
+    block = block.split("\n    healthcheck:", 1)[0]
+    return [
+        line.strip().removeprefix("- ").strip('"')
+        for line in block.splitlines()
+        if line.strip()
+    ]
+
+
+def test_https_entry_serves_http3_alongside_http2_on_same_port() -> None:
+    https_template = (
+        REPO_ROOT / "deploy" / "nginx" / "templates" / "https.conf.template"
+    ).read_text(encoding="utf-8")
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    host_compose = (
+        REPO_ROOT / "deploy" / "nginx" / "host-network.compose.yaml"
+    ).read_text(encoding="utf-8")
+    port = "${ARIA2DECK_LISTEN_PORT}"
+
+    assert f"listen {port} ssl;" in https_template
+    assert f"listen {port} quic reuseport;" in https_template
+    assert "http2 on;" in https_template
+    alt_svc = f'''add_header Alt-Svc 'h3=":{port}"; ma=86400' always;'''
+    assert alt_svc in https_template
+    assert "ssl_early_data" not in https_template
+
+    gateway = _gateway_service(compose)
+    image_digest = "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
+    assert f"    image: nginx:1.30.7-alpine@{image_digest}\n" in gateway
+    listen_port_source = re.search(r"^      ARIA2DECK_LISTEN_PORT: (.+)$", gateway, re.MULTILINE)
+    assert listen_port_source is not None
+    assert listen_port_source.group(1) == '"${ARIA2DECK_GATEWAY_PORT:-80}"'
+
+    published = _gateway_published_ports(compose)
+    tcp_ports = [entry for entry in published if not entry.endswith("/udp")]
+    udp_ports = [entry for entry in published if entry.endswith("/udp")]
+    assert len(tcp_ports) == 1
+    assert len(udp_ports) == 1
+    assert udp_ports[0].removesuffix("/udp") == tcp_ports[0]
+    assert "${ARIA2DECK_GATEWAY_PORT:-80}" in tcp_ports[0]
+
+    gateway_override = host_compose.split("\n  gateway:\n", 1)[1].split("\n  app:\n", 1)[0]
+    assert "    network_mode: host" in gateway_override
+    assert "    ports: !reset []" in gateway_override
+
+
 def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
