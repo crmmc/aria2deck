@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row, RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlalchemy.sql import ColumnElement, Select
+from sqlalchemy.sql import ColumnElement, Join, Select
 
 from ....application.downloads.models import (
     AttemptRecord,
@@ -26,6 +26,7 @@ from ....domain.downloads import (
     EXTERNAL_PAUSED,
     LIVE_ATTEMPT_STATUSES,
     LIVE_SUBSCRIPTION_STATUSES,
+    SYSTEM_PAUSE_CODES,
     TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
     SubscriptionStatus,
@@ -73,6 +74,22 @@ _EFFECTIVE_TASK_STATUS = case(
         for attempt, subscription in ATTEMPT_TERMINAL_TO_SUBSCRIPTION.items()
     ],
     else_=task_subscriptions.c.status,
+)
+
+# 统计口径的状态：投影会把「系统暂停码 + 有效状态 paused」记成 queued（等待放行阶段），
+# 计数必须跟着投影走；直接按 _EFFECTIVE_TASK_STATUS 分组会把这类任务算成 paused。
+# 调整只会 paused → queued，其余状态原样透传，所以「有效状态为 active」的判定不受影响。
+_STAT_TASK_STATUS = case(
+    (
+        and_(
+            func.coalesce(
+                task_subscriptions.c.error_code, download_attempts.c.error_code
+            ).in_(sorted(SYSTEM_PAUSE_CODES)),
+            _EFFECTIVE_TASK_STATUS == SubscriptionStatus.PAUSED.value,
+        ),
+        SubscriptionStatus.QUEUED.value,
+    ),
+    else_=_EFFECTIVE_TASK_STATUS,
 )
 
 
@@ -305,7 +322,15 @@ class DownloadRepository:
         return int(result.inserted_primary_key[0])
 
     @staticmethod
-    def _task_query() -> Select[Any]:
+    def _task_join() -> Join:
+        """任务与提交尝试的内连接：任务查询与统计聚合共用同一份关联定义。"""
+        return task_subscriptions.join(
+            download_attempts,
+            download_attempts.c.id == task_subscriptions.c.attempt_id,
+        )
+
+    @classmethod
+    def _task_query(cls) -> Select[Any]:
         return (
             select(
                 task_subscriptions.c.id.label("task_id"),
@@ -326,12 +351,7 @@ class DownloadRepository:
                     task_subscriptions.c.error_code, download_attempts.c.error_code
                 ).label("error_code"),
             )
-            .select_from(
-                task_subscriptions.join(
-                    download_attempts,
-                    download_attempts.c.id == task_subscriptions.c.attempt_id,
-                )
-            )
+            .select_from(cls._task_join())
         )
 
     @staticmethod
@@ -379,6 +399,40 @@ class DownloadRepository:
             .order_by(
                 column.asc() if ascending else column.desc(),
                 task_subscriptions.c.id.asc() if ascending else task_subscriptions.c.id.desc(),
+            )
+        )
+        return [self._task(row) for row in result.mappings().all()]
+
+    async def count_tasks_by_status(self, *, user_id: int) -> dict[SubscriptionStatus, int]:
+        """按投影口径的有效状态分组计数：SQL 只回聚合行，不回任务明细。"""
+        rows = (
+            await self.connection.execute(
+                select(
+                    _STAT_TASK_STATUS.label("task_status"),
+                    func.count().label("total"),
+                )
+                .select_from(self._task_join())
+                .where(task_subscriptions.c.user_id == user_id)
+                .group_by(_STAT_TASK_STATUS)
+            )
+        ).all()
+        return {SubscriptionStatus(row.task_status): int(row.total) for row in rows}
+
+    async def list_active_tasks(self, *, user_id: int) -> list[DownloadRecord]:
+        """有效状态为 active 的任务：统计时唯一需要逐条投影求速度的集合。
+
+        `effective == active` 精确等价于「订阅是 active 且尝试不是终态」：订阅终态优先
+        返回订阅态，尝试终态映射成终态，其余情况返回订阅态。写成两个等值/不等值条件
+        后能用上 `(user_id, status)` 索引前缀，不必为该用户的历史行逐行求值 CASE。
+        """
+        result = await self.connection.execute(
+            self._task_query()
+            .where(task_subscriptions.c.user_id == user_id)
+            .where(task_subscriptions.c.status == SubscriptionStatus.ACTIVE.value)
+            .where(
+                download_attempts.c.status.not_in(
+                    [attempt.value for attempt in ATTEMPT_TERMINAL_TO_SUBSCRIPTION]
+                )
             )
         )
         return [self._task(row) for row in result.mappings().all()]

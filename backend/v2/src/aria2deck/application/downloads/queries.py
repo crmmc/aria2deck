@@ -43,6 +43,12 @@ class DownloadReadRepository(Protocol):
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord: ...
 
+    async def count_tasks_by_status(
+        self, *, user_id: int
+    ) -> dict[SubscriptionStatus, int]: ...
+
+    async def list_active_tasks(self, *, user_id: int) -> list[DownloadRecord]: ...
+
     async def list_active_physical(self) -> list[PhysicalDownload]: ...
 
 
@@ -203,16 +209,18 @@ class DownloadQueryService:
         return visible_space(quota, machine_available_bytes=headroom)
 
     async def stats(self, *, user_id: int) -> TaskStats:
+        """状态计数在 SQL 聚合，只有活跃任务逐条投影求速度（速度只在内存观测里）。"""
         async with self.uow_factory() as uow:
-            records = await self.repository_factory(uow).list_tasks(user_id=user_id)
+            repository = self.repository_factory(uow)
+            grouped = await repository.count_tasks_by_status(user_id=user_id)
+            active = await repository.list_active_tasks(user_id=user_id)
             quota = await self.account_repository_factory(uow).get_quota(user_id)
-        tasks = [self.projector.project(record) for record in records]
         counts = {status: 0 for status in SubscriptionStatus}
-        for task in tasks:
-            counts[task.status] += 1
+        counts.update(grouped)
+        tasks = [self.projector.project(record) for record in active]
         return TaskStats(
             counts=counts,
-            total=len(tasks),
+            total=sum(counts.values()),
             download_speed=sum(task.download_speed for task in tasks),
             upload_speed=sum(task.upload_speed for task in tasks),
             quota=quota,

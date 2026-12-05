@@ -308,6 +308,47 @@ MUTANTS: tuple[Mutant, ...] = (
             "新测试对仓储真正下发的语句与参数做 EXPLAIN 并断言命中该索引，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="stats系统暂停记成已暂停",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old=(
+            "        SubscriptionStatus.QUEUED.value,\n"
+            "    ),\n"
+            "    else_=_EFFECTIVE_TASK_STATUS,\n"
+            ")"
+        ),
+        new=(
+            "        _EFFECTIVE_TASK_STATUS,\n"
+            "    ),\n"
+            "    else_=_EFFECTIVE_TASK_STATUS,\n"
+            ")"
+        ),
+        tests=("tests/application/test_download_stats.py",),
+        rationale=(
+            "统计 CASE 里把 paused 调整成 queued 的那一步是投影语义的唯一复刻点：去掉后"
+            "admission_paused / metadata_admission_paused 的暂停任务被算成 paused，"
+            "而用户界面（列表、RPC globalStat）都显示排队中，两者计数不一致。"
+            "等价测试逐字段比较新旧 TaskStats，暂停夹具专门覆盖这两种系统暂停码，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="stats活跃筛选漏掉尝试终态",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old=(
+            "            .where(\n"
+            "                download_attempts.c.status.not_in(\n"
+            "                    [attempt.value for attempt in ATTEMPT_TERMINAL_TO_SUBSCRIPTION]\n"
+            "                )\n"
+            "            )"
+        ),
+        new="            .where(download_attempts.c.status.is_not(None))",
+        tests=("tests/application/test_download_stats.py",),
+        rationale=(
+            "活跃筛选是 `_EFFECTIVE_TASK_STATUS == active` 的等价改写：订阅 active 且尝试"
+            "非终态。去掉尝试终态那一条后，已完成的尝试仍会被算成活跃，脏观测中的速度被"
+            "计进统计，而列表与 RPC 显示的是已完成。穷举测试覆盖 8x7 状态组合，必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。
