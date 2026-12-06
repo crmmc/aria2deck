@@ -8,6 +8,7 @@ from sqlalchemy import text
 from aria2deck.domain.content import ContentDeletionState
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_OWNER,
     DELETE_LEASE_TTL_MS,
@@ -32,6 +33,7 @@ def _worker(database: SQLiteDatabase, clock: FakeClock, store: FakeStore):
 
     return ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,

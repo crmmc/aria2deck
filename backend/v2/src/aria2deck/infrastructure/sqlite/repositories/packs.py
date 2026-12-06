@@ -318,8 +318,8 @@ class PackRepository:
             for row in rows
         ]
 
-    async def claim_next_pending(self, *, now_ms: int) -> int | None:
-        """Claim the oldest due pending job; a global packing job blocks new claims."""
+    async def next_due_pending_id(self, *, now_ms: int) -> int | None:
+        """认领查找：全局有 packing 任务时不出候选。只读预判与 claim_next_pending 共用。"""
         busy = (
             await self.connection.execute(
                 select(pack_jobs.c.id)
@@ -341,11 +341,16 @@ class PackRepository:
                 .limit(1)
             )
         ).first()
+        return None if candidate is None else int(candidate.id)
+
+    async def claim_next_pending(self, *, now_ms: int) -> int | None:
+        """Claim the oldest due pending job; a global packing job blocks new claims."""
+        candidate = await self.next_due_pending_id(now_ms=now_ms)
         if candidate is None:
             return None
         result = await self.connection.execute(
             update(pack_jobs)
-            .where(pack_jobs.c.id == int(candidate.id))
+            .where(pack_jobs.c.id == candidate)
             .where(pack_jobs.c.status == PackStatus.PENDING)
             .where(_due(now_ms))
             .where(_no_packing_exists())
@@ -358,7 +363,7 @@ class PackRepository:
                 updated_at_ms=now_ms,
             )
         )
-        return int(candidate.id) if result.rowcount == 1 else None
+        return candidate if result.rowcount == 1 else None
 
     async def update_step(
         self, pack_id: int, *, from_step: PackStep, to_step: PackStep, now_ms: int

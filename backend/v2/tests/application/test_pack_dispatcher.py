@@ -22,6 +22,7 @@ from aria2deck.infrastructure.archive_writer import ArchiveWriter
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.pack_writer import PackWriterControl
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
@@ -293,6 +294,7 @@ def make_dispatcher(
     resolved_repository = repository_factory or (lambda uow: PackRepository(uow.connection))
     return PackDispatcher(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=resolved_repository,
         quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
         writer=writer or ArchiveWriter(),
@@ -1534,6 +1536,7 @@ async def test_register_failure_reaps_the_new_task(tmp_path: Path) -> None:
     control = ExplodingControl()
     dispatcher = PackDispatcher(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: PackRepository(uow.connection),
         quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
         writer=RecordingWriter(),

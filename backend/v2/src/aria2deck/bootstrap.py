@@ -100,6 +100,7 @@ from .infrastructure.pack_writer import PackWriterControl
 from .infrastructure.security import CredentialManager
 from .infrastructure.sqlite.bootstrap import database_is_ready, initialize_database
 from .infrastructure.sqlite.engine import SQLiteDatabase
+from .infrastructure.sqlite.read_session import SQLiteReadSession
 from .infrastructure.sqlite.repositories.accounts import AccountRepository
 from .infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_OWNER,
@@ -138,6 +139,9 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
 
     def uow_factory() -> SQLiteUnitOfWork:
         return SQLiteUnitOfWork(database)
+
+    def read_factory() -> SQLiteReadSession:
+        return SQLiteReadSession(database)
 
     def account_repository(uow: UnitOfWork) -> AccountRepository:
         return AccountRepository(cast(AsyncConnection, uow.connection))
@@ -334,6 +338,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     library_deletion = ContentDeletionWorker(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=content_repository,
         content_store=content_store,
         clock_ms=_clock_ms,
@@ -391,6 +396,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     pack_dispatcher = PackDispatcher(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=pack_repository,
         quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
         writer=ArchiveWriter(),

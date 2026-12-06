@@ -78,6 +78,8 @@ class PackRepositoryPort(Protocol):
 
     async def claim_next_pending(self, *, now_ms: int) -> int | None: ...
 
+    async def next_due_pending_id(self, *, now_ms: int) -> int | None: ...
+
     async def update_step(
         self, pack_id: int, *, from_step: PackStep, to_step: PackStep, now_ms: int
     ) -> bool: ...
@@ -155,6 +157,7 @@ class PackDispatcher:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         quota_repository_factory: QuotaRepositoryFactory,
         writer: ArchiveWriterPort,
@@ -166,6 +169,7 @@ class PackDispatcher:
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.quota_repository_factory = quota_repository_factory
         self.writer = writer
@@ -249,12 +253,17 @@ class PackDispatcher:
             logger.warning("关停期间的停止等待被中断 pack_id=%s 保留现场", pack_id)
 
     async def _claim(self) -> int | None:
+        now_ms = self.clock_ms()
+        # 只读预判：没有到期候选就不开写事务；认领 UPDATE 内仍重申 due 与全局无 packing。
+        async with self.read_factory() as read:
+            if await self.repository_factory(read).next_due_pending_id(now_ms=now_ms) is None:
+                return None
         async with self.uow_factory() as uow:
-            return await self.repository_factory(uow).claim_next_pending(now_ms=self.clock_ms())
+            return await self.repository_factory(uow).claim_next_pending(now_ms=now_ms)
 
     async def _resume_packing_jobs(self) -> None:
-        async with self.uow_factory() as uow:
-            jobs = await self.repository_factory(uow).list_packing_jobs()
+        async with self.read_factory() as read:
+            jobs = await self.repository_factory(read).list_packing_jobs()
         for job in jobs:
             if not self.writer_control.allows_resume(job.id):
                 # 本进程仍在停止/已请求停止：保持 packing 与单活跃槽位，不得自动重排。
