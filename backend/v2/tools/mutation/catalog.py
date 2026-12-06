@@ -54,7 +54,7 @@ MUTANTS: tuple[Mutant, ...] = (
         new="        return None  # type: ignore[return-value]",
         tests=("tests/api/test_auth.py", "tests/api/test_files.py"),
         rationale=(
-            "认证守卫放行匿名是越权风险最高的一处��删除后未认证请求应返回 401 却会进入业务逻辑。"
+            "认证守卫放行匿名是越权风险最高的一处，删除后未认证请求应返回 401 却会进入业务逻辑。"
         ),
     ),
     Mutant(
@@ -246,26 +246,135 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
-        name="settings-schema-cleanup 迁移异值冲突不拒绝",
-        path="src/aria2deck/infrastructure/sqlite/upgrade.py",
+        name="删除候选丢失墓碑分支",
+        path="src/aria2deck/infrastructure/sqlite/repositories/content.py",
         old=(
-            "        if canonical in converted and converted[canonical] != value:\n"
-            '            raise _refuse(f"下载连接数配置包含冲突字段：{key}")'
+            "        tombstoned = (\n"
+            "            await self.connection.execute(\n"
+            "                select(*columns).where(\n"
+            "                    content_objects.c.deletion_state == ContentDeletionState.TOMBSTONED\n"
+            "                )\n"
+            "            )\n"
+            "        ).all()"
         ),
-        new="        if False:\n            pass",
-        tests=("tests/infrastructure/sqlite/test_schema_5_cleanup.py",),
+        new="        tombstoned = ()",
+        tests=("tests/infrastructure/sqlite/test_sqlite_library.py",),
         rationale=(
-            "旧键 authenticated_per_user_connections 与目标键 per_ip_connections 同时存在且值不同时，"
-            "迁移无法知道哪个是用户真实意图；去掉该保护会导致后出现者静默覆盖前一个值，"
-            "用户自定义的下载并发上限被无声改写成另一个数。"
-            "`test_invalid_settings_are_refused_before_the_backup_is_created` 的两个冲突参数"
-            "与 `test_any_source_version_rejects_conflicting_limits_before_the_backup` 断言"
-            "异值冲突必须在备份前报错且库字节不变，因此必须变红。"
+            "拆分 OR 查询后 tombstoned 与 pending_delete 是两条独立分支：丢掉墓碑分支后，"
+            "已写墓碑的内容永远不会被 finalize，物理文件与 content_objects 行都留在盘上，"
+            "删除状态机卡在 tombstoned。等价测试把新实现的结果与旧 OR 查询逐行比对，"
+            "分支测试固定了墓碑必须进入候选，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="pack_shape_index_unusable",
+        path="src/aria2deck/infrastructure/sqlite/repositories/packs.py",
+        old=(
+            "    return pack_jobs.c.status.in_(\n"
+            "        [\n"
+            "            bindparam(f\"dispatch_status_{index}\", status.value, type_=String, "
+            "literal_execute=True)\n"
+            "            for index, status in enumerate((PackStatus.PENDING, PackStatus.PACKING))\n"
+            "        ]\n"
+            "    )"
+        ),
+        new="    return pack_jobs.c.status.is_not(None)",
+        tests=("tests/infrastructure/sqlite/test_sqlite_packs.py",),
+        rationale=(
+            "这处合取项存在的唯一目的就是让 SQLite 认出查询落在 ix_pack_jobs_dispatch 的部分索引"
+            "谓词内。换成 status IS NOT NULL 后条件恒为真、候选集合完全不变，功能测试照样绿，"
+            "但计划退回 SCAN pack_jobs，忙检与认领每秒各扫一次全表——这正是最初那版实现的问题。"
+            "新测试对仓储真正下发的语句与参数做 EXPLAIN 并断言命中该索引，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="stats系统暂停记成已暂停",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old=(
+            "        SubscriptionStatus.QUEUED.value,\n"
+            "    ),\n"
+            "    else_=_EFFECTIVE_TASK_STATUS,\n"
+            ")"
+        ),
+        new=(
+            "        _EFFECTIVE_TASK_STATUS,\n"
+            "    ),\n"
+            "    else_=_EFFECTIVE_TASK_STATUS,\n"
+            ")"
+        ),
+        tests=("tests/application/test_download_stats.py",),
+        rationale=(
+            "统计 CASE 里把 paused 调整成 queued 的那一步是投影语义的唯一复刻点：去掉后"
+            "admission_paused / metadata_admission_paused 的暂停任务被算成 paused，"
+            "而用户界面（列表、RPC globalStat）都显示排队中，两者计数不一致。"
+            "等价测试逐字段比较新旧 TaskStats，暂停夹具专门覆盖这两种系统暂停码，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="stats活跃筛选漏掉尝试终态",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old=(
+            "            .where(\n"
+            "                download_attempts.c.status.not_in(\n"
+            "                    [attempt.value for attempt in ATTEMPT_TERMINAL_TO_SUBSCRIPTION]\n"
+            "                )\n"
+            "            )"
+        ),
+        new="            .where(download_attempts.c.status.is_not(None))",
+        tests=("tests/application/test_download_stats.py",),
+        rationale=(
+            "活跃筛选是 `_EFFECTIVE_TASK_STATUS == active` 的等价改写：订阅 active 且尝试"
+            "非终态。去掉尝试终态那一条后，已完成的尝试仍会被算成活跃，脏观测中的速度被"
+            "计进统计，而列表与 RPC 显示的是已完成。穷举测试覆盖 8x7 状态组合，必须变红。"
+        ),
+    ),
+    Mutant(
+        name="stats非终态计数漏掉补集过滤",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old=(
+            "                .where(task_subscriptions.c.user_id == user_id)\n"
+            "                .where(task_subscriptions.c.status.in_(_NON_TERMINAL_STATUS_VALUES))\n"
+            "                .group_by(_STAT_TASK_STATUS)"
+        ),
+        new=(
+            "                .where(task_subscriptions.c.user_id == user_id)\n"
+            "                .group_by(_STAT_TASK_STATUS)"
+        ),
+        tests=("tests/application/test_download_stats.py",),
+        rationale=(
+            "统计把计数拆成终态段与非终态段后，两段必须按状态互补划分。去掉非终态段的"
+            "补集过滤会让该段遍历该用户的全部行，终态计数被终态段与非终态段各算一次，"
+            "历史任务越多总数越大；等价测试逐字段比较新旧 TaskStats，数据库分布覆盖"
+            "「终态占绝大多数」，因此必须变红。"
+        ),
+    ),
+
+    Mutant(
+        name="升级索引步骤去掉IF NOT EXISTS",
+        path="src/aria2deck/infrastructure/sqlite/upgrade.py",
+        old='    return index_statement(name).replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)',
+        new="    return index_statement(name)",
+        tests=("tests/infrastructure/sqlite/test_startup_upgrade.py",),
+        rationale=(
+            "升级步骤必须可重复执行：进程在步骤中途中断后重启会重跑该步骤。去掉 IF NOT EXISTS "
+            "后，第二次执行同一步骤会因「index already exists」失败，启动将永久卡在升级上；"
+            "幂等重跑与中断续跑用例都会变红。"
+        ),
+    ),
+    Mutant(
+        name="启动跳过自动升级",
+        path="src/aria2deck/infrastructure/sqlite/bootstrap.py",
+        old="    try:\n        await upgrade_to_current(database.path)",
+        new="    try:\n        pass  # 变异：跳过自动升级",
+        tests=("tests/test_health.py", "tests/infrastructure/sqlite/test_startup_upgrade.py"),
+        rationale=(
+            "启动自动升级是本轮核心行为：跳过它，(5,0) 库不会被升级，随后的完整结构校验会因"
+            "缺列与缺索引拒绝启动；「升级后才服务」与启动升级用例都会变红。"
         ),
     ),
 )
 
-# 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。
+# 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。
 EXCLUDED: tuple[tuple[str, str], ...] = (
     ("改函数名", "只改名字未改行为，测试自然不受影响"),
     (

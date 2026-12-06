@@ -12,6 +12,8 @@ from aria2deck.infrastructure.sqlite import bootstrap as bootstrap_module
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database, validate_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.schema import (
+    SCHEMA_CURRENT,
+    SCHEMA_MINOR_VERSION,
     SCHEMA_VERSION,
     TARGET_TABLES,
     app_settings,
@@ -48,9 +50,14 @@ async def test_fresh_database_has_exact_target_tables_and_version(database: SQLi
         rows = (await connection.execute(text(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         ))).scalars().all()
-        version = (await connection.execute(text("SELECT schema_version FROM schema_meta"))).scalar_one()
+        version = (
+            await connection.execute(
+                text("SELECT schema_version, schema_minor FROM schema_meta")
+            )
+        ).one()
     assert set(rows) == EXPECTED_TABLES == set(TARGET_TABLES)
-    assert version == SCHEMA_VERSION
+    # 新库直接写程序版本 (major, minor)，不经过任何升级步骤。
+    assert (version[0], version[1]) == SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
     assert not hasattr(database, "migrate")
 
 
@@ -83,13 +90,13 @@ async def test_opening_an_existing_valid_database_does_not_rewrite_it(tmp_path: 
     await initialize_database(first)
     async with first.connection() as connection:
         await connection.commit()
-    before = create_backup(path).read_bytes()
+    before = create_backup(path, version=SCHEMA_CURRENT).read_bytes()
     await first.close()
 
     second = SQLiteDatabase(path)
     await initialize_database(second)
     await second.close()
-    after = create_backup(path).read_bytes()
+    after = create_backup(path, version=SCHEMA_CURRENT).read_bytes()
     assert after == before
 
 
@@ -123,6 +130,11 @@ async def test_schema_version_mismatch_is_not_migrated(tmp_path: Path) -> None:
     with pytest.raises(DomainError) as caught:
         await initialize_database(db)
     assert caught.value.code is ErrorCode.SCHEMA_MISMATCH
+    # 高版本库拒绝启动时打印两个版本号，并提示用备份恢复。
+    message = str(caught.value)
+    assert "(99,1)" in message
+    assert "(6,1)" in message
+    assert "备份恢复" in message
     async with db.connection() as connection:
         assert (await connection.execute(text("SELECT schema_version FROM schema_meta"))).scalar_one() == 99
     await db.close()
@@ -191,7 +203,7 @@ async def test_fresh_database_defaults_new_accounts_to_active(database: SQLiteDa
         await connection.commit()
         status = (await connection.execute(text("SELECT status FROM users"))).scalar_one()
     assert status == "active"
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_CURRENT == (6, 1)
 
 
 def test_users_status_column_is_required_with_active_default() -> None:

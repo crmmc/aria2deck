@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import cast
 
 from fastapi import FastAPI
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .api.accounts import router as accounts_router
@@ -87,7 +86,6 @@ from .application.system.connectivity import BackendConnectivity
 from .application.system.health import HealthService
 from .application.system.machine import MachineStatsService
 from .application.system.supervisor import WorkerSupervisor
-from .domain.errors import DomainError
 from .domain.settings import SystemSettings
 from .infrastructure.archive_writer import ArchiveWriter
 from .infrastructure.aria2 import Aria2DownloadControl
@@ -100,7 +98,7 @@ from .infrastructure.nginx import NginxConfigReloader
 from .infrastructure.observations import InMemoryDownloadObservations
 from .infrastructure.pack_writer import PackWriterControl
 from .infrastructure.security import CredentialManager
-from .infrastructure.sqlite.bootstrap import initialize_database, validate_database
+from .infrastructure.sqlite.bootstrap import database_is_ready, initialize_database
 from .infrastructure.sqlite.engine import SQLiteDatabase
 from .infrastructure.sqlite.repositories.accounts import AccountRepository
 from .infrastructure.sqlite.repositories.content import (
@@ -121,11 +119,8 @@ logger = logging.getLogger(__name__)
 
 
 async def _database_is_ready(database: SQLiteDatabase) -> bool:
-    try:
-        await validate_database(database)
-    except (DomainError, SQLAlchemyError):
-        return False
-    return True
+    # 结构验收只在启动与迁移执行：健康检查每 2 秒一次，完整比对会让静默期持续占 CPU。
+    return await database_is_ready(database)
 
 
 def _clock_ms() -> int:
@@ -493,6 +488,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
             app.state.readiness_details = None
             await supervisor.stop()
             await ws_service.shutdown()
+            # worker 停稳后再关 aria2 会话：它们的轮询会在会话关闭后调用 _call。
+            await submission_backend.close()
             await database.close()
             instance_lock.release()
 

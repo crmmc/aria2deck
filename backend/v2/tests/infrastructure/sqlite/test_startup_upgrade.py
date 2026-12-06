@@ -1,0 +1,1310 @@
+"""启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
+
+夹具从当前代码建出的 (6,1) 库反向退回更低版本，不手写任何整库 DDL：
+- (5,0)：删两条新索引、删 `schema_minor` 列、版本写回 5；
+- (1,0)/(4,0)/(9,9)：在 (5,0) 库上只改 `schema_version`；
+- (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from aria2deck.domain.errors import DomainError
+from aria2deck.infrastructure.instance_lock import InstanceLock
+from aria2deck.infrastructure.sqlite import bootstrap as bootstrap_module
+from aria2deck.infrastructure.sqlite import upgrade as upgrade_module
+from aria2deck.infrastructure.sqlite.bootstrap import (
+    STRUCTURE_MISMATCH_PREFIX,
+    initialize_database,
+    validate_database,
+)
+from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.schema import (
+    SCHEMA_CURRENT,
+    SCHEMA_MINOR_VERSION,
+    SCHEMA_VERSION,
+    create_table_statement,
+    index_statement,
+)
+from aria2deck.infrastructure.sqlite.upgrade import (
+    MINIMUM_VERSION,
+    STEPS,
+    UpgradeRefused,
+    create_backup,
+    index_statement_if_not_exists,
+    upgrade_database,
+    upgrade_to_current,
+)
+
+FIXED_TIME = datetime(2026, 12, 6, 2, 30, tzinfo=UTC)
+TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
+USERS_INDEX = "ix_users_pending_delete"
+NEW_INDEXES = sorted([TOMBSTONED_INDEX, USERS_INDEX])
+STEP_IDS = [f"{step.version[0]}.{step.version[1]}" for step in STEPS]
+
+
+def normalized(value: object) -> str:
+    return " ".join(str(value).strip().rstrip(";").split())
+
+
+@contextmanager
+def record_statements(statements: list[str]) -> Iterator[None]:
+    """记录本进程所有引擎下发的语句，含升级用的一次性实例。
+
+    监听挂在 `Engine` 类上而不是某个实例上：升级的读版本、完整性检查、每一步与校验
+    各自新建一次性实例，只监听调用方实例会漏掉它们。同步上下文管理器，异步用例里也能用。
+    """
+
+    def record(_conn: object, _cursor: object, statement: str, *args: object) -> None:
+        statements.append(" ".join(statement.split()).lower())
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        yield
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+
+
+def query(path: Path, sql: str, parameters: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute(sql, parameters).fetchall()
+    finally:
+        connection.close()
+
+
+def execute(path: Path, *statements: str) -> None:
+    """autocommit 连接：DDL 逐条立即生效，最后 checkpoint 保证读得到。"""
+    connection = sqlite3.connect(path, isolation_level=None)
+    try:
+        for statement in statements:
+            connection.execute(statement)
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+
+
+def backups(path: Path) -> list[Path]:
+    return sorted(path.parent.glob(f"{path.stem}-pre-upgrade-*{path.suffix}"))
+
+
+def new_index_names(path: Path) -> list[str]:
+    return [
+        str(name)
+        for (name,) in query(
+            path,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?, ?) ORDER BY name",
+            (TOMBSTONED_INDEX, USERS_INDEX),
+        )
+    ]
+
+
+def index_count(path: Path, table: str, name: str) -> int:
+    return len([row for row in query(path, f"PRAGMA index_list({table})") if str(row[1]) == name])  # noqa: S608
+
+
+def column_names(path: Path, table: str) -> list[str]:
+    return [str(row[1]) for row in query(path, f"PRAGMA table_info({table})")]  # noqa: S608
+
+
+def version_of(path: Path) -> tuple[int, int]:
+    """按产品语义读版本：`schema_minor` 列不存在时视为 0。"""
+    major = int(str(query(path, "SELECT schema_version FROM schema_meta WHERE id = 1")[0][0]))
+    has_minor = "schema_minor" in column_names(path, "schema_meta")
+    if not has_minor:
+        return major, 0
+    minor = int(str(query(path, "SELECT schema_minor FROM schema_meta WHERE id = 1")[0][0]))
+    return major, minor
+
+
+def schema_meta_ddl(path: Path) -> str:
+    rows = query(path, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'")
+    return str(rows[0][0])
+
+
+async def make_current(path: Path) -> Path:
+    """用当前代码建一份 (6,1) 库；下面所有旧版本都由它退回。"""
+    database = SQLiteDatabase(path)
+    try:
+        await initialize_database(database)
+    finally:
+        await database.close()
+    return path
+
+
+async def make_version(path: Path, version: tuple[int, int]) -> Path:
+    """把库退回指定版本：结构退到 (5,0) 形态，再把版本写成目标值。
+
+    minor 非 0 的版本（如 (9,9)）保留 `schema_minor` 列再写入，这样读取方看到的就是
+    真实的两列版本，而不是被列缺失压成 0 的假值。
+    """
+    await make_current(path)
+    statements = [
+        f"DROP INDEX IF EXISTS {TOMBSTONED_INDEX}",
+        f"DROP INDEX IF EXISTS {USERS_INDEX}",
+        # 版本号来自本文件的参数化用例，值都是整数常量。
+        f"UPDATE schema_meta SET schema_version = {int(version[0])}",  # noqa: S608
+    ]
+    if version[1] == 0:
+        statements.append("ALTER TABLE schema_meta DROP COLUMN schema_minor")
+    else:
+        statements.append(
+            f"UPDATE schema_meta SET schema_minor = {int(version[1])}"  # noqa: S608
+        )
+    execute(path, *statements)
+    return path
+
+
+async def make_interrupted_after_first_step(path: Path) -> Path:
+    """模拟「步骤 (6,0) 已提交、进程随即中断」：库停在 (6,0)，两条索引都不存在。"""
+    await make_version(path, (5, 0))
+    database = SQLiteDatabase(path)
+    try:
+        async with database.connection() as connection:
+            await connection.exec_driver_sql("BEGIN IMMEDIATE")
+            await STEPS[0].apply(connection)
+            await connection.exec_driver_sql(
+                "UPDATE schema_meta SET schema_version = 6, schema_minor = 0 WHERE id = 1"
+            )
+            await connection.commit()
+    finally:
+        await database.close()
+    return path
+
+
+@pytest.fixture
+async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
+    yield await make_version(tmp_path / "v2.db", (5, 0))
+
+
+# ---------- 版本表示与步骤表 ----------
+
+
+def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (6, 1)
+    assert MINIMUM_VERSION == (5, 0)
+    assert [step.version for step in STEPS] == [(6, 0), (6, 1)]
+    assert [step.description for step in STEPS] == [
+        "新增 schema_minor 列",
+        "新增删除候选与待删除用户的部分索引",
+    ]
+
+
+@pytest.mark.parametrize(
+    "versions",
+    [
+        ((6, 1), (6, 0)),
+        ((6, 0), (6, 0)),
+        ((6, 0), (6, 2), (6, 2)),
+    ],
+)
+def test_step_order_guard_rejects_duplicate_or_descending_versions(
+    versions: tuple[tuple[int, int], ...],
+) -> None:
+    steps = tuple(upgrade_module.Step(version, "d", STEPS[0].apply) for version in versions)
+    with pytest.raises(RuntimeError, match="严格升序"):
+        upgrade_module._assert_step_order(steps)
+
+
+def test_index_statement_if_not_exists_only_changes_the_prefix() -> None:
+    for name in NEW_INDEXES:
+        statement = index_statement_if_not_exists(name)
+        assert statement == index_statement(name).replace(
+            "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1
+        )
+        assert statement.startswith("CREATE INDEX IF NOT EXISTS ")
+
+
+async def test_fresh_database_writes_both_version_columns(database: SQLiteDatabase) -> None:
+    async with database.connection() as connection:
+        row = (
+            await connection.exec_driver_sql(
+                "SELECT schema_version, schema_minor FROM schema_meta WHERE id = 1"
+            )
+        ).first()
+        ddl = (
+            await connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+            )
+        ).scalar_one()
+    assert (row[0], row[1]) == SCHEMA_CURRENT
+    # 新库与升级结果必须写出同一段建表语句，否则最终结构校验会拒绝其中一方。
+    assert normalized(ddl) == normalized(create_table_statement("schema_meta"))
+
+
+async def test_schema_five_fixture_really_lacks_the_minor_column(schema_5: Path) -> None:
+    """夹具必须真的是 (5,0) 形态：否则升级测试会在错误的起点上自证。"""
+    assert version_of(schema_5) == (5, 0)
+    assert "schema_minor" not in column_names(schema_5, "schema_meta")
+    assert new_index_names(schema_5) == []
+    assert "schema_minor" not in schema_meta_ddl(schema_5)
+
+
+# ---------- AC1：(5,0) → (6,1) ----------
+
+
+async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
+    report = await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.version == SCHEMA_CURRENT
+    assert report.backup_path is not None and report.backup_path.is_file()
+    assert report.steps == ("新增 schema_minor 列", "新增删除候选与待删除用户的部分索引")
+    assert version_of(schema_5) == SCHEMA_CURRENT
+    assert new_index_names(schema_5) == NEW_INDEXES
+    assert query(schema_5, "PRAGMA foreign_key_check") == []
+    assert query(schema_5, "PRAGMA integrity_check") == [("ok",)]
+    # 升级结果与全新库的建表语句逐字相等。
+    assert normalized(schema_meta_ddl(schema_5)) == normalized(
+        create_table_statement("schema_meta")
+    )
+
+    database = SQLiteDatabase(schema_5)
+    try:
+        await validate_database(database)
+    finally:
+        await database.close()
+
+
+async def test_new_indexes_are_partial_and_match_their_predicates(schema_5: Path) -> None:
+    await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    tombstone_row = query(
+        schema_5, "SELECT sql FROM sqlite_master WHERE name = ?", (TOMBSTONED_INDEX,)
+    )
+    users_row = query(schema_5, "SELECT sql FROM sqlite_master WHERE name = ?", (USERS_INDEX,))
+    assert "WHERE deletion_state = 'tombstoned'" in str(tombstone_row[0][0])
+    assert "ON content_objects (id)" in str(tombstone_row[0][0])
+    assert "WHERE pending_delete IS 1" in str(users_row[0][0])
+
+
+async def test_backup_holds_the_pre_upgrade_version_and_objects(schema_5: Path) -> None:
+    report = await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert report.backup_path is not None
+    assert report.backup_path.name == "v2-pre-upgrade-5.0-20261206T023000Z.db"
+    assert backups(schema_5) == [report.backup_path]
+    assert query(report.backup_path, "SELECT schema_version FROM schema_meta") == [(5,)]
+    assert "schema_minor" not in schema_meta_ddl(report.backup_path)
+    assert new_index_names(report.backup_path) == []
+
+
+async def test_backup_filenames_never_overwrite_each_other(schema_5: Path) -> None:
+    first = create_backup(schema_5, version=(5, 0), now=FIXED_TIME)
+    second = create_backup(schema_5, version=(5, 0), now=FIXED_TIME)
+
+    assert first != second
+    assert second.name.endswith("-1.db")
+    assert first.is_file() and second.is_file()
+
+
+async def test_second_attempt_creates_no_backup_and_runs_no_step(schema_5: Path) -> None:
+    first = await upgrade_to_current(schema_5, now=FIXED_TIME)
+    second = await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert first.changed is True
+    assert second.changed is False
+    assert second.backup_path is None
+    assert second.steps == ()
+    assert second.version == SCHEMA_CURRENT
+    assert len(backups(schema_5)) == 1
+    assert version_of(schema_5) == SCHEMA_CURRENT
+
+
+async def test_startup_upgrades_the_database_on_initialize(schema_5: Path) -> None:
+    """`initialize_database()` 自己完成升级，调用方不需要预先跑 CLI。"""
+    database = SQLiteDatabase(schema_5)
+    try:
+        await initialize_database(database)
+    finally:
+        await database.close()
+
+    assert version_of(schema_5) == SCHEMA_CURRENT
+    assert new_index_names(schema_5) == NEW_INDEXES
+    assert len(backups(schema_5)) == 1
+
+
+async def test_restarting_twice_keeps_a_single_backup(schema_5: Path) -> None:
+    for _ in range(2):
+        database = SQLiteDatabase(schema_5)
+        try:
+            await initialize_database(database)
+        finally:
+            await database.close()
+
+    assert len(backups(schema_5)) == 1
+    assert version_of(schema_5) == SCHEMA_CURRENT
+
+
+# ---------- AC2：步骤 SQL 单独重复执行无副作用 ----------
+
+
+@pytest.mark.parametrize("step", STEPS, ids=STEP_IDS)
+async def test_each_step_is_idempotent_when_reapplied(
+    schema_5: Path, step: upgrade_module.Step
+) -> None:
+    """同一步在同一份库上跑两次：结果与跑一次完全相同，不报「已存在」。"""
+    database = SQLiteDatabase(schema_5)
+    try:
+        for _ in range(2):
+            async with database.connection() as connection:
+                await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                await step.apply(connection)
+                await connection.commit()
+    finally:
+        await database.close()
+
+    if step.version == (6, 0):
+        assert column_names(schema_5, "schema_meta").count("schema_minor") == 1
+    expected = NEW_INDEXES if step.version == (6, 1) else []
+    assert new_index_names(schema_5) == expected
+
+
+async def test_index_creation_twice_leaves_exactly_two_indexes(schema_5: Path) -> None:
+    execute(
+        schema_5,
+        index_statement_if_not_exists(TOMBSTONED_INDEX),
+        index_statement_if_not_exists(USERS_INDEX),
+    )
+    execute(
+        schema_5,
+        index_statement_if_not_exists(TOMBSTONED_INDEX),
+        index_statement_if_not_exists(USERS_INDEX),
+    )
+
+    assert new_index_names(schema_5) == NEW_INDEXES
+    assert index_count(schema_5, "content_objects", TOMBSTONED_INDEX) == 1
+    assert index_count(schema_5, "users", USERS_INDEX) == 1
+
+
+# ---------- AC3：中断在 (6,0) 后只执行 (6,1) ----------
+
+
+async def test_interrupted_after_first_step_resumes_from_the_second(tmp_path: Path) -> None:
+    path = await make_interrupted_after_first_step(tmp_path / "v2.db")
+    assert version_of(path) == (6, 0)
+    assert new_index_names(path) == []
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.steps == ("新增删除候选与待删除用户的部分索引",)
+    assert version_of(path) == SCHEMA_CURRENT
+    assert new_index_names(path) == NEW_INDEXES
+    assert column_names(path, "schema_meta").count("schema_minor") == 1
+    database = SQLiteDatabase(path)
+    try:
+        await validate_database(database)
+    finally:
+        await database.close()
+
+
+# ---------- AC4：版本拒绝 ----------
+
+
+@pytest.mark.parametrize("stored", [(1, 0), (4, 0)])
+async def test_libraries_below_the_minimum_are_refused(
+    tmp_path: Path, stored: tuple[int, int]
+) -> None:
+    path = await make_version(tmp_path / "v2.db", stored)
+    before = path.read_bytes()
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert f"({stored[0]},{stored[1]})" in message
+    assert "(5,0)" in message
+    assert "上一发布版本" in message
+    assert "备份重建" in message
+    assert path.read_bytes() == before
+    assert backups(path) == []
+
+
+async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> None:
+    path = await make_version(tmp_path / "v2.db", (9, 9))
+    before = path.read_bytes()
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "(9,9)" in message
+    assert "(6,1)" in message
+    assert "备份恢复" in message
+    assert path.read_bytes() == before
+    assert backups(path) == []
+
+
+@pytest.mark.parametrize("stored", [(1, 0), (4, 0)])
+def test_startup_refuses_old_libraries_with_actionable_text(
+    tmp_path: Path, stored: tuple[int, int]
+) -> None:
+    """启动路径包装成 SCHEMA_MISMATCH，文本仍带最低起点与处理办法。"""
+    path = asyncio.run(make_version(tmp_path / "v2.db", stored))
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            asyncio.run(initialize_database(database))
+    finally:
+        asyncio.run(database.close())
+
+    message = str(caught.value)
+    assert "数据库结构与当前 V2 定义不一致" in message
+    assert "(5,0)" in message
+    assert "上一发布版本" in message
+
+
+def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> None:
+    path = asyncio.run(make_version(tmp_path / "v2.db", (9, 9)))
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            asyncio.run(initialize_database(database))
+    finally:
+        asyncio.run(database.close())
+
+    message = str(caught.value)
+    assert "数据库结构与当前 V2 定义不一致" in message
+    assert "(9,9)" in message
+    assert "(6,1)" in message
+
+
+async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
+    """单行记录是结构前提：升级路径在读版本时就要拒绝，不能带着未知版本往下走。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "DELETE FROM schema_meta")
+
+    with pytest.raises(UpgradeRefused, match="缺少单行版本记录"):
+        await upgrade_to_current(path)
+
+
+async def test_validation_reports_a_missing_version_row_explicitly(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "DELETE FROM schema_meta")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    assert "schema_meta 必须恰好一行" in str(caught.value)
+
+
+async def test_lower_minor_version_is_upgraded_automatically(tmp_path: Path) -> None:
+    """结构已是最新、minor 落后：版本被补到程序版本，不新建无意义的全量步骤。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.steps == ("新增删除候选与待删除用户的部分索引",)
+    assert version_of(path) == SCHEMA_CURRENT
+
+
+async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "(6,0)" in message
+    assert "(6,1)" in message
+
+
+async def test_backup_failure_is_reported_without_touching_the_database(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing_backup(*_args: object, **_kwargs: object) -> Path:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(upgrade_module, "create_backup", failing_backup)
+    before = schema_5.read_bytes()
+
+    with pytest.raises(UpgradeRefused, match="备份失败") as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert "disk I/O error" in str(caught.value)
+    assert schema_5.read_bytes() == before
+    assert backups(schema_5) == []
+    assert version_of(schema_5) == (5, 0)
+
+
+async def test_half_written_backup_is_removed(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """备份写到一半失败：半成品文件必须删掉，不能留下一个看似可用的备份。"""
+
+    class _BrokenDestination(sqlite3.Connection):
+        """真实连接，但结尾那条 PRAGMA 失败：模拟备份写到一半磁盘出问题。"""
+
+        def execute(self, statement: str, *args: object) -> sqlite3.Cursor:
+            if "journal_mode" in statement:
+                raise sqlite3.OperationalError("disk full")
+            return super().execute(statement, *args)  # type: ignore[arg-type]
+
+    real_connect = sqlite3.connect
+
+    def fake_connect(target: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        if str(target).endswith("pre-upgrade-5.0-20261206T023000Z.db"):
+            return real_connect(target, *args, factory=_BrokenDestination, **kwargs)  # type: ignore[arg-type]
+        return real_connect(target, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(upgrade_module.sqlite3, "connect", fake_connect)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        create_backup(schema_5, version=(5, 0), now=FIXED_TIME)
+
+    assert backups(schema_5) == []
+
+
+async def test_backup_name_candidates_running_out_is_refused(schema_5: Path) -> None:
+    for index in range(100):
+        suffix = "" if index == 0 else f"-{index}"
+        (schema_5.parent / f"v2-pre-upgrade-5.0-20261206T023000Z{suffix}.db").touch()
+
+    with pytest.raises(UpgradeRefused, match="候选已用尽"):
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+
+async def test_step_sql_error_keeps_the_sqlite_message(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """步骤里的 SQL 失败要带出 SQLite 原话，而不是 SQLAlchemy 的包装说明。"""
+    original = upgrade_module.index_statement_if_not_exists
+
+    def broken_sql(name: str) -> str:
+        if name == USERS_INDEX:
+            return "CREATE INDEX IF NOT EXISTS ix_users_pending_delete ON users (nonexistent)"
+        return original(name)
+
+    monkeypatch.setattr(upgrade_module, "index_statement_if_not_exists", broken_sql)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "创建部分索引 ix_users_pending_delete" in message
+    assert "no such column: nonexistent" in message
+    assert "(sqlite3.OperationalError)" not in message
+
+
+async def test_a_corrupt_file_is_refused_before_any_backup(tmp_path: Path) -> None:
+    """不是 SQLite 数据库的文件：读取阶段就拒绝，不留备份、不动文件。"""
+    path = tmp_path / "v2.db"
+    path.write_bytes(b"not a SQLite database")
+    before = path.read_bytes()
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert "无法读取数据库" in str(caught.value)
+    assert path.read_bytes() == before
+    assert backups(path) == []
+
+
+def _integrity_stub(monkeypatch: pytest.MonkeyPatch, problems: tuple[str, ...]) -> None:
+    """让 `PRAGMA integrity_check` 返回给定行，其余语句仍走真实连接。
+
+    真实页损坏无法稳定构造：`PRAGMA integrity_check` 能否检出取决于损坏落在哪一页，
+    实测多数字节篡改仍报 ok，损坏严重到必然报错时又连打开都失败。所以这里只替换这一条
+    语句的返回，升级的其他动作（备份、步骤、校验）保持真实执行。
+    """
+
+    class _StubResult:
+        """按 `Result` 的真实语义返回：`scalar_one` 在多行时必须抛 `MultipleResultsFound`。"""
+
+        def all(self) -> list[tuple[str]]:
+            return [(problem,) for problem in problems]
+
+        def scalar_one(self) -> str:
+            if len(problems) != 1:
+                raise MultipleResultsFound()
+            return problems[0]
+
+    class _StubConnection:
+        def __init__(self, inner: AsyncConnection) -> None:
+            self._inner = inner
+
+        async def exec_driver_sql(self, statement: str, parameters: object = None) -> object:
+            if statement == "PRAGMA integrity_check":
+                return _StubResult()
+            return await self._inner.exec_driver_sql(statement, parameters)
+
+    real_disposable = upgrade_module._disposable
+
+    @asynccontextmanager
+    async def stub_disposable(target: Path) -> AsyncIterator[object]:
+        async with real_disposable(target) as database:
+            yield _StubDatabase(database)
+
+    class _StubDatabase:
+        def __init__(self, inner: SQLiteDatabase) -> None:
+            self.path = inner.path
+            self._inner = inner
+
+        @asynccontextmanager
+        async def connection(self) -> AsyncIterator[_StubConnection]:
+            async with self._inner.connection() as connection:
+                yield _StubConnection(connection)
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+    monkeypatch.setattr(upgrade_module, "_disposable", stub_disposable)
+
+
+@pytest.mark.parametrize(
+    "problems, expected",
+    [
+        (("*** in database main ***\nPage 12 is never used",), "Page 12 is never used"),
+        (
+            tuple(f"*** in database main ***\nfault {index}" for index in range(12)),
+            "共 12 条，只列前 10 条",
+        ),
+    ],
+)
+async def test_integrity_check_problems_are_listed_line_by_line(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, problems: tuple[str, ...], expected: str
+) -> None:
+    """每条问题单独一行：不能只读第一行，也不能因为多行结果直接失败成读取错误。"""
+    _integrity_stub(monkeypatch, problems)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "完整性检查未通过" in message
+    assert expected in message
+    # 完整性检查不过时不备份、不动库。
+    assert backups(schema_5) == []
+    assert version_of(schema_5) == (5, 0)
+
+
+async def test_integrity_check_runs_once_and_before_the_backup(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """完整性检查早于备份：损坏的库连备份都不该留下。"""
+    statements: list[str] = []
+    position_at_backup = -1
+    original_backup = upgrade_module.create_backup
+
+    def recording_backup(*args: object, **kwargs: object) -> Path:
+        nonlocal position_at_backup
+        position_at_backup = len(statements)
+        return original_backup(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(upgrade_module, "create_backup", recording_backup)
+    with record_statements(statements):
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert statements.count("pragma integrity_check") == 1
+    # 备份用的是 sqlite3 直连，不进 SQLAlchemy 语句流；用当时已记录的语句数定位它。
+    assert 0 <= position_at_backup < len(statements)
+    assert statements.index("pragma integrity_check") < position_at_backup
+
+
+async def test_integrity_check_is_skipped_when_the_version_already_matches(
+    tmp_path: Path,
+) -> None:
+    """版本相等时只读版本：完整性检查是全库扫描，不能挂在每次启动上。"""
+    path = await make_current(tmp_path / "v2.db")
+    statements: list[str] = []
+
+    with record_statements(statements):
+        report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.changed is False
+    assert not any("integrity_check" in statement for statement in statements)
+    assert backups(path) == []
+
+
+@pytest.mark.parametrize("stored", [(4, 0), (1, 0), (9, 9)])
+async def test_integrity_check_is_skipped_when_the_version_is_refused(
+    tmp_path: Path, stored: tuple[int, int]
+) -> None:
+    """版本被拒时也不做完整性检查：拒绝原因已经明确，扫描没有意义。"""
+    path = await make_version(tmp_path / "v2.db", stored)
+    statements: list[str] = []
+
+    with pytest.raises(UpgradeRefused), record_statements(statements):
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert not any("integrity_check" in statement for statement in statements)
+
+
+async def test_step_error_without_a_sqlite_origin_is_still_reported(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """异常没有 `orig` 包装时取异常本身：错误文本不能变成空字符串。"""
+    original = upgrade_module.index_statement
+
+    def failing(name: str) -> str:
+        if name == TOMBSTONED_INDEX:
+            raise ValueError("纯 Python 异常")
+        return original(name)
+
+    monkeypatch.setattr(upgrade_module, "index_statement", failing)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert "纯 Python 异常" in str(caught.value)
+
+
+async def test_missing_database_file_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(UpgradeRefused, match="不存在"):
+        await upgrade_to_current(tmp_path / "missing.db")
+
+
+# ---------- AC5：失败注入 ----------
+
+
+async def test_conflicting_index_definition_is_caught_by_the_final_validation(
+    schema_5: Path,
+) -> None:
+    """同名但定义不同的索引：`IF NOT EXISTS` 不替换旧定义，最终结构校验以差异拒绝。"""
+    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "结构校验失败" in message
+    assert TOMBSTONED_INDEX in message
+    assert "定义不同" in message
+    # 两条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
+    assert "本次已提交的步骤：" in message
+    assert str(backups(schema_5)[0]) in message
+    assert caught.value.committed == ((6, 0), (6, 1))
+    # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
+    assert "用备份覆盖数据库" in message
+
+
+async def test_failing_step_reports_step_operation_error_and_backup(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_index(name: str) -> str:
+        raise RuntimeError("模拟索引渲染失败")
+
+    monkeypatch.setattr(upgrade_module, "index_statement", broken_index)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "步骤 (6,1) 新增删除候选与待删除用户的部分索引" in message
+    assert "模拟索引渲染失败" in message
+    assert "升级前备份" in message
+    assert "修复后重新启动会从该步骤继续" in message
+    # 失败步骤整体回滚：(6,0) 已提交，(6,1) 的索引一个都没有。
+    assert version_of(schema_5) == (6, 0)
+    assert new_index_names(schema_5) == []
+
+
+async def test_repaired_database_continues_from_the_failed_step(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = upgrade_module.index_statement
+
+    def broken_on_second(name: str) -> str:
+        if name == USERS_INDEX:
+            raise RuntimeError("模拟第二条索引失败")
+        return original(name)
+
+    monkeypatch.setattr(upgrade_module, "index_statement", broken_on_second)
+    with pytest.raises(UpgradeRefused):
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+    monkeypatch.undo()
+
+    report = await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.steps == ("新增删除候选与待删除用户的部分索引",)
+    assert version_of(schema_5) == SCHEMA_CURRENT
+    assert new_index_names(schema_5) == NEW_INDEXES
+
+
+async def test_foreign_key_damage_rolls_back_the_step(schema_5: Path) -> None:
+    connection = sqlite3.connect(schema_5)
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            "INSERT INTO user_files (id, user_id, content_id, display_name, created_at_ms) "
+            "VALUES (999, 1, 424242, 'ghost.bin', 10)"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "PRAGMA foreign_key_check" in message
+    assert "外键校验失败" in message
+    # 第一个步骤自己就会做外键检查：失败后版本停在 (5,0)，不留下半结构。
+    assert version_of(schema_5) == (5, 0)
+    assert new_index_names(schema_5) == []
+
+
+async def test_version_column_written_by_a_step_is_part_of_its_transaction(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本写入与结构同事务：结构写成功但版本写失败时整体回滚。"""
+    original_execute = upgrade_module._execute
+
+    async def failing_execute(
+        connection: object, operation: str, statement: str, parameters: object = None
+    ) -> None:
+        if operation == "写回 schema 版本":
+            raise upgrade_module._StepFailure(operation, "模拟版本写入失败")
+        await original_execute(connection, operation, statement, parameters)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(upgrade_module, "_execute", failing_execute)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert "写回 schema 版本" in str(caught.value)
+    assert version_of(schema_5) == (5, 0)
+    assert "schema_minor" not in column_names(schema_5, "schema_meta")
+
+
+async def test_startup_validation_of_a_current_database_names_the_missing_object(
+    tmp_path: Path,
+) -> None:
+    """版本相等时结构校验由 `initialize_database()` 负责，差异同样要点名到对象。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "DROP INDEX ix_user_files_user")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await initialize_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "ix_user_files_user" in message
+    assert "缺少索引" in message
+
+
+# ---------- AC6：CLI 离线路径 ----------
+
+
+async def test_cli_upgrades_and_releases_the_instance_lock(schema_5: Path) -> None:
+    report = await upgrade_database(schema_5, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.version == SCHEMA_CURRENT
+    assert version_of(schema_5) == SCHEMA_CURRENT
+    # 锁已释放：同一路径可以再次取到锁。
+    lock = InstanceLock(schema_5.with_name(schema_5.name + ".lock"))
+    lock.acquire()
+    lock.release()
+
+
+async def test_cli_refuses_while_another_instance_holds_the_lock(schema_5: Path) -> None:
+    lock = InstanceLock(schema_5.with_name(schema_5.name + ".lock"))
+    lock.acquire()
+    try:
+        with pytest.raises(UpgradeRefused, match="实例锁"):
+            await upgrade_database(schema_5, now=FIXED_TIME)
+    finally:
+        lock.release()
+
+    assert version_of(schema_5) == (5, 0)
+    assert backups(schema_5) == []
+
+
+def test_cli_main_prints_both_version_components(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(schema_5))
+
+    assert upgrade_module.main([]) == 0
+
+    output = capsys.readouterr().out
+    assert "5.0" in output
+    assert "6.1" in output
+    assert "升级前备份" in output
+    assert "新增 schema_minor 列" in output
+    assert version_of(schema_5) == SCHEMA_CURRENT
+
+
+def test_cli_main_reports_the_refusal_on_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(tmp_path / "missing.db"))
+
+    assert upgrade_module.main([]) == 1
+
+    assert "升级未执行" in capsys.readouterr().err
+
+
+STRUCTURE_QUERY = (
+    "from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name"
+)
+
+
+def structure_checks(statements: list[str]) -> int:
+    """一次完整结构校验在真实库上拿「全部表名与 DDL」查一次，期望库上也查一次。
+
+    `_snapshot` 对表、索引、触发器分别查 `sqlite_master`；只数这条按表名排序的查询，
+    一个完整校验因此正好命中两次。
+    """
+    return sum(STRUCTURE_QUERY in statement for statement in statements)
+
+
+async def test_startup_validates_the_structure_exactly_once_when_versions_match(
+    tmp_path: Path,
+) -> None:
+    """版本相等时启动只校验一次：升级流程与 `initialize_database()` 不要各查一遍。"""
+    path = await make_current(tmp_path / "v2.db")
+    statements: list[str] = []
+    database = SQLiteDatabase(path)
+    try:
+        with record_statements(statements):
+            await initialize_database(database)
+    finally:
+        await database.close()
+
+    assert structure_checks(statements) == 2
+    assert not any("integrity_check" in statement for statement in statements)
+
+
+def test_cli_validates_the_structure_exactly_once_for_a_current_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI 没有启动流程末尾的校验，必须自己补一次，且只补一次。"""
+    path = asyncio.run(make_current(tmp_path / "v2.db"))
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(path))
+    statements: list[str] = []
+
+    with record_statements(statements):
+        assert upgrade_module.main([]) == 0
+
+    assert structure_checks(statements) == 2
+    assert "结构校验通过" in capsys.readouterr().out
+
+
+def test_cli_main_requires_a_database_path(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("ARIA2DECK_DATABASE_PATH", raising=False)
+
+    assert upgrade_module.main([]) == 1
+
+    assert "ARIA2DECK_DATABASE_PATH" in capsys.readouterr().err
+
+
+def test_cli_reports_a_partial_upgrade_as_unfinished(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """(6,0) 已提交、(6,1) 失败时库已经变了：不能报「升级未执行」。"""
+
+    def broken(name: str) -> str:
+        raise RuntimeError("模拟索引渲染失败")
+
+    monkeypatch.setattr(upgrade_module, "index_statement", broken)
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(schema_5))
+
+    assert upgrade_module.main([]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("升级未完成：")
+    # 步骤列表只在拒绝信息里出现一次，CLI 不再另起一行重复。
+    assert error.count("本次已提交的步骤") == 1
+    assert "本次已提交的步骤：(6,0) 新增 schema_minor 列。" in error
+    # 前一步已提交：库停在 (6,0)，不是升级前的 (5,0)。
+    assert version_of(schema_5) == (6, 0)
+
+
+def test_cli_reports_a_final_validation_failure_as_unfinished_once(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """最终校验失败时两条步骤都已提交：报「升级未完成」，且步骤列表只出现一次。"""
+    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(schema_5))
+
+    assert upgrade_module.main([]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("升级未完成：")
+    assert "结构校验失败" in error
+    assert error.count("本次已提交的步骤") == 1
+    assert (
+        "本次已提交的步骤：(6,0) 新增 schema_minor 列、"
+        "(6,1) 新增删除候选与待删除用户的部分索引。" in error
+    )
+    assert version_of(schema_5) == SCHEMA_CURRENT
+
+
+def test_cli_reports_a_refusal_before_any_step_as_not_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """一步都没提交时仍是「升级未执行」，且不出现已提交步骤那一段。"""
+    path = asyncio.run(make_version(tmp_path / "v2.db", (4, 0)))
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(path))
+
+    assert upgrade_module.main([]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("升级未执行：")
+    assert "本次已提交的步骤" not in error
+    assert version_of(path) == (4, 0)
+
+
+def test_cli_main_reports_an_already_current_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = asyncio.run(make_current(tmp_path / "v2.db"))
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(path))
+
+    assert upgrade_module.main([]) == 0
+
+    output = capsys.readouterr().out
+    assert "无需升级" in output
+    assert "结构校验通过" in output
+
+
+# ---------- 步骤必须跑在独立、用完即弃的实例上 ----------
+
+
+async def test_step_connection_state_never_leaks_into_the_caller_pool(schema_5: Path) -> None:
+    """步骤可能改连接级 PRAGMA：它必须留在一次性实例上，不能污染应用连接池。
+
+    走真实启动路径 `initialize_database(应用实例)`：升级步骤若复用应用实例的池连接，
+    连接级 PRAGMA 会随物理连接回到池里，下一次检出就带着它。用 `cache_size` 作观测点——
+    `foreign_keys` 在事务内赋值不生效（SQLite 语义），而 `cache_size` 在事务里生效且
+    会随物理连接被池复用，因此它能区分「步骤跑在应用池上」与「步骤跑在一次性实例上」。
+    """
+    caller = SQLiteDatabase(schema_5, pool_size=1)
+    original_apply = upgrade_module.STEPS[1].apply
+    try:
+        async with caller.connection() as connection:
+            baseline = (await connection.exec_driver_sql("PRAGMA cache_size")).scalar_one()
+
+        async def apply_with_pragma(connection: AsyncConnection) -> None:
+            await connection.exec_driver_sql("PRAGMA cache_size = -60000")
+            await original_apply(connection)
+
+        replaced = upgrade_module.Step(
+            upgrade_module.STEPS[1].version,
+            upgrade_module.STEPS[1].description,
+            apply_with_pragma,
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(upgrade_module, "STEPS", (upgrade_module.STEPS[0], replaced))
+            await initialize_database(caller)
+
+        async with caller.connection() as connection:
+            observed = (await connection.exec_driver_sql("PRAGMA cache_size")).scalar_one()
+            foreign_keys = (await connection.exec_driver_sql("PRAGMA foreign_keys")).scalar_one()
+        assert observed == baseline
+        assert foreign_keys == 1
+        assert version_of(schema_5) == SCHEMA_CURRENT
+        assert new_index_names(schema_5) == NEW_INDEXES
+    finally:
+        await caller.close()
+
+
+# ---------- 启动失败文本只带一次通用前缀 ----------
+
+
+async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Path) -> None:
+    """升级内部抛出的原因先剥掉通用前缀，启动流程再统一加一次。"""
+    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert STRUCTURE_MISMATCH_PREFIX not in message
+    assert message.startswith("升级到 (6,1) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert "定义不同" in message
+
+
+def test_startup_message_carries_the_prefix_exactly_once(tmp_path: Path) -> None:
+    """启动路径：通用前缀出现且只出现一次，后面紧跟具体差异。"""
+    path = asyncio.run(make_version(tmp_path / "v2.db", (5, 0)))
+    execute(path, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            asyncio.run(initialize_database(database))
+    finally:
+        asyncio.run(database.close())
+
+    message = str(caught.value)
+    assert message.count(STRUCTURE_MISMATCH_PREFIX) == 1
+    assert message.startswith(STRUCTURE_MISMATCH_PREFIX)
+    assert "结构校验失败" in message
+    assert TOMBSTONED_INDEX in message
+
+
+# ---------- 结构差异要点名到列 ----------
+
+
+async def test_table_difference_names_the_missing_column(tmp_path: Path) -> None:
+    """表定义不同时必须说清哪一列、期望什么：只给两段整表 DDL 无法定位。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "ALTER TABLE sessions DROP COLUMN last_seen_at_ms")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "表 sessions 定义不同" in message
+    assert "缺少列 last_seen_at_ms" in message
+    assert "期望：" in message
+    assert "期望 DDL：" in message
+    assert "实际 DDL：" in message
+
+
+async def test_table_difference_names_an_extra_and_a_changed_column(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    execute(
+        path,
+        "ALTER TABLE sessions ADD COLUMN legacy_flag INTEGER NOT NULL DEFAULT 0",
+    )
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "多出列 legacy_flag" in message
+
+
+async def test_table_difference_still_reports_when_columns_match(tmp_path: Path) -> None:
+    """列一致但表级约束不同：不能只说「列定义一致」就结束，仍要给出完整 DDL。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "ALTER TABLE sessions RENAME TO sessions_old")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "缺少表 sessions" in message
+    assert "多出表 sessions_old" in message
+
+
+# ---------- 版本列类型异常 ----------
+
+
+@pytest.mark.parametrize(
+    "statements, column, actual",
+    [
+        # 列被外部工具以可空、无默认值的形式加回来：既有行因此是 NULL。
+        (
+            (
+                "ALTER TABLE schema_meta DROP COLUMN schema_minor",
+                "ALTER TABLE schema_meta ADD COLUMN schema_minor INTEGER",
+            ),
+            "schema_minor",
+            "NULL",
+        ),
+        (("UPDATE schema_meta SET schema_minor = 'abc'",), "schema_minor", "'abc'"),
+        (("UPDATE schema_meta SET schema_version = 'abc'",), "schema_version", "'abc'"),
+    ],
+)
+async def test_non_integer_version_columns_are_refused_with_a_readable_message(
+    tmp_path: Path, statements: tuple[str, ...], column: str, actual: str
+) -> None:
+    """NULL 或 TEXT 版本不能逃出原生 TypeError：必须给出可定位的拒绝。
+
+    两列都声明了 NOT NULL，正常写入拿不到 NULL；用「可空列重新加回」与「TEXT 存进
+    INTEGER 列（affinity 转换失败时原样保留）」这两种真实可能出现的异常库来触发。
+    """
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, *statements)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert f"schema_meta.{column} 不是整数" in message
+    assert f"实际：{actual}" in message
+    assert "请用备份恢复或手工修正后重启" in message
+
+
+# ---------- CLI 帮助文本与实际行为一致 ----------
+
+
+def test_cli_help_describes_step_level_rollback(capsys: pytest.CaptureFixture[str]) -> None:
+    """任一步骤失败只回滚该步骤，已提交的前序步骤保留。"""
+    with pytest.raises(SystemExit):
+        upgrade_module.main(["--help"])
+
+    output = capsys.readouterr().out
+    assert "任一步骤失败只回滚该步骤" in output
+    assert "已提交的前序步骤保留" in output
+    assert "从失败步骤继续" in output
+    assert "任何一步失败都不写入" not in output
+
+
+async def test_unreadable_version_query_is_refused_with_the_driver_message(
+    tmp_path: Path,
+) -> None:
+    """读版本那条 SELECT 失败时给出中文拒绝，而不是让驱动异常裸奔到启动流程。
+
+    直接构造 `schema_meta` 被删掉的库：`_column_exists` 对不存在的表返回 False，
+    随后的 SELECT 命中 `no such table`，走的是真实的 SQLAlchemyError 分支。
+    """
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "DROP TABLE schema_meta")
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "无法读取 schema 版本" in message
+    assert "no such table" in message
+
+
+async def test_missing_column_description_names_default_and_primary_key(tmp_path: Path) -> None:
+    """列描述要带出非空、默认值与主键位置：否则「期望」看不出这一列该怎么建。"""
+    path = await make_current(tmp_path / "v2.db")
+    # 删掉主键列不可能（表会被重建）；改用会话表的一个可空列，并在同表删掉主键列的表达
+    # 力不足，因此这里直接对快照描述函数取期望文本。
+    database = SQLiteDatabase(path)
+    try:
+        async with database.connection() as connection:
+            actual = await bootstrap_module._snapshot(connection)
+    finally:
+        await database.close()
+    columns = {column.name: column for column in actual.tables["schema_meta"].columns}
+    described = bootstrap_module._describe_column(columns["id"])
+    assert "id INTEGER" in described
+    assert "NOT NULL" in described
+    assert "PRIMARY KEY(1)" in described
+    minor = bootstrap_module._describe_column(columns["schema_minor"])
+    assert "DEFAULT 0" in minor

@@ -1261,3 +1261,102 @@ async def test_duplicate_webseeds_are_deduplicated(
     root, _payload = decoded_torrent_call(calls)
     # 重建按白名单过滤，重复项不会重复出现在提交的种子里
     assert root[b"url-list"] == [b"https://good.example/a"] * 2
+
+
+# --- 会话复用：空闲时每 2 秒的版本探测曾每次都新建 TCP 连接（审计 §F4） ---
+class _CountingSession:
+    """真实 aiohttp.ClientSession 的替身：只记录构造、post 与 close 次数。"""
+
+    created: list[_CountingSession] = []
+
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+        self.posts: list[str] = []
+        self.closed = False
+        self.__class__.created.append(self)
+
+    def post(self, url: str, *, json: dict[str, object]) -> FakeResponse:
+        self.posts.append(url)
+        payload = {"jsonrpc": "2.0", "id": json["id"], "result": {"version": "1.36.0"}}
+        return FakeResponse(json_codec.dumps(payload).encode())
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_client_reuses_one_session_across_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _CountingSession.created = []
+    monkeypatch.setattr(
+        "aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", _CountingSession
+    )
+    client = make_client(tmp_path)
+    for _ in range(3):
+        assert await client.version() == ("1.36.0", [])
+    await client.close()
+
+    assert len(_CountingSession.created) == 1
+    session = _CountingSession.created[0]
+    assert len(session.posts) == 3
+    assert session.closed is True
+
+
+async def test_session_is_created_lazily_only_on_the_first_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _CountingSession.created = []
+    monkeypatch.setattr(
+        "aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", _CountingSession
+    )
+    client = make_client(tmp_path)
+    # 构造客户端不建会话：没有 aria2 调用就不该占用连接池。
+    assert _CountingSession.created == []
+    assert await client.version() == ("1.36.0", [])
+    assert len(_CountingSession.created) == 1
+    await client.close()
+    assert _CountingSession.created[0].closed is True
+
+
+async def test_call_after_close_fails_with_the_transport_error_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """关闭后再调用按传输故障处理：静默重建会话会在关闭流程后留下无人回收的连接池。"""
+    _CountingSession.created = []
+    monkeypatch.setattr(
+        "aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", _CountingSession
+    )
+    client = make_client(tmp_path)
+    await client.close()
+    assert _CountingSession.created == []
+    with pytest.raises(DomainError) as caught:
+        await client.version()
+    assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+    assert str(caught.value) == "aria2 连接失败"
+    assert _CountingSession.created == []
+
+
+async def test_close_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _CountingSession.created = []
+    monkeypatch.setattr(
+        "aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", _CountingSession
+    )
+    client = make_client(tmp_path)
+    assert await client.version() == ("1.36.0", [])
+    await client.close()
+    await client.close()
+    assert len(_CountingSession.created) == 1
+
+
+async def test_session_creation_failure_is_mapped_to_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(**kwargs: object) -> object:
+        raise aiohttp.ClientError("cannot create session")
+
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", broken)
+    client = make_client(tmp_path)
+    with pytest.raises(DomainError) as caught:
+        await client.version()
+    assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+    assert str(caught.value) == "aria2 连接失败"

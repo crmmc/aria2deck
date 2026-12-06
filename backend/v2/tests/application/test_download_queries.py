@@ -15,6 +15,7 @@ from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.queries import DownloadQueryService
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.downloads import (
+    SYSTEM_PAUSE_CODES,
     AttemptStatus,
     SubscriptionStatus,
     effective_task_status,
@@ -113,6 +114,26 @@ class ReadRepository:
             if record.id == task_id:
                 return record
         raise DomainError(ErrorCode.NOT_FOUND, "任务不存在")
+
+    async def count_tasks_by_status(self, *, user_id: int) -> dict[SubscriptionStatus, int]:
+        """假件内复刻仓储契约：按投影口径的状态分组计数。"""
+        assert user_id == 7
+        counts: dict[SubscriptionStatus, int] = {}
+        for item in self.records:
+            status = effective_task_status(item.subscription_status, item.attempt_status)
+            if item.error_code in SYSTEM_PAUSE_CODES and status is SubscriptionStatus.PAUSED:
+                status = SubscriptionStatus.QUEUED
+            counts[status] = counts.get(status, 0) + 1
+        return counts
+
+    async def list_active_tasks(self, *, user_id: int) -> list[DownloadRecord]:
+        assert user_id == 7
+        return [
+            item
+            for item in self.records
+            if effective_task_status(item.subscription_status, item.attempt_status)
+            is SubscriptionStatus.ACTIVE
+        ]
 
     async def list_active_physical(self) -> list[PhysicalDownload]:
         return []

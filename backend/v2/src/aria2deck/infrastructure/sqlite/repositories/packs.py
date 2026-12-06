@@ -6,6 +6,8 @@ from sqlalchemy import (
     ColumnElement,
     LargeBinary,
     Row,
+    String,
+    bindparam,
     case,
     cast,
     delete,
@@ -60,8 +62,31 @@ def _due(now_ms: int) -> ColumnElement[bool]:
     )
 
 
+def _dispatch_indexed() -> ColumnElement[bool]:
+    """以字面量复述 `ix_pack_jobs_dispatch` 的部分索引条件。
+
+    SQLite 只在查询条件能证明蕴含索引 WHERE 时才用部分索引，这里有两层要求：
+    `status = 'packing'` 单独出现不足以证明落在 `status IN ('pending','packing')` 之内，
+    必须补一条恒真合取项；这条合取项的 IN 列表又必须以字面量下发，绑定参数形式
+    （`IN (?, ?)`）不满足谓词精确匹配，计划照样退化为 `SCAN pack_jobs`。
+
+    合取值取自 PackStatus 常量而非外部输入，转义由 SQLAlchemy 的 literal_execute 负责。
+    """
+    return pack_jobs.c.status.in_(
+        [
+            bindparam(f"dispatch_status_{index}", status.value, type_=String, literal_execute=True)
+            for index, status in enumerate((PackStatus.PENDING, PackStatus.PACKING))
+        ]
+    )
+
+
 def _no_packing_exists() -> ColumnElement[bool]:
-    return not_(select(pack_jobs.c.id).where(pack_jobs.c.status == PackStatus.PACKING).exists())
+    return not_(
+        select(pack_jobs.c.id)
+        .where(pack_jobs.c.status == PackStatus.PACKING)
+        .where(_dispatch_indexed())
+        .exists()
+    )
 
 
 class PackRepository:
@@ -165,6 +190,7 @@ class PackRepository:
                     )
                 )
                 .where(pack_jobs.c.status == PackStatus.PACKING)
+                .where(_dispatch_indexed())
                 .order_by(pack_jobs.c.id)
             )
         ).all()
@@ -296,7 +322,10 @@ class PackRepository:
         """Claim the oldest due pending job; a global packing job blocks new claims."""
         busy = (
             await self.connection.execute(
-                select(pack_jobs.c.id).where(pack_jobs.c.status == PackStatus.PACKING).limit(1)
+                select(pack_jobs.c.id)
+                .where(pack_jobs.c.status == PackStatus.PACKING)
+                .where(_dispatch_indexed())
+                .limit(1)
             )
         ).first()
         if busy is not None:
@@ -305,7 +334,9 @@ class PackRepository:
             await self.connection.execute(
                 select(pack_jobs.c.id)
                 .where(pack_jobs.c.status == PackStatus.PENDING)
+                .where(_dispatch_indexed())
                 .where(_due(now_ms))
+                # 保留 ORDER BY id：去掉它会改变多个到期候选之间的选取顺序。
                 .order_by(pack_jobs.c.id)
                 .limit(1)
             )

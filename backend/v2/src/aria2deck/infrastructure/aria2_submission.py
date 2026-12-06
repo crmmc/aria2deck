@@ -211,6 +211,27 @@ class Aria2SubmissionClient:
         self._download_prefix = f"{str(download_directory).replace('\\', '/').rstrip('/')}/"
         self.timeout_seconds = timeout_seconds
         self.clock_ms = clock_ms
+        # 空闲时生命周期循环每 2 秒探测一次版本；每次新建会话等于每轮重开一条 TCP。
+        # 会话惰性创建、同事件循环内复用，由 close() 在关闭流程里释放。
+        self._session: aiohttp.ClientSession | None = None
+        self._closed = False
+
+    def _http_session(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            if self._closed:
+                raise _uncertain("aria2 连接失败")
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout_seconds)
+            )
+        return self._session
+
+    async def close(self) -> None:
+        """释放共享会话；关闭后本客户端不再承担任何调用（重连会留下无人回收的连接池）。"""
+        self._closed = True
+        session = self._session
+        self._session = None
+        if session is not None:
+            await session.close()
 
     async def _call(
         self,
@@ -231,47 +252,45 @@ class Aria2SubmissionClient:
             "method": method,
             "params": actual_params,
         }
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(settings.aria2_rpc_url, json=body) as response:
-                    raw = await response.read()
-                    if response.status != 200:
-                        # aria2 对 JSON-RPC 方法级错误（如 GID 不存在、结果未完成）也返回非 200：
-                        # 按协议解析 error，让 missing_ok 等方法级语义生效，不误判为传输故障。
-                        try:
-                            error_payload: object = json.loads(raw)
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            logger.warning(
-                                "aria2 非 200 响应无法解析 method=%s status=%s raw=%r",
-                                method,
-                                response.status,
-                                raw[:200],
-                            )
-                            raise _uncertain("aria2 返回了无法解析的响应") from None
-                        if not isinstance(error_payload, dict):
-                            logger.warning(
-                                "aria2 非 200 响应不是协议对象 method=%s status=%s raw=%r",
-                                method,
-                                response.status,
-                                raw[:200],
-                            )
-                            raise _uncertain("aria2 返回了无法确认的响应")
-                        error = error_payload.get("error")
-                        if (
-                            isinstance(error, dict)
-                            and error_payload.get("jsonrpc") == "2.0"
-                            and error_payload.get("id") == request_id
-                        ):
-                            code = error.get("code")
-                            raise _RpcRejected(code if isinstance(code, int) else -32603)
+            async with self._http_session().post(settings.aria2_rpc_url, json=body) as response:
+                raw = await response.read()
+                if response.status != 200:
+                    # aria2 对 JSON-RPC 方法级错误（如 GID 不存在、结果未完成）也返回非 200：
+                    # 按协议解析 error，让 missing_ok 等方法级语义生效，不误判为传输故障。
+                    try:
+                        error_payload: object = json.loads(raw)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         logger.warning(
-                            "aria2 非 200 响应缺少协议字段 method=%s status=%s raw=%r",
+                            "aria2 非 200 响应无法解析 method=%s status=%s raw=%r",
+                            method,
+                            response.status,
+                            raw[:200],
+                        )
+                        raise _uncertain("aria2 返回了无法解析的响应") from None
+                    if not isinstance(error_payload, dict):
+                        logger.warning(
+                            "aria2 非 200 响应不是协议对象 method=%s status=%s raw=%r",
                             method,
                             response.status,
                             raw[:200],
                         )
                         raise _uncertain("aria2 返回了无法确认的响应")
+                    error = error_payload.get("error")
+                    if (
+                        isinstance(error, dict)
+                        and error_payload.get("jsonrpc") == "2.0"
+                        and error_payload.get("id") == request_id
+                    ):
+                        code = error.get("code")
+                        raise _RpcRejected(code if isinstance(code, int) else -32603)
+                    logger.warning(
+                        "aria2 非 200 响应缺少协议字段 method=%s status=%s raw=%r",
+                        method,
+                        response.status,
+                        raw[:200],
+                    )
+                    raise _uncertain("aria2 返回了无法确认的响应")
         except (TimeoutError, aiohttp.ClientError, OSError) as transport_error:
             logger.warning(
                 "aria2 传输异常 method=%s error_type=%s error=%s",

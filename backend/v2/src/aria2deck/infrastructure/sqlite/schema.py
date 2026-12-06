@@ -19,8 +19,14 @@ from sqlalchemy import (
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.sql import text
 
-SCHEMA_VERSION = 5
+# 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
+# 的数据修正升 minor。所有比较按元组，不按单个数比大小。
+SCHEMA_VERSION = 6
+SCHEMA_MINOR_VERSION = 1
+# 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
+SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
 
 schema_meta = Table(
@@ -29,6 +35,9 @@ schema_meta = Table(
     Column("id", Integer, primary_key=True),
     Column("schema_version", Integer, nullable=False),
     Column("created_at_ms", BigInteger, nullable=False),
+    # 排在最后：ALTER TABLE ADD COLUMN 只能追加到表末尾，列序一致才能让升级后的
+    # 建表语句与全新库逐字相等（最终结构校验按规范化 DDL 比对）。
+    Column("schema_minor", Integer, nullable=False, server_default=text("0")),
     CheckConstraint("id = 1", name="ck_schema_meta_singleton"),
 )
 
@@ -489,6 +498,14 @@ Index(
     content_objects.c.next_delete_attempt_at_ms,
     sqlite_where=content_objects.c.deletion_state == "pending_delete",
 )
+# 删除 worker 每秒查一次候选：tombstoned 与 pending_delete 各走自己的部分索引，
+# 否则前导 OR 会让两者都退化为全表扫描。部分索引内 deletion_state 已是常量，键它没有
+# 信息量；键 id 让遍历只覆盖这一小段索引，计划形状是 SCAN ... USING INDEX。
+Index(
+    "ix_content_objects_tombstoned",
+    content_objects.c.id,
+    sqlite_where=content_objects.c.deletion_state == "tombstoned",
+)
 Index(
     "ix_pack_jobs_dispatch",
     pack_jobs.c.status,
@@ -497,6 +514,11 @@ Index(
 )
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
 Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
+Index(
+    "ix_users_pending_delete",
+    users.c.id,
+    sqlite_where=users.c.pending_delete.is_(True),
+)
 
 # 冻结/锁定/待删除/凭证代数变化必须与用户行同事务撤销：解冻或重启都不能复活旧链接。
 # 只挂在三列的 UPDATE 上，配额、显示名等无关改动不误删。
