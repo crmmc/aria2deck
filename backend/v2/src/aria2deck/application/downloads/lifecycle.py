@@ -53,6 +53,8 @@ class LifecycleRepository(Protocol):
 
     async def list_completion_intents(self) -> list[AttemptRecord]: ...
 
+    async def has_pending_polling_work(self) -> bool: ...
+
     async def record_manifest(
         self, attempt_id: int, *, entries: tuple[ManifestEntry, ...], now_ms: int
     ) -> None: ...
@@ -923,14 +925,9 @@ class DownloadLifecycleService:
         self.connectivity.record_success()
 
     async def _has_pending_work(self) -> bool:
-        """慢速模式判定：三个候选查询与 recover_ingestions/reconcile_live/cleanup_terminal 同源。"""
+        """慢速模式判定：一条只读语句，谓词与 recover_ingestions/reconcile_live/cleanup_terminal 的候选列表共用。"""
         async with self.read_factory() as read:
-            repository = self.repository_factory(read)
-            if await repository.list_completion_intents():
-                return True
-            if await repository.list_live_attempts(submitted_only=True):
-                return True
-            return bool(await repository.list_terminal_cleanup())
+            return await self.repository_factory(read).has_pending_polling_work()
 
     def _probe_overdue(self) -> bool:
         return (

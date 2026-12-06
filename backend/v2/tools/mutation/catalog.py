@@ -374,10 +374,10 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         name="慢速模式漏掉未清理终态条件",
-        path="src/aria2deck/application/downloads/lifecycle.py",
-        old="            return bool(await repository.list_terminal_cleanup())",
-        new="            return False  # 变异：预判忽略未清理终态",
-        tests=("tests/application/test_download_lifecycle.py", "tests/application/test_worker_read_before_write.py"),
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old="                    _exists(_terminal_cleanup()),",
+        new="                    False,  # 变异：预判忽略未清理终态",
+        tests=("tests/application/test_download_lifecycle.py", "tests/infrastructure/sqlite/test_sqlite_downloads.py"),
         rationale=(
             "慢速模式的判定必须把未清理终态当成待办：漏掉这个条件后，无 live 任务时终态清理"
             "要等到下一个 live 任务出现才会执行，result_consumed_at_ms 永远不写；三条件表驱动的"

@@ -246,7 +246,7 @@ async def test_idle_polling_rounds_are_read_only_and_probe_once_per_minute(tmp_p
             clock.advance(2_000)
             await polling_round(state.lifecycle)
         assert_read_only(statements)
-        assert sum(s.startswith("SELECT") for s in statements) == 6, "每轮恰好三条候选查询"
+        assert sum(s.startswith("SELECT") for s in statements) == 2, "每轮恰好一条候选判定语句"
         assert state.backend.version_calls == 1, "首轮探测，2 秒后的第二轮仍在 60 秒内不再探测"
 
 
