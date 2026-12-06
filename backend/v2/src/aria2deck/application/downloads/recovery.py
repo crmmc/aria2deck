@@ -67,6 +67,7 @@ class DownloadRecoveryService:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         backend: SubmissionBackend,
         trackers: TrackerProvider,
@@ -79,6 +80,7 @@ class DownloadRecoveryService:
         sleep: Sleep = asyncio.sleep,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.backend = backend
         self.trackers = trackers
@@ -114,11 +116,13 @@ class DownloadRecoveryService:
 
     async def recover_pending(self) -> RecoveryReport:
         async with self.submission_lock:
-            # 候选和外部提交都在共享锁内，首次提交完成后这里会重新读取状态。
-            async with self.uow_factory() as uow:
-                repository = self.repository_factory(uow)
+            # 候选只读预判：没有待办就不开写事务；候选读取与外部提交仍全部在共享锁内。
+            async with self.read_factory() as read:
+                repository = self.repository_factory(read)
                 submissions = await repository.list_recovery_submissions()
                 stops = await repository.list_uncertain_stops()
+            if not submissions and not stops:
+                return RecoveryReport()
             recovered = uncertain = stopped = failed = 0
             for submission in submissions:
                 try:

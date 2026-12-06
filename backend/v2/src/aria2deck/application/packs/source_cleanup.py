@@ -77,6 +77,7 @@ class SourceCleanupWorker:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         content_repository_factory: ContentRepositoryFactory,
         quota_repository_factory: QuotaRepositoryFactory,
@@ -87,6 +88,7 @@ class SourceCleanupWorker:
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.content_repository_factory = content_repository_factory
         self.quota_repository_factory = quota_repository_factory
@@ -102,8 +104,8 @@ class SourceCleanupWorker:
             await self.sleep(self.poll_interval_seconds)
 
     async def step_once(self) -> list[SourceCleanupOutcome]:
-        async with self.uow_factory() as uow:
-            jobs = await self.repository_factory(uow).list_cleanup_pending_jobs()
+        async with self.read_factory() as read:
+            jobs = await self.repository_factory(read).list_cleanup_pending_jobs()
         outcomes: list[SourceCleanupOutcome] = []
         for job in jobs:
             outcomes.extend(await self._cleanup_job(job))

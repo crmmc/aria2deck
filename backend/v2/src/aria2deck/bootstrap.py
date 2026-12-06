@@ -29,6 +29,9 @@ from .api.static_site import register_static_site
 from .api.system import router as system_router
 from .api.ws import router as ws_router
 from .application.accounts.revocation import InMemorySessionRevocationBus
+from .application.accounts.service import (
+    POLL_INTERVAL_SECONDS as account_deletion_poll_default,
+)
 from .application.accounts.service import AccountService
 from .application.downloads.broadcast import TaskBroadcast
 from .application.downloads.cleanup import DownloadUserCleanup
@@ -136,6 +139,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     config = settings or Settings.from_env()
     database = SQLiteDatabase(config.database_path)
     credentials = CredentialManager(pepper=config.credential_pepper, debug=config.debug)
+    # 测试可经 Settings 注入小节拍让后台收敛确定化；生产保持各循环默认。
+    poll_override = config.background_poll_interval_seconds
 
     def uow_factory() -> SQLiteUnitOfWork:
         return SQLiteUnitOfWork(database)
@@ -216,12 +221,16 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     session_revocations = InMemorySessionRevocationBus()
     account_service = AccountService(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=account_repository,
         credentials=credentials,
         clock_ms=_clock_ms,
         session_ttl_seconds=config.session_ttl_seconds,
         cleanup_ports=(download_cleanup, pack_cleanup, library_cleanup),
         revocation_bus=session_revocations,
+        poll_interval_seconds=(
+            poll_override if poll_override is not None else account_deletion_poll_default
+        ),
     )
     rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     safe_http = SafeHttpClient()
@@ -258,8 +267,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     connectivity = BackendConnectivity()
     machine_stats = MachineStatsService(content_store)
     task_broadcast = TaskBroadcast()
-    # 测试可经 Settings 注入小节拍让后台收敛确定化；生产保持各循环默认。
-    poll_override = config.background_poll_interval_seconds
     download_lifecycle = DownloadLifecycleService(
         uow_factory=uow_factory,
         repository_factory=download_repository,
@@ -278,6 +285,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     download_recovery = DownloadRecoveryService(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=download_repository,
         backend=submission_backend,
         trackers=tracker_service,
@@ -410,6 +418,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     pack_source_cleanup = SourceCleanupWorker(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=pack_repository,
         content_repository_factory=content_repository,
         quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),

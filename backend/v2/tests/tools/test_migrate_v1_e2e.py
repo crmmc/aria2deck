@@ -214,6 +214,7 @@ async def _login(v2_root: Path, username: str, password: str):
     from aria2deck.application.accounts.service import AccountService
     from aria2deck.infrastructure.security import CredentialManager
     from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+    from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
     from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
     from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
@@ -221,6 +222,7 @@ async def _login(v2_root: Path, username: str, password: str):
     database = SQLiteDatabase(v2_root / "data" / "v2.db")
     service = AccountService(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: AccountRepository(uow.connection),
         credentials=credentials,
         clock_ms=lambda: 1_000_000,
