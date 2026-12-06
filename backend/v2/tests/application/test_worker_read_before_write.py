@@ -39,6 +39,7 @@ from aria2deck.infrastructure.sqlite.schema import content_objects, pack_jobs, u
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
 
+from .test_download_lifecycle import leave_no_tasks, make_lifecycle, runtime
 from .test_library_recovery import _seed_pending_scenario, _state
 from .test_library_services import (
     FakeClock,
@@ -222,6 +223,31 @@ async def content_id_at(database: SQLiteDatabase, storage_path: str) -> int | No
 
 
 # ---------------------------------------------------------------- 空闲零写
+
+
+async def polling_round(lifecycle) -> None:
+    """驱动 run_polling 恰好一轮：首轮结束后在 sleep 处取消。"""
+
+    async def stop(_delay: float) -> None:
+        raise asyncio.CancelledError
+
+    lifecycle.sleep = stop
+    with pytest.raises(asyncio.CancelledError):
+        await lifecycle.run_polling()
+
+
+async def test_idle_polling_rounds_are_read_only_and_probe_once_per_minute(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        await leave_no_tasks(state)
+        clock = FakeClock(100)
+        state.lifecycle = make_lifecycle(state, clock_ms=clock)
+        with recorded(state.database) as statements:
+            await polling_round(state.lifecycle)
+            clock.advance(2_000)
+            await polling_round(state.lifecycle)
+        assert_read_only(statements)
+        assert sum(s.startswith("SELECT") for s in statements) == 6, "每轮恰好三条候选查询"
+        assert state.backend.version_calls == 1, "首轮探测，2 秒后的第二轮仍在 60 秒内不再探测"
 
 
 @pytest.mark.parametrize(

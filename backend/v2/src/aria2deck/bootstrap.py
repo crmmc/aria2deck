@@ -269,6 +269,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     task_broadcast = TaskBroadcast()
     download_lifecycle = DownloadLifecycleService(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=download_repository,
         content_repository_factory=content_repository,
         backend=submission_backend,

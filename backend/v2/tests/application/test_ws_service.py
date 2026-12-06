@@ -14,6 +14,7 @@ from aria2deck.application.downloads.ws_service import (
 from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
@@ -339,6 +340,7 @@ def _lifecycle_with_broadcast(rt: Runtime, bus: TaskBroadcast) -> DownloadLifecy
     )
     return DownloadLifecycleService(
         uow_factory=lambda: SQLiteUnitOfWork(rt.database),
+        read_factory=lambda: SQLiteReadSession(rt.database),
         repository_factory=lambda uow: DownloadRepository(uow.connection),
         content_repository_factory=lambda uow: ContentRepository(uow.connection),
         backend=rt.backend,
