@@ -372,6 +372,29 @@ MUTANTS: tuple[Mutant, ...] = (
             "缺列与缺索引拒绝启动；「升级后才服务」与启动升级用例都会变红。"
         ),
     ),
+    Mutant(
+        name="慢速模式漏掉未清理终态条件",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old="            return bool(await repository.list_terminal_cleanup())",
+        new="            return False  # 变异：预判忽略未清理终态",
+        tests=("tests/application/test_download_lifecycle.py", "tests/application/test_worker_read_before_write.py"),
+        rationale=(
+            "慢速模式的判定必须把未清理终态当成待办：漏掉这个条件后，无 live 任务时终态清理"
+            "要等到下一个 live 任务出现才会执行，result_consumed_at_ms 永远不写；三条件表驱动的"
+            "uncleaned 行与「出现未清理终态后下一轮回常规轮」用例都会变红。"
+        ),
+    ),
+    Mutant(
+        name="恢复预判收紧为只看提交候选",
+        path="src/aria2deck/application/downloads/recovery.py",
+        old="            if not submissions and not stops:",
+        new="            if not submissions:  # 变异：预判忽略不确定停止",
+        tests=("tests/application/test_recovery_edges.py", "tests/application/test_worker_read_before_write.py"),
+        rationale=(
+            "只读预判的谓词必须是写路径候选的起集：收紧成只看提交候选后，只有 uncertain 停止"
+            "待确认时会被当成空闲直接返回，backend.stop 永不确认；只有停止候选的恢复用例会变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。
