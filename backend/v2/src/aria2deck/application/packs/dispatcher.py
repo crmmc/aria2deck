@@ -31,7 +31,7 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
-POLL_INTERVAL_SECONDS = 1.0
+POLL_INTERVAL_SECONDS = 2.0
 
 _DETERMINISTIC_CODES = frozenset(
     {

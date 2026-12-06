@@ -14,7 +14,7 @@ from .models import DeletionCandidate
 logger = logging.getLogger(__name__)
 
 BACKOFF_SECONDS = (1, 5, 30, 120, 600)
-POLL_INTERVAL_SECONDS = 1.0
+POLL_INTERVAL_SECONDS = 2.0
 
 
 class DeletionRepository(Protocol):

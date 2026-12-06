@@ -226,6 +226,17 @@ def test_https_entry_serves_http3_alongside_http2_on_same_port() -> None:
     assert "    ports: !reset []" in gateway_override
 
 
+def test_gateway_healthcheck_probes_slowly_once_steady() -> None:
+    """稳态每 30 秒探测一次，nginx 不再每 2 秒做一次 TLS 握手；启动期仍每 2 秒探测，`--wait` 不变慢。"""
+    gateway = _gateway_service((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    healthcheck = gateway.split("    healthcheck:\n", 1)[1].split("    logging:\n", 1)[0]
+    assert "      interval: 30s\n" in healthcheck
+    assert "      timeout: 5s\n" in healthcheck
+    assert "      retries: 3\n" in healthcheck
+    assert "      start_period: 30s\n" in healthcheck
+    assert "      start_interval: 2s\n" in healthcheck
+
+
 def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 

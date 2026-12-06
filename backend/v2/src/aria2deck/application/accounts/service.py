@@ -43,7 +43,7 @@ from .models import CleanupReport, LoginResult, Principal, RpcAccess, UserView
 
 logger = logging.getLogger(__name__)
 
-POLL_INTERVAL_SECONDS = 1.0
+POLL_INTERVAL_SECONDS = 2.0
 
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 RepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]

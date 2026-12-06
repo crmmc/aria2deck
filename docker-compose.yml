@@ -85,9 +85,11 @@ services:
           else
           wget -q -O /dev/null "http://127.0.0.1:$${ARIA2DECK_LISTEN_PORT}/api/health/ready";
           fi
-      interval: 2s
-      timeout: 2s
-      retries: 30
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
     logging:
       driver: json-file
       options:
