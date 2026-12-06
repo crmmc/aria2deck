@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import cast
 
@@ -43,8 +43,11 @@ from .models import CleanupReport, LoginResult, Principal, RpcAccess, UserView
 
 logger = logging.getLogger(__name__)
 
+POLL_INTERVAL_SECONDS = 2.0
+
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 RepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
+Sleep = Callable[[float], Awaitable[object]]
 
 
 def _authentication_failed() -> DomainError:
@@ -62,20 +65,26 @@ class AccountService:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         credentials: CredentialPort,
         clock_ms: Callable[[], int],
         session_ttl_seconds: int,
         cleanup_ports: tuple[UserCleanupPort, ...] = (),
         revocation_bus: SessionRevocationBus | None = None,
+        sleep: Sleep = asyncio.sleep,
+        poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.credentials = credentials
         self.clock_ms = clock_ms
         self.session_ttl_seconds = session_ttl_seconds
         self.cleanup_ports = cleanup_ports
         self.revocation_bus = revocation_bus
+        self.sleep = sleep
+        self.poll_interval_seconds = poll_interval_seconds
 
     async def _view(self, repository: AccountRepositoryPort, user: User) -> UserView:
         return UserView(user, await repository.get_quota(user.id))
@@ -528,8 +537,8 @@ class AccountService:
             self.revocation_bus.publish(revocation)
 
     async def cleanup_pending_users(self) -> CleanupReport:
-        async with self.uow_factory() as uow:
-            pending = await self.repository_factory(uow).list_pending_users()
+        async with self.read_factory() as read:
+            pending = await self.repository_factory(read).list_pending_users()
         deleted = 0
         busy = 0
         failed = 0
@@ -556,7 +565,7 @@ class AccountService:
     async def run_deletion_worker(self) -> None:
         while True:
             await self.cleanup_pending_users()
-            await asyncio.sleep(1.0)
+            await self.sleep(self.poll_interval_seconds)
 
     @staticmethod
     def available_bytes(view: UserView) -> int:

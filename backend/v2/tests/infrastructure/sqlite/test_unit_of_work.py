@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
@@ -43,6 +44,18 @@ async def test_unit_of_work_cannot_be_reentered_or_used_outside_context(database
             await uow.__aenter__()
     with pytest.raises(RuntimeError):
         _ = uow.connection
+
+
+async def test_read_session_only_exposes_connection_inside_context(database: SQLiteDatabase) -> None:
+    session = SQLiteReadSession(database)
+    with pytest.raises(RuntimeError):
+        _ = session.connection
+    async with session:
+        assert (await session.connection.execute(text("SELECT 1"))).scalar_one() == 1
+        assert database.engine.pool.checkedout() == 1
+    assert database.engine.pool.checkedout() == 0, "只读会话退出时必须归还连接"
+    with pytest.raises(RuntimeError):
+        _ = session.connection
 
 
 async def test_begin_failure_closes_the_connection(database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch) -> None:

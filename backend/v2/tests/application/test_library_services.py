@@ -23,6 +23,7 @@ from aria2deck.domain.packs import PackSourceSnapshot, PackStatus
 from aria2deck.domain.quota import Quota
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_OWNER,
@@ -736,6 +737,7 @@ async def test_deletion_worker_executes_full_chain_from_pending(tmp_path: Path) 
     store = FakeStore(root)
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,
@@ -790,6 +792,7 @@ async def test_deletion_worker_resumes_tombstoned_and_skips_handoff(tmp_path: Pa
         )
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,
@@ -816,6 +819,7 @@ async def test_deletion_worker_backoff_sequence_and_reset(tmp_path: Path) -> Non
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,
@@ -861,6 +865,7 @@ async def test_deletion_worker_finalizes_pack_output_and_marks_history(tmp_path:
     def make_worker() -> ContentDeletionWorker:
         return ContentDeletionWorker(
             uow_factory=lambda: SQLiteUnitOfWork(database),
+            read_factory=lambda: SQLiteReadSession(database),
             repository_factory=lambda uow: ContentRepository(uow.connection),
             content_store=store,
             clock_ms=clock,
@@ -914,6 +919,7 @@ async def test_deletion_worker_skips_when_lease_owned_elsewhere(tmp_path: Path) 
         )
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,
@@ -929,6 +935,7 @@ async def test_deletion_worker_loop_stops_on_cancel(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=FakeStore(tmp_path),
         clock_ms=clock,
@@ -987,6 +994,7 @@ async def test_deletion_worker_skips_when_reference_reappears_between_steps(
         )
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,
@@ -1035,6 +1043,7 @@ async def test_content_key_is_released_after_finalize(tmp_path: Path) -> None:
     await commands.delete_user_file(user_id=user_id, file_id=file_id)
     worker = ContentDeletionWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         content_store=store,
         clock_ms=clock,

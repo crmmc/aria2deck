@@ -19,6 +19,7 @@ from aria2deck.application.downloads.models import (
 from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
 from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.schema import content_objects, user_files
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
@@ -111,6 +112,7 @@ def service(
 ) -> DownloadRecoveryService:
     return DownloadRecoveryService(
         uow_factory=lambda: UoW(),
+        read_factory=lambda: UoW(),
         repository_factory=lambda _uow: repository,
         backend=backend,
         trackers=FakeTrackers(("udp://tracker.example:80",)),
@@ -424,6 +426,7 @@ async def test_submission_timeout_defers_to_persisted_ingestion_and_settles_once
         )
         recovery = DownloadRecoveryService(
             uow_factory=lambda: SQLiteUnitOfWork(state.database),
+            read_factory=lambda: SQLiteReadSession(state.database),
             repository_factory=lambda uow: DownloadRepository(uow.connection),
             backend=state.backend,
             trackers=FakeTrackers(),

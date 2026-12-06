@@ -14,7 +14,7 @@ from .models import DeletionCandidate
 logger = logging.getLogger(__name__)
 
 BACKOFF_SECONDS = (1, 5, 30, 120, 600)
-POLL_INTERVAL_SECONDS = 1.0
+POLL_INTERVAL_SECONDS = 2.0
 
 
 class DeletionRepository(Protocol):
@@ -46,6 +46,7 @@ class ContentDeletionWorker:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         content_store: PhysicalDeleteStore,
         clock_ms: ClockMs,
@@ -56,6 +57,7 @@ class ContentDeletionWorker:
         backoff_seconds: tuple[int, ...] = BACKOFF_SECONDS,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.content_store = content_store
         self.clock_ms = clock_ms
@@ -74,8 +76,9 @@ class ContentDeletionWorker:
 
     async def step_once(self) -> None:
         now_ms = self.clock_ms()
-        async with self.uow_factory() as uow:
-            candidates = await self.repository_factory(uow).list_deletion_candidates(
+        # 候选只读预判：没有待办就不开写事务。租约、引用与期限仍在 acquire_or_reclaim 内复核。
+        async with self.read_factory() as read:
+            candidates = await self.repository_factory(read).list_deletion_candidates(
                 owner=self.owner, now_ms=now_ms
             )
         for candidate in candidates:

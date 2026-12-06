@@ -25,6 +25,7 @@ from aria2deck.domain.shares import ShareStatus
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.pack_writer import PackWriterControl
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
@@ -47,6 +48,7 @@ def make_cleanup_worker(
 ) -> SourceCleanupWorker:
     return SourceCleanupWorker(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: PackRepository(uow.connection),
         content_repository_factory=lambda uow: ContentRepository(uow.connection),
         quota_repository_factory=lambda uow: QuotaRepository(uow.connection),

@@ -31,7 +31,7 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
-POLL_INTERVAL_SECONDS = 1.0
+POLL_INTERVAL_SECONDS = 2.0
 
 _DETERMINISTIC_CODES = frozenset(
     {
@@ -77,6 +77,8 @@ class PackRepositoryPort(Protocol):
     async def get_job(self, pack_id: int) -> PackJobRecord: ...
 
     async def claim_next_pending(self, *, now_ms: int) -> int | None: ...
+
+    async def next_due_pending_id(self, *, now_ms: int) -> int | None: ...
 
     async def update_step(
         self, pack_id: int, *, from_step: PackStep, to_step: PackStep, now_ms: int
@@ -155,6 +157,7 @@ class PackDispatcher:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         quota_repository_factory: QuotaRepositoryFactory,
         writer: ArchiveWriterPort,
@@ -166,6 +169,7 @@ class PackDispatcher:
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.quota_repository_factory = quota_repository_factory
         self.writer = writer
@@ -187,7 +191,21 @@ class PackDispatcher:
     async def step_once(self) -> None:
         """One scheduling tick: resume stale packing jobs first, then claim at most one job."""
         async with self._step_lock:
-            await self._resume_packing_jobs()
+            # 一次只读预判两条候选：正常运行时 packing 恒为空，一个只读会话就够。
+            async with self.read_factory() as read:
+                repository = self.repository_factory(read)
+                packing = await repository.list_packing_jobs()
+                due = (
+                    None
+                    if packing
+                    else await repository.next_due_pending_id(now_ms=self.clock_ms())
+                )
+            if packing:
+                await self._resume_packing_jobs(packing)
+                # 恢复期间单活跃槽位已变化：认领前重新预判。
+                due = await self._peek_due_pending()
+            if due is None:
+                return
             pack_id = await self._claim()
             if pack_id is None:
                 return
@@ -248,13 +266,16 @@ class PackDispatcher:
         except asyncio.CancelledError:
             logger.warning("关停期间的停止等待被中断 pack_id=%s 保留现场", pack_id)
 
+    async def _peek_due_pending(self) -> int | None:
+        async with self.read_factory() as read:
+            return await self.repository_factory(read).next_due_pending_id(now_ms=self.clock_ms())
+
     async def _claim(self) -> int | None:
+        # 认领 UPDATE 内重申 due 与全局无 packing；只读预判只是提示。
         async with self.uow_factory() as uow:
             return await self.repository_factory(uow).claim_next_pending(now_ms=self.clock_ms())
 
-    async def _resume_packing_jobs(self) -> None:
-        async with self.uow_factory() as uow:
-            jobs = await self.repository_factory(uow).list_packing_jobs()
+    async def _resume_packing_jobs(self, jobs: list[PackJobRecord]) -> None:
         for job in jobs:
             if not self.writer_control.allows_resume(job.id):
                 # 本进程仍在停止/已请求停止：保持 packing 与单活跃槽位，不得自动重排。

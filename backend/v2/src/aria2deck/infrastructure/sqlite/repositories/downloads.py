@@ -104,6 +104,38 @@ _STAT_TASK_STATUS = case(
 )
 
 
+# 生命周期轮询的三类候选谓词：候选列表与慢速模式判定共用同一份定义，不另写一份。
+def _live_submitted() -> ColumnElement[bool]:
+    return and_(
+        download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES),
+        download_attempts.c.submission_state == "submitted",
+    )
+
+
+def _completion_intent() -> ColumnElement[bool]:
+    return and_(
+        download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES),
+        or_(
+            download_attempts.c.completed_content_id.is_not(None),
+            download_attempts.c.ingestion_started_at_ms.is_not(None),
+        ),
+    )
+
+
+def _terminal_cleanup() -> ColumnElement[bool]:
+    return and_(
+        download_attempts.c.status.in_(
+            (AttemptStatus.COMPLETED, AttemptStatus.FAILED, AttemptStatus.CANCELLED)
+        ),
+        download_attempts.c.result_consumed_at_ms.is_(None),
+        download_attempts.c.submission_state != "uncertain",
+    )
+
+
+def _exists(predicate: ColumnElement[bool]) -> ColumnElement[bool]:
+    return select(download_attempts.c.id).where(predicate).exists()
+
+
 class DownloadRepository:
     def __init__(self, connection: AsyncConnection) -> None:
         self.connection = connection
@@ -1060,11 +1092,10 @@ class DownloadRepository:
         ]
 
     async def list_live_attempts(self, *, submitted_only: bool = False) -> list[AttemptRecord]:
-        statement = select(download_attempts).where(
-            download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES)
+        predicate = _live_submitted() if submitted_only else download_attempts.c.status.in_(
+            LIVE_ATTEMPT_STATUSES
         )
-        if submitted_only:
-            statement = statement.where(download_attempts.c.submission_state == "submitted")
+        statement = select(download_attempts).where(predicate)
         rows = (await self.connection.execute(statement.order_by(download_attempts.c.id))).all()
         return [self._attempt(row) for row in rows]
 
@@ -1072,17 +1103,24 @@ class DownloadRepository:
         rows = (
             await self.connection.execute(
                 select(download_attempts)
-                .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
-                .where(
-                    or_(
-                        download_attempts.c.completed_content_id.is_not(None),
-                        download_attempts.c.ingestion_started_at_ms.is_not(None),
-                    )
-                )
+                .where(_completion_intent())
                 .order_by(download_attempts.c.id)
             )
         ).all()
         return [self._attempt(row) for row in rows]
+
+    async def has_pending_polling_work(self) -> bool:
+        """慢速模式判定：三类候选各取一行即可，一条语句、谓词与候选列表共用。"""
+        row = (
+            await self.connection.execute(
+                select(
+                    _exists(_completion_intent()),
+                    _exists(_live_submitted()),
+                    _exists(_terminal_cleanup()),
+                )
+            )
+        ).one()
+        return any(row)
 
     async def record_manifest(
         self, attempt_id: int, *, entries: tuple[ManifestEntry, ...], now_ms: int
@@ -1390,13 +1428,7 @@ class DownloadRepository:
         rows = (
             await self.connection.execute(
                 select(download_attempts)
-                .where(
-                    download_attempts.c.status.in_(
-                        (AttemptStatus.COMPLETED, AttemptStatus.FAILED, AttemptStatus.CANCELLED)
-                    )
-                )
-                .where(download_attempts.c.result_consumed_at_ms.is_(None))
-                .where(download_attempts.c.submission_state != "uncertain")
+                .where(_terminal_cleanup())
                 .order_by(download_attempts.c.id)
             )
         ).all()

@@ -131,6 +131,7 @@ async def test_terminal_frame_published_exactly_once() -> None:
     repo = FakeRepo()
     lifecycle = DownloadLifecycleService(
         uow_factory=lambda: FakeUow(repo),
+        read_factory=lambda: FakeUow(repo),
         repository_factory=lambda uow: repo,
         content_repository_factory=lambda uow: repo,
         backend=AsyncMock(),
@@ -220,6 +221,7 @@ def _broadcasting_lifecycle(
         options["terminal_broadcast_capacity"] = terminal_broadcast_capacity
     return DownloadLifecycleService(
         uow_factory=lambda: _FakeUow(),
+        read_factory=lambda: _FakeUow(),
         repository_factory=lambda uow: owners,
         content_repository_factory=lambda uow: owners,
         backend=AsyncMock(),

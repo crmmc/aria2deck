@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 from sqlalchemy import select, text
@@ -37,6 +38,7 @@ from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.observations import InMemoryDownloadObservations
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
@@ -44,6 +46,8 @@ from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import content_entries, content_objects, user_files
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.download_fakes import FakeSubmissionBackend, make_torrent
+
+from .test_library_services import FakeClock
 
 GID = "0123456789abcdef"
 PAYLOAD_GID = "fedcba0987654321"
@@ -163,9 +167,12 @@ class Runtime:
     root: Path
 
 
-def make_lifecycle(runtime: Runtime) -> DownloadLifecycleService:
+def make_lifecycle(
+    runtime: Runtime, *, clock_ms: Callable[[], int] | None = None
+) -> DownloadLifecycleService:
     return DownloadLifecycleService(
         uow_factory=lambda: SQLiteUnitOfWork(runtime.database),
+        read_factory=lambda: SQLiteReadSession(runtime.database),
         repository_factory=lambda uow: DownloadRepository(uow.connection),
         content_repository_factory=lambda uow: ContentRepository(uow.connection),
         backend=runtime.backend,
@@ -173,7 +180,7 @@ def make_lifecycle(runtime: Runtime) -> DownloadLifecycleService:
         observations=runtime.observations,
         connectivity=runtime.connectivity,
         settings=lambda: SystemSettings(min_free_disk=0),
-        clock_ms=lambda: 100,
+        clock_ms=clock_ms or (lambda: 100),
         jitter=lambda: 0.5,
     )
 
@@ -1147,53 +1154,185 @@ async def leave_no_tasks(state: Runtime) -> None:
         await uow.connection.execute(text("DELETE FROM download_attempts"))
 
 
-async def poll_cycles(lifecycle: DownloadLifecycleService, cycles: int) -> None:
+async def poll_cycles_on_clock(
+    lifecycle: DownloadLifecycleService, clock: FakeClock, cycles: int, *, step_ms: int = 2_000
+) -> None:
+    """驱动 cycles 轮 run_polling；每轮睡眠把假时钟推进 step_ms，模拟真实节拍。"""
     delays: list[float] = []
 
-    async def stop(delay: float) -> None:
+    async def sleep(delay: float) -> None:
         delays.append(delay)
+        clock.advance(step_ms)
         if len(delays) == cycles:
             raise asyncio.CancelledError
 
-    lifecycle.sleep = stop
+    lifecycle.sleep = sleep
     with pytest.raises(asyncio.CancelledError):
         await lifecycle.run_polling()
+    assert delays == [2.0] * cycles
+
+
+async def seed_attempt(state: Runtime, gid: str, *, status: AttemptStatus = AttemptStatus.ACTIVE) -> int:
+    """直接造一个提交过的尝试与订阅：live 形态或未清理终态。"""
+    async with SQLiteUnitOfWork(state.database) as uow:
+        downloads = DownloadRepository(uow.connection)
+        source_id = await downloads.create_source(
+            kind="magnet",
+            resource_key=f"magnet:{gid}",
+            payload_json='{"uri":"magnet:?xt=urn:btih:' + "ab" * 20 + '"}',
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name=f"live-{gid}.bin",
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt_id = await downloads.create_attempt(
+            source_id=source_id,
+            resource_key=f"magnet:{gid}",
+            gid=gid,
+            status=status,
+            total_length=3,
+            physical_reserved_bytes=3,
+            now_ms=1,
+        )
+        if status in (AttemptStatus.QUEUED, AttemptStatus.ACTIVE, AttemptStatus.WAITING, AttemptStatus.PAUSED):
+            await downloads.mark_submitted(attempt_id)
+        await downloads.create_subscription(
+            attempt_id=attempt_id,
+            user_id=state.user_id,
+            reserved_bytes=3,
+            display_name=f"live-{gid}.bin",
+            display_uri=None,
+            now_ms=1,
+        )
+        await QuotaRepository(uow.connection).reserve(state.user_id, 3)
+    return attempt_id
 
 
 async def test_idle_polling_probe_flips_backend_status_both_directions(
     tmp_path: Path,
 ) -> None:
+    """慢速模式下连通性探测每 60 秒一次；成功与失败照常翻转横幅。"""
     async with runtime(tmp_path) as state:
         await leave_no_tasks(state)
+        clock = FakeClock(100)
+        state.lifecycle = make_lifecycle(state, clock_ms=clock)
         state.connectivity.record_failure()
         state.connectivity.record_failure()
         assert state.connectivity.status(is_admin=True).status == "degraded"
 
-        await poll_cycles(state.lifecycle, 2)
-        assert state.backend.version_calls == 2
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)  # 首轮立即探测
+        assert state.backend.version_calls == 1
         assert state.connectivity.status(is_admin=True).status == "ok"
 
         state.backend.version_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
-        await poll_cycles(state.lifecycle, 1)
+        await poll_cycles_on_clock(state.lifecycle, clock, 5)  # 10 秒内不到 60 秒：不探测
+        assert state.backend.version_calls == 1
+        clock.advance(60_000)
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)
+        assert state.backend.version_calls == 2
         assert state.connectivity.status(is_admin=True).status == "ok"
-        await poll_cycles(state.lifecycle, 1)
+        clock.advance(60_000)
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)
+        assert state.backend.version_calls == 3
         assert state.connectivity.status(is_admin=True).status == "degraded"
 
         state.backend.version_error = None
-        await poll_cycles(state.lifecycle, 1)
+        clock.advance(60_000)
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)
         assert state.connectivity.status(is_admin=True).status == "ok"
 
 
 async def test_polling_probe_timeout_does_not_stall_the_loop(tmp_path: Path) -> None:
     async with runtime(tmp_path) as state:
         await leave_no_tasks(state)
+        clock = FakeClock(100)
+        state.lifecycle = make_lifecycle(state, clock_ms=clock)
         state.lifecycle.probe_timeout_seconds = 0.01
         state.backend.version_hangs = True
         started = time.monotonic()
-        await poll_cycles(state.lifecycle, 2)
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)
+        clock.advance(60_000)
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)
         assert time.monotonic() - started < 2
         assert state.backend.version_calls == 2
         assert state.connectivity.status(is_admin=True).status == "degraded"
+
+
+async def test_idle_polling_probes_backend_once_per_minute(tmp_path: Path) -> None:
+    """AC4：慢速模式下 60 秒内对 aria2 恰好一次连通性探测。"""
+    async with runtime(tmp_path) as state:
+        await leave_no_tasks(state)
+        clock = FakeClock(100)
+        state.lifecycle = make_lifecycle(state, clock_ms=clock)
+        await poll_cycles_on_clock(state.lifecycle, clock, 30)  # t = 0.1 s … 58.1 s
+        assert state.backend.version_calls == 1
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)  # t = 60.1 s
+        assert state.backend.version_calls == 2
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [("none", False), ("live", True), ("ingesting", True), ("uncleaned", True)],
+)
+async def test_slow_mode_judgement_tracks_live_ingesting_and_uncleaned_work(
+    tmp_path: Path, condition: str, expected: bool
+) -> None:
+    async with runtime(tmp_path) as state:
+        await leave_no_tasks(state)
+        if condition == "live":
+            await seed_attempt(state, "00000000000000c1")
+        elif condition == "ingesting":
+            attempt_id = await seed_attempt(state, "00000000000000c2")
+            async with SQLiteUnitOfWork(state.database) as uow:
+                content_id = await ContentRepository(uow.connection).create_object(
+                    kind="file", digest="ab" * 32, size=3, storage_path="objects/file-ingest", now_ms=2
+                )
+                await DownloadRepository(uow.connection).begin_completion(
+                    attempt_id, expected_gid="00000000000000c2", content_id=content_id, now_ms=2
+                )
+        elif condition == "uncleaned":
+            await seed_attempt(state, "00000000000000c3", status=AttemptStatus.FAILED)
+        assert await state.lifecycle._has_pending_work() is expected
+
+
+@pytest.mark.parametrize("condition", ["live", "ingesting", "uncleaned"])
+async def test_slow_mode_returns_to_fast_polling_when_work_appears(
+    tmp_path: Path, condition: str
+) -> None:
+    async with runtime(tmp_path) as state:
+        await leave_no_tasks(state)
+        clock = FakeClock(100)
+        state.lifecycle = make_lifecycle(state, clock_ms=clock)
+        await poll_cycles_on_clock(state.lifecycle, clock, 3)
+        assert state.backend.version_calls == 1, "慢速模式：首轮探测后 60 秒内不再探测"
+
+        gid = {"live": "00000000000000d1", "ingesting": "00000000000000d2"}.get(condition)
+        if condition == "live":
+            await seed_attempt(state, cast(str, gid))
+            state.backend.snapshots[cast(str, gid)] = observation(cast(str, gid), "active")
+        elif condition == "ingesting":
+            attempt_id = await seed_attempt(state, cast(str, gid))
+            async with SQLiteUnitOfWork(state.database) as uow:
+                content_id = await ContentRepository(uow.connection).create_object(
+                    kind="file", digest="cd" * 32, size=3, storage_path="objects/file-ingest-2", now_ms=2
+                )
+                await DownloadRepository(uow.connection).begin_completion(
+                    attempt_id, expected_gid=cast(str, gid), content_id=content_id, now_ms=2
+                )
+        else:
+            failed_id = await seed_attempt(state, "00000000000000d3", status=AttemptStatus.FAILED)
+        state.backend.version_calls = 0
+
+        await poll_cycles_on_clock(state.lifecycle, clock, 1)
+        if gid is not None:
+            assert state.backend.snapshot_calls[-1] == gid, "出现 live/待入库任务后下一轮就恢复 tellStatus"
+            assert state.backend.version_calls == 0
+        else:
+            assert state.backend.version_calls == 1, "未清理终态走常规轮：照常探测"
+            async with SQLiteUnitOfWork(state.database) as uow:
+                attempt = await DownloadRepository(uow.connection).get_attempt(failed_id)
+            assert attempt.result_consumed_at_ms is not None, "常规轮内完成了终态清理"
 
 
 async def test_restart_resumes_installed_completion_intent(tmp_path: Path) -> None:

@@ -446,15 +446,13 @@ async def test_cleanup_isolates_failure_and_retries_the_pending_user(
     assert retried == CleanupReport(deleted=1, busy=0, failed=0)
 
 
-async def test_deletion_worker_lets_failure_reach_supervisor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_deletion_worker_lets_failure_reach_supervisor(tmp_path: Path) -> None:
     _app, service = await make_service(tmp_path)
 
     async def stop_after_first_round(_delay: float) -> None:
         raise RuntimeError("stop test worker")
 
-    monkeypatch.setattr(asyncio, "sleep", stop_after_first_round)
+    service.sleep = stop_after_first_round
     with pytest.raises(RuntimeError, match="stop test worker"):
         await service.run_deletion_worker()
 

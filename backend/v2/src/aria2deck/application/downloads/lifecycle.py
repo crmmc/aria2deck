@@ -37,6 +37,7 @@ Sleep = Callable[[float], Awaitable[None]]
 
 
 POLL_INTERVAL_SECONDS = 2.0
+SLOW_PROBE_INTERVAL_MS = 60_000
 
 
 class LifecycleRepository(Protocol):
@@ -51,6 +52,8 @@ class LifecycleRepository(Protocol):
     async def list_live_attempts(self, *, submitted_only: bool = False) -> list[AttemptRecord]: ...
 
     async def list_completion_intents(self) -> list[AttemptRecord]: ...
+
+    async def has_pending_polling_work(self) -> bool: ...
 
     async def record_manifest(
         self, attempt_id: int, *, entries: tuple[ManifestEntry, ...], now_ms: int
@@ -231,6 +234,7 @@ class DownloadLifecycleService:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         content_repository_factory: ContentRepositoryFactory,
         backend: LifecycleBackend,
@@ -241,6 +245,7 @@ class DownloadLifecycleService:
         clock_ms: Callable[[], int],
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
         probe_timeout_seconds: float = 2.0,
+        slow_probe_interval_ms: int = SLOW_PROBE_INTERVAL_MS,
         reconnect_max_seconds: float = 30.0,
         missing_grace_ms: int = 10_000,
         ingestion_timeout_ms: int = 60_000,
@@ -251,6 +256,7 @@ class DownloadLifecycleService:
         terminal_broadcast_capacity: int = 10_000,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.content_repository_factory = content_repository_factory
         self.backend = backend
@@ -261,6 +267,7 @@ class DownloadLifecycleService:
         self.clock_ms = clock_ms
         self.poll_interval_seconds = poll_interval_seconds
         self.probe_timeout_seconds = probe_timeout_seconds
+        self.slow_probe_interval_ms = slow_probe_interval_ms
         self.reconnect_max_seconds = reconnect_max_seconds
         self.missing_grace_ms = missing_grace_ms
         self.ingestion_timeout_ms = ingestion_timeout_ms
@@ -270,6 +277,7 @@ class DownloadLifecycleService:
         self.queries = queries
         self._locks: dict[int, asyncio.Lock] = {}
         self._missing_since: dict[int, int] = {}
+        self._last_probe_ms: int | None = None
         # 终态帧幂等：粒度 (attempt_id, task_id)，按插入顺序有界淘汰；淘汰后由前端与 REST 重读兜底。
         self._terminal_broadcast: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._terminal_broadcast_capacity = terminal_broadcast_capacity
@@ -905,6 +913,7 @@ class DownloadLifecycleService:
 
     async def _probe_backend(self) -> None:
         """空闲探测：没有任务观测可依据时，仍让健康计数跟随 aria2 真实状态。"""
+        self._last_probe_ms = self.clock_ms()
         try:
             await asyncio.wait_for(
                 self.backend.version(), timeout=self.probe_timeout_seconds
@@ -915,18 +924,33 @@ class DownloadLifecycleService:
             return
         self.connectivity.record_success()
 
+    async def _has_pending_work(self) -> bool:
+        """慢速模式判定：一条只读语句，谓词与 recover_ingestions/reconcile_live/cleanup_terminal 的候选列表共用。"""
+        async with self.read_factory() as read:
+            return await self.repository_factory(read).has_pending_polling_work()
+
+    def _probe_overdue(self) -> bool:
+        return (
+            self._last_probe_ms is None
+            or self.clock_ms() - self._last_probe_ms >= self.slow_probe_interval_ms
+        )
+
     async def run_polling(self) -> None:
         while True:
-            ingestions_complete = await self.recover_ingestions()
-            result = await self.reconcile_live()
-            if result is None and ingestions_complete:
-                # 空闲没有任务观测可记：不探测则计数只能等新任务经过放行环节才归零，横幅会永久卡亮。
+            if await self._has_pending_work():
+                ingestions_complete = await self.recover_ingestions()
+                result = await self.reconcile_live()
+                if result is None and ingestions_complete:
+                    # 空闲没有任务观测可记：不探测则计数只能等新任务经过放行环节才归零，横幅会永久卡亮。
+                    await self._probe_backend()
+                elif ingestions_complete and result is not False:
+                    self.connectivity.record_success()
+                else:
+                    self.connectivity.record_failure()
+                await self.cleanup_terminal()
+            elif self._probe_overdue():
+                # 慢速模式：无 live 任务、无未清理终态、无待入库时，连通性最多每 60 秒探测一次。
                 await self._probe_backend()
-            elif ingestions_complete and result is not False:
-                self.connectivity.record_success()
-            else:
-                self.connectivity.record_failure()
-            await self.cleanup_terminal()
             await self.sleep(self.poll_interval_seconds)
 
     async def run_listener(self) -> None:

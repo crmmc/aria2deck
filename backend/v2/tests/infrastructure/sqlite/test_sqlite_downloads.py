@@ -28,6 +28,7 @@ from aria2deck.infrastructure.sqlite.schema import (
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
+from .query_plan import capture, explain
 from .test_accounts_quota import create_user
 
 GID = "0123456789abcdef"
@@ -462,6 +463,59 @@ async def test_ingestion_start_is_persistent_idempotent_and_a_recovery_candidate
         assert attempt.ingestion_started_at_ms == 11
         assert [item.id for item in await repository.list_completion_intents()] == [attempt_id]
         assert (await repository.get_submission(attempt_id)).created_at_ms == 7
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected"),
+    [
+        ("empty", False),
+        ("planned", False),
+        ("live-submitted", True),
+        ("ingesting", True),
+        ("uncleaned-terminal", True),
+        ("cleaned-terminal", False),
+        ("uncertain-terminal", False),
+    ],
+)
+async def test_has_pending_polling_work_matches_the_three_candidate_lists(
+    database: SQLiteDatabase, shape: str, expected: bool
+) -> None:
+    """慢速模式判定必须与三条候选列表逐字同源：只对 live 已提交、入库意图、未清理终态为真。"""
+    source_id = await source(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        attempt_id = await repository.create_attempt(
+            source_id=source_id, resource_key="http:key", gid=GID, now_ms=1
+        )
+        if shape == "live-submitted":
+            await repository.mark_submitted(attempt_id)
+        elif shape == "ingesting":
+            await repository.start_ingestion(attempt_id, expected_gid=GID, now_ms=2)
+        elif shape == "uncleaned-terminal":
+            await repository.fail_attempt(attempt_id, error_code="x", now_ms=2, expected_gid=GID)
+        elif shape == "cleaned-terminal":
+            await repository.fail_attempt(attempt_id, error_code="x", now_ms=2, expected_gid=GID)
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == attempt_id)
+                .values(result_consumed_at_ms=3)
+            )
+        elif shape == "uncertain-terminal":
+            await repository.mark_uncertain(attempt_id)
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == attempt_id)
+                .values(status=AttemptStatus.FAILED)
+            )
+
+        async def judge() -> bool:
+            return await DownloadRepository(uow.connection).has_pending_polling_work()
+
+        assert await judge() is expected
+        plan = await explain(uow.connection, (await capture(database, judge))[0])
+    # 三个 EXISTS 子查询都走 status 索引；外层是常量行，没有尝试表的整表扫描。
+    assert sum("USING INDEX ix_download_attempts_status" in line for line in plan) == 3, plan
+    assert not [line for line in plan if line.startswith("SCAN download_attempts")], plan
 
 
 async def test_manifest_round_trips_and_the_first_write_wins(
