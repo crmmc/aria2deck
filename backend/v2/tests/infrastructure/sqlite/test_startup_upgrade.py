@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError
@@ -54,6 +57,24 @@ STEP_IDS = [f"{step.version[0]}.{step.version[1]}" for step in STEPS]
 
 def normalized(value: object) -> str:
     return " ".join(str(value).strip().rstrip(";").split())
+
+
+@contextmanager
+def record_statements(statements: list[str]) -> Iterator[None]:
+    """记录本进程所有引擎下发的语句，含升级用的一次性实例。
+
+    监听挂在 `Engine` 类上而不是某个实例上：升级的读版本、完整性检查、每一步与校验
+    各自新建一次性实例，只监听调用方实例会漏掉它们。同步上下文管理器，异步用例里也能用。
+    """
+
+    def record(_conn: object, _cursor: object, statement: str, *args: object) -> None:
+        statements.append(" ".join(statement.split()).lower())
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        yield
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
 
 
 def query(path: Path, sql: str, parameters: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
@@ -510,21 +531,6 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
     assert "(6,1)" in message
 
 
-async def test_broken_database_fails_the_integrity_check(tmp_path: Path) -> None:
-    path = await make_current(tmp_path / "v2.db")
-
-    async def fake_integrity(database: SQLiteDatabase) -> tuple[int, int]:
-        raise UpgradeRefused("SQLite 完整性检查未通过：corrupt")
-
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(upgrade_module, "_inspect", fake_integrity)
-    try:
-        with pytest.raises(UpgradeRefused, match="完整性检查未通过"):
-            await upgrade_to_current(path)
-    finally:
-        monkeypatch.undo()
-
-
 async def test_backup_failure_is_reported_without_touching_the_database(
     schema_5: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -616,43 +622,135 @@ async def test_a_corrupt_file_is_refused_before_any_backup(tmp_path: Path) -> No
     assert backups(path) == []
 
 
-async def test_integrity_check_failure_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """完整性检查返回非 ok 时拒绝：损坏的库不能被备份进升级流程。
+def _integrity_stub(monkeypatch: pytest.MonkeyPatch, problems: tuple[str, ...]) -> None:
+    """让 `PRAGMA integrity_check` 返回给定行，其余语句仍走真实连接。
 
-    真实页损坏能否被 `PRAGMA integrity_check` 稳定检出取决于损坏位置（实测多数篡改
-    仍报 ok），所以这里替换该单条语句的返回，其余语句仍走真实连接。
+    真实页损坏无法稳定构造：`PRAGMA integrity_check` 能否检出取决于损坏落在哪一页，
+    实测多数字节篡改仍报 ok，损坏严重到必然报错时又连打开都失败。所以这里只替换这一条
+    语句的返回，升级的其他动作（备份、步骤、校验）保持真实执行。
     """
-    path = await make_current(tmp_path / "v2.db")
 
-    class _MalformedResult:
+    class _StubResult:
+        """按 `Result` 的真实语义返回：`scalar_one` 在多行时必须抛 `MultipleResultsFound`。"""
+
+        def all(self) -> list[tuple[str]]:
+            return [(problem,) for problem in problems]
+
         def scalar_one(self) -> str:
-            return "database disk image is malformed"
+            if len(problems) != 1:
+                raise MultipleResultsFound()
+            return problems[0]
 
-    class _MalformedConnection:
-        def __init__(self, inner: object) -> None:
+    class _StubConnection:
+        def __init__(self, inner: AsyncConnection) -> None:
             self._inner = inner
 
         async def exec_driver_sql(self, statement: str, parameters: object = None) -> object:
             if statement == "PRAGMA integrity_check":
-                return _MalformedResult()
-            return await self._inner.exec_driver_sql(statement, parameters)  # type: ignore[attr-defined]
+                return _StubResult()
+            return await self._inner.exec_driver_sql(statement, parameters)
 
-    class _MalformedDatabase(SQLiteDatabase):
+    real_disposable = upgrade_module._disposable
+
+    @asynccontextmanager
+    async def stub_disposable(target: Path) -> AsyncIterator[object]:
+        async with real_disposable(target) as database:
+            yield _StubDatabase(database)
+
+    class _StubDatabase:
+        def __init__(self, inner: SQLiteDatabase) -> None:
+            self.path = inner.path
+            self._inner = inner
+
         @asynccontextmanager
-        async def connection(self) -> AsyncIterator[_MalformedConnection]:  # type: ignore[override]
-            async with super().connection() as inner:
-                yield _MalformedConnection(inner)
+        async def connection(self) -> AsyncIterator[_StubConnection]:
+            async with self._inner.connection() as connection:
+                yield _StubConnection(connection)
 
-    monkeypatch.setattr(upgrade_module, "SQLiteDatabase", _MalformedDatabase)
+        async def close(self) -> None:
+            await self._inner.close()
 
-    with pytest.raises(UpgradeRefused, match="完整性检查未通过") as caught:
+    monkeypatch.setattr(upgrade_module, "_disposable", stub_disposable)
+
+
+@pytest.mark.parametrize(
+    "problems, expected",
+    [
+        (("*** in database main ***\nPage 12 is never used",), "Page 12 is never used"),
+        (
+            tuple(f"*** in database main ***\nfault {index}" for index in range(12)),
+            "共 12 条，只列前 10 条",
+        ),
+    ],
+)
+async def test_integrity_check_problems_are_listed_line_by_line(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, problems: tuple[str, ...], expected: str
+) -> None:
+    """每条问题单独一行：不能只读第一行，也不能因为多行结果直接失败成读取错误。"""
+    _integrity_stub(monkeypatch, problems)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "完整性检查未通过" in message
+    assert expected in message
+    # 完整性检查不过时不备份、不动库。
+    assert backups(schema_5) == []
+    assert version_of(schema_5) == (5, 0)
+
+
+async def test_integrity_check_runs_once_and_before_the_backup(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """完整性检查早于备份：损坏的库连备份都不该留下。"""
+    statements: list[str] = []
+    position_at_backup = -1
+    original_backup = upgrade_module.create_backup
+
+    def recording_backup(*args: object, **kwargs: object) -> Path:
+        nonlocal position_at_backup
+        position_at_backup = len(statements)
+        return original_backup(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(upgrade_module, "create_backup", recording_backup)
+    with record_statements(statements):
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    assert statements.count("pragma integrity_check") == 1
+    # 备份用的是 sqlite3 直连，不进 SQLAlchemy 语句流；用当时已记录的语句数定位它。
+    assert 0 <= position_at_backup < len(statements)
+    assert statements.index("pragma integrity_check") < position_at_backup
+
+
+async def test_integrity_check_is_skipped_when_the_version_already_matches(
+    tmp_path: Path,
+) -> None:
+    """版本相等时只读版本：完整性检查是全库扫描，不能挂在每次启动上。"""
+    path = await make_current(tmp_path / "v2.db")
+    statements: list[str] = []
+
+    with record_statements(statements):
+        report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.changed is False
+    assert not any("integrity_check" in statement for statement in statements)
+    assert backups(path) == []
+
+
+@pytest.mark.parametrize("stored", [(4, 0), (1, 0), (9, 9)])
+async def test_integrity_check_is_skipped_when_the_version_is_refused(
+    tmp_path: Path, stored: tuple[int, int]
+) -> None:
+    """版本被拒时也不做完整性检查：拒绝原因已经明确，扫描没有意义。"""
+    path = await make_version(tmp_path / "v2.db", stored)
+    statements: list[str] = []
+
+    with pytest.raises(UpgradeRefused), record_statements(statements):
         await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert "database disk image is malformed" in str(caught.value)
-    assert backups(path) == []
-    assert version_of(path) == SCHEMA_CURRENT
+    assert not any("integrity_check" in statement for statement in statements)
+
 
 async def test_step_error_without_a_sqlite_origin_is_still_reported(
     schema_5: Path, monkeypatch: pytest.MonkeyPatch
@@ -790,14 +888,18 @@ async def test_version_column_written_by_a_step_is_part_of_its_transaction(
     assert "schema_minor" not in column_names(schema_5, "schema_meta")
 
 
-async def test_initial_validation_of_a_current_database_names_the_missing_object(
+async def test_startup_validation_of_a_current_database_names_the_missing_object(
     tmp_path: Path,
 ) -> None:
+    """版本相等时结构校验由 `initialize_database()` 负责，差异同样要点名到对象。"""
     path = await make_current(tmp_path / "v2.db")
     execute(path, "DROP INDEX ix_user_files_user")
-
-    with pytest.raises(UpgradeRefused) as caught:
-        await upgrade_to_current(path, now=FIXED_TIME)
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await initialize_database(database)
+    finally:
+        await database.close()
 
     message = str(caught.value)
     assert "ix_user_files_user" in message
@@ -857,6 +959,52 @@ def test_cli_main_reports_the_refusal_on_stderr(
     assert "升级未执行" in capsys.readouterr().err
 
 
+STRUCTURE_QUERY = (
+    "from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name"
+)
+
+
+def structure_checks(statements: list[str]) -> int:
+    """一次完整结构校验在真实库上拿「全部表名与 DDL」查一次，期望库上也查一次。
+
+    `_snapshot` 对表、索引、触发器分别查 `sqlite_master`；只数这条按表名排序的查询，
+    一个完整校验因此正好命中两次。
+    """
+    return sum(STRUCTURE_QUERY in statement for statement in statements)
+
+
+async def test_startup_validates_the_structure_exactly_once_when_versions_match(
+    tmp_path: Path,
+) -> None:
+    """版本相等时启动只校验一次：升级流程与 `initialize_database()` 不要各查一遍。"""
+    path = await make_current(tmp_path / "v2.db")
+    statements: list[str] = []
+    database = SQLiteDatabase(path)
+    try:
+        with record_statements(statements):
+            await initialize_database(database)
+    finally:
+        await database.close()
+
+    assert structure_checks(statements) == 2
+    assert not any("integrity_check" in statement for statement in statements)
+
+
+def test_cli_validates_the_structure_exactly_once_for_a_current_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI 没有启动流程末尾的校验，必须自己补一次，且只补一次。"""
+    path = asyncio.run(make_current(tmp_path / "v2.db"))
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(path))
+    statements: list[str] = []
+
+    with record_statements(statements):
+        assert upgrade_module.main([]) == 0
+
+    assert structure_checks(statements) == 2
+    assert "结构校验通过" in capsys.readouterr().out
+
+
 def test_cli_main_requires_a_database_path(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -867,6 +1015,41 @@ def test_cli_main_requires_a_database_path(
     assert "ARIA2DECK_DATABASE_PATH" in capsys.readouterr().err
 
 
+def test_cli_reports_a_partial_upgrade_as_unfinished(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """(6,0) 已提交、(6,1) 失败时库已经变了：不能报「升级未执行」。"""
+
+    def broken(name: str) -> str:
+        raise RuntimeError("模拟索引渲染失败")
+
+    monkeypatch.setattr(upgrade_module, "index_statement", broken)
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(schema_5))
+
+    assert upgrade_module.main([]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("升级未完成：")
+    assert "本次已提交的步骤：新增 schema_minor 列" in error
+    # 前一步已提交：库停在 (6,0)，不是升级前的 (5,0)。
+    assert version_of(schema_5) == (6, 0)
+
+
+def test_cli_reports_a_refusal_before_any_step_as_not_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """一步都没提交时仍是「升级未执行」，并说明已提交步骤为空。"""
+    path = asyncio.run(make_version(tmp_path / "v2.db", (4, 0)))
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(path))
+
+    assert upgrade_module.main([]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("升级未执行：")
+    assert "本次已提交的步骤" not in error
+    assert version_of(path) == (4, 0)
+
+
 def test_cli_main_reports_an_already_current_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -875,7 +1058,9 @@ def test_cli_main_reports_an_already_current_database(
 
     assert upgrade_module.main([]) == 0
 
-    assert "无需升级" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "无需升级" in output
+    assert "结构校验通过" in output
 
 
 # ---------- 步骤必须跑在独立、用完即弃的实例上 ----------

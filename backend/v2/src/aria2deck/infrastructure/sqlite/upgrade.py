@@ -6,19 +6,24 @@
 启动路径：应用取到实例锁后，`initialize_database()` 在建空库之后、结构校验之前调用
 `upgrade_to_current()`。它读 `schema_meta` 的 `(schema_version, schema_minor)`
 （`schema_minor` 列不存在视为 0），然后：低于 `MINIMUM_VERSION` 拒绝并说明最低起点；
-高于程序版本拒绝并打印两个版本；等于程序版本只做完整结构校验；低于程序版本则备份一次
-（文件名含升级前的版本），按 `STEPS` 顺序执行 `version > 当前版本` 的步骤，全部步骤后
-做完整结构校验。
+高于程序版本拒绝并打印两个版本；等于程序版本不改动任何东西（结构校验由调用方负责，启动走
+`initialize_database()` 末尾的校验，CLI 自己校验一次）；低于程序版本则先做完整性检查，
+再备份一次（文件名含升级前的版本），按 `STEPS` 顺序执行 `version > 当前版本` 的步骤，
+全部步骤后做完整结构校验。
+
+读版本是每次启动都要跑的一步，只读两列，成本与库大小无关；完整性检查与完整结构校验都只在
+真正要动库、或调用方明确要求时才执行。
 
 每一步的结构改动、版本写入与 `PRAGMA foreign_key_check` 在同一个 `BEGIN IMMEDIATE`
 事务里提交，异常整体回滚；每条 DDL 都幂等（`CREATE INDEX IF NOT EXISTS`、`PRAGMA
 table_info` 守卫的 `ADD COLUMN`）。因此任一步骤失败或进程中断后重新启动，只会重做该步骤。
 
-读版本、每一步与最终校验各自用一次性 `SQLiteDatabase`（见 `_disposable`），交出事务后
-立即 dispose：步骤里的连接级 PRAGMA 与临时状态不会经调用方连接池泄漏给运行期请求。
+每次读版本、检查、执行步骤与校验都用一次性 `SQLiteDatabase`（见 `_disposable`），交出事务
+后立即 dispose：连接级 PRAGMA 与临时状态不会经调用方连接池泄漏给运行期请求。
 
 CLI 保留给离线与手工场景：`python -m aria2deck.infrastructure.sqlite.upgrade`，
-数据库路径取自 `ARIA2DECK_DATABASE_PATH`，取实例锁后走同一条 `upgrade_to_current()`。
+数据库路径取自 `ARIA2DECK_DATABASE_PATH`，取实例锁后走同一条 `upgrade_to_current()`；
+没有步骤可执行时它自己补一次结构校验并报告，所以离线执行同样能确认结构没漂移。
 
 回滚：停止应用，用升级前的备份文件替换数据库（同目录的 `-wal`/`-shm` 一并移除），
 再用升级前的镜像启动。旧版本二进制不能读新结构，不要对升级后的库手工降级。
@@ -55,10 +60,17 @@ _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 _USERS_PENDING_DELETE_INDEX = "ix_users_pending_delete"
 _BACKUP_SUFFIX = "-pre-upgrade"
 _MAX_BACKUP_CANDIDATES = 100
+# `PRAGMA integrity_check` 每个问题返回一行，损坏严重时可能几十行：错误信息只列前几条。
+_MAX_INTEGRITY_PROBLEMS = 10
 
 
 class UpgradeRefused(RuntimeError):
     """库不满足升级前提，或升级过程失败；调用方必须把库当成未升级。"""
+
+    def __init__(self, message: str, *, committed: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        # 本次升级已提交的步骤：CLI 据此区分「一步没动」与「改到一半停下」。
+        self.committed = tuple(committed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,16 +199,20 @@ async def _read_version(connection: AsyncConnection) -> tuple[int, int]:
     )
 
 
-async def _inspect(database: SQLiteDatabase) -> tuple[int, int]:
-    """读升级前的版本。完整性检查在这里做：损坏的库不该被备份进升级流程。"""
-    try:
-        async with database.connection() as connection:
-            integrity = (await connection.exec_driver_sql("PRAGMA integrity_check")).scalar_one()
-            if str(integrity).strip().lower() != "ok":
-                raise UpgradeRefused(f"SQLite 完整性检查未通过：{integrity}")
-            return await _read_version(connection)
-    except SQLAlchemyError as error:
-        raise UpgradeRefused(f"无法读取数据库：{error}") from error
+async def _check_integrity(connection: AsyncConnection) -> None:
+    """备份并改建之前的完整性检查：损坏的库不该被备份，也不该在它上面继续加结构。
+
+    只在「版本低于程序版本」这条路径上执行。`PRAGMA integrity_check` 每个问题返回一行，
+    严重损坏时可能是几十行，所以按行收集、逐行列出并注明总数。
+    """
+    rows = (await connection.exec_driver_sql("PRAGMA integrity_check")).all()
+    problems = [str(row[0]) for row in rows if str(row[0]).strip().lower() != "ok"]
+    if not problems:
+        return
+    shown = "；".join(problems[:_MAX_INTEGRITY_PROBLEMS])
+    if len(problems) > _MAX_INTEGRITY_PROBLEMS:
+        shown += f"（共 {len(problems)} 条，只列前 {_MAX_INTEGRITY_PROBLEMS} 条）"
+    raise UpgradeRefused(f"SQLite 完整性检查未通过：{shown}")
 
 
 @asynccontextmanager
@@ -289,42 +305,54 @@ async def _validate_structure(path: Path) -> None:
         async with _disposable(path) as database:
             await validate_database(database)
     except DomainError as error:
-        message = str(error)
-        if message.startswith(STRUCTURE_MISMATCH_PREFIX):
-            message = message[len(STRUCTURE_MISMATCH_PREFIX) :]
-        raise UpgradeRefused(message) from error
+        raise UpgradeRefused(str(error).removeprefix(STRUCTURE_MISMATCH_PREFIX)) from error
 
 
 async def upgrade_to_current(path: Path, *, now: datetime | None = None) -> UpgradeReport:
     """把数据库就地升到程序版本。不取实例锁：调用方（启动流程或 CLI）必须已经持有。
 
-    读版本、每一步与最终校验都走 `_disposable`：升级期间的连接级状态留在一次性实例上。
+    结构校验只在本次真的执行了步骤之后做；版本相等时由调用方负责（启动走
+    `initialize_database()` 末尾的校验，CLI 自己校验一次）。
     """
     if not path.is_file():
         raise UpgradeRefused(f"数据库文件不存在：{path}")
     async with _disposable(path) as database:
-        stored = await _inspect(database)
-    if stored < MINIMUM_VERSION:
-        raise UpgradeRefused(
-            f"数据库版本 {_version_label(stored)} 低于本程序支持的最低升级起点 "
-            f"{_version_label(MINIMUM_VERSION)}：请先用上一发布版本升级到 "
-            f"{_version_text(MINIMUM_VERSION)}，或用备份重建后再启动。"
-        )
-    if stored > SCHEMA_CURRENT:
-        raise UpgradeRefused(
-            f"数据库版本 {_version_label(stored)} 高于程序版本 "
-            f"{_version_label(SCHEMA_CURRENT)}：请使用不低于该版本的程序，或用升级前备份恢复。"
-        )
+        try:
+            async with database.connection() as connection:
+                stored = await _read_version(connection)
+                if stored < MINIMUM_VERSION:
+                    raise UpgradeRefused(
+                        f"数据库版本 {_version_label(stored)} 低于本程序支持的最低升级起点 "
+                        f"{_version_label(MINIMUM_VERSION)}：请先用上一发布版本升级到 "
+                        f"{_version_text(MINIMUM_VERSION)}，或用备份重建后再启动。"
+                    )
+                if stored > SCHEMA_CURRENT:
+                    raise UpgradeRefused(
+                        f"数据库版本 {_version_label(stored)} 高于程序版本 "
+                        f"{_version_label(SCHEMA_CURRENT)}：请使用不低于该版本的程序，"
+                        "或用升级前备份恢复。"
+                    )
+                if stored < SCHEMA_CURRENT:
+                    # 只有真要动库时才做完整性检查：全库扫描与库大小成正比，不能挂在每次启动上。
+                    await _check_integrity(connection)
+        except SQLAlchemyError as error:
+            # 打开连接时的 PRAGMA 与读版本都算这里：不是数据库的文件在这个阶段就暴露。
+            raise UpgradeRefused(f"无法读取数据库：{error}") from error
     if stored == SCHEMA_CURRENT:
-        await _validate_structure(path)
         return UpgradeReport(version=stored, backup_path=None, changed=False, steps=())
     try:
         backup = create_backup(path, version=stored, now=now)
     except (OSError, sqlite3.Error) as error:
         raise UpgradeRefused(f"备份失败，未写入数据库：{error}") from error
     pending = tuple(step for step in STEPS if step.version > stored)
+    committed: list[str] = []
     for step in pending:
-        await _run_step(path, step, backup)
+        try:
+            await _run_step(path, step, backup)
+        except UpgradeRefused as error:
+            # 已提交的步骤属于这次升级的整体状态：补进拒绝信息供 CLI 区分「一步没动」。
+            raise UpgradeRefused(str(error), committed=tuple(committed)) from error
+        committed.append(step.description)
     try:
         await _validate_structure(path)
     except UpgradeRefused as error:
@@ -334,7 +362,8 @@ async def upgrade_to_current(path: Path, *, now: datetime | None = None) -> Upgr
             f"升级到 {_version_label(SCHEMA_CURRENT)} 后结构校验失败：{error}。"
             f"已执行步骤：{executed}。升级前备份：{backup}。"
             "重新启动前请按上面的差异把结构改成期望定义（例如删掉定义不同的同名索引、"
-            "按期望 DDL 重建），或停止应用并用备份覆盖数据库后重新启动。"
+            "按期望 DDL 重建），或停止应用并用备份覆盖数据库后重新启动。",
+            committed=tuple(committed),
         ) from error
     return UpgradeReport(
         version=SCHEMA_CURRENT,
@@ -345,7 +374,11 @@ async def upgrade_to_current(path: Path, *, now: datetime | None = None) -> Upgr
 
 
 async def upgrade_database(path: Path, *, now: datetime | None = None) -> UpgradeReport:
-    """CLI 入口：取实例锁后升级。应用还在运行时取不到锁，避免两侧同时改库。"""
+    """CLI 入口：取实例锁后升级。应用还在运行时取不到锁，避免两侧同时改库。
+
+    启动路径的结构校验由 `initialize_database()` 末尾负责，CLI 没有那一层，
+    所以这里在没有执行任何步骤时自己校验一次：离线执行同样能确认结构没漂移。
+    """
     if not path.is_file():
         # 先判文件再取锁：不在不存在的数据库旁边留下锁文件。
         raise UpgradeRefused(f"数据库文件不存在：{path}")
@@ -355,7 +388,11 @@ async def upgrade_database(path: Path, *, now: datetime | None = None) -> Upgrad
     except DomainError as error:
         raise UpgradeRefused(f"无法取得实例锁，应用可能仍在运行：{error}") from error
     try:
-        return await upgrade_to_current(path, now=now)
+        report = await upgrade_to_current(path, now=now)
+        if not report.changed:
+            # 锁内校验：放锁之后再查，别的实例可能已经开始改库。
+            await _validate_structure(path)
+        return report
     finally:
         lock.release()
 
@@ -384,7 +421,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         report = asyncio.run(upgrade_database(_database_path()))
     except (UpgradeRefused, DomainError) as error:
-        print(f"升级未执行：{error}", file=sys.stderr)
+        # 已经提交过步骤时库不再是升级前的样子：不能再报「未执行」。
+        committed = error.committed if isinstance(error, UpgradeRefused) else ()
+        prefix = "升级未完成" if committed else "升级未执行"
+        print(f"{prefix}：{error}", file=sys.stderr)
+        if committed:
+            print(f"本次已提交的步骤：{'、'.join(committed)}", file=sys.stderr)
         return 1
     if report.backup_path is not None:
         print(f"升级前备份: {report.backup_path}")
@@ -392,7 +434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for description in report.steps:
             print(f"  - {description}")
         return 0
-    print(f"数据库已是 {_version_text(report.version)}，无需升级。")
+    print(f"数据库已是 {_version_text(report.version)}，无需升级；结构校验通过。")
     return 0
 
 
