@@ -191,7 +191,21 @@ class PackDispatcher:
     async def step_once(self) -> None:
         """One scheduling tick: resume stale packing jobs first, then claim at most one job."""
         async with self._step_lock:
-            await self._resume_packing_jobs()
+            # 一次只读预判两条候选：正常运行时 packing 恒为空，一个只读会话就够。
+            async with self.read_factory() as read:
+                repository = self.repository_factory(read)
+                packing = await repository.list_packing_jobs()
+                due = (
+                    None
+                    if packing
+                    else await repository.next_due_pending_id(now_ms=self.clock_ms())
+                )
+            if packing:
+                await self._resume_packing_jobs(packing)
+                # 恢复期间单活跃槽位已变化：认领前重新预判。
+                due = await self._peek_due_pending()
+            if due is None:
+                return
             pack_id = await self._claim()
             if pack_id is None:
                 return
@@ -252,18 +266,16 @@ class PackDispatcher:
         except asyncio.CancelledError:
             logger.warning("关停期间的停止等待被中断 pack_id=%s 保留现场", pack_id)
 
-    async def _claim(self) -> int | None:
-        now_ms = self.clock_ms()
-        # 只读预判：没有到期候选就不开写事务；认领 UPDATE 内仍重申 due 与全局无 packing。
+    async def _peek_due_pending(self) -> int | None:
         async with self.read_factory() as read:
-            if await self.repository_factory(read).next_due_pending_id(now_ms=now_ms) is None:
-                return None
-        async with self.uow_factory() as uow:
-            return await self.repository_factory(uow).claim_next_pending(now_ms=now_ms)
+            return await self.repository_factory(read).next_due_pending_id(now_ms=self.clock_ms())
 
-    async def _resume_packing_jobs(self) -> None:
-        async with self.read_factory() as read:
-            jobs = await self.repository_factory(read).list_packing_jobs()
+    async def _claim(self) -> int | None:
+        # 认领 UPDATE 内重申 due 与全局无 packing；只读预判只是提示。
+        async with self.uow_factory() as uow:
+            return await self.repository_factory(uow).claim_next_pending(now_ms=self.clock_ms())
+
+    async def _resume_packing_jobs(self, jobs: list[PackJobRecord]) -> None:
         for job in jobs:
             if not self.writer_control.allows_resume(job.id):
                 # 本进程仍在停止/已请求停止：保持 packing 与单活跃槽位，不得自动重排。

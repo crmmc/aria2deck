@@ -329,14 +329,9 @@ async def test_dispatcher_skips_job_taken_between_peek_and_claim(tmp_path: Path)
             )
 
     racing: list[RacingReadSession] = []
-    reads = 0
 
-    def racing_read() -> SQLiteReadSession:
-        # 第一个只读会话是忙检（无 packing），第二个才是认领预判：钩子只在认领预判之后触发。
-        nonlocal reads
-        reads += 1
-        if reads == 1:
-            return SQLiteReadSession(database)
+    def racing_read() -> RacingReadSession:
+        # 唯一的只读会话同时查 packing 与到期候选：钩子在它归还后、认领写事务前触发。
         racing.append(RacingReadSession(database, cancel_job))
         return racing[-1]
 
