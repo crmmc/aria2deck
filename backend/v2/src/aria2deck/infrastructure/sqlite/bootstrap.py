@@ -15,6 +15,8 @@ from ..security import CredentialManager
 from .engine import SQLiteDatabase
 from .schema import (
     DDL_STATEMENTS,
+    SCHEMA_CURRENT,
+    SCHEMA_MINOR_VERSION,
     SCHEMA_VERSION,
     app_settings,
     schema_meta,
@@ -66,6 +68,39 @@ class SchemaSnapshot:
 
 def _normalized_sql(value: object) -> str:
     return " ".join(str(value).strip().rstrip(";").split())
+
+
+def _describe_sql(value: str | None) -> str:
+    return "不存在" if value is None else _normalized_sql(value)
+
+
+def _structure_differences(actual: SchemaSnapshot, expected: SchemaSnapshot) -> list[str]:
+    """逐类比对两份快照，按「缺少 / 多出 / 定义不同」分组列出具体差异。"""
+    differences: list[str] = []
+    for kind, actual_items, expected_items in (
+        ("表", actual.tables, expected.tables),
+        ("索引", actual.indexes, expected.indexes),
+        ("触发器", actual.triggers, expected.triggers),
+    ):
+        for name in sorted(set(expected_items) - set(actual_items)):
+            differences.append(f"缺少{kind} {name}，期望：{_describe_item(expected_items[name])}")
+        for name in sorted(set(actual_items) - set(expected_items)):
+            differences.append(f"多出{kind} {name}，实际：{_describe_item(actual_items[name])}")
+        for name in sorted(set(actual_items) & set(expected_items)):
+            if actual_items[name] != expected_items[name]:
+                differences.append(
+                    f"{kind} {name} 定义不同，期望：{_describe_item(expected_items[name])}，"
+                    f"实际：{_describe_item(actual_items[name])}"
+                )
+    return differences
+
+
+def _describe_item(value: TableStructure | IndexStructure | str) -> str:
+    if isinstance(value, str):
+        return _describe_sql(value)
+    if isinstance(value, IndexStructure):
+        return _describe_sql(value.sql)
+    return _describe_sql(value.sql)
 
 
 def _rows(result: Result[Any]) -> list[dict[str, object]]:
@@ -186,8 +221,11 @@ async def _expected_snapshot() -> SchemaSnapshot:
         await engine.dispose()
 
 
-def _mismatch() -> DomainError:
-    return DomainError(ErrorCode.SCHEMA_MISMATCH, "数据库结构与当前 V2 定义不一致，拒绝启动")
+def _mismatch(*, reason: str) -> DomainError:
+    """结构不一致的拒绝信息：固定前缀 + 具体原因（差异列表或说明）。"""
+    return DomainError(
+        ErrorCode.SCHEMA_MISMATCH, f"数据库结构与当前 V2 定义不一致，拒绝启动：{reason}"
+    )
 
 
 async def validate_database(database: SQLiteDatabase) -> None:
@@ -195,16 +233,27 @@ async def validate_database(database: SQLiteDatabase) -> None:
     async with database.connection() as connection:
         actual = await _snapshot(connection)
         if actual != expected:
-            raise _mismatch()
+            raise _mismatch(reason="；".join(_structure_differences(actual, expected)))
         version_rows = _rows(await connection.execute(select(schema_meta)))
         settings_count = (await connection.execute(select(app_settings.c.id))).all()
         tracker_count = (await connection.execute(select(tracker_cache.c.id))).all()
-    if len(version_rows) != 1 or version_rows[0]["id"] != 1 or version_rows[0]["schema_version"] != SCHEMA_VERSION:
-        raise _mismatch()
+    if len(version_rows) != 1 or version_rows[0]["id"] != 1:
+        raise _mismatch(reason="schema_meta 必须恰好一行，id = 1")
+    stored = (
+        int(cast(int, version_rows[0]["schema_version"])),
+        int(cast(int, version_rows[0]["schema_minor"])),
+    )
+    if stored != SCHEMA_CURRENT:
+        raise _mismatch(
+            reason=(
+                f"schema 版本为 ({stored[0]},{stored[1]})，"
+                f"期望 ({SCHEMA_CURRENT[0]},{SCHEMA_CURRENT[1]})"
+            )
+        )
     if len(settings_count) != 1 or settings_count[0][0] != 1:
-        raise _mismatch()
+        raise _mismatch(reason="app_settings 缺少单行配置记录")
     if len(tracker_count) != 1 or tracker_count[0][0] != 1:
-        raise _mismatch()
+        raise _mismatch(reason="tracker_cache 缺少单行记录")
 
 
 async def database_is_ready(database: SQLiteDatabase) -> bool:
@@ -244,7 +293,12 @@ async def initialize_database(
                 for statement in DDL_STATEMENTS:
                     await connection.exec_driver_sql(statement)
                 await connection.execute(
-                    schema_meta.insert().values(id=1, schema_version=SCHEMA_VERSION, created_at_ms=0)
+                    schema_meta.insert().values(
+                        id=1,
+                        schema_version=SCHEMA_VERSION,
+                        schema_minor=SCHEMA_MINOR_VERSION,
+                        created_at_ms=0,
+                    )
                 )
                 if initial_settings is None:
                     await connection.execute(app_settings.insert().values(id=1))
@@ -270,4 +324,13 @@ async def initialize_database(
             await connection.rollback()
     if failure is not None:
         raise failure
+    # 升级失败一律转成启动拒绝：结构不能停在半升级状态上继续对外服务。
+    # 延迟导入：upgrade 依赖本模块的快照与校验，顶层导入会形成循环。
+    from .upgrade import UpgradeRefused, upgrade_to_current
+
+    try:
+        await upgrade_to_current(database.path, database=database)
+    except UpgradeRefused as error:
+        # 保留「结构不一致」前缀让启动失败语义稳定，后面接上具体原因（版本或步骤）。
+        raise _mismatch(reason=str(error)) from error
     await validate_database(database)

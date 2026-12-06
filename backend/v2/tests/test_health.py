@@ -104,6 +104,92 @@ def test_structural_drift_blocks_application_startup(tmp_path: Path) -> None:
     lock.release()
 
 
+def test_startup_upgrades_an_old_database_before_serving(tmp_path: Path) -> None:
+    """换镜像即升级：启动把 (5,0) 库升到程序版本，之后才对外提供 ready。"""
+    settings = _settings(tmp_path)
+
+    async def downgrade() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        await initialize_database(database)
+        async with database.connection() as connection:
+            await connection.execute(text("DROP INDEX ix_content_objects_tombstoned"))
+            await connection.execute(text("DROP INDEX ix_users_pending_delete"))
+            await connection.execute(text("ALTER TABLE schema_meta DROP COLUMN schema_minor"))
+            await connection.execute(text("UPDATE schema_meta SET schema_version = 5"))
+            await connection.commit()
+        await database.close()
+
+    asyncio.run(downgrade())
+
+    with TestClient(create_app(settings=settings)) as client:
+        assert client.get("/api/health/ready").status_code == 200
+
+    database = SQLiteDatabase(settings.database_path)
+
+    async def read() -> tuple[tuple[int, int], int]:
+        async with database.connection() as connection:
+            version = (
+                await connection.execute(
+                    text("SELECT schema_version, schema_minor FROM schema_meta WHERE id = 1")
+                )
+            ).one()
+            indexes = (
+                await connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN "
+                        "('ix_content_objects_tombstoned', 'ix_users_pending_delete')"
+                    )
+                )
+            ).scalar_one()
+        await database.close()
+        return (int(version[0]), int(version[1])), int(indexes)
+
+    stored, index_count = asyncio.run(read())
+    assert stored == (6, 1)
+    assert index_count == 2
+    backups = sorted(settings.database_path.parent.glob("v2-pre-upgrade-5.0-*.db"))
+    assert len(backups) == 1
+
+
+def test_startup_does_not_serve_when_the_upgrade_fails(tmp_path: Path) -> None:
+    """升级失败必须拦住启动，错误里要能看到步骤、原因与备份路径。"""
+    settings = _settings(tmp_path)
+
+    async def prepare_conflict() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        await initialize_database(database)
+        async with database.connection() as connection:
+            await connection.execute(text("DROP INDEX ix_content_objects_tombstoned"))
+            await connection.execute(text("DROP INDEX ix_users_pending_delete"))
+            await connection.execute(text("ALTER TABLE schema_meta DROP COLUMN schema_minor"))
+            await connection.execute(text("UPDATE schema_meta SET schema_version = 5"))
+            # 同名但定义不同的索引：IF NOT EXISTS 不替换，最终校验必须拒绝。
+            await connection.execute(
+                text("CREATE INDEX ix_content_objects_tombstoned ON content_objects (deletion_state)")
+            )
+            await connection.commit()
+        await database.close()
+
+    asyncio.run(prepare_conflict())
+
+    with pytest.raises(DomainError) as caught:
+        with TestClient(create_app(settings=settings)) as client:
+            client.get("/api/health/ready")
+
+    message = str(caught.value)
+    assert caught.value.code is ErrorCode.SCHEMA_MISMATCH
+    assert "ix_content_objects_tombstoned" in message
+    assert "结构校验失败" in message
+    assert "升级前备份" in message
+    backups = sorted(settings.database_path.parent.glob("v2-pre-upgrade-5.0-*.db"))
+    assert len(backups) == 1
+    assert str(backups[0]) in message
+    # 启动被拒绝后实例锁必须已经释放，重启才有机会继续。
+    lock = InstanceLock(settings.instance_lock_path)
+    lock.acquire()
+    lock.release()
+
+
 def test_second_application_instance_is_rejected_and_lock_is_released_on_shutdown(
     tmp_path: Path,
 ) -> None:

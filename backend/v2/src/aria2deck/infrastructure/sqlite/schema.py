@@ -19,8 +19,14 @@ from sqlalchemy import (
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.sql import text
 
+# 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
+# 的数据修正升 minor。所有比较按元组，不按单个数比大小。
 SCHEMA_VERSION = 6
+SCHEMA_MINOR_VERSION = 1
+# 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
+SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
 
 schema_meta = Table(
@@ -29,6 +35,9 @@ schema_meta = Table(
     Column("id", Integer, primary_key=True),
     Column("schema_version", Integer, nullable=False),
     Column("created_at_ms", BigInteger, nullable=False),
+    # 排在最后：ALTER TABLE ADD COLUMN 只能追加到表末尾，列序一致才能让升级后的
+    # 建表语句与全新库逐字相等（最终结构校验按规范化 DDL 比对）。
+    Column("schema_minor", Integer, nullable=False, server_default=text("0")),
     CheckConstraint("id = 1", name="ck_schema_meta_singleton"),
 )
 
@@ -490,11 +499,11 @@ Index(
     sqlite_where=content_objects.c.deletion_state == "pending_delete",
 )
 # 删除 worker 每秒查一次候选：tombstoned 与 pending_delete 各走自己的部分索引，
-# 否则前导 OR 会让两者都退化为全表扫描。索引列取 deletion_state，让计划器把等值条件
-# 当作 SEARCH 而非整段索引 SCAN（只列 id 时即便部分索引更小，规划器也只能顺序扫）。
+# 否则前导 OR 会让两者都退化为全表扫描。部分索引内 deletion_state 已是常量，键它没有
+# 信息量；键 id 让遍历只覆盖这一小段索引，计划形状是 SCAN ... USING INDEX。
 Index(
     "ix_content_objects_tombstoned",
-    content_objects.c.deletion_state,
+    content_objects.c.id,
     sqlite_where=content_objects.c.deletion_state == "tombstoned",
 )
 Index(
