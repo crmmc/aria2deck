@@ -66,6 +66,11 @@ class SchemaSnapshot:
     triggers: dict[str, str]
 
 
+# 结构不一致的统一前缀。启动流程只加这一份；升级流程内部抛出的原因会先剥掉它，
+# 否则最终校验失败时消息里会出现两遍同样的前缀。
+STRUCTURE_MISMATCH_PREFIX = "数据库结构与当前 V2 定义不一致，拒绝启动："
+
+
 def _normalized_sql(value: object) -> str:
     return " ".join(str(value).strip().rstrip(";").split())
 
@@ -87,20 +92,62 @@ def _structure_differences(actual: SchemaSnapshot, expected: SchemaSnapshot) -> 
         for name in sorted(set(actual_items) - set(expected_items)):
             differences.append(f"多出{kind} {name}，实际：{_describe_item(actual_items[name])}")
         for name in sorted(set(actual_items) & set(expected_items)):
-            if actual_items[name] != expected_items[name]:
-                differences.append(
-                    f"{kind} {name} 定义不同，期望：{_describe_item(expected_items[name])}，"
-                    f"实际：{_describe_item(actual_items[name])}"
+            actual_item = actual_items[name]
+            expected_item = expected_items[name]
+            if actual_item == expected_item:
+                continue
+            if isinstance(actual_item, TableStructure) and isinstance(
+                expected_item, TableStructure
+            ):
+                detail = _describe_table_difference(actual_item, expected_item)
+            else:
+                detail = (
+                    f"期望：{_describe_item(expected_item)}，"
+                    f"实际：{_describe_item(actual_item)}"
                 )
+            differences.append(f"{kind} {name} 定义不同，{detail}")
     return differences
 
 
 def _describe_item(value: TableStructure | IndexStructure | str) -> str:
     if isinstance(value, str):
         return _describe_sql(value)
-    if isinstance(value, IndexStructure):
-        return _describe_sql(value.sql)
     return _describe_sql(value.sql)
+
+
+def _describe_column(column: ColumnStructure) -> str:
+    parts = [f"{column.name} {column.type}", "NOT NULL" if column.required else "可空"]
+    if column.default is not None:
+        parts.append(f"DEFAULT {column.default}")
+    if column.primary_key_position:
+        parts.append(f"PRIMARY KEY({column.primary_key_position})")
+    return " ".join(parts)
+
+
+def _describe_table_difference(actual: TableStructure, expected: TableStructure) -> str:
+    """表定义不同时先点名到列（哪列、期望什么、实际什么），再给出完整 DDL。"""
+    actual_columns = {column.name: column for column in actual.columns}
+    expected_columns = {column.name: column for column in expected.columns}
+    notes = [
+        f"缺少列 {name}（期望：{_describe_column(expected_columns[name])}）"
+        for name in sorted(set(expected_columns) - set(actual_columns))
+    ]
+    notes.extend(
+        f"多出列 {name}（实际：{_describe_column(actual_columns[name])}）"
+        for name in sorted(set(actual_columns) - set(expected_columns))
+    )
+    notes.extend(
+        f"列 {name} 定义不同（期望：{_describe_column(expected_columns[name])}，"
+        f"实际：{_describe_column(actual_columns[name])}）"
+        for name in sorted(set(actual_columns) & set(expected_columns))
+        if actual_columns[name] != expected_columns[name]
+    )
+    # 列完全一致却仍有差异：差异在表级约束（CHECK、外键）或空白规范化后的写法上。
+    summary = "；".join(notes) if notes else "列定义一致，差异在表级约束（如 CHECK）或外键"
+    return (
+        f"{summary}；期望 DDL：{_describe_sql(expected.sql)}；"
+        f"实际 DDL：{_describe_sql(actual.sql)}"
+    )
 
 
 def _rows(result: Result[Any]) -> list[dict[str, object]]:
@@ -223,9 +270,7 @@ async def _expected_snapshot() -> SchemaSnapshot:
 
 def _mismatch(*, reason: str) -> DomainError:
     """结构不一致的拒绝信息：固定前缀 + 具体原因（差异列表或说明）。"""
-    return DomainError(
-        ErrorCode.SCHEMA_MISMATCH, f"数据库结构与当前 V2 定义不一致，拒绝启动：{reason}"
-    )
+    return DomainError(ErrorCode.SCHEMA_MISMATCH, f"{STRUCTURE_MISMATCH_PREFIX}{reason}")
 
 
 async def validate_database(database: SQLiteDatabase) -> None:
@@ -329,8 +374,8 @@ async def initialize_database(
     from .upgrade import UpgradeRefused, upgrade_to_current
 
     try:
-        await upgrade_to_current(database.path, database=database)
+        await upgrade_to_current(database.path)
     except UpgradeRefused as error:
-        # 保留「结构不一致」前缀让启动失败语义稳定，后面接上具体原因（版本或步骤）。
+        # 通用前缀由 _mismatch 统一加一次；升级流程抛出的原因已剥掉它，不会重复。
         raise _mismatch(reason=str(error)) from error
     await validate_database(database)

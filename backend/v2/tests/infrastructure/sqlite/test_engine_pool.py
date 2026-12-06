@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_connection
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -25,19 +25,20 @@ async def _assert_connection_pragmas(connection: AsyncConnection) -> None:
 
 
 async def test_default_pool_has_two_connections_and_configures_each_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
+    # 计数挂在应用实例自己的引擎上：启动升级为读版本、每个步骤与最终校验各开一个
+    # 一次性实例，它们的物理连接不属于本用例考察的应用连接池。
     configured: list[int] = []
-    original = engine_module._configure_connection
 
     def counted_configure(
         connection: AsyncAdapt_aiosqlite_connection, record: ConnectionPoolEntry
     ) -> None:
         configured.append(id(connection))
-        original(connection, record)
+        engine_module._configure_connection(connection, record)
 
-    monkeypatch.setattr(engine_module, "_configure_connection", counted_configure)
     database = SQLiteDatabase(tmp_path / "v2.db")
+    event.listen(database.engine.sync_engine, "connect", counted_configure)
     try:
         assert isinstance(database.engine.pool, AsyncAdaptedQueuePool)
         assert database.engine.pool.size() == 2

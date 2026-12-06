@@ -364,7 +364,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         name="启动跳过自动升级",
         path="src/aria2deck/infrastructure/sqlite/bootstrap.py",
-        old="    try:\n        await upgrade_to_current(database.path, database=database)",
+        old="    try:\n        await upgrade_to_current(database.path)",
         new="    try:\n        pass  # 变异：跳过自动升级",
         tests=("tests/test_health.py", "tests/infrastructure/sqlite/test_startup_upgrade.py"),
         rationale=(

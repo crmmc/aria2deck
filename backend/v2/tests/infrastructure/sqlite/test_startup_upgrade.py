@@ -16,11 +16,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError
 from aria2deck.infrastructure.instance_lock import InstanceLock
 from aria2deck.infrastructure.sqlite import upgrade as upgrade_module
-from aria2deck.infrastructure.sqlite.bootstrap import initialize_database, validate_database
+from aria2deck.infrastructure.sqlite.bootstrap import (
+    STRUCTURE_MISMATCH_PREFIX,
+    initialize_database,
+    validate_database,
+)
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.schema import (
     SCHEMA_CURRENT,
@@ -870,3 +875,187 @@ def test_cli_main_reports_an_already_current_database(
     assert upgrade_module.main([]) == 0
 
     assert "无需升级" in capsys.readouterr().out
+
+
+# ---------- 步骤必须跑在独立、用完即弃的实例上 ----------
+
+
+async def test_step_connection_state_never_leaks_into_the_caller_pool(schema_5: Path) -> None:
+    """步骤可能改连接级 PRAGMA：它必须留在一次性实例上，不能污染应用连接池。
+
+    走真实启动路径 `initialize_database(应用实例)`：升级步骤若复用应用实例的池连接，
+    连接级 PRAGMA 会随物理连接回到池里，下一次检出就带着它。用 `cache_size` 作观测点——
+    `foreign_keys` 在事务内赋值不生效（SQLite 语义），而 `cache_size` 在事务里生效且
+    会随物理连接被池复用，因此它能区分「步骤跑在应用池上」与「步骤跑在一次性实例上」。
+    """
+    caller = SQLiteDatabase(schema_5, pool_size=1)
+    original_apply = upgrade_module.STEPS[1].apply
+    try:
+        async with caller.connection() as connection:
+            baseline = (await connection.exec_driver_sql("PRAGMA cache_size")).scalar_one()
+
+        async def apply_with_pragma(connection: AsyncConnection) -> None:
+            await connection.exec_driver_sql("PRAGMA cache_size = -60000")
+            await original_apply(connection)
+
+        replaced = upgrade_module.Step(
+            upgrade_module.STEPS[1].version,
+            upgrade_module.STEPS[1].description,
+            apply_with_pragma,
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(upgrade_module, "STEPS", (upgrade_module.STEPS[0], replaced))
+            await initialize_database(caller)
+
+        async with caller.connection() as connection:
+            observed = (await connection.exec_driver_sql("PRAGMA cache_size")).scalar_one()
+            foreign_keys = (await connection.exec_driver_sql("PRAGMA foreign_keys")).scalar_one()
+        assert observed == baseline
+        assert foreign_keys == 1
+        assert version_of(schema_5) == SCHEMA_CURRENT
+        assert new_index_names(schema_5) == NEW_INDEXES
+    finally:
+        await caller.close()
+
+
+# ---------- 启动失败文本只带一次通用前缀 ----------
+
+
+async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Path) -> None:
+    """升级内部抛出的原因先剥掉通用前缀，启动流程再统一加一次。"""
+    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(schema_5, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert STRUCTURE_MISMATCH_PREFIX not in message
+    assert message.startswith("升级到 (6,1) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert "定义不同" in message
+
+
+def test_startup_message_carries_the_prefix_exactly_once(tmp_path: Path) -> None:
+    """启动路径：通用前缀出现且只出现一次，后面紧跟具体差异。"""
+    path = asyncio.run(make_version(tmp_path / "v2.db", (5, 0)))
+    execute(path, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            asyncio.run(initialize_database(database))
+    finally:
+        asyncio.run(database.close())
+
+    message = str(caught.value)
+    assert message.count(STRUCTURE_MISMATCH_PREFIX) == 1
+    assert message.startswith(STRUCTURE_MISMATCH_PREFIX)
+    assert "结构校验失败" in message
+    assert TOMBSTONED_INDEX in message
+
+
+# ---------- 结构差异要点名到列 ----------
+
+
+async def test_table_difference_names_the_missing_column(tmp_path: Path) -> None:
+    """表定义不同时必须说清哪一列、期望什么：只给两段整表 DDL 无法定位。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "ALTER TABLE sessions DROP COLUMN last_seen_at_ms")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "表 sessions 定义不同" in message
+    assert "缺少列 last_seen_at_ms" in message
+    assert "期望：" in message
+    assert "期望 DDL：" in message
+    assert "实际 DDL：" in message
+
+
+async def test_table_difference_names_an_extra_and_a_changed_column(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    execute(
+        path,
+        "ALTER TABLE sessions ADD COLUMN legacy_flag INTEGER NOT NULL DEFAULT 0",
+    )
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "多出列 legacy_flag" in message
+
+
+async def test_table_difference_still_reports_when_columns_match(tmp_path: Path) -> None:
+    """列一致但表级约束不同：不能只说「列定义一致」就结束，仍要给出完整 DDL。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "ALTER TABLE sessions RENAME TO sessions_old")
+    database = SQLiteDatabase(path)
+    try:
+        with pytest.raises(DomainError) as caught:
+            await validate_database(database)
+    finally:
+        await database.close()
+
+    message = str(caught.value)
+    assert "缺少表 sessions" in message
+    assert "多出表 sessions_old" in message
+
+
+# ---------- 版本列类型异常 ----------
+
+
+@pytest.mark.parametrize(
+    "statements, column, actual",
+    [
+        # 列被外部工具以可空、无默认值的形式加回来：既有行因此是 NULL。
+        (
+            (
+                "ALTER TABLE schema_meta DROP COLUMN schema_minor",
+                "ALTER TABLE schema_meta ADD COLUMN schema_minor INTEGER",
+            ),
+            "schema_minor",
+            "NULL",
+        ),
+        (("UPDATE schema_meta SET schema_minor = 'abc'",), "schema_minor", "'abc'"),
+        (("UPDATE schema_meta SET schema_version = 'abc'",), "schema_version", "'abc'"),
+    ],
+)
+async def test_non_integer_version_columns_are_refused_with_a_readable_message(
+    tmp_path: Path, statements: tuple[str, ...], column: str, actual: str
+) -> None:
+    """NULL 或 TEXT 版本不能逃出原生 TypeError：必须给出可定位的拒绝。
+
+    两列都声明了 NOT NULL，正常写入拿不到 NULL；用「可空列重新加回」与「TEXT 存进
+    INTEGER 列（affinity 转换失败时原样保留）」这两种真实可能出现的异常库来触发。
+    """
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, *statements)
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert f"schema_meta.{column} 不是整数" in message
+    assert f"实际：{actual}" in message
+    assert "请用备份恢复或手工修正后重启" in message
+
+
+# ---------- CLI 帮助文本与实际行为一致 ----------
+
+
+def test_cli_help_describes_step_level_rollback(capsys: pytest.CaptureFixture[str]) -> None:
+    """任一步骤失败只回滚该步骤，已提交的前序步骤保留。"""
+    with pytest.raises(SystemExit):
+        upgrade_module.main(["--help"])
+
+    output = capsys.readouterr().out
+    assert "任一步骤失败只回滚该步骤" in output
+    assert "已提交的前序步骤保留" in output
+    assert "从失败步骤继续" in output
+    assert "任何一步失败都不写入" not in output

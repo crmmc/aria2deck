@@ -41,20 +41,41 @@ def test_health_endpoints(tmp_path: Path, path: str) -> None:
 
 
 def test_lifespan_releases_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[SQLiteDatabase] = []
     closed: list[SQLiteDatabase] = []
+    original_init = SQLiteDatabase.__init__
     original_close = SQLiteDatabase.close
+
+    def track_init(
+        self: SQLiteDatabase,
+        path: Path,
+        *,
+        pool_size: int = 2,
+        pool_timeout: float = 30,
+    ) -> None:
+        original_init(self, path, pool_size=pool_size, pool_timeout=pool_timeout)
+        created.append(self)
 
     async def track_close(database: SQLiteDatabase) -> None:
         closed.append(database)
         await original_close(database)
 
+    monkeypatch.setattr(SQLiteDatabase, "__init__", track_init)
     monkeypatch.setattr(SQLiteDatabase, "close", track_close)
     settings = _settings(tmp_path)
     with TestClient(create_app(settings=settings)) as client:
         assert client.get("/api/health/ready").status_code == 200
         assert settings.database_path.is_file()
 
-    assert [database.path for database in closed] == [settings.database_path]
+    # 第一个实例是应用自己的池（create_app 时创建）；启动升级为读版本、每个步骤与最终
+    # 校验各开一个一次性实例。两者都必须被关闭，应用池关完不能留下空闲物理连接。
+    application_database = created[0]
+    assert application_database.path == settings.database_path
+    assert application_database in closed
+    assert closed[-1] is application_database
+    assert len(closed) == len(created)
+    assert application_database.engine.pool.checkedin() == 0
+    assert application_database.engine.pool.checkedout() == 0
 
 
 def test_lifespan_closes_the_aria2_session_before_the_database(
@@ -80,7 +101,10 @@ def test_lifespan_closes_the_aria2_session_before_the_database(
     with TestClient(create_app(settings=_settings(tmp_path))) as client:
         assert client.get("/api/health/ready").status_code == 200
 
-    assert order == ["aria2", "database"]
+    # 启动升级的一次性实例在启动阶段就已关闭，排在 aria2 之前；
+    # 关停顺序的关键断言是应用数据库最后关闭、且紧跟在 aria2 会话之后。
+    assert order[-2:] == ["aria2", "database"]
+    assert order.count("aria2") == 1
 
 
 def test_structural_drift_blocks_application_startup(tmp_path: Path) -> None:
