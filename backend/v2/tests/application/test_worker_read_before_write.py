@@ -254,7 +254,7 @@ async def test_idle_polling_rounds_are_read_only_and_probe_once_per_minute(tmp_p
     ("worker", "selects"),
     [
         ("content-deletion", 2),
-        ("pack-dispatcher", 3),
+        ("pack-dispatcher", 2),
         ("pack-source-cleanup", 1),
         ("account-deletion", 1),
         ("download-recovery-pending", 2),

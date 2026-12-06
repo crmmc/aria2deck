@@ -319,23 +319,17 @@ class PackRepository:
         ]
 
     async def next_due_pending_id(self, *, now_ms: int) -> int | None:
-        """认领查找：全局有 packing 任务时不出候选。只读预判与 claim_next_pending 共用。"""
-        busy = (
-            await self.connection.execute(
-                select(pack_jobs.c.id)
-                .where(pack_jobs.c.status == PackStatus.PACKING)
-                .where(_dispatch_indexed())
-                .limit(1)
-            )
-        ).first()
-        if busy is not None:
-            return None
+        """认领查找：全局有 packing 任务时不出候选，否则取最早到期的 pending。
+
+        只读预判与 claim_next_pending 共用；全局无 packing 的重申仍写在认领 UPDATE 里。
+        """
         candidate = (
             await self.connection.execute(
                 select(pack_jobs.c.id)
                 .where(pack_jobs.c.status == PackStatus.PENDING)
                 .where(_dispatch_indexed())
                 .where(_due(now_ms))
+                .where(_no_packing_exists())
                 # 保留 ORDER BY id：去掉它会改变多个到期候选之间的选取顺序。
                 .order_by(pack_jobs.c.id)
                 .limit(1)

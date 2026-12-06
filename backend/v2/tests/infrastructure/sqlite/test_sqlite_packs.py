@@ -755,13 +755,13 @@ async def _seed_scaled_pack_jobs(database: SQLiteDatabase, *, packing: bool) -> 
 async def test_pack_dispatch_queries_use_the_dispatch_partial_index(
     database: SQLiteDatabase, packing: bool
 ) -> None:
-    """忙检、认领与打包恢复扫描都走 `ix_pack_jobs_dispatch`，且不出现整表扫描。
+    """候选查找（内含 NOT EXISTS 忙检）、认领与打包恢复扫描都走 `ix_pack_jobs_dispatch`，且不出现整表扫描。
 
     部分索引要求查询谓词与索引谓词精确匹配。`status IN (?, ?)` 这种绑定列表不匹配
     `status IN ('pending','packing')`，计划会退化为 `SCAN pack_jobs`；这里对仓储真正
     下发的语句与参数做 EXPLAIN，因此能发现只在编译期看起来对的写法。
 
-    恢复扫描 `list_packing_jobs` 与忙检、认领同属每秒一轮，漏掉合取项同样整表扫描。
+    恢复扫描 `list_packing_jobs` 与认领查找同属每轮一次，漏掉合取项同样整表扫描。
     """
     await _seed_user(database)
     await _seed_scaled_pack_jobs(database, packing=packing)
@@ -783,8 +783,8 @@ async def test_pack_dispatch_queries_use_the_dispatch_partial_index(
         claim_plans = [await explain(connection, statement) for statement in claim_statements]
         resume_plans = [await explain(connection, statement) for statement in resume_statements]
 
-    # 有 packing 时忙检就返回 None，只有一条语句；否则是忙检 + 候选 + 认领更新三条。
-    assert len(claim_plans) == (1 if packing else 3), [plan[0] for plan in claim_plans]
+    # 有 packing 时查找里的 NOT EXISTS 直接落空，只有一条语句；否则是候选查找 + 认领更新两条。
+    assert len(claim_plans) == (1 if packing else 2), [plan[0] for plan in claim_plans]
     assert claimed == ([None] if packing else [2]), claimed
     # 恢复扫描每轮一条语句。
     assert len(resume_plans) == 1, [plan[0] for plan in resume_plans]
@@ -797,7 +797,9 @@ async def test_pack_dispatch_queries_use_the_dispatch_partial_index(
     ), resume_plans[0]
     if not packing:
         # 认领保留 ORDER BY id 以维持「最老到期任务优先」，代价是多一层临时排序。
-        assert any("TEMP B-TREE FOR ORDER BY" in line for line in claim_plans[1]), claim_plans[1]
+        assert any("TEMP B-TREE FOR ORDER BY" in line for line in claim_plans[0]), claim_plans[0]
+        # 忙检不再单发一条语句，而是候选查找里的相关子查询。
+        assert any("SCALAR SUBQUERY" in line for line in claim_plans[0]), claim_plans[0]
 
     async with SQLiteUnitOfWork(database) as uow:
         expected = [
