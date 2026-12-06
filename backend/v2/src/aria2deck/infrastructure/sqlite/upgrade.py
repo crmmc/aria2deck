@@ -20,7 +20,8 @@ table_info` 守卫的 `ADD COLUMN`）。因此任一步骤失败或进程中断�
 CLI 保留给离线与手工场景：`python -m aria2deck.infrastructure.sqlite.upgrade`，
 数据库路径取自 `ARIA2DECK_DATABASE_PATH`，取实例锁后走同一条 `upgrade_to_current()`。
 
-回滚：停止应用，用升级前的备份文件替换数据库（同目录的 `-wal`/`-shm` 一并移除），再用升级前的镜像启动。旧版本二进制不能读新结构，不要对升级后的库手工降级。
+回滚：停止应用，用升级前的备份文件替换数据库（同目录的 `-wal`/`-shm` 一并移除），
+再用升级前的镜像启动。旧版本二进制不能读新结构，不要对升级后的库手工降级。
 """
 
 from __future__ import annotations
@@ -173,8 +174,7 @@ def _version_integer(value: object, column: str) -> int:
 async def _read_version(connection: AsyncConnection) -> tuple[int, int]:
     has_minor = await _column_exists(connection, _SCHEMA_META, _SCHEMA_MINOR_COLUMN)
     minor_expression = _SCHEMA_MINOR_COLUMN if has_minor else "0"
-    # 表名与列名都是内部常量，不来自请求或数据库文本。
-    statement = f"SELECT schema_version, {minor_expression} FROM schema_meta WHERE id = 1"  # noqa: S608
+    statement = f"SELECT schema_version, {minor_expression} FROM schema_meta WHERE id = 1"  # noqa: S608  # 内部常量
     try:
         row = (await connection.exec_driver_sql(statement)).first()
     except SQLAlchemyError as error:
