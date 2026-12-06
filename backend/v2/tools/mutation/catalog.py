@@ -349,6 +349,26 @@ MUTANTS: tuple[Mutant, ...] = (
             "计进统计，而列表与 RPC 显示的是已完成。穷举测试覆盖 8x7 状态组合，必须变红。"
         ),
     ),
+    Mutant(
+        name="stats非终态计数漏掉补集过滤",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old=(
+            "                .where(task_subscriptions.c.user_id == user_id)\n"
+            "                .where(task_subscriptions.c.status.in_(_NON_TERMINAL_STATUS_VALUES))\n"
+            "                .group_by(_STAT_TASK_STATUS)"
+        ),
+        new=(
+            "                .where(task_subscriptions.c.user_id == user_id)\n"
+            "                .group_by(_STAT_TASK_STATUS)"
+        ),
+        tests=("tests/application/test_download_stats.py",),
+        rationale=(
+            "统计把计数拆成终态段与非终态段后，两段必须按状态互补划分。去掉非终态段的"
+            "补集过滤会让该段遍历该用户的全部行，终态计数被终态段与非终态段各算一次，"
+            "历史任务越多总数越大；等价测试逐字段比较新旧 TaskStats，数据库分布覆盖"
+            "「终态占绝大多数」，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留��明��免下一个人重新踩坑。

@@ -76,6 +76,17 @@ _EFFECTIVE_TASK_STATUS = case(
     else_=task_subscriptions.c.status,
 )
 
+# 终态与非终态订阅的状态值：统计把计数拆成「终态覆盖索引计数」与「非终态 JOIN 计数」
+# 两段，两者按 SubscriptionStatus 互补划分，行集合互斥且合起来覆盖该用户的全部订阅行。
+_TERMINAL_STATUS_VALUES = tuple(
+    status.value for status in SubscriptionStatus if status in TERMINAL_SUBSCRIPTION_STATUSES
+)
+_NON_TERMINAL_STATUS_VALUES = tuple(
+    status.value
+    for status in SubscriptionStatus
+    if status not in TERMINAL_SUBSCRIPTION_STATUSES
+)
+
 # 统计口径的状态：投影会把「系统暂停码 + 有效状态 paused」记成 queued（等待放行阶段），
 # 计数必须跟着投影走；直接按 _EFFECTIVE_TASK_STATUS 分组会把这类任务算成 paused。
 # 调整只会 paused → queued，其余状态原样透传，所以「有效状态为 active」的判定不受影响。
@@ -404,8 +415,36 @@ class DownloadRepository:
         return [self._task(row) for row in result.mappings().all()]
 
     async def count_tasks_by_status(self, *, user_id: int) -> dict[SubscriptionStatus, int]:
-        """按投影口径的有效状态分组计数：SQL 只回聚合行，不回任务明细。"""
-        rows = (
+        """按投影口径的有效状态分组计数：SQL 只回聚合行，不回任务明细。
+
+        计数拆成两段并在同一连接上合并。终态订阅的有效状态就是订阅状态
+        （`effective_task_status` 对终态订阅直接返回订阅态），既不读
+        `download_attempts` 也不需要系统暂停调整，因此只用
+        `(user_id, status)` 覆盖索引分组，不按历史行回表逐行求值 CASE。
+        非终态订阅与活跃任务同量级，仍走带 CASE 的 JOIN 复刻投影的暂停调整
+        （系统暂停码 + paused 记 queued）。
+
+        两段状态集合是 `TERMINAL_SUBSCRIPTION_STATUSES` 的互补划分，一条订阅只进
+        一段。非终态段里尝试终态会把订阅映射成终态（如 waiting + failed → failed），
+        因此两段结果可能命中同一个状态，合并必须相加而不是覆盖。`attempt_id` 是
+        NOT NULL 外键，终态段省略 JOIN 既不漏行也不多行。非终态段用
+        `status IN (...)` 而非 `NOT IN`：SQLite 只在等值条件下用上
+        `(user_id, status)` 索引的第二列，`NOT IN` 会退化成只按 `user_id`
+        前缀搜索再逐行过滤。
+        """
+        terminal_rows = (
+            await self.connection.execute(
+                select(
+                    task_subscriptions.c.status.label("task_status"),
+                    func.count().label("total"),
+                )
+                .select_from(task_subscriptions)
+                .where(task_subscriptions.c.user_id == user_id)
+                .where(task_subscriptions.c.status.in_(_TERMINAL_STATUS_VALUES))
+                .group_by(task_subscriptions.c.status)
+            )
+        ).all()
+        live_rows = (
             await self.connection.execute(
                 select(
                     _STAT_TASK_STATUS.label("task_status"),
@@ -413,10 +452,15 @@ class DownloadRepository:
                 )
                 .select_from(self._task_join())
                 .where(task_subscriptions.c.user_id == user_id)
+                .where(task_subscriptions.c.status.in_(_NON_TERMINAL_STATUS_VALUES))
                 .group_by(_STAT_TASK_STATUS)
             )
         ).all()
-        return {SubscriptionStatus(row.task_status): int(row.total) for row in rows}
+        counts: dict[SubscriptionStatus, int] = {}
+        for row in (*terminal_rows, *live_rows):
+            status = SubscriptionStatus(row.task_status)
+            counts[status] = counts.get(status, 0) + int(row.total)
+        return counts
 
     async def list_active_tasks(self, *, user_id: int) -> list[DownloadRecord]:
         """有效状态为 active 的任务：统计时唯一需要逐条投影求速度的集合。
