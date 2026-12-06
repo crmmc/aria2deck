@@ -792,8 +792,10 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     assert "结构校验失败" in message
     assert TOMBSTONED_INDEX in message
     assert "定义不同" in message
-    assert "已执行步骤" in message
+    # 两条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
+    assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
+    assert caught.value.committed == ((6, 0), (6, 1))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1030,15 +1032,37 @@ def test_cli_reports_a_partial_upgrade_as_unfinished(
 
     error = capsys.readouterr().err
     assert error.startswith("升级未完成：")
-    assert "本次已提交的步骤：新增 schema_minor 列" in error
+    # 步骤列表只在拒绝信息里出现一次，CLI 不再另起一行重复。
+    assert error.count("本次已提交的步骤") == 1
+    assert "本次已提交的步骤：(6,0) 新增 schema_minor 列。" in error
     # 前一步已提交：库停在 (6,0)，不是升级前的 (5,0)。
     assert version_of(schema_5) == (6, 0)
+
+
+def test_cli_reports_a_final_validation_failure_as_unfinished_once(
+    schema_5: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """最终校验失败时两条步骤都已提交：报「升级未完成」，且步骤列表只出现一次。"""
+    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(schema_5))
+
+    assert upgrade_module.main([]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("升级未完成：")
+    assert "结构校验失败" in error
+    assert error.count("本次已提交的步骤") == 1
+    assert (
+        "本次已提交的步骤：(6,0) 新增 schema_minor 列、"
+        "(6,1) 新增删除候选与待删除用户的部分索引。" in error
+    )
+    assert version_of(schema_5) == SCHEMA_CURRENT
 
 
 def test_cli_reports_a_refusal_before_any_step_as_not_executed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """一步都没提交时仍是「升级未执行」，并说明已提交步骤为空。"""
+    """一步都没提交时仍是「升级未执行」，且不出现已提交步骤那一段。"""
     path = asyncio.run(make_version(tmp_path / "v2.db", (4, 0)))
     monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(path))
 

@@ -67,9 +67,9 @@ _MAX_INTEGRITY_PROBLEMS = 10
 class UpgradeRefused(RuntimeError):
     """库不满足升级前提，或升级过程失败；调用方必须把库当成未升级。"""
 
-    def __init__(self, message: str, *, committed: Sequence[str] = ()) -> None:
+    def __init__(self, message: str, *, committed: Sequence[tuple[int, int]] = ()) -> None:
         super().__init__(message)
-        # 本次升级已提交的步骤：CLI 据此区分「一步没动」与「改到一半停下」。
+        # 本次升级已提交的步骤版本：CLI 据此区分「一步没动」与「改到一半停下」。
         self.committed = tuple(committed)
 
 
@@ -107,6 +107,14 @@ def _version_label(version: tuple[int, int]) -> str:
 def _version_text(version: tuple[int, int]) -> str:
     """面向用户的版本写法：`6.1`。"""
     return f"{version[0]}.{version[1]}"
+
+
+def _committed_text(steps: Sequence[Step]) -> str:
+    """已提交步骤只写一次：拒绝信息自带这一段，CLI 不再另起一行重复列出。"""
+    if not steps:
+        return ""
+    labels = "、".join(f"{_version_label(step.version)} {step.description}" for step in steps)
+    return f"本次已提交的步骤：{labels}。"
 
 
 def _original_message(error: BaseException) -> str:
@@ -345,25 +353,27 @@ async def upgrade_to_current(path: Path, *, now: datetime | None = None) -> Upgr
     except (OSError, sqlite3.Error) as error:
         raise UpgradeRefused(f"备份失败，未写入数据库：{error}") from error
     pending = tuple(step for step in STEPS if step.version > stored)
-    committed: list[str] = []
+    executed: list[Step] = []
     for step in pending:
         try:
             await _run_step(path, step, backup)
         except UpgradeRefused as error:
-            # 已提交的步骤属于这次升级的整体状态：补进拒绝信息供 CLI 区分「一步没动」。
-            raise UpgradeRefused(str(error), committed=tuple(committed)) from error
-        committed.append(step.description)
+            # 已提交的步骤属于这次升级的整体状态：写进拒绝信息，CLI 与启动流程都能看到。
+            raise UpgradeRefused(
+                f"{error}{_committed_text(executed)}",
+                committed=tuple(done.version for done in executed),
+            ) from error
+        executed.append(step)
     try:
         await _validate_structure(path)
     except UpgradeRefused as error:
         # 版本此时已写成当前版本，重启只会重复校验同一条差异，恢复只有两条路。
-        executed = "、".join(f"{_version_label(s.version)} {s.description}" for s in pending)
         raise UpgradeRefused(
             f"升级到 {_version_label(SCHEMA_CURRENT)} 后结构校验失败：{error}。"
-            f"已执行步骤：{executed}。升级前备份：{backup}。"
+            f"{_committed_text(executed)}升级前备份：{backup}。"
             "重新启动前请按上面的差异把结构改成期望定义（例如删掉定义不同的同名索引、"
             "按期望 DDL 重建），或停止应用并用备份覆盖数据库后重新启动。",
-            committed=tuple(committed),
+            committed=tuple(step.version for step in executed),
         ) from error
     return UpgradeReport(
         version=SCHEMA_CURRENT,
@@ -422,11 +432,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = asyncio.run(upgrade_database(_database_path()))
     except (UpgradeRefused, DomainError) as error:
         # 已经提交过步骤时库不再是升级前的样子：不能再报「未执行」。
-        committed = error.committed if isinstance(error, UpgradeRefused) else ()
-        prefix = "升级未完成" if committed else "升级未执行"
-        print(f"{prefix}：{error}", file=sys.stderr)
-        if committed:
-            print(f"本次已提交的步骤：{'、'.join(committed)}", file=sys.stderr)
+        # 已提交的步骤由拒绝信息自己带出，这里不再重复打印一份。
+        partial = isinstance(error, UpgradeRefused) and bool(error.committed)
+        print(f"{'升级未完成' if partial else '升级未执行'}：{error}", file=sys.stderr)
         return 1
     if report.backup_path is not None:
         print(f"升级前备份: {report.backup_path}")
