@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError
 from aria2deck.infrastructure.instance_lock import InstanceLock
+from aria2deck.infrastructure.sqlite import bootstrap as bootstrap_module
 from aria2deck.infrastructure.sqlite import upgrade as upgrade_module
 from aria2deck.infrastructure.sqlite.bootstrap import (
     STRUCTURE_MISMATCH_PREFIX,
@@ -1059,3 +1060,42 @@ def test_cli_help_describes_step_level_rollback(capsys: pytest.CaptureFixture[st
     assert "已提交的前序步骤保留" in output
     assert "从失败步骤继续" in output
     assert "任何一步失败都不写入" not in output
+
+
+async def test_unreadable_version_query_is_refused_with_the_driver_message(
+    tmp_path: Path,
+) -> None:
+    """读版本那条 SELECT 失败时给出中文拒绝，而不是让驱动异常裸奔到启动流程。
+
+    直接构造 `schema_meta` 被删掉的库：`_column_exists` 对不存在的表返回 False，
+    随后的 SELECT 命中 `no such table`，走的是真实的 SQLAlchemyError 分支。
+    """
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "DROP TABLE schema_meta")
+
+    with pytest.raises(UpgradeRefused) as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "无法读取 schema 版本" in message
+    assert "no such table" in message
+
+
+async def test_missing_column_description_names_default_and_primary_key(tmp_path: Path) -> None:
+    """列描述要带出非空、默认值与主键位置：否则「期望」看不出这一列该怎么建。"""
+    path = await make_current(tmp_path / "v2.db")
+    # 删掉主键列不可能（表会被重建）；改用会话表的一个可空列，并在同表删掉主键列的表达
+    # 力不足，因此这里直接对快照描述函数取期望文本。
+    database = SQLiteDatabase(path)
+    try:
+        async with database.connection() as connection:
+            actual = await bootstrap_module._snapshot(connection)
+    finally:
+        await database.close()
+    columns = {column.name: column for column in actual.tables["schema_meta"].columns}
+    described = bootstrap_module._describe_column(columns["id"])
+    assert "id INTEGER" in described
+    assert "NOT NULL" in described
+    assert "PRIMARY KEY(1)" in described
+    minor = bootstrap_module._describe_column(columns["schema_minor"])
+    assert "DEFAULT 0" in minor
