@@ -38,6 +38,7 @@ from aria2deck.infrastructure.sqlite.repositories.content import ContentReposito
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.pack_fakes import BrokenBus, RecordingEvents
 
 from .test_library_services import FakeClock
 from .test_pack_admission import (
@@ -323,6 +324,7 @@ def make_dispatcher(
     cpu_count: int | None = 8,
     sleep=None,
     poll_interval_seconds: float | None = None,
+    events: RecordingEvents | None = None,
 ) -> PackDispatcher:
     resolved_settings = settings or SystemSettings(
         pack_format="zip", pack_compression_level=3, min_free_disk=0
@@ -338,6 +340,7 @@ def make_dispatcher(
         writer_control=control or PackWriterControl(),
         settings=lambda: resolved_settings,
         clock_ms=clock,
+        events=events or RecordingEvents(),
         cpu_count=lambda: cpu_count,
         **({} if sleep is None else {"sleep": sleep}),
         **(
@@ -353,6 +356,8 @@ def make_pack_control_service(
     clock: FakeClock,
     store: DownloadContentStore,
     control: PackWriterControl,
+    *,
+    events: RecordingEvents | None = None,
 ) -> PackControlService:
     return PackControlService(
         uow_factory=lambda: SQLiteUnitOfWork(database),
@@ -366,6 +371,7 @@ def make_pack_control_service(
         lease_owner="content-deletion",
         lease_ttl_ms=300_000,
         lock=asyncio.Lock(),
+        events=events or RecordingEvents(),
     )
 
 
@@ -1594,6 +1600,7 @@ async def test_register_failure_reaps_the_new_task(tmp_path: Path) -> None:
         writer_control=control,
         settings=lambda: SystemSettings(pack_format="zip", pack_compression_level=3, min_free_disk=0),
         clock_ms=clock,
+        events=RecordingEvents(),
     )
 
     with pytest.raises(DomainError) as caught:
@@ -2148,3 +2155,531 @@ def test_failure_classification_table(
     """R10：暂态与终态判定、落库码的完整判定表。"""
     assert _permanent_failure(error, retry_count) is permanent
     assert _failure_error_code(error, retry_count) == error_code
+
+
+async def test_pack_update_frames_cover_all_five_publish_points(tmp_path: Path) -> None:
+    """R3：阶段切换、进度、完成各发一帧，只发给任务所有者，帧体固定五字段。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    other_id = await create_pack_user(database, "bystander")
+    payload = bytes(range(256)) * 1024  # 256 KiB：产生中间进度档位。
+    _, big = await seed_pack_file(database, root, user_id, 1, payload=payload)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [big])
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        events=events,
+        writer=FlakyWriter(0, chunk_size=64 * 1024, progress_min_interval_seconds=0),
+    )
+
+    await dispatcher.step_once()
+
+    assert {user_id} == {frame_user for frame_user, _ in events.frames}, "只发给任务所有者"
+    assert events.by_user().get(other_id) is None
+    assert set(events.frames[0][1]) == {"id", "status", "step", "step_progress", "updated_at_ms"}
+    frames = [frame for _user_id, frame in events.frames]
+    assert all(frame["id"] == pack_id for frame in frames)
+
+    steps = [(frame["status"], frame["step"]) for frame in frames]
+    assert steps[0] == ("packing", "compressing"), "阶段切换到压缩后先发"
+    assert ("packing", "verifying") in steps
+    assert steps[-1] == ("done", None)
+    assert frames[-1]["step_progress"] == 100
+    assert any(frame["step"] == "compressing" and 0 < frame["step_progress"] < 100 for frame in frames)
+    assert [frame["updated_at_ms"] for frame in frames] == sorted(
+        frame["updated_at_ms"] for frame in frames
+    ), "帧按时间单调"
+
+
+async def test_pack_update_publishes_failure_frame_once(tmp_path: Path) -> None:
+    """确定性失败发布一帧 failed；重复的迟到失败事件不再发帧。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    async with SQLiteUnitOfWork(database) as uow:
+        await ContentRepository(uow.connection).rename_user_file(
+            user_id=user_id, file_id=first, new_name="renamed.bin"
+        )
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+
+    await dispatcher.step_once()
+    failed_frames = [
+        frame for _user_id, frame in events.frames if frame["status"] == "failed"
+    ]
+    assert len(failed_frames) == 1
+    assert failed_frames[0] == {
+        "id": pack_id,
+        "status": "failed",
+        "step": None,
+        "step_progress": 0,
+        "updated_at_ms": clock(),
+    }
+
+    await dispatcher._handle_failure(
+        pack_id, DomainError(ErrorCode.INVALID_STATE, "迟到的重复失败事件")
+    )
+    assert len(events.frames) == 1, "终态已由对方结算，不重复发帧"
+
+
+async def test_pack_update_publishes_cancel_frame(tmp_path: Path) -> None:
+    """取消结算后发布 cancelled 帧，且只发给任务所有者。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    other_id = await create_pack_user(database, "bystander")
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    events = RecordingEvents()
+
+    control = PackWriterControl()
+    await make_pack_control_service(
+        database, clock, store, control, events=events
+    ).cancel(user_id, pack_id)
+
+    assert events.frames == [
+        (
+            user_id,
+            {
+                "id": pack_id,
+                "status": "cancelled",
+                "step": None,
+                "step_progress": 0,
+                "updated_at_ms": clock(),
+            },
+        )
+    ]
+    assert events.by_user().get(other_id) is None
+
+    async with SQLiteUnitOfWork(database) as uow:
+        await PackRepository(uow.connection).mark_cancelled(pack_id, now_ms=clock())
+    with pytest.raises(DomainError):
+        await make_pack_control_service(
+            database, clock, store, PackWriterControl(), events=events
+        ).cancel(user_id, pack_id)
+    assert len(events.frames) == 1, "终态任务不重复发取消帧"
+
+
+async def test_publish_failure_does_not_change_the_terminal_state(tmp_path: Path) -> None:
+    """总线投递抛异常时任务仍到终态，error_code 不受影响（适配器吞掉发布失败）。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    done_pack = await create_pack(database, clock, store, user_id, [first])
+    dispatcher = make_dispatcher(database, clock, store, events=BrokenBus())
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, done_pack)
+    assert job.status is PackStatus.DONE
+    assert job.output_content_id is not None
+    assert job.error_code is None
+    displaced = await create_pack(database, clock, store, user_id, [first], output_name="fail.zip")
+    async with SQLiteUnitOfWork(database) as uow:
+        await ContentRepository(uow.connection).rename_user_file(
+            user_id=user_id, file_id=first, new_name="renamed.bin"
+        )
+    clock.advance(RETRY_DELAYS[0])
+    await dispatcher.step_once()
+    failed = await get_job(database, displaced)
+    assert failed.status is PackStatus.FAILED
+    assert failed.error_code == "invalid_state"
+
+
+class StatusChangingPartStore(DownloadContentStore):
+    """清 part 时触发状态变化，并记录清理调用次数。
+
+    `on_remove` 决定状态变化的落点（取消 / 删行），`removals` 用来证明「终态任务
+    连清 part 都不该做」——否则首次读的提前返回就没有可观测差异。
+    """
+
+    def __init__(self, root: Path, on_remove=None) -> None:
+        super().__init__(root)
+        self.on_remove = on_remove
+        self.removals: list[str] = []
+
+    async def remove_prepared(self, storage_path: str) -> None:
+        self.removals.append(storage_path)
+        await super().remove_prepared(storage_path)
+        if self.on_remove is not None:
+            pack_id = int(storage_path.removeprefix("packs/prepared-").removesuffix(".part"))
+            await self.on_remove(pack_id)
+
+
+class CountingPackRepository(PackRepository):
+    """记录终态写入与配额释放次数：状态已变时这两件事都不该发生。"""
+
+    def __init__(self, connection) -> None:
+        super().__init__(connection)
+        self.fail_calls: list[str] = []
+        self.requeue_calls = 0
+
+    async def fail_job(self, pack_id: int, *, error_code: str, now_ms: int) -> bool:
+        self.fail_calls.append(error_code)
+        return await super().fail_job(pack_id, error_code=error_code, now_ms=now_ms)
+
+    async def requeue_transient(
+        self,
+        pack_id: int,
+        *,
+        delay_ms: int,
+        now_ms: int,
+        discard_prepared: bool = False,
+    ) -> bool:
+        self.requeue_calls += 1
+        return await super().requeue_transient(
+            pack_id, delay_ms=delay_ms, now_ms=now_ms, discard_prepared=discard_prepared
+        )
+
+
+class CountingQuotaRepository(QuotaRepository):
+    def __init__(self, connection) -> None:
+        super().__init__(connection)
+        self.released: list[int] = []
+
+    async def release(self, user_id: int, amount: int) -> Quota:
+        self.released.append(amount)
+        return await super().release(user_id, amount)
+
+
+class UnclaimedFailJobRepository(PackRepository):
+    """fail_job 没打到任何行（写谓词不满足），用来验证发帧以 rowcount 为门。"""
+
+    async def fail_job(self, pack_id: int, *, error_code: str, now_ms: int) -> bool:
+        return False
+
+
+class UnexpectedReleaseErrorQuota(QuotaRepository):
+    """结算时配额仓储抛非 QUOTA_EXCEEDED 的错误：必须原样上抛而不是吞成终态。"""
+
+    async def release(self, user_id: int, amount: int) -> Quota:
+        raise DomainError(ErrorCode.INVALID_STATE, "配额账目已变化")
+
+
+async def _packing_job(database, clock, store, user_id: int, file_id: int) -> int:
+    """建一个打包任务并认领到 packing，供直接调用 _handle_failure 的用例使用。"""
+    pack_id = await create_pack(database, clock, store, user_id, [file_id])
+    async with SQLiteUnitOfWork(database) as uow:
+        claimed = await PackRepository(uow.connection).claim_next_pending(now_ms=clock())
+    assert claimed == pack_id
+    return pack_id
+
+
+async def test_handle_failure_skips_a_job_row_removed_by_external_cleanup(
+    tmp_path: Path,
+) -> None:
+    """失败收尾时行已被外部清理删除：防御性返回，绝不触碰复用 ID 的新任务。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+    async with SQLiteUnitOfWork(database) as uow:
+        assert await PackRepository(uow.connection).delete_job(pack_id) is True
+
+    await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "已被清理"))
+
+    assert events.frames == []
+    with pytest.raises(DomainError) as caught:
+        await get_job(database, pack_id)
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_handle_failure_lets_an_unexpected_read_error_escape(tmp_path: Path) -> None:
+    """失败收尾的首次读抛出非 NOT_FOUND 错误时不得被吞成静默返回。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+
+    class BrokenReadRepository(PackRepository):
+        async def get_job(self, pack_id_arg: int):
+            raise DomainError(ErrorCode.INVALID_STATE, "仓储读失败")
+
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        events=events,
+        repository_factory=lambda uow: BrokenReadRepository(uow.connection),
+    )
+
+    with pytest.raises(DomainError) as caught:
+        await dispatcher._handle_failure(pack_id, OSError("late failure"))
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert events.frames == []
+    assert (await get_job(database, pack_id)).status is PackStatus.PACKING
+
+
+async def _handle_failure_with_recording(
+    tmp_path: Path, on_remove
+) -> tuple[list[CountingPackRepository], list[CountingQuotaRepository], list, RecordingEvents]:
+    """跑一次失败收尾并返回仓储替身：用于断言状态已变时不动配额、不写终态。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = StatusChangingPartStore(root, on_remove(database, clock))
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    events = RecordingEvents()
+    repositories: list[CountingPackRepository] = []
+    quotas: list[CountingQuotaRepository] = []
+
+    def make_repository(uow) -> CountingPackRepository:
+        instance = CountingPackRepository(uow.connection)
+        repositories.append(instance)
+        return instance
+
+    def make_quota(uow) -> CountingQuotaRepository:
+        instance = CountingQuotaRepository(uow.connection)
+        quotas.append(instance)
+        return instance
+
+    dispatcher = make_dispatcher(
+        database, clock, store, events=events, repository_factory=make_repository
+    )
+    dispatcher.quota_repository_factory = make_quota
+
+    await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+    return repositories, quotas, [database, clock, pack_id], events
+
+
+def _cancel_on_remove(database: SQLiteDatabase, clock: FakeClock):
+    async def cancel_now(pack_id: int) -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            await PackRepository(uow.connection).mark_cancelled(pack_id, now_ms=clock())
+
+    return cancel_now
+
+
+def _delete_on_remove(database: SQLiteDatabase, clock: FakeClock):
+    async def delete_now(pack_id: int) -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            assert await PackRepository(uow.connection).delete_job(pack_id) is True
+
+    return delete_now
+
+
+async def test_handle_failure_returns_early_when_the_job_is_already_terminal(
+    tmp_path: Path,
+) -> None:
+    """首次读就看到终态（基线 595-599）：直接返回，不写配额、不写终态、不发帧。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = StatusChangingPartStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    async with SQLiteUnitOfWork(database) as uow:
+        await PackRepository(uow.connection).mark_cancelled(pack_id, now_ms=clock())
+    events = RecordingEvents()
+    repositories: list[CountingPackRepository] = []
+    quotas: list[CountingQuotaRepository] = []
+
+    def make_repository(uow) -> CountingPackRepository:
+        instance = CountingPackRepository(uow.connection)
+        repositories.append(instance)
+        return instance
+
+    def make_quota(uow) -> CountingQuotaRepository:
+        instance = CountingQuotaRepository(uow.connection)
+        quotas.append(instance)
+        return instance
+
+    dispatcher = make_dispatcher(
+        database, clock, store, events=events, repository_factory=make_repository
+    )
+    dispatcher.quota_repository_factory = make_quota
+
+    await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "迟到失败"))
+
+    assert store.removals == [], "终态任务连清 part 都不该做"
+    assert all(repository.fail_calls == [] for repository in repositories)
+    assert all(quota.released == [] for quota in quotas)
+    assert events.frames == []
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED and job.error_code is None
+
+
+async def test_handle_failure_stops_when_cancellation_lands_during_part_cleanup(
+    tmp_path: Path,
+) -> None:
+    """清 part 后重读发现已被取消：不写终态、不释放预留、不发 failed 帧。"""
+
+    repositories, quotas, context, events = await _handle_failure_with_recording(
+        tmp_path, _cancel_on_remove
+    )
+    database, _clock, pack_id = context
+
+    assert all(repository.fail_calls == [] for repository in repositories), "不得再写终态"
+    assert all(quota.released == [] for quota in quotas), "取消方已释放，不得重复释放"
+    assert events.frames == [], "状态已变时不发终态帧"
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert job.error_code is None
+
+
+async def test_handle_failure_does_not_touch_a_row_removed_during_part_cleanup(
+    tmp_path: Path,
+) -> None:
+    """清 part 后行已被外部清理删除：不写配额、不写终态、不发帧。"""
+
+    repositories, quotas, context, events = await _handle_failure_with_recording(
+        tmp_path, _delete_on_remove
+    )
+    database, _clock, pack_id = context
+
+    assert all(repository.fail_calls == [] for repository in repositories)
+    assert all(quota.released == [] for quota in quotas), "行已删除时不得再动配额"
+    assert events.frames == []
+    async with SQLiteUnitOfWork(database) as uow:
+        with pytest.raises(DomainError) as caught:
+            await PackRepository(uow.connection).get_job(pack_id)
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_handle_failure_publishes_only_when_the_terminal_update_lands(
+    tmp_path: Path,
+) -> None:
+    """终态 UPDATE 没打到任何行时不发 failed 帧：发帧以落库成功为门。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        events=events,
+        repository_factory=lambda uow: UnclaimedFailJobRepository(uow.connection),
+    )
+
+    await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+
+    assert events.frames == []
+    assert (await get_job(database, pack_id)).status is PackStatus.PACKING
+
+
+async def test_handle_failure_lets_an_unexpected_release_error_escape(tmp_path: Path) -> None:
+    """配额释放抛非 QUOTA_EXCEEDED 错误：原样上抛，事务回滚后任务仍是 packing。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+    dispatcher.quota_repository_factory = lambda uow: UnexpectedReleaseErrorQuota(uow.connection)
+
+    with pytest.raises(DomainError) as caught:
+        await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert events.frames == []
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PACKING
+    assert job.reserved_bytes > 0
+
+
+async def test_progress_publishes_only_when_the_step_update_lands(tmp_path: Path) -> None:
+    """进度落库没打到行（阶段不匹配）时不发帧，命中后发一帧带该档位。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+    job = await get_job(database, pack_id)
+    assert job.step is PackStep.VALIDATING
+
+    await dispatcher._save_progress(job, 42)  # 阶段不匹配：UPDATE 不命中。
+    assert events.frames == []
+
+    advancing = await dispatcher._advance(job, PackStep.VALIDATING, PackStep.COMPRESSING)
+    assert advancing is True
+    await dispatcher._save_progress(job, 42)
+    assert events.frames[-1][1] == {
+        "id": pack_id,
+        "status": "packing",
+        "step": "compressing",
+        "step_progress": 42,
+        "updated_at_ms": clock(),
+    }
+
+
+async def test_install_without_prepared_fails_deterministically(tmp_path: Path) -> None:
+    """没有 prepared 登记就进安装：确定性失败，任务不得假装完成。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    dispatcher = make_dispatcher(database, clock, store)
+    job = await get_job(database, pack_id)
+    assert job.prepared is None
+
+    with pytest.raises(DomainError) as caught:
+        await dispatcher._install_and_complete(job, threading.Event())
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert (await get_job(database, pack_id)).status is PackStatus.PACKING
+
+
+async def test_handle_failure_lets_an_unexpected_error_inside_the_final_read_escape(
+    tmp_path: Path,
+) -> None:
+    """落终态的 UoW 内重读抛非 NOT_FOUND 错误：原样上抛，不伪装成已收尾。"""
+
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+
+    class SecondReadBrokenRepository(PackRepository):
+        reads = 0
+
+        async def get_job(self, pack_id_arg: int):
+            type(self).reads += 1
+            if type(self).reads > 1:
+                raise DomainError(ErrorCode.INVALID_STATE, "仓储读失败")
+            return await super().get_job(pack_id_arg)
+
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        events=events,
+        repository_factory=lambda uow: SecondReadBrokenRepository(uow.connection),
+    )
+
+    with pytest.raises(DomainError) as caught:
+        await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert events.frames == []

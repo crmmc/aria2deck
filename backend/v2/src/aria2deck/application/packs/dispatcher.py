@@ -21,7 +21,7 @@ from ...domain.packs import (
 )
 from ...domain.quota import Quota
 from ...domain.settings import SystemSettings, resolve_pack_compression_threads
-from ..ports import UnitOfWork
+from ..ports import PackEventPort, UnitOfWork
 from .models import (
     ArchiveResult,
     ArchiveSource,
@@ -193,6 +193,7 @@ class PackDispatcher:
         writer_control: WriterControlPort,
         settings: SettingsGetter,
         clock_ms: ClockMs,
+        events: PackEventPort,
         sleep: Sleep = asyncio.sleep,
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
         cpu_count: Callable[[], int | None] = os.cpu_count,
@@ -206,6 +207,7 @@ class PackDispatcher:
         self.writer_control = writer_control
         self.settings = settings
         self.clock_ms = clock_ms
+        self.events = events
         self.sleep = sleep
         self.poll_interval_seconds = poll_interval_seconds
         self.cpu_count = cpu_count
@@ -218,6 +220,26 @@ class PackDispatcher:
     def wake(self) -> None:
         """请求尽快推进一轮；必须在事件循环线程内调用（准入事务提交后就是）。"""
         self._wake.set()
+
+    def _publish(
+        self,
+        job: PackJobRecord,
+        status: PackStatus,
+        *,
+        step: PackStep | None,
+        step_progress: int,
+    ) -> None:
+        """发布一帧给任务所有者；四处发布点共用同一帧体。"""
+        self.events.publish_pack_update(
+            job.owner_id,
+            {
+                "id": job.id,
+                "status": status.value,
+                "step": None if step is None else step.value,
+                "step_progress": step_progress,
+                "updated_at_ms": self.clock_ms(),
+            },
+        )
 
     async def run_worker(self) -> None:
         while True:
@@ -379,22 +401,25 @@ class PackDispatcher:
         _raise_if_stopped(cancel_event)
         sources = await self._validate_sources(job)
         _raise_if_stopped(cancel_event)
-        if not await self._advance(pack_id, PackStep.VALIDATING, PackStep.COMPRESSING):
+        if not await self._advance(job, PackStep.VALIDATING, PackStep.COMPRESSING):
             return
         _raise_if_stopped(cancel_event)
         await self._compress(job, sources, cancel_event)
         _raise_if_stopped(cancel_event)
-        if not await self._advance(pack_id, PackStep.COMPRESSING, PackStep.VERIFYING):
+        if not await self._advance(job, PackStep.COMPRESSING, PackStep.VERIFYING):
             return
         _raise_if_stopped(cancel_event)
         part_state = await self._verify(pack_id)
         await self._install(pack_id, cancel_event=cancel_event, part_state=part_state)
 
-    async def _advance(self, pack_id: int, source: PackStep, target: PackStep) -> bool:
+    async def _advance(self, job: PackJobRecord, source: PackStep, target: PackStep) -> bool:
         async with self.uow_factory() as uow:
-            return await self.repository_factory(uow).update_step(
-                pack_id, from_step=source, to_step=target, now_ms=self.clock_ms()
+            advanced = await self.repository_factory(uow).update_step(
+                job.id, from_step=source, to_step=target, now_ms=self.clock_ms()
             )
+        if advanced:
+            self._publish(job, PackStatus.PACKING, step=target, step_progress=0)
+        return advanced
 
     async def _validate_sources(self, job: PackJobRecord) -> list[PackAdmissionSource]:
         async with self.uow_factory() as uow:
@@ -434,7 +459,7 @@ class PackDispatcher:
         def save_progress(percent: int) -> None:
             # 写入线程内同步回调：桥接回事件循环落库。
             asyncio.run_coroutine_threadsafe(
-                self._save_progress(job.id, percent), loop
+                self._save_progress(job, percent), loop
             ).result()
 
         try:
@@ -455,11 +480,13 @@ class PackDispatcher:
                 raise asyncio.CancelledError from None
             raise
 
-    async def _save_progress(self, pack_id: int, percent: int) -> None:
+    async def _save_progress(self, job: PackJobRecord, percent: int) -> None:
         async with self.uow_factory() as uow:
-            await self.repository_factory(uow).update_step_progress(
-                pack_id, step=PackStep.COMPRESSING, progress=percent, now_ms=self.clock_ms()
+            saved = await self.repository_factory(uow).update_step_progress(
+                job.id, step=PackStep.COMPRESSING, progress=percent, now_ms=self.clock_ms()
             )
+        if saved:
+            self._publish(job, PackStatus.PACKING, step=PackStep.COMPRESSING, step_progress=percent)
 
     async def _verify(self, pack_id: int) -> tuple[int, str]:
         """读回产物一次拿 (size, digest) 并登记 prepared，结果直接交给安装步骤。"""
@@ -530,6 +557,7 @@ class PackDispatcher:
             _raise_if_stopped(cancel_event)
             async with self.uow_factory() as uow:
                 await self.repository_factory(uow).complete_job(job.id, now_ms=self.clock_ms())
+            self._publish(job, PackStatus.DONE, step=None, step_progress=100)
         except asyncio.CancelledError:
             # 取消：回收本次新建、且回滚后仍无内容对象的 canonical。
             await self._reclaim_canonical_if_owned(prepared, outcome)
@@ -663,6 +691,8 @@ class PackDispatcher:
                     pack_id,
                     fresh.owner_id,
                 )
-            await self.repository_factory(uow).fail_job(
+            failed = await self.repository_factory(uow).fail_job(
                 pack_id, error_code=error_code, now_ms=self.clock_ms()
             )
+        if failed:
+            self._publish(fresh, PackStatus.FAILED, step=None, step_progress=0)

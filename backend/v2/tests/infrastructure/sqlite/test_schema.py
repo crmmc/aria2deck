@@ -18,6 +18,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     TARGET_TABLES,
     app_settings,
     download_attempts,
+    index_statement,
     tracker_cache,
     users,
 )
@@ -216,6 +217,12 @@ def test_download_attempt_schema_persists_optional_ingestion_start() -> None:
     column = download_attempts.c.ingestion_started_at_ms
     assert column.nullable is True
     assert column.default is None
+
+
+def test_index_statement_rejects_an_unknown_index_name() -> None:
+    """升级步骤按名字取建索引语句；名字猜错必顶失败，不能静默返回空语句。"""
+    with pytest.raises(KeyError):
+        index_statement("nope")
 
 
 async def test_attempt_manifest_is_one_required_row_per_attempt(database: SQLiteDatabase) -> None:

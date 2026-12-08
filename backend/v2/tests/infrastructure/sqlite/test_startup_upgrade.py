@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import asyncio
+import runpy
 import sqlite3
+import warnings
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
@@ -1407,6 +1409,23 @@ def test_cli_help_describes_step_level_rollback(capsys: pytest.CaptureFixture[st
     assert "已提交的前序步骤保留" in output
     assert "从失败步骤继续" in output
     assert "任何一步失败都不写入" not in output
+
+
+def test_module_entry_exits_with_the_cli_status(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`python -m ...` 入口把 `main()` 的状态码交给解释器。"""
+    monkeypatch.delenv("ARIA2DECK_DATABASE_PATH", raising=False)
+    monkeypatch.setattr("sys.argv", ["upgrade"])
+
+    with warnings.catch_warnings():
+        # 模块已被 import 过，runpy 会就此告警；这是本测试手法的副作用。
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with pytest.raises(SystemExit) as caught:
+            runpy.run_module("aria2deck.infrastructure.sqlite.upgrade", run_name="__main__")
+
+    assert caught.value.code == 1
+    assert "ARIA2DECK_DATABASE_PATH" in capsys.readouterr().err
 
 
 async def test_unreadable_version_query_is_refused_with_the_driver_message(

@@ -266,6 +266,18 @@ export interface PackListResponse {
   items: PackViewResponse[];
 }
 
+/** WS 打包推送帧：只带列表投影的定位字段，收到后按 REST 重读权威数据。 */
+export interface PackUpdateFrame {
+  type: "pack_update";
+  pack: {
+    id: number;
+    status: PackStatus;
+    step: PackViewResponse["step"];
+    step_progress: number;
+    updated_at_ms: number;
+  };
+}
+
 /** PACK A3：清空本人全部终态打包记录（保留输出文件）。 */
 export interface PackClearRecordsResponse {
   cleared_count: number;

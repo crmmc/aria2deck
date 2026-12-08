@@ -225,6 +225,95 @@ def test_download_matrix_authorization_and_token_semantics(client: TestClient, s
     assert exhausted.json()["error"]["code"] == "share_exhausted"
 
 
+def test_form_download_uses_form_token_and_counts_download(
+    client: TestClient, settings
+) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=10, payload=b"0123456789")[1]
+    code = _make_share(client, file_id, password=PASSWORD)
+    anon = portal_client(client)
+    token = anon.post(f"/api/s/{code}/verify", json={"password": PASSWORD}).json()["access_token"]
+
+    bearer = anon.get(
+        f"/api/s/{code}/download", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert bearer.status_code == 200
+    form = anon.post(f"/api/s/{code}/download", data={"token": token})
+    assert form.status_code == 200, form.text
+    assert form.content == b""
+    for header in ("x-accel-redirect", "content-disposition", "content-type"):
+        assert form.headers[header] == bearer.headers[header]
+    assert anon.get(f"/api/s/{code}/info").json()["download_count"] == 2
+
+    # Range 头与 GET 同义透传，由 Nginx 结算范围。
+    unsatisfiable = anon.post(
+        f"/api/s/{code}/download", data={"token": token}, headers={"Range": "bytes=99-"}
+    )
+    assert unsatisfiable.status_code == 416
+    assert unsatisfiable.json()["error"]["code"] == "range_not_satisfiable"
+
+
+def test_form_download_rejects_bad_content_type_size_and_encoding(
+    client: TestClient, settings
+) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=11, payload=b"0123456789")[1]
+    code = _make_share(client, file_id)  # 无密码：被拒的请求若能穿透会直接计数
+    anon = portal_client(client)
+    urlencoded = {"Content-Type": "application/x-www-form-urlencoded"}
+    oversized = b"token=" + b"a" * (64 * 1024)
+
+    rejected = (
+        (b"token=x", {"Content-Type": "text/plain"}, 422, "invalid_input"),
+        (oversized, urlencoded, 413, "task_too_large"),
+        # 判定顺序：content-type 先于体积，超限的 text/plain 仍报 422。
+        (oversized, {"Content-Type": "text/plain"}, 422, "invalid_input"),
+        (b"token=\xff\xfe", urlencoded, 422, "invalid_input"),
+    )
+    for body, headers, status, error_code in rejected:
+        response = anon.post(f"/api/s/{code}/download", content=body, headers=headers)
+        assert response.status_code == status, (body[:16], response.text)
+        assert response.json()["error"]["code"] == error_code
+        assert anon.get(f"/api/s/{code}/info").json()["download_count"] == 0
+
+
+def test_form_download_takes_first_token_and_passes_path(
+    client: TestClient, settings
+) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=12, payload=b"0123456789")[1]
+    code = _make_share(client, file_id, password=PASSWORD)
+    dir_file = _seed_directory(settings, user_id, 13)
+    dir_code = _make_share(client, dir_file)
+    anon = portal_client(client)
+    urlencoded = {"Content-Type": "application/x-www-form-urlencoded"}
+    token = anon.post(f"/api/s/{code}/verify", json={"password": PASSWORD}).json()["access_token"]
+
+    missing = anon.post(f"/api/s/{code}/download", data={"path": ""})
+    assert missing.status_code == 401
+    assert missing.json()["error"]["code"] == "unauthenticated"
+
+    first = anon.post(
+        f"/api/s/{code}/download",
+        content=b"token=" + token.encode() + b"&token=bogus",
+        headers=urlencoded,
+    )
+    assert first.status_code == 200, "重复 token 取第一个"
+    reversed_order = anon.post(
+        f"/api/s/{code}/download",
+        content=b"token=bogus&token=" + token.encode(),
+        headers=urlencoded,
+    )
+    assert reversed_order.status_code == 401, "重复 token 不是取任意一个"
+
+    entry = anon.post(f"/api/s/{dir_code}/download", data={"path": "docs/child.bin"})
+    assert entry.status_code == 200, entry.text
+    assert (
+        entry.headers["x-accel-redirect"]
+        == "/_aria2deck_content/objects/directory-13/docs/child.bin"
+    )
+
+
 def test_public_head_has_the_same_authorization_without_counting_download(
     client: TestClient, settings
 ) -> None:
@@ -260,6 +349,7 @@ def test_public_rate_limit_covers_every_share_route(client: TestClient, settings
         lambda anon: anon.post(f"/api/s/{guarded_code}/verify", json={"password": PASSWORD}),
         lambda anon: anon.get(f"/api/s/{directory_code}/entries"),
         lambda anon: anon.get(f"/api/s/{file_code}/download"),
+        lambda anon: anon.post(f"/api/s/{file_code}/download", data={"token": ""}),
     )
     for index, request in enumerate(requests):
         anon = portal_client(client, client=(f"198.51.100.{30 + index}", 4321))

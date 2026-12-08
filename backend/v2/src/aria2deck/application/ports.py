@@ -166,6 +166,15 @@ class SessionRevocation:
     session_id: str | None = None
 
 
+class PackEventPort(Protocol):
+    """打包帧发布端口：packs 上下文只依赖本端口，适配器在 bootstrap 接线。
+
+    实现必须吞掉发布异常（WS 只是通知通道），不得让发布失败改变打包结算。
+    """
+
+    def publish_pack_update(self, user_id: int, frame: dict[str, object]) -> None: ...
+
+
 class SessionRevocationBus(Protocol):
     """共享内核端口：accounts 发布撤销，WS 等长连接方订阅后立即关闭。
 

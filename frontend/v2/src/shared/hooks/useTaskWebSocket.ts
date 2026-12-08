@@ -73,19 +73,23 @@ export function useTaskWebSocket(
     enabled?: boolean;
     onUnauthorized?: () => void;
     pollFallback?: () => boolean | void | Promise<boolean | void>;
+    /** 每条解析成功的帧（含 task_update）先原样交给它，用于同通道的其它帧类型。 */
+    onFrame?: (frame: unknown) => void;
   } = {},
 ): WebSocketState {
-  const { enabled = true, onUnauthorized, pollFallback } = options;
+  const { enabled = true, onUnauthorized, pollFallback, onFrame } = options;
   const [connected, setConnected] = useState(false);
   const attemptRef = useRef(0);
   const seenUpdatedRef = useRef(new Map<number, number>());
   const messageRef = useRef(onMessage);
   const unauthorizedRef = useRef(onUnauthorized);
   const pollRef = useRef(pollFallback);
+  const frameRef = useRef(onFrame);
 
   messageRef.current = onMessage;
   unauthorizedRef.current = onUnauthorized;
   pollRef.current = pollFallback;
+  frameRef.current = onFrame;
 
   const handleFrame = useCallback((frame: TaskUpdateFrame) => {
     if (frame?.type !== "task_update" || frame.task === undefined) return;
@@ -204,7 +208,9 @@ export function useTaskWebSocket(
           return;
         }
         try {
-          handleFrame(JSON.parse(event.data) as TaskUpdateFrame);
+          const parsed = JSON.parse(event.data) as unknown;
+          frameRef.current?.(parsed);
+          handleFrame(parsed as TaskUpdateFrame);
         } catch {
           /* 坏消息忽略 */
         }

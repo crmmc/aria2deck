@@ -393,6 +393,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         lease_owner=DELETE_LEASE_OWNER,
         lease_ttl_ms=DELETE_LEASE_TTL_MS,
         lock=pack_lifecycle_lock,
+        events=task_broadcast,
     )
     pack_dispatcher = PackDispatcher(
         uow_factory=uow_factory,
@@ -404,6 +405,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         writer_control=pack_writer_control,
         settings=settings_service.current,
         clock_ms=_clock_ms,
+        events=task_broadcast,
         poll_interval_seconds=(
             poll_override if poll_override is not None else pack_dispatcher_poll_default
         ),

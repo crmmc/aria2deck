@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from typing import Protocol
 
 from ...domain.downloads import SubscriptionStatus, task_failure_message
 from .models import TaskProjection
+
+logger = logging.getLogger(__name__)
 
 MAX_QUEUE = 256
 
@@ -23,12 +26,13 @@ TERMINAL_STATUSES = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class BroadcastMessage:
-    """One task_update frame for one user; terminal messages end client tracking."""
+    """One frame for one user; envelope 决定序列化后的载荷键名（task / pack）。"""
 
     type: str
     task_id: int
     status: str
     payload: dict[str, object]
+    envelope: str = "task"
 
 
 class BroadcastPort(Protocol):
@@ -149,6 +153,25 @@ class TaskBroadcast:
         for user_id in user_ids:
             for sink in list(self._subscribers.get(user_id, ())):
                 sink.push(message)
+
+    def publish_pack_update(self, user_id: int, frame: dict[str, object]) -> None:
+        """发布一帧打包进度给任务所有者；通知失败只记日志，不影响打包结算。"""
+        try:
+            pack_id = frame["id"]
+            if not isinstance(pack_id, int):
+                raise TypeError("pack frame id 必须是整数")
+            self.publish(
+                [user_id],
+                BroadcastMessage(
+                    type="pack_update",
+                    task_id=pack_id,
+                    status=str(frame["status"]),
+                    payload=frame,
+                    envelope="pack",
+                ),
+            )
+        except Exception as error:  # noqa: BLE001  # WS 只是通知通道，发布失败不得影响主流程
+            logger.warning("打包推送发布失败 error_type=%s", type(error).__name__)
 
     def subscriber_count(self, user_id: int) -> int:
         return len(self._subscribers.get(user_id, ()))

@@ -11,7 +11,7 @@ from ...domain.errors import DomainError, ErrorCode
 from ...domain.packs import PackStatus, can_delete_pack
 from ...domain.quota import Quota
 from ..library.models import UserFileRecord
-from ..ports import UnitOfWork
+from ..ports import PackEventPort, UnitOfWork
 from .models import PackJobRecord
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,7 @@ class PackControlService:
         lease_owner: str,
         lease_ttl_ms: int,
         lock: asyncio.Lock,
+        events: PackEventPort,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
@@ -97,6 +98,7 @@ class PackControlService:
         self.lease_owner = lease_owner
         self.lease_ttl_ms = lease_ttl_ms
         self._lock = lock
+        self.events = events
 
     async def cancel(self, user_id: int, pack_id: int) -> None:
         # 与账户清理共用同一把锁：归属核对、停止、状态复核、删 part 与结算
@@ -122,6 +124,7 @@ class PackControlService:
 
     async def _settle_cancelled(self, user_id: int, pack_id: int) -> None:
         terminal = False
+        now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             fresh = await self.repository_factory(uow).get_job(pack_id)
             if fresh.status not in {PackStatus.PENDING, PackStatus.PACKING}:
@@ -143,8 +146,19 @@ class PackControlService:
                             user_id,
                         )
                 await self.repository_factory(uow).mark_cancelled(
-                    pack_id, now_ms=self.clock_ms()
+                    pack_id, now_ms=now_ms
                 )
+        if not terminal:
+            self.events.publish_pack_update(
+                user_id,
+                {
+                    "id": pack_id,
+                    "status": PackStatus.CANCELLED.value,
+                    "step": None,
+                    "step_progress": 0,
+                    "updated_at_ms": now_ms,
+                },
+            )
         self.clear_writer(pack_id)
         if terminal:
             raise DomainError(ErrorCode.INVALID_STATE, "打包任务已结束")

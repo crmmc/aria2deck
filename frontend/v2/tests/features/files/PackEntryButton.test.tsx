@@ -5,10 +5,61 @@ import { renderToString } from "react-dom/server";
 import { PackEntryButton } from "@/features/files/components/PackEntryButton";
 import { PackRecordsPopover } from "@/features/files/components/PackRecordsPopover";
 import { ToastProvider } from "@/shared/components/Toast";
-import type { PackViewResponse } from "@/shared/api/types";
+import type { PackUpdateFrame, PackViewResponse } from "@/shared/api/types";
 
 const mockFetch = jest.fn();
 global.fetch = mockFetch as unknown as typeof fetch;
+
+type PackSocket = {
+  onopen: (() => void) | null;
+  onmessage: ((event: { data: string }) => void) | null;
+  onclose: ((event: { code: number }) => void) | null;
+  onerror: (() => void) | null;
+  readyState: number;
+  send: jest.Mock;
+  close: jest.Mock;
+};
+
+let sockets: PackSocket[] = [];
+
+/** WS 构造替身：只在用例显式触发事件时改变连接状态。 */
+class FakeWebSocket {
+  static OPEN = 1;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  readyState = 0;
+  send = jest.fn();
+  close = jest.fn();
+
+  constructor() {
+    sockets.push(this);
+  }
+}
+
+function openSocket(): PackSocket {
+  const socket = sockets[sockets.length - 1];
+  socket.readyState = FakeWebSocket.OPEN;
+  act(() => socket.onopen?.());
+  return socket;
+}
+
+function packUpdateFrame(status: PackViewResponse["status"]): string {
+  const frame: PackUpdateFrame = {
+    type: "pack_update",
+    pack: { id: 1, status, step: null, step_progress: 100, updated_at_ms: 3 },
+  };
+  return JSON.stringify(frame);
+}
+
+/** 建连前要等一次站点信息请求与若干层解析，微任务轮数不固定。 */
+async function settleSockets(): Promise<void> {
+  for (let attempt = 0; attempt < 5 && sockets.length === 0; attempt += 1) {
+    await act(async () => { await Promise.resolve(); });
+  }
+  await act(async () => { await Promise.resolve(); });
+}
 
 function json(status: number, body: unknown): unknown {
   return { status, ok: status >= 200 && status < 300, json: () => Promise.resolve(body) };
@@ -53,6 +104,8 @@ function setReducedMotion(matches: boolean) {
 beforeEach(() => {
   setReducedMotion(true);
   mockFetch.mockReset();
+  sockets = [];
+  (global as Record<string, unknown>).WebSocket = FakeWebSocket;
   originalShowModal = HTMLDialogElement.prototype.showModal;
   originalClose = HTMLDialogElement.prototype.close;
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
@@ -70,6 +123,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete (global as Record<string, unknown>).WebSocket;
   if (originalMatchMedia) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
@@ -960,5 +1014,83 @@ describe("PackEntryButton 轮询与完成刷新", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe("PackEntryButton WS 订阅与轮询兜底", () => {
+  it("收到 pack_update 帧后立即重读列表，其它帧不重读", async () => {
+    mockFetch.mockResolvedValue(json(200, listEnvelope([pack({ id: 1, status: "packing", output: null })])));
+    renderEntry();
+    await settleSockets();
+    expect(sockets).toHaveLength(1);
+    const socket = openSocket();
+    await act(async () => { await Promise.resolve(); });
+    const baseline = packCalls();
+
+    act(() => socket.onmessage?.({ data: JSON.stringify({ type: "task_update", task: { id: 1, updated_at_ms: 5 } }) }));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(baseline);
+
+    act(() => socket.onmessage?.({ data: "null" }));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(baseline);
+
+    act(() => socket.onmessage?.({ data: packUpdateFrame("done") }));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(baseline + 1);
+  });
+
+  it("已连接且有进行中任务时不再每 2 秒轮询", async () => {
+    jest.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValue(json(200, listEnvelope([pack({ id: 1, status: "packing", output: null })])));
+      renderEntry();
+      await settleSockets();
+      openSocket();
+      await act(async () => { await Promise.resolve(); });
+      const baseline = packCalls();
+      await act(async () => {
+        jest.advanceTimersByTime(5000);
+        await Promise.resolve();
+      });
+      expect(packCalls()).toBe(baseline);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("未连接且有进行中任务时每 2 秒轮询", async () => {
+    jest.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValue(json(200, listEnvelope([pack({ id: 1, status: "packing", output: null })])));
+      renderEntry();
+      await settleSockets();
+      const baseline = packCalls();
+      await act(async () => {
+        jest.advanceTimersByTime(4000);
+        await Promise.resolve();
+      });
+      expect(packCalls()).toBe(baseline + 2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("没有进行中任务时不建连", async () => {
+    mockFetch.mockResolvedValue(json(200, listEnvelope([pack()])));
+    renderEntry();
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(sockets).toHaveLength(0);
+  });
+
+  it("连接建立后先权威重读一次列表", async () => {
+    mockFetch.mockResolvedValue(json(200, listEnvelope([pack({ id: 1, status: "pending", output: null })])));
+    renderEntry();
+    await settleSockets();
+    const baseline = packCalls();
+    openSocket();
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(baseline + 1);
   });
 });

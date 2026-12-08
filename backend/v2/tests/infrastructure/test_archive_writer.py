@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import zstandard
 
-from aria2deck.application.packs.models import ArchiveSource
+from aria2deck.application.packs.models import ArchiveResult, ArchiveSource
 from aria2deck.domain.content import ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure import archive_writer as archive_writer_module
@@ -912,6 +912,96 @@ async def test_outer_cancel_returns_only_after_the_writer_thread_exits(
     assert size < 4 * 1024 * 1024
 
 
+def _finished_failing_worker() -> asyncio.Task[ArchiveResult]:
+    async def body() -> ArchiveResult:
+        raise OSError("线程写入失败")
+
+    return asyncio.create_task(body())
+
+
+async def test_await_worker_returns_at_once_for_a_worker_that_already_failed() -> None:
+    """外层任务在进入等待前，写入线程已自行失败：不等循环，异常被收走。"""
+    worker = _finished_failing_worker()
+    await asyncio.wait({worker})
+    assert worker.done() and not worker.cancelled()
+
+    await ArchiveWriter._await_worker(worker)
+
+    assert isinstance(worker.exception(), OSError)
+
+
+async def test_await_worker_breaks_when_a_cancel_lands_after_the_thread_finished() -> None:
+    """第二次取消到达时写入线程已完成：结束等待，不把已完成的工作当未完成。"""
+    gate = asyncio.Event()
+
+    async def body() -> ArchiveResult:
+        await gate.wait()
+        return ArchiveResult(3)
+
+    worker = asyncio.create_task(body())
+    waiter = asyncio.create_task(ArchiveWriter._await_worker(worker))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    assert not worker.done(), "第一次取消时线程必须仍在运行"
+
+    gate.set()
+    waiter.cancel()
+    await asyncio.wait_for(waiter, 5)
+
+    assert worker.done() and not worker.cancelled()
+    assert worker.exception() is None
+
+
+async def test_await_worker_never_raises_a_cancelled_worker_exception() -> None:
+    """worker 自身被取消时不调用 exception()：取已取消任务的异常会再抛一次取消。"""
+    worker = asyncio.create_task(asyncio.sleep(3600))
+    waiter = asyncio.create_task(ArchiveWriter._await_worker(worker))
+    await asyncio.sleep(0)
+
+    worker.cancel()
+    await asyncio.wait_for(waiter, 5)
+
+    assert worker.cancelled()
+
+
+async def test_thread_failure_during_a_cancel_surfaces_as_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """写入线程在取消等待期间自己失败：调用方收 CancelledError，不是线程里的 OSError。"""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def failing_write(*args: object, **kwargs: object) -> ArchiveResult:
+        entered.set()
+        assert release.wait(10)
+        raise OSError("打包来源大小在写入过程中变化")
+
+    monkeypatch.setattr(ArchiveWriter, "_write", failing_write)
+    target = tmp_path / "src" / "data.bin"
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    task = asyncio.create_task(
+        ArchiveWriter().write_archive(
+            tmp_path / "out.zip",
+            sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
+            pack_format="zip",
+            compression_level=3,
+            max_output_bytes=LARGE_BUDGET,
+            min_free_bytes=0,
+            cancel_event=threading.Event(),
+        )
+    )
+    assert await asyncio.to_thread(entered.wait, 5), "写入线程必须已开始"
+
+    task.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+
+
 async def test_source_change_mid_write_stays_an_io_error_not_cancellation(
     tmp_path: Path,
 ) -> None:
@@ -1193,7 +1283,9 @@ def test_progress_reporter_skips_duplicates_and_tolerates_a_missing_callback() -
     assert calls == [0, 50]
 
 
-async def test_tar_zst_truncated_source_surfaces_as_a_transient_io_error(tmp_path: Path) -> None:
+async def test_tar_zst_truncated_source_is_reported_by_tarfile_as_transient_io_error(
+    tmp_path: Path,
+) -> None:
     """tar.zst 路径的来源在写入中被截断，由 tarfile 以 IO 异常报告，走暂态失败。"""
     target = tmp_path / "src" / "data.bin"
     target.parent.mkdir()

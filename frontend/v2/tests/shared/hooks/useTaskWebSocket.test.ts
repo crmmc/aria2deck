@@ -106,6 +106,46 @@ describe("useTaskWebSocket", () => {
     expect(received).toHaveLength(2);
   });
 
+  it("忽略 JSON 无法解析的帧且不触发 onFrame", async () => {
+    const onFrame = jest.fn();
+    renderHook(() => useTaskWebSocket(() => undefined, { onFrame }));
+    await settle();
+    const socket = connect();
+    act(() => socket.onmessage?.({ data: "{bad json" }));
+    expect(onFrame).not.toHaveBeenCalled();
+  });
+
+  it("非 task_update 帧只走 onFrame", async () => {
+    const received: TaskUpdateFrame[] = [];
+    const onFrame = jest.fn();
+    renderHook(() => useTaskWebSocket((frame: TaskUpdateFrame) => received.push(frame), { onFrame }));
+    await settle();
+    const socket = connect();
+
+    const packFrame = {
+      type: "pack_update",
+      pack: { id: 7, status: "done", step: null, step_progress: 100, updated_at_ms: 9 },
+    };
+    act(() => socket.onmessage?.({ data: JSON.stringify(packFrame) }));
+    expect(onFrame).toHaveBeenCalledWith(packFrame);
+    expect(received).toHaveLength(0);
+  });
+
+  it("task_update 帧先交给 onFrame 再按去重投递 onMessage", async () => {
+    const received: TaskUpdateFrame[] = [];
+    const onFrame = jest.fn();
+    renderHook(() => useTaskWebSocket((frame: TaskUpdateFrame) => received.push(frame), { onFrame }));
+    await settle();
+    const socket = connect();
+
+    act(() => socket.onmessage?.({ data: frame(1, 100) }));
+    act(() => socket.onmessage?.({ data: frame(1, 100) })); // 重复帧：onFrame 收到，onMessage 丢弃。
+    expect(onFrame).toHaveBeenCalledTimes(2);
+    expect(onFrame.mock.calls[0][0]).toEqual(JSON.parse(frame(1, 100)));
+    expect(received).toHaveLength(1);
+    expect(received[0].task.id).toBe(1);
+  });
+
   it("reconnects with exponential backoff after abnormal close", async () => {
     renderHook(() => useTaskWebSocket(() => undefined));
     await settle();

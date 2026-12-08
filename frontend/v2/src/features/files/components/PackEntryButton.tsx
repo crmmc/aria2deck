@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Icon } from "@/shared/components/Icon";
 import { useToast } from "@/shared/components/toast-context";
-import type { PackStatus, PackViewResponse } from "@/shared/api/types";
+import type { PackStatus, PackUpdateFrame, PackViewResponse } from "@/shared/api/types";
+import { useTaskWebSocket } from "@/shared/hooks/useTaskWebSocket";
 import { triggerFileDownload } from "@/shared/lib/download";
 import { cancelPack, clearPackRecords, deletePackRecord, fetchPacks, issueDownloadLinks } from "../api";
 import { collectIssuedLinks } from "../model";
@@ -33,13 +34,14 @@ export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
     onTaskCompleteRef.current = onTaskComplete;
   }, [onTaskComplete]);
 
-  const loadTasks = useCallback(async (showLoading = false) => {
-    if (!mountedRef.current) return;
+  const loadTasks = useCallback(async (showLoading = false): Promise<boolean> => {
+    if (!mountedRef.current) return false;
     const requestId = ++requestIdRef.current;
     if (showLoading) setLoading(true);
     try {
       const data = await fetchPacks(50);
-      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      // 丢弃的旧响应不算成功：hook 断线补偿轮询需据此决定是否继续。
+      if (!mountedRef.current || requestId !== requestIdRef.current) return false;
       const previousStatuses = taskStatusRef.current;
       const completedFromActive = data.items.some((task) => {
         const previousStatus = previousStatuses.get(task.id);
@@ -50,9 +52,11 @@ export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
       setTasks(data.items);
       setError(null);
       if (completedFromActive) onTaskCompleteRef.current?.();
+      return true;
     } catch (err) {
-      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      if (!mountedRef.current || requestId !== requestIdRef.current) return false;
       setError((err as Error).message);
+      return false;
     } finally {
       if (showLoading && mountedRef.current && requestId === requestIdRef.current) setLoading(false);
     }
@@ -68,13 +72,29 @@ export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
   }, [loadTasks]);
 
   const hasActiveTasks = tasks.some((task) => task.status === "pending" || task.status === "packing");
+
+  // 有进行中任务才建连；帧只作信号，列表仍以 REST 为权威（含完成回刷）。
+  const { connected } = useTaskWebSocket(
+    useCallback(() => undefined, []),
+    {
+      enabled: hasActiveTasks,
+      pollFallback: loadTasks,
+      onFrame: useCallback(
+        (frame: unknown) => {
+          if ((frame as PackUpdateFrame | null)?.type === "pack_update") void loadTasks();
+        },
+        [loadTasks],
+      ),
+    },
+  );
+
   useEffect(() => {
-    if (!hasActiveTasks) return undefined;
+    if (!hasActiveTasks || connected) return undefined;
     const interval = setInterval(() => {
       if (!document.hidden) void loadTasks();
     }, 2000);
     return () => clearInterval(interval);
-  }, [hasActiveTasks, loadTasks]);
+  }, [hasActiveTasks, connected, loadTasks]);
 
   const hasPackingTasks = tasks.some((task) => task.status === "packing");
   useEffect(() => {
