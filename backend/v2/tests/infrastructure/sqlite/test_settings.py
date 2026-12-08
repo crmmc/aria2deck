@@ -113,6 +113,27 @@ async def test_settings_repository_round_trips_the_aria2_connection_test_limit(
     assert stored == 17
 
 
+async def test_settings_repository_round_trips_the_pack_compression_threads(
+    database: SQLiteDatabase,
+) -> None:
+    """新列的读写映射必须存在，否则保存后读回会退回默认值。"""
+    assert SystemSettings().pack_compression_threads == 0
+    async with SQLiteUnitOfWork(database) as uow:
+        await repository(uow).save_settings(
+            replace(SystemSettings(), pack_compression_threads=-3)
+        )
+    async with SQLiteUnitOfWork(database) as uow:
+        settings = await repository(uow).get_settings()
+    assert settings.pack_compression_threads == -3
+    async with database.connection() as connection:
+        stored = (
+            await connection.execute(
+                text("SELECT pack_compression_threads FROM app_settings")
+            )
+        ).scalar_one()
+    assert stored == -3
+
+
 async def test_new_database_initial_settings_require_an_encryptor(tmp_path: Path) -> None:
     database = SQLiteDatabase(tmp_path / "new.db")
     try:

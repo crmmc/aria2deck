@@ -376,15 +376,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         clock_ms=_clock_ms,
     )
     supervisor.register("disk-admission", disk_admission.run_worker)
-    pack_admission = PackAdmissionService(
-        uow_factory=uow_factory,
-        repository_factory=pack_repository,
-        download_repository_factory=download_repository,
-        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
-        machine_space=content_store,
-        settings=settings_service.current,
-        clock_ms=_clock_ms,
-    )
     pack_progress = PackProgressService(
         uow_factory=uow_factory,
         repository_factory=pack_repository,
@@ -416,6 +407,17 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         poll_interval_seconds=(
             poll_override if poll_override is not None else pack_dispatcher_poll_default
         ),
+    )
+    # 准入提交后叫醒调度者：dispatcher 必须已经装配好，才能把 wake 传下去。
+    pack_admission = PackAdmissionService(
+        uow_factory=uow_factory,
+        repository_factory=pack_repository,
+        download_repository_factory=download_repository,
+        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
+        machine_space=content_store,
+        settings=settings_service.current,
+        clock_ms=_clock_ms,
+        wake=pack_dispatcher.wake,
     )
     pack_source_cleanup = SourceCleanupWorker(
         uow_factory=uow_factory,

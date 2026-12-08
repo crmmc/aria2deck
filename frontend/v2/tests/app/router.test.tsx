@@ -48,6 +48,7 @@ function settingsBody(): Record<string, unknown> {
     aria2_bt_stop_timeout_seconds: 60,
     pack_format: "zip",
     pack_compression_level: 5,
+    pack_compression_threads: 0,
     ws_reconnect_max_delay_seconds: 30,
     ws_reconnect_jitter_seconds: 3,
     ws_reconnect_factor: 2,

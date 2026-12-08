@@ -56,6 +56,10 @@ MINIMUM_VERSION = (5, 0)
 
 _SCHEMA_META = "schema_meta"
 _SCHEMA_MINOR_COLUMN = "schema_minor"
+_APP_SETTINGS = "app_settings"
+_PACK_COMPRESSION_THREADS_COLUMN = "pack_compression_threads"
+# zlib 的 deflate 等级上限：旧契约允许 zip 存到 22，升级时钳到这个值。
+_MAX_ZIP_COMPRESSION_LEVEL = 9
 _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 _USERS_PENDING_DELETE_INDEX = "ix_users_pending_delete"
 _BACKUP_SUFFIX = "-pre-upgrade"
@@ -165,9 +169,31 @@ async def _create_deletion_indexes(connection: AsyncConnection) -> None:
         await _execute(connection, f"创建部分索引 {name}", index_statement_if_not_exists(name))
 
 
+async def _add_pack_compression_threads_column(connection: AsyncConnection) -> None:
+    if not await _column_exists(connection, _APP_SETTINGS, _PACK_COMPRESSION_THREADS_COLUMN):
+        # 与 (6,0) 同一写法：DEFAULT 在 NOT NULL 之前，列追加在表尾。
+        await _execute(
+            connection,
+            f"为 {_APP_SETTINGS} 增加 {_PACK_COMPRESSION_THREADS_COLUMN} 列",
+            f"ALTER TABLE {_APP_SETTINGS} "  # noqa: S608  # 表名与列名来自内部常量
+            f"ADD COLUMN {_PACK_COMPRESSION_THREADS_COLUMN} INTEGER DEFAULT 0 NOT NULL",
+        )
+    # 旧契约不区分格式，允许 (zip, 10..22) 落库；新的领域校验按格式卡上限，这种组合会让
+    # 应用启动即失败且无法经 API 修正。这里把非法组合钳到 zlib 上限，幂等可重放；
+    # tar.zst 的 10 到 22 是合法值，保持不动。
+    await _execute(
+        connection,
+        f"把 {_APP_SETTINGS} 的 zip 打包压缩等级钳制到 {_MAX_ZIP_COMPRESSION_LEVEL}",
+        f"UPDATE {_APP_SETTINGS} SET pack_compression_level = :level"  # noqa: S608
+        " WHERE pack_format = :format AND pack_compression_level > :level",
+        {"level": _MAX_ZIP_COMPRESSION_LEVEL, "format": "zip"},
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
+    Step((7, 0), "新增打包压缩线程数设置列并钳制 zip 压缩等级", _add_pack_compression_threads_column),
 )
 
 

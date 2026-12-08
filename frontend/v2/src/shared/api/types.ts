@@ -389,6 +389,7 @@ export interface SettingsResponse {
   aria2_bt_stop_timeout_seconds: number;
   pack_format: PackFormat;
   pack_compression_level: number;
+  pack_compression_threads: number;
   ws_reconnect_max_delay_seconds: number;
   ws_reconnect_jitter_seconds: number;
   ws_reconnect_factor: number;

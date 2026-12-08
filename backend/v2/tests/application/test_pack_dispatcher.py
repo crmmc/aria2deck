@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -11,11 +11,22 @@ import pytest
 from sqlalchemy import text
 
 from aria2deck.application.packs.control import PackControlService
-from aria2deck.application.packs.dispatcher import PackDispatcher
+from aria2deck.application.packs.dispatcher import (
+    IDLE_SLICE_SECONDS,
+    MAX_TRANSIENT_RETRIES,
+    PackDispatcher,
+    _failure_error_code,
+    _permanent_failure,
+)
 from aria2deck.application.packs.models import ArchiveResult, ArchiveSource
 from aria2deck.domain.content import ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.domain.packs import PackStatus, PackStep, PreparedOutput
+from aria2deck.domain.packs import (
+    PackStatus,
+    PackStep,
+    PreparedOutput,
+    pack_failure_message,
+)
 from aria2deck.domain.quota import Quota
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.archive_writer import ArchiveWriter
@@ -42,9 +53,22 @@ RETRY_DELAYS = (250, 1000, 5000, 15000)
 class FlakyWriter:
     """Delegates to a real writer after N transient failures."""
 
-    def __init__(self, failures: int, *, chunk_size: int | None = None) -> None:
+    def __init__(
+        self,
+        failures: int,
+        *,
+        chunk_size: int | None = None,
+        progress_min_interval_seconds: float = 0.5,
+    ) -> None:
         self.failures = failures
-        self.inner = ArchiveWriter(chunk_size=chunk_size) if chunk_size else ArchiveWriter()
+        self.inner = (
+            ArchiveWriter(
+                chunk_size=chunk_size,
+                progress_min_interval_seconds=progress_min_interval_seconds,
+            )
+            if chunk_size
+            else ArchiveWriter(progress_min_interval_seconds=progress_min_interval_seconds)
+        )
         self.observed_options: list[tuple[str, int]] = []
 
     async def write_archive(
@@ -54,6 +78,7 @@ class FlakyWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -68,6 +93,7 @@ class FlakyWriter:
             sources=sources,
             pack_format=pack_format,
             compression_level=compression_level,
+            compression_threads=compression_threads,
             max_output_bytes=max_output_bytes,
             min_free_bytes=min_free_bytes,
             cancel_event=cancel_event,
@@ -91,6 +117,7 @@ class BlockingWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -127,6 +154,7 @@ class StubbornWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -201,6 +229,7 @@ class RecordingWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -211,6 +240,7 @@ class RecordingWriter:
                 "max_output_bytes": max_output_bytes,
                 "min_free_bytes": min_free_bytes,
                 "cancel_event": cancel_event,
+                "compression_threads": compression_threads,
             }
         )
         return await self.inner.write_archive(
@@ -218,6 +248,7 @@ class RecordingWriter:
             sources=sources,
             pack_format=pack_format,
             compression_level=compression_level,
+            compression_threads=compression_threads,
             max_output_bytes=max_output_bytes,
             min_free_bytes=min_free_bytes,
             cancel_event=cancel_event,
@@ -238,6 +269,7 @@ class OversizedWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -247,7 +279,7 @@ class OversizedWriter:
         destination.parent.mkdir(parents=True, exist_ok=True)
         payload = b"o" * (max_output_bytes + 1)
         destination.write_bytes(payload)
-        return ArchiveResult(len(payload), hashlib.sha256(payload).hexdigest())
+        return ArchiveResult(len(payload))
 
 
 class FailingWriter:
@@ -262,6 +294,7 @@ class FailingWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -287,6 +320,9 @@ def make_dispatcher(
     control: PackWriterControl | None = None,
     settings: SystemSettings | None = None,
     repository_factory=None,
+    cpu_count: int | None = 8,
+    sleep=None,
+    poll_interval_seconds: float | None = None,
 ) -> PackDispatcher:
     resolved_settings = settings or SystemSettings(
         pack_format="zip", pack_compression_level=3, min_free_disk=0
@@ -302,6 +338,13 @@ def make_dispatcher(
         writer_control=control or PackWriterControl(),
         settings=lambda: resolved_settings,
         clock_ms=clock,
+        cpu_count=lambda: cpu_count,
+        **({} if sleep is None else {"sleep": sleep}),
+        **(
+            {}
+            if poll_interval_seconds is None
+            else {"poll_interval_seconds": poll_interval_seconds}
+        ),
     )
 
 
@@ -420,7 +463,13 @@ async def test_compression_progress_persists_monotonically(tmp_path: Path) -> No
     _, big = await seed_pack_file(database, root, user_id, 1, payload=payload)
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [big])
-    dispatcher = make_dispatcher(database, clock, store, writer=FlakyWriter(0, chunk_size=64 * 1024))
+    # 该用例验证进度落库单调，不是节流本身：关掉节流让中间档位都上报。
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        writer=FlakyWriter(0, chunk_size=64 * 1024, progress_min_interval_seconds=0),
+    )
     recorded: list[int] = []
     original = dispatcher._save_progress
 
@@ -971,6 +1020,7 @@ class InterruptingWriter:
         sources,
         pack_format,
         compression_level,
+        compression_threads,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -1731,3 +1781,370 @@ async def test_transient_failure_keeps_packing_when_part_cleanup_fails_and_worke
     )
     await dispatcher.step_once()
     assert (await get_job(database, later)).status is PackStatus.DONE
+
+
+class CountingProbeStore(DownloadContentStore):
+    """计数 verify_prepared 的调用次数，用来区分「连续路径一次读回」与「恢复路径重新探测」。"""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.verified: list[str] = []
+
+    async def verify_prepared(self, storage_path: str) -> tuple[int, str]:
+        self.verified.append(storage_path)
+        return await super().verify_prepared(storage_path)
+
+    def reset(self) -> None:
+        self.verified.clear()
+
+
+class GatedThreadedWriter(ArchiveWriter):
+    """真实写入器：压缩已经开始写入后阻塞在进度回调里，由测试放行再继续。
+
+    阻塞点在写入线程的同步回调内，所以「取消是否等真实工作结束」是能被观测到的：
+    取消请求到达时压缩正在进行（tar.zst 那组是多线程 zstd），part 文件也已创建。
+    """
+
+    def __init__(self) -> None:
+        # 关掉节流：本用例靠第一次真实进度回调卡住压缩，不是测节流本身。
+        super().__init__(progress_min_interval_seconds=0)
+        self.observed_threads: list[int] = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    async def write_archive(
+        self, destination: Path, *, on_progress=None, **kwargs
+    ) -> ArchiveResult:
+        self.observed_threads.append(kwargs["compression_threads"])
+
+        def gated(percent: int) -> None:
+            if on_progress is not None:
+                on_progress(percent)
+            if percent >= 1 and not self.entered.is_set():
+                self.entered.set()
+                assert self.release.wait(10), "取消用例的放行信号超时"
+
+        return await super().write_archive(destination, on_progress=gated, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "pack_format,threads,level",
+    [("zip", 1, 3), ("tar.zst", 2, 3)],
+    ids=["zip", "tar-zst-multithread"],
+)
+async def test_cancel_stops_the_real_writer_before_the_status_changes(
+    tmp_path: Path, pack_format: str, threads: int, level: int
+) -> None:
+    """AC8：取消在真实写入器（含多线程 tar.zst）下必须等写入停下再落库，且不留 part。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    # 4MB 保证压缩真的进行到中途，取消请求落在压缩阶段之内。
+    _, first = await seed_pack_file(
+        database, root, user_id, 1, payload=b"c" * (4 * 1024 * 1024)
+    )
+    store = DownloadContentStore(root)
+    pack_id = await make_admission(
+        database, clock, store, pack_format=pack_format
+    ).create(
+        user_id,
+        user_file_ids=[first],
+        output_name=f"cancel.{pack_format}",
+        delete_source=False,
+    )
+    control = PackWriterControl(stop_timeout_seconds=10.0)
+    writer = GatedThreadedWriter()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        writer=writer,
+        control=control,
+        settings=SystemSettings(
+            pack_format=pack_format,
+            pack_compression_level=level,
+            pack_compression_threads=threads,
+            min_free_disk=0,
+        ),
+        cpu_count=8,
+    )
+    service = make_pack_control_service(database, clock, store, control)
+    part = root / "packs" / f"prepared-{pack_id}.part"
+
+    stepping = asyncio.create_task(dispatcher.step_once())
+    assert await asyncio.to_thread(writer.entered.wait, 10), "压缩必须已开始写入"
+    cancel = asyncio.create_task(service.cancel(user_id, pack_id))
+    try:
+        done, _ = await asyncio.wait({cancel}, timeout=0.2)
+        assert not done, "写入者退出前取消不得落库"
+        assert (await get_job(database, pack_id)).status is PackStatus.PACKING
+    finally:
+        writer.release.set()
+
+    await asyncio.wait_for(cancel, 10)
+    await asyncio.wait_for(stepping, 10)
+
+    assert writer.observed_threads == [threads]
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert job.reserved_bytes == 0
+    assert not part.exists(), "取消后不得残留 part 文件"
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert quota.reserved_bytes == 0
+
+
+@pytest.mark.parametrize(
+    "threads,cpu_count,expected",
+    [(0, 8, 8), (-2, 8, 6), (3, 8, 3), (-100, 8, 1), (0, None, 1)],
+)
+async def test_dispatcher_passes_the_resolved_thread_count_to_the_writer(
+    tmp_path: Path, threads: int, cpu_count: int | None, expected: int
+) -> None:
+    """AC2：写入器收到的线程数必须等于设置值的换算结果。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    writer = RecordingWriter()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        writer=writer,
+        settings=SystemSettings(
+            pack_format="zip", pack_compression_level=3, min_free_disk=0,
+            pack_compression_threads=threads,
+        ),
+        cpu_count=cpu_count,
+    )
+
+    await dispatcher.step_once()
+
+    assert (await get_job(database, pack_id)).status is PackStatus.DONE
+    assert writer.calls[0]["compression_threads"] == expected
+
+
+async def test_consecutive_path_reads_the_output_back_only_once(tmp_path: Path) -> None:
+    """AC11：连续路径的 verify 读回结果直接用于安装，安装前不再探测 part。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 100)
+    store = CountingProbeStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+
+    await make_dispatcher(database, clock, store).step_once()
+
+    assert (await get_job(database, pack_id)).status is PackStatus.DONE
+    part = f"packs/prepared-{pack_id}.part"
+    assert store.verified.count(part) == 1, "part 只允许在 verify 阶段读回一次"
+    assert store.verified[0] == part
+
+
+async def test_resume_path_probes_the_part_before_installing(tmp_path: Path) -> None:
+    """AC11：恢复路径跨重启，安装前必须重新探测 part。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 100)
+    store = CountingProbeStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    # 局部导入：test_pack_recovery 也导入本模块，顶层导入会成环。
+    from .test_pack_recovery import _prepare_real_output
+
+    prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
+    store.reset()
+
+    await make_dispatcher(database, clock, store).step_once()
+
+    assert (await get_job(database, pack_id)).status is PackStatus.DONE
+    assert store.verified[0] == prepared.path, "恢复路径必须先探测登记的 part"
+
+
+async def test_dispatcher_wakes_within_one_idle_slice(tmp_path: Path) -> None:
+    """AC9：`wake()` 之后下一轮不等满轮询节拍就再次 step。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    store = DownloadContentStore(root)
+    slices: list[float] = []
+
+    dispatcher = make_dispatcher(database, clock, store, poll_interval_seconds=5.0)
+
+    async def recording_sleep(seconds: float) -> None:
+        slices.append(seconds)
+        if len(slices) == 1:
+            # 第一个小片内请求唤醒，模拟准入事务刚刚提交。
+            dispatcher.wake()
+        await asyncio.sleep(seconds)
+
+    dispatcher.sleep = recording_sleep
+    await dispatcher._idle()
+
+    assert slices, "空闲等待必须经注入的 sleep 分片睡眠"
+    assert all(0 < value <= 0.05 for value in slices), slices
+    assert len(slices) == 1, "唤醒后应在下一个小片前退出等待"
+    assert sum(slices) < 5.0, "唤醒后不得等满整个轮询节拍"
+
+
+async def test_idle_sleeps_the_full_interval_without_a_wake(tmp_path: Path) -> None:
+    """没有唤醒时按小片睡满整个轮询节拍，然后清掉唤醒标志进入下一轮。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    store = DownloadContentStore(root)
+    slices: list[float] = []
+
+    dispatcher = make_dispatcher(database, clock, store, poll_interval_seconds=0.2)
+
+    async def recording_sleep(seconds: float) -> None:
+        slices.append(seconds)
+        await asyncio.sleep(seconds)
+
+    dispatcher.sleep = recording_sleep
+    started = time.monotonic()
+    await dispatcher._idle()
+    elapsed = time.monotonic() - started
+
+    assert len(slices) >= 4, slices
+    assert all(0 < value <= 0.05 for value in slices), slices
+    assert elapsed >= 0.2, f"没有唤醒时必须睡满整个轮询节拍（实际 {elapsed}）"
+    assert not dispatcher._wake.is_set()
+
+
+async def test_worker_loop_wakes_on_a_newly_created_job(tmp_path: Path) -> None:
+    """AC9：dispatcher 空闲时创建任务，wake() 让它立刻推进而不是等满节拍。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    slices: list[float] = []
+    started = asyncio.Event()
+
+    async def recording_sleep(seconds: float) -> None:
+        slices.append(seconds)
+        started.set()
+        await asyncio.sleep(seconds)
+
+    dispatcher = make_dispatcher(
+        database, clock, store, sleep=recording_sleep, poll_interval_seconds=5.0
+    )
+    worker = asyncio.create_task(dispatcher.run_worker())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        pack_id = await create_pack(database, clock, store, user_id, [first])
+        # 只统计唤醒之后的睡眠：唤醒失效时 _idle 会睡满 5 秒节拍，这里会远超两个小片。
+        slices.clear()
+        dispatcher.wake()
+        for _ in range(400):
+            if (await get_job(database, pack_id)).status is PackStatus.DONE:
+                break
+            await asyncio.sleep(0.01)
+        job = await get_job(database, pack_id)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    assert job.status is PackStatus.DONE
+    assert sum(slices) <= 2 * IDLE_SLICE_SECONDS, (
+        f"唤醒后不该再等满节拍（实际又睡了 {sum(slices):.3f}s）"
+    )
+
+
+async def test_wake_is_idempotent(tmp_path: Path) -> None:
+    database, clock, root = await setup_pack_world(tmp_path)
+    store = DownloadContentStore(root)
+    dispatcher = make_dispatcher(database, clock, store)
+
+    dispatcher.wake()
+    dispatcher.wake()
+
+    assert dispatcher._wake.is_set()
+
+
+async def test_non_io_exception_fails_immediately_as_internal(tmp_path: Path) -> None:
+    """AC12：既不是 OSError 也不是 DomainError 的异常一次就落 failed/internal。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    writer = FailingWriter(TypeError("程序缺陷"))
+
+    await make_dispatcher(database, clock, store, writer=writer).step_once()
+
+    job = await get_job(database, pack_id)
+    assert writer.calls == 1
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "internal"
+    assert job.retry_count == 0
+    assert job.next_attempt_at_ms is None
+    assert job.reserved_bytes == 0
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        sources = await PackRepository(uow.connection).list_sources(pack_id)
+    assert quota.reserved_bytes == 0
+    assert [source.cleanup_status for source in sources] == ["kept"]
+
+
+async def test_retry_exhaustion_fails_with_a_dedicated_code(tmp_path: Path) -> None:
+    """AC12：连续 5 次暂态失败后不再重排，第 6 次落 failed/retry_exhausted。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    writer = FailingWriter(OSError("磁盘抖动"))
+    dispatcher = make_dispatcher(database, clock, store, writer=writer)
+
+    for _ in range(MAX_TRANSIENT_RETRIES):
+        await dispatcher.step_once()
+        job = await get_job(database, pack_id)
+        assert job.status is PackStatus.PENDING
+        clock.advance(RETRY_DELAYS[-1] + 1)
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert writer.calls == MAX_TRANSIENT_RETRIES + 1
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "retry_exhausted"
+    assert job.next_attempt_at_ms is None
+    assert job.reserved_bytes == 0
+    assert pack_failure_message(job.error_code) == "多次重试后仍然失败"
+
+
+@pytest.mark.parametrize(
+    "error,retry_count,permanent,error_code",
+    [
+        # 确定性业务码：一次即终态。
+        (DomainError(ErrorCode.TASK_TOO_LARGE, "超预算"), 0, True, "task_too_large"),
+        (DomainError(ErrorCode.INVALID_STATE, "状态变了"), 0, True, "invalid_state"),
+        # 暂态业务码：继续重排。
+        (DomainError(ErrorCode.PHYSICAL_SPACE_EXCEEDED, "空间不足"), 0, False, "physical_space_exceeded"),
+        # IO 异常：继续重排。
+        (OSError("磁盘抖动"), 0, False, "internal"),
+        # 既不是 OSError 也不是 DomainError：编程/数据错误，一次即终态。
+        (TypeError("程序缺陷"), 0, True, "internal"),
+        (ValueError("数据错误"), 3, True, "internal"),
+        # 重试耗尽：IO 异常落 retry_exhausted（用户可重新创建任务）。
+        (OSError("磁盘抖动"), MAX_TRANSIENT_RETRIES, True, "retry_exhausted"),
+        # 异常类型优先于重试耗尽：第 6 次抛出的 DomainError 仍用自身错误码，
+        # 不能把 invalid_state 这类更有信息量的原因换成 retry_exhausted。
+        (
+            DomainError(ErrorCode.PHYSICAL_SPACE_EXCEEDED, "空间不足"),
+            MAX_TRANSIENT_RETRIES,
+            True,
+            "physical_space_exceeded",
+        ),
+        (
+            DomainError(ErrorCode.INVALID_STATE, "状态变了"),
+            MAX_TRANSIENT_RETRIES,
+            True,
+            "invalid_state",
+        ),
+        # 既不是 IO 也不是 DomainError：无论重试次数都是 internal。
+        (TypeError("程序缺陷"), MAX_TRANSIENT_RETRIES + 3, True, "internal"),
+    ],
+)
+def test_failure_classification_table(
+    error: Exception, retry_count: int, permanent: bool, error_code: str
+) -> None:
+    """R10：暂态与终态判定、落库码的完整判定表。"""
+    assert _permanent_failure(error, retry_count) is permanent
+    assert _failure_error_code(error, retry_count) == error_code

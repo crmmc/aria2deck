@@ -211,7 +211,7 @@ describe("PackSettingsSection", () => {
     expect(document.querySelector(".pack-format-options .segment span")).toBeNull();
   });
 
-  it("keeps stored values 10-22 in state and the number input while the slider stops at nine", () => {
+  it("keeps a stored above-max level in the number input while the slider clamps to the format ceiling", () => {
     const onFieldChange = jest.fn();
     render(
       <PackSettingsSection
@@ -225,10 +225,50 @@ describe("PackSettingsSection", () => {
     expect(range).toHaveAttribute("max", "9");
     expect(range).toHaveStyle({ "--range": "100%" });
     expect(number).toHaveValue(22);
+    // 数值输入保持契约上限 22，超限交给提交时的中文校验，不用原生 max 静默拦下。
     expect(number).toHaveAttribute("max", "22");
     fireEvent.change(number, { target: { value: "21" } });
     expect(onFieldChange).toHaveBeenCalledWith("packCompressionLevel", "21");
     expect(onFieldChange).not.toHaveBeenCalledWith("packCompressionLevel", "9");
+  });
+
+  it("moves one level slider between 0-9 and 0-22 with the selected format", () => {
+    const onFieldChange = jest.fn();
+    const view = render(
+      <PackSettingsSection
+        form={{ ...initialSettingsFormState, packFormat: "zip", packCompressionLevel: "3" }}
+        onFieldChange={onFieldChange}
+      />,
+    );
+    const zipSlider = screen.getByLabelText("压缩等级");
+    expect(zipSlider).toHaveAttribute("max", "9");
+    expect(zipSlider).toHaveValue("3");
+    expect(screen.getByText("范围 0 到 9，0 表示仅打包不压缩，9 为最高压缩率。")).toBeInTheDocument();
+
+    view.rerender(
+      <PackSettingsSection
+        form={{ ...initialSettingsFormState, packFormat: "tar.zst", packCompressionLevel: "3" }}
+        onFieldChange={onFieldChange}
+      />,
+    );
+    const zstdSlider = screen.getByLabelText("压缩等级");
+    expect(zstdSlider).toBe(zipSlider);
+    expect(zstdSlider).toHaveAttribute("max", "22");
+    expect(screen.getAllByRole("slider")).toHaveLength(1);
+    expect(screen.getByText("范围 0 到 22，0 按 1 级处理，22 为最高压缩率。")).toBeInTheDocument();
+  });
+
+  it("edits the compression thread count as a plain number input bounded by -1024 and 256", () => {
+    const onFieldChange = jest.fn();
+    render(<PackSettingsSection form={initialSettingsFormState} onFieldChange={onFieldChange} />);
+    const threads = screen.getByLabelText("压缩线程数");
+    expect(threads).toHaveAttribute("type", "number");
+    expect(threads).toHaveAttribute("min", "-1024");
+    expect(threads).toHaveAttribute("max", "256");
+    expect(screen.queryByLabelText("压缩线程数数值")).not.toBeInTheDocument();
+    expect(screen.getByText(/仅对 tar.zst 生效/)).toBeInTheDocument();
+    fireEvent.change(threads, { target: { value: "-4" } });
+    expect(onFieldChange).toHaveBeenCalledWith("packCompressionThreads", "-4");
   });
 });
 

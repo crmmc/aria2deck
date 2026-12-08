@@ -220,7 +220,7 @@ describe("FilesPage（V1 文件页）", () => {
     await screen.findByText("已删除 1 个文件");
   });
 
-  it("打包弹窗：预计算展示与默认输出名", async () => {
+  it("打包弹窗：预计算展示与空输出名交给后端生成", async () => {
     setup((url, init) => {
       if (url === "/api/v2/packs/precompute") {
         return {
@@ -243,7 +243,7 @@ describe("FilesPage（V1 文件页）", () => {
     await waitFor(() => {
       const call = mockFetch.mock.calls.find(([u, i]) => String(u) === "/api/v2/packs" && i?.method === "POST");
       expect(call).toBeDefined();
-      expect(JSON.parse(call![1].body as string)).toEqual({ items: [1], output_name: "archive.zip", delete_source: false });
+      expect(JSON.parse(call![1].body as string)).toEqual({ items: [1], output_name: "", delete_source: false });
     });
     await waitFor(() => {
       const reads = mockFetch.mock.calls.filter(([u]) => u === "/api/v2/packs?limit=50");

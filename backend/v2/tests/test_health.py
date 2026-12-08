@@ -20,6 +20,7 @@ from aria2deck.infrastructure.sqlite.bootstrap import (
     initialize_database,
 )
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.schema import SCHEMA_CURRENT
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -138,6 +139,9 @@ def test_startup_upgrades_an_old_database_before_serving(tmp_path: Path) -> None
         async with database.connection() as connection:
             await connection.execute(text("DROP INDEX ix_content_objects_tombstoned"))
             await connection.execute(text("DROP INDEX ix_users_pending_delete"))
+            await connection.execute(
+                text("ALTER TABLE app_settings DROP COLUMN pack_compression_threads")
+            )
             await connection.execute(text("ALTER TABLE schema_meta DROP COLUMN schema_minor"))
             await connection.execute(text("UPDATE schema_meta SET schema_version = 5"))
             await connection.commit()
@@ -169,7 +173,7 @@ def test_startup_upgrades_an_old_database_before_serving(tmp_path: Path) -> None
         return (int(version[0]), int(version[1])), int(indexes)
 
     stored, index_count = asyncio.run(read())
-    assert stored == (6, 1)
+    assert stored == SCHEMA_CURRENT
     assert index_count == 2
     backups = sorted(settings.database_path.parent.glob("v2-pre-upgrade-5.0-*.db"))
     assert len(backups) == 1

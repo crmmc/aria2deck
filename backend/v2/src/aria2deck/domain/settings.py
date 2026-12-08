@@ -39,6 +39,9 @@ _RATE_LIMIT_FIELDS = (
     "file_search_rate_limit",
     "create_share_rate_limit",
 )
+# 打包压缩线程数设置：正值是线程数，0 与负值是「逻辑核数加该值」，最少 1 个线程。
+PACK_COMPRESSION_THREADS_MIN = -1024
+PACK_COMPRESSION_THREADS_MAX = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +53,8 @@ class SystemSettings:
     aria2_rpc_secret: str | None = field(default=None, repr=False)
     aria2_bt_stop_timeout_seconds: int = 300
     pack_format: str = "zip"
-    pack_compression_level: int = 6
+    pack_compression_level: int = 3
+    pack_compression_threads: int = 0
     ws_reconnect_max_delay_seconds: int = 30
     ws_reconnect_jitter_seconds: int = 1
     ws_reconnect_factor: int = 2
@@ -86,8 +90,18 @@ class SystemSettings:
             raise DomainError(ErrorCode.INVALID_INPUT, "BT 停止超时时间无效")
         if self.pack_format not in {"zip", "tar.zst"}:
             raise DomainError(ErrorCode.INVALID_INPUT, "打包格式无效")
-        if not 0 <= self.pack_compression_level <= 22:
-            raise DomainError(ErrorCode.INVALID_INPUT, "打包压缩级别无效")
+        # 等级上限按格式：zlib 只接受 0 到 9，zstd 接受 0 到 22。
+        level_max = 9 if self.pack_format == "zip" else 22
+        if not 0 <= self.pack_compression_level <= level_max:
+            raise DomainError(
+                ErrorCode.INVALID_INPUT,
+                f"{self.pack_format} 打包压缩级别必须在 0 到 {level_max} 之间",
+            )
+        if not PACK_COMPRESSION_THREADS_MIN <= self.pack_compression_threads <= PACK_COMPRESSION_THREADS_MAX:
+            raise DomainError(
+                ErrorCode.INVALID_INPUT,
+                f"打包压缩线程数必须在 {PACK_COMPRESSION_THREADS_MIN} 到 {PACK_COMPRESSION_THREADS_MAX} 之间",
+            )
         if not 1 <= self.ws_reconnect_max_delay_seconds <= 300:
             raise DomainError(ErrorCode.INVALID_INPUT, "WebSocket 最大重连延迟无效")
         if not 0 <= self.ws_reconnect_jitter_seconds <= 30:
@@ -142,6 +156,17 @@ def _validate_tracker(value: str) -> None:
     parsed = _parse_url(value, "Tracker 地址无效")
     if parsed.scheme not in {"http", "https", "udp"} or not parsed.hostname:
         raise DomainError(ErrorCode.INVALID_INPUT, "Tracker 地址无效")
+
+
+def resolve_pack_compression_threads(value: int, cpu_count: int | None) -> int:
+    """设置值换算成 zstd 工作线程数，库只收到正数。
+
+    `value > 0` 是线程数本身；`value <= 0` 是逻辑核数加该值，最低 1（核数未知按 1 算）。
+    领域层不认识 `os.cpu_count`，核数由调用方传入。
+    """
+    if value > 0:
+        return value
+    return max(1, (cpu_count or 1) + value)
 
 
 def normalize_site_title(value: str) -> str:

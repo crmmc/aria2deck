@@ -49,6 +49,7 @@ function settings(overrides: Partial<SettingsResponse> = {}): SettingsResponse {
     aria2_bt_stop_timeout_seconds: 60,
     pack_format: "zip",
     pack_compression_level: 5,
+    pack_compression_threads: 0,
     ws_reconnect_max_delay_seconds: 30,
     ws_reconnect_jitter_seconds: 3,
     ws_reconnect_factor: 2,
@@ -519,6 +520,50 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
         anonymous_per_ip_connections: 3,
       },
     }]);
+  });
+
+  it("blocks a zip level above nine and accepts the same value after switching to tar.zst", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    setupAt("/settings/pack", (url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
+        return json(200, settings({ pack_format: "tar.zst", pack_compression_level: 10 }));
+      }
+      return null;
+    });
+    await screen.findByRole("radiogroup", { name: "打包格式" });
+
+    fireEvent.change(screen.getByLabelText("压缩等级数值"), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("压缩级别必须在 0 到 9 之间");
+    expect(patchCalls()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("radio", { name: "TAR · Zstandard" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    expect(bodies).toEqual([{ pack_format: "tar.zst", pack_compression_level: 10 }]);
+  });
+
+  it("sends the compression thread count to the wire as a single changed field", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    let current = settings();
+    setupAt("/settings/pack", (url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
+        current = settings({ pack_compression_threads: -2 });
+        return json(200, current);
+      }
+      if (url === "/api/v2/settings") return json(200, current);
+      return null;
+    });
+    const threads = await screen.findByLabelText("压缩线程数");
+    expect(threads).toHaveValue(0);
+    fireEvent.change(threads, { target: { value: "-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    expect(bodies).toEqual([{ pack_compression_threads: -2 }]);
+    expect(screen.getByLabelText("压缩线程数")).toHaveValue(-2);
+    expect(saveBar()).toHaveClass("clean");
   });
 
   it("does not send an empty PATCH or announce success", async () => {

@@ -27,8 +27,9 @@ class ArchiveSource:
 
 @dataclass(frozen=True, slots=True)
 class ArchiveResult:
+    """写入结果只报字节数：摘要由调用方在读回校验阶段算一次。"""
+
     size: int
-    digest: str
 
 
 @dataclass(frozen=True, slots=True)

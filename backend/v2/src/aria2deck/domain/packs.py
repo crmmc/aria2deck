@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import overload
 
-from .content import normalize_relative_path
+from .content import normalize_relative_path, validate_display_name
 from .errors import DomainError, ErrorCode
 
 
@@ -56,6 +56,7 @@ _PACK_FAILURE_MESSAGES: dict[str, str] = {
     "task_too_large": "打包输出超出大小限制",
     "quota_exceeded": "存储配额不足",
     "duplicate_resource": "已有相同的打包任务",
+    "retry_exhausted": "多次重试后仍然失败",
     PACK_OUTPUT_DELETED_ERROR_CODE: "打包产物已删除",
 }
 
@@ -72,6 +73,16 @@ def mark_output_deleted(status: PackStatus) -> PackStatus:
     if status is not PackStatus.DONE:
         raise DomainError(ErrorCode.INVALID_STATE, "只有已完成的打包历史可以标记产物已删除")
     return PackStatus.FAILED
+
+
+def resolve_pack_output_name(name: str, pack_format: str) -> str:
+    """输出名必须与打包格式一致：空名由后端给默认名，后缀不符直接拒绝而不偷偷改写。"""
+    if not name:
+        return f"archive.{pack_format}"
+    validate_display_name(name)
+    if not name.endswith(f".{pack_format}"):
+        raise DomainError(ErrorCode.INVALID_INPUT, f"输出文件名必须以 .{pack_format} 结尾")
+    return name
 
 
 @dataclass(frozen=True, slots=True)
