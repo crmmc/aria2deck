@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -363,3 +365,45 @@ async def test_terminal_dedup_evicts_oldest_insertion_at_capacity() -> None:
     assert _frames(sink) == [], "最近插入的键仍在窗口内"
     await lifecycle._broadcast_attempt(1)
     assert _frames(sink) == [(11, "completed")], "最早的键先被淘汰，重发由前端与 REST 兜底"
+
+
+def test_task_frame_envelope_is_unchanged() -> None:
+    """task_update 帧键名恒为 task，补上信封字段后字节不变。"""
+    from aria2deck.application.downloads.ws_service import _dump
+
+    task_frame = json.loads(_dump(task_message(TASK)))
+    assert task_frame["type"] == "task_update"
+    assert task_frame["task"] == task_message(TASK).payload
+    assert "pack" not in task_frame
+
+
+def test_pack_frame_uses_pack_envelope() -> None:
+    from aria2deck.application.downloads.ws_service import _dump
+
+    bus = TaskBroadcast()
+    bus.publish_pack_update(4, {"id": 9, "status": "done"})
+    assert bus.subscriber_count(4) == 0, "无订阅者时发布是空操作"
+
+    sink = bus.subscribe(4)
+    bus.publish_pack_update(4, {"id": 9, "status": "done"})
+    message = sink.queue[-1]
+    assert message.type == "pack_update"
+    assert message.envelope == "pack"
+    assert message.task_id == 9 and message.status == "done"
+    frame = json.loads(_dump(message))
+    assert frame == {"type": "pack_update", "pack": {"id": 9, "status": "done"}}
+    assert "task" not in frame
+
+
+def test_pack_publish_swallows_bus_errors(caplog: pytest.LogCaptureFixture) -> None:
+    """发布失败只记 warning：WS 是通知通道，不能让打包结算被通知故障拖垮。"""
+
+    class BrokenBus(TaskBroadcast):
+        def publish(self, user_ids, message) -> None:
+            raise RuntimeError("event loop is closed")
+
+    bus = BrokenBus()
+    with caplog.at_level(logging.WARNING):
+        bus.publish_pack_update(1, {"id": 3, "status": "failed"})
+    assert "RuntimeError" in caplog.text
+    assert "event loop is closed" not in caplog.text, "只记异常类型，不拼接原始消息"

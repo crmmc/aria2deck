@@ -17,6 +17,7 @@ from aria2deck.infrastructure.sqlite.repositories.content import ContentReposito
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.pack_fakes import RecordingEvents
 
 from .test_pack_admission import create_pack_user, seed_pack_file, setup_pack_world
 from .test_pack_cleanup import make_cleanup_worker, make_control
@@ -216,6 +217,7 @@ async def test_cancel_race_terminal_between_stop_and_write(tmp_path: Path) -> No
         lease_owner="content-deletion",
         lease_ttl_ms=300_000,
         lock=asyncio.Lock(),
+        events=RecordingEvents(),
     )
     await control.stop_and_wait(pack_id)  # 控制状态里确认已请求停止
     with pytest.raises(DomainError) as caught:

@@ -38,6 +38,7 @@ from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import content_objects, pack_jobs, users
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
+from tests.pack_fakes import RecordingEvents
 
 from .test_download_lifecycle import leave_no_tasks, make_lifecycle, runtime
 from .test_library_recovery import _seed_pending_scenario, _state
@@ -554,6 +555,7 @@ async def test_workers_never_hold_a_read_session_while_opening_a_write_transacti
             pack_format="zip", pack_compression_level=3, min_free_disk=0
         ),
         clock_ms=clock,
+        events=RecordingEvents(),
     )
     cleanup = SourceCleanupWorker(
         uow_factory=cleanup_uow,

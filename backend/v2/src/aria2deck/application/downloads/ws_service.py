@@ -94,7 +94,7 @@ def _dump(message: BroadcastMessage) -> str:
     import json
 
     return json.dumps(
-        {"type": message.type, "task": message.payload}, ensure_ascii=False
+        {"type": message.type, message.envelope: message.payload}, ensure_ascii=False
     )
 
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from typing import Annotated
+from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 
 from ..application.settings.rate_limit import RateLimiter
 from ..application.shares.access import PublicShareService
+from ..domain.errors import DomainError, ErrorCode
 from .contracts import (
     PublicEntryItemResponse,
     PublicEntryListResponse,
@@ -114,7 +116,7 @@ async def _download_response(
     code: str,
     path: str | None,
     range_header: str | None,
-    authorization: str | None,
+    token: str,
     limiter: RateLimiter,
     service: PublicShareService,
     *,
@@ -124,11 +126,7 @@ async def _download_response(
     limiter.check_public(ip)
     limiter.check_share_access(ip)
     result = await service.download(
-        code,
-        _bearer_token(authorization),
-        path,
-        range_header,
-        count_request=count_request,
+        code, token, path, range_header, count_request=count_request
     )
     return download_response(result.target, fallback_id=result.content_id)
 
@@ -151,10 +149,39 @@ async def download_share(
         code,
         path,
         range_header,
-        authorization,
+        _bearer_token(authorization),
         limiter,
         service,
         count_request=True,
+    )
+
+
+@router.post(
+    "/{code}/download",
+    responses=error_responses(400, 401, 403, 404, 410, 413, 416, 422, 429, 500),
+)
+async def download_share_form(
+    request: Request,
+    code: str = Path(min_length=1, max_length=64),
+    range_header: str | None = Header(default=None, alias="Range"),
+    limiter: RateLimiter = Depends(rate_limiter),
+    service: PublicShareService = Depends(public_shares),
+) -> Response:
+    """表单提交下载：令牌与子路径来自 urlencoded body，其余与 GET 完全一致。"""
+    content_type = request.headers.get("content-type", "").split(";")[0].strip()
+    if content_type != "application/x-www-form-urlencoded":
+        raise DomainError(ErrorCode.INVALID_INPUT, "表单下载只支持 urlencoded")
+    body = await request.body()
+    if len(body) > 64 * 1024:
+        raise DomainError(ErrorCode.TASK_TOO_LARGE, "表单下载请求体过大")
+    try:
+        fields = parse_qsl(body.decode("utf-8"), keep_blank_values=True)
+    except UnicodeDecodeError as exc:
+        raise DomainError(ErrorCode.INVALID_INPUT, "表单下载请求体不是 UTF-8 编码") from exc
+    token = next((value for key, value in fields if key == "token"), "")
+    path = next((value for key, value in fields if key == "path"), None)
+    return await _download_response(
+        request, code, path, range_header, token, limiter, service, count_request=True
     )
 
 
@@ -176,7 +203,7 @@ async def download_share_head(
         code,
         path,
         range_header,
-        authorization,
+        _bearer_token(authorization),
         limiter,
         service,
         count_request=False,

@@ -361,3 +361,105 @@ def test_bootstrap_wiring_broadcast_shared(app: FastAPI) -> None:
         SessionRevocation(user_id=user_id, reason=RevocationReason.LOGIN)
     )
     # 若未接通会抛 TypeError（publish 只迭代已注册回调），此处静默即接通。
+
+
+def _drain_pack_frames(socket, pack_id: int) -> list[dict[str, object]]:
+    """按到达顺序读到 pong 为止，收集同一打包任务的 pack_update 帧体。
+
+    WS 没有「读空」语义：推送帧可能先于 pong 到达，所以以 pong 作为本轮读取的终止标记。
+    """
+    socket.send_text("ping")
+    frames: list[dict[str, object]] = []
+    for _ in range(64):
+        text = socket.receive_text()
+        if text == "pong":
+            return [frame for frame in frames if frame["id"] == pack_id]
+        message = json.loads(text)
+        assert message["type"] == "pack_update", message
+        frames.append(message["pack"])
+    raise AssertionError(f"未在 64 帧内读到 pong，已收到 {frames}")
+
+
+def _session_headers(session_id: str) -> dict[str, str]:
+    """TestClient 的 websocket_connect 不读客户端 Cookie 容器，会话只能走请求头。"""
+    from aria2deck.api.dependencies import SESSION_COOKIE
+
+    return {"Cookie": f"{SESSION_COOKIE}={session_id}"}
+
+
+def test_ws_pack_update_reaches_owner_only(client: TestClient, app: FastAPI, settings) -> None:
+    """R3 端到端：WS 连接期间完成一个打包，所有者收到 pack_update(done)，帧体五字段。"""
+    from tests.api.test_files import seed_file
+    from tests.api.test_packs import _wait_pack_status_in_db
+
+    create_admin(client)
+    login(client)
+    admin_id = int(client.get("/api/v2/auth/me").json()["id"])
+    create_user(client, "outsider")
+    outsider_session = login(client, "outsider", OTHER_PASSWORD)
+    login(client, "admin")
+    _, file_id = seed_file(settings, user_id=admin_id, index=1, payload=b"a" * 16)
+
+    with ExitStack() as stack:
+        # 两个连接都走完整 with 语义（裸 __enter__ 不驱动服务端收尾，会挂死整个套件）。
+        stack.enter_context(_connect(client, headers=_session_headers(outsider_session)))
+        owner_socket = stack.enter_context(_connect(client))
+
+        created = client.post(
+            "/api/v2/packs",
+            json={"items": [file_id], "output_name": "bundle.zip", "delete_source": False},
+        )
+        assert created.status_code == 201, created.text
+        pack_id = int(created.json()["id"])
+        _wait_pack_status_in_db(settings, pack_id, ("done",))
+
+        frames = _drain_pack_frames(owner_socket, pack_id)
+
+    assert frames, "所有者必须收到本任务的 pack_update 帧"
+    step_frames = [frame for frame in frames if frame["status"] == "packing"]
+    done = next(frame for frame in frames if frame["status"] == "done")
+    assert set(done) == {"id", "status", "step", "step_progress", "updated_at_ms"}
+    assert done["step"] is None and done["step_progress"] == 100
+    assert {frame["step"] for frame in step_frames} <= {"validating", "compressing", "verifying"}
+
+
+def test_ws_pack_update_is_not_delivered_to_another_user(
+    client: TestClient, app: FastAPI, settings
+) -> None:
+    """他人的打包任务不进入本连接：另一用户连接只读到心跳回执。"""
+    from tests.api.test_files import seed_file
+    from tests.api.test_packs import _wait_pack_status_in_db
+
+    create_admin(client)
+    login(client)
+    admin_id = int(client.get("/api/v2/auth/me").json()["id"])
+    create_user(client, "outsider")
+    outsider_session = login(client, "outsider", OTHER_PASSWORD)
+    login(client, "admin")
+    _, file_id = seed_file(settings, user_id=admin_id, index=1, payload=b"b" * 16)
+
+    with ExitStack() as stack:
+        outsider_socket = stack.enter_context(
+            _connect(client, headers=_session_headers(outsider_session))
+        )
+        owner_socket = stack.enter_context(_connect(client))
+
+        created = client.post(
+            "/api/v2/packs",
+            json={"items": [file_id], "output_name": "solo.zip", "delete_source": False},
+        )
+        assert created.status_code == 201, created.text
+        pack_id = int(created.json()["id"])
+        _wait_pack_status_in_db(settings, pack_id, ("done",))
+        # 所有者确实收到 done 帧，证明该帧曾发布到总线；他人连接仍只有 pong。
+        assert any(
+            frame["status"] == "done" for frame in _drain_pack_frames(owner_socket, pack_id)
+        )
+        assert _drain_pack_frames(outsider_socket, pack_id) == []
+
+
+def test_bootstrap_wiring_pack_publisher_uses_the_shared_bus(app: FastAPI) -> None:
+    """R3 装配断言：dispatcher 与取消服务都把帧发到 ws_service 用的同一条总线。"""
+    ws_service = app.state.ws_service
+    assert app.state.pack_dispatcher.events is ws_service.broadcast
+    assert app.state.pack_control.events is ws_service.broadcast

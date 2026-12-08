@@ -115,12 +115,10 @@ class _ReportingReader:
         self._stream = stream
         self._reporter = reporter
         self._cancel_event = cancel_event
-        self.counted = 0
 
     def read(self, size: int = -1) -> bytes:
         _raise_if_cancelled(self._cancel_event)
         chunk = self._stream.read(size)
-        self.counted += len(chunk)
         self._reporter.advance(len(chunk))
         return chunk
 
@@ -494,8 +492,6 @@ class ArchiveWriter:
                             with open(item.path, "rb") as source:
                                 reader = _ReportingReader(source, reporter, cancel_event)
                                 archive.addfile(info, reader)
-                                if reader.counted != item.size:
-                                    raise OSError("打包来源大小在写入过程中变化")
             except BaseException:
                 _close_sink_preserving_error(sink)
                 raise

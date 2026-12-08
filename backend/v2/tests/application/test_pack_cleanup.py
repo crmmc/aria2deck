@@ -31,6 +31,7 @@ from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.pack_fakes import RecordingEvents
 
 from .test_library_services import FakeClock, _digest
 from .test_pack_admission import (
@@ -65,6 +66,7 @@ def make_control(
     control: PackWriterControl | None = None,
     *,
     lock: asyncio.Lock | None = None,
+    events: RecordingEvents | None = None,
 ) -> PackControlService:
     writer_control = control or PackWriterControl()
     return PackControlService(
@@ -79,6 +81,7 @@ def make_control(
         lease_owner=OWNER_LEASE[0],
         lease_ttl_ms=OWNER_LEASE[1],
         lock=lock or asyncio.Lock(),
+        events=events or RecordingEvents(),
     )
 
 
@@ -451,6 +454,7 @@ async def test_cancel_does_not_swallow_unexpected_quota_errors(tmp_path: Path) -
         lease_owner=OWNER_LEASE[0],
         lease_ttl_ms=OWNER_LEASE[1],
         lock=asyncio.Lock(),
+        events=RecordingEvents(),
     )
 
     with pytest.raises(DomainError) as caught:

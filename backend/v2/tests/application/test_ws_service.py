@@ -409,3 +409,48 @@ async def test_shared_download_terminal_frame_reaches_every_subscriber(tmp_path)
         await lifecycle.reconcile(observation(gid=GID, status="error"))
         assert list(alice_sink.queue) == []
         assert list(bob_sink.queue) == []
+
+
+async def test_pack_frame_serialized_with_pack_envelope() -> None:
+    """同一连接承载两种帧：pack_update 用 pack 键，task_update 仍用 task 键。"""
+    from aria2deck.application.downloads.broadcast import task_message
+    from aria2deck.application.downloads.ws_service import _dump
+
+    from .test_rpc_projection import TASK
+
+    service, bus, _ = _service()
+    socket = FakeSocket()
+    handle = asyncio.create_task(_handle(service, socket))
+    await asyncio.sleep(0.02)
+    bus.publish_pack_update(
+        PRINCIPAL_USER_ID,
+        {
+            "id": 7,
+            "status": "done",
+            "step": None,
+            "step_progress": 100,
+            "updated_at_ms": 99,
+        },
+    )
+    bus.publish([PRINCIPAL_USER_ID], task_message(TASK))
+    await asyncio.sleep(0.05)
+
+    frames = [json.loads(item) for item in socket.sent if item.startswith("{")]
+    pack_frame, task_frame = frames[0], frames[1]
+    assert pack_frame == {
+        "type": "pack_update",
+        "pack": {
+            "id": 7,
+            "status": "done",
+            "step": None,
+            "step_progress": 100,
+            "updated_at_ms": 99,
+        },
+    }
+    assert task_frame["type"] == "task_update"
+    assert task_frame["task"] == task_message(TASK).payload
+    assert "pack" not in task_frame
+    assert _dump(task_message(TASK)) == json.dumps(task_frame, ensure_ascii=False)
+
+    await socket.inbox.put("ping")
+    await asyncio.wait_for(handle, timeout=1)

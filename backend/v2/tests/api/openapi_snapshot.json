@@ -45,6 +45,25 @@
           "429": "ErrorResponse",
           "500": "ErrorResponse"
         }
+      },
+      "post": {
+        "parameters": [
+          "Range",
+          "code"
+        ],
+        "responses": {
+          "200": "none",
+          "400": "ErrorResponse",
+          "401": "ErrorResponse",
+          "403": "ErrorResponse",
+          "404": "ErrorResponse",
+          "410": "ErrorResponse",
+          "413": "ErrorResponse",
+          "416": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
       }
     },
     "/api/s/{code}/entries": {
