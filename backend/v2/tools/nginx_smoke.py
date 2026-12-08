@@ -24,6 +24,8 @@ import websockets
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOWNLOAD_ROOT = REPO_ROOT / "data" / "downloads"
+# 与 compose 里 app 的数据卷保持一致；用 override 换掉 ./data/app 时必须同步指定，否则暂存机制找不到标记文件。
+APP_DATA_DIR = Path(os.environ.get("NGINX_SMOKE_APP_DATA_DIR", REPO_ROOT / "data" / "app"))
 COMPOSE_ARGS = shlex.split(os.environ.get("NGINX_SMOKE_COMPOSE_ARGS", ""))
 BASE_URL = os.environ.get("ARIA2DECK_NGINX_SMOKE_URL", "http://127.0.0.1:18081")
 
@@ -327,8 +329,8 @@ def assert_connection_statuses(paths: list[str], expected: list[int]) -> None:
 
 
 def delayed_connection_statuses(first_path: str, second_path: str, _attempt: int = 0) -> list[int]:
-    hold_file = REPO_ROOT / "data" / "app" / "hold-download"
-    active_file = REPO_ROOT / "data" / "app" / "hold-download.active"
+    hold_file = APP_DATA_DIR / "hold-download"
+    active_file = APP_DATA_DIR / "hold-download.active"
     active_file.unlink(missing_ok=True)
     hold_file.write_text("hold")
     pool = ThreadPoolExecutor(max_workers=1)
@@ -539,6 +541,42 @@ def verify_total_and_ip_limits(client: httpx.Client, fixtures: dict[str, Any]) -
         patch_limits(client, original)
 
 
+def verify_form_download(client: httpx.Client, fixtures: dict[str, Any]) -> dict[str, Any]:
+    """表单 POST 下载：前端 triggerFormDownload 以 urlencoded 提交，与 GET 走同一 X-Accel-Redirect，
+    由 Nginx internal 静态位置承载；验证静态模块对 POST 的放行、正文一致与计数。"""
+    previous = int(expect(client.get("/api/v2/settings"), 200).json()["share_access_rate_limit"])
+    expect(client.patch("/api/v2/settings", json={"share_access_rate_limit": 10000}), 200)
+    code = str(expect(
+        client.post("/api/v2/shares", json={"user_file_id": fixtures["large_file_id"]}),
+        201,
+    ).json()["code"])
+    path = f"/api/s/{code}/download"
+    try:
+        before = expect(client.get(f"/api/s/{code}/info"), 200).json()["download_count"]
+        get_response = expect(client.get(path), 200)
+        form_response = expect(
+            client.post(path, data={}, headers={"Content-Type": "application/x-www-form-urlencoded"}),
+            200,
+        )
+        assert form_response.content and form_response.content == get_response.content, (
+            len(form_response.content),
+            len(get_response.content),
+        )
+        assert (
+            form_response.headers["content-disposition"]
+            == get_response.headers["content-disposition"]
+        )
+        after = expect(client.get(f"/api/s/{code}/info"), 200).json()["download_count"]
+        assert after == before + 2, (before, after)
+        rejected = client.post(path, content=b"token=x", headers={"Content-Type": "text/plain"})
+        assert rejected.status_code == 422, (rejected.status_code, rejected.text[:200])
+        final = expect(client.get(f"/api/s/{code}/info"), 200).json()["download_count"]
+        assert final == after, (after, final)
+        return {"body_bytes": len(form_response.content), "downloads": after - before, "text_plain": rejected.status_code}
+    finally:
+        expect(client.patch("/api/v2/settings", json={"share_access_rate_limit": previous}), 200)
+
+
 def verify_share_limits(client: httpx.Client, fixtures: dict[str, Any]) -> dict[str, Any]:
     original = dict(expect(client.get("/api/v2/settings"), 200).json()["download_connection_limits"])
     previous_rates = {
@@ -660,7 +698,7 @@ def verify_delayed_open_deletion(
     content_id = int(fixtures["race_content_id"])
     host_path = fixtures["race_path"]
     url = issue_link(client, fixtures["race_file_id"])
-    hold_file = REPO_ROOT / "data" / "app" / "hold-download"
+    hold_file = APP_DATA_DIR / "hold-download"
 
     def handoff_registered() -> bool:
         output = compose(
@@ -832,13 +870,15 @@ def main() -> None:
             result = verify_aria2_download(client)
         print(json.dumps({"verdict": "PASS", "scenario": scenario, "checks": result}, ensure_ascii=False, indent=2))
         return
-    if scenario not in {"all", "contract", "reload-success", "reload-failure", "deletion-race", "limits"}:
-        raise SystemExit("场景必须是 all、contract、reload-success、reload-failure、deletion-race、limits 或 aria2")
+    if scenario not in {"all", "contract", "reload-success", "reload-failure", "deletion-race", "limits", "form-download"}:
+        raise SystemExit("场景必须是 all、contract、reload-success、reload-failure、deletion-race、limits、form-download 或 aria2")
     run_id = secrets.token_hex(8)
     checks: dict[str, Any] = {}
     with httpx.Client(base_url=BASE_URL, verify=False, timeout=30) as client:  # noqa: S501 -- 本地 TLS 使用自签证书。
         user_id = login(client)
         fixtures = seed(user_id, run_id)
+        if scenario in {"all", "contract", "form-download"}:
+            checks["form_download"] = verify_form_download(client, fixtures)
         if scenario in {"all", "contract"}:
             checks["contract"] = verify_download_contract(client, fixtures)
         if scenario in {"all", "reload-success"}:
