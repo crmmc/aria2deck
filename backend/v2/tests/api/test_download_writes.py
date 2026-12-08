@@ -132,6 +132,9 @@ def test_uncertain_submission_returns_502_and_keeps_recovery_state(
     backend = install_backend(client)
     if failure == "submit":
         backend.submit_error = DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "network detail")
+        # 恢复 worker 对 uncertain 先向 aria2 核对，核对得到 True 会立刻推进为 submitted。
+        # 让核对也失败，断言的是稳定的恢复态，而不是与后台节拍赛跑的瞬时值（慢机器上必败）。
+        backend.confirm_default = False
     else:
         backend.confirm_default = False
 
