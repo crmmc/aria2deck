@@ -8,11 +8,14 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import (
     DEFAULT_SITE_TITLE,
     DOWNLOAD_CONNECTION_LIMIT_KEYS,
+    PACK_COMPRESSION_THREADS_MAX,
+    PACK_COMPRESSION_THREADS_MIN,
     SECRET_MASK,
     SystemSettings,
     apply_settings_patch,
     normalize_site_title,
     normalize_string_list,
+    resolve_pack_compression_threads,
 )
 
 RPC_TEST_VALUE = "test-rpc-value"
@@ -35,6 +38,8 @@ RPC_TEST_VALUE = "test-rpc-value"
         ("pack_format", "7z"),
         ("pack_compression_level", -1),
         ("pack_compression_level", 23),
+        ("pack_compression_threads", -1025),
+        ("pack_compression_threads", 257),
         ("ws_reconnect_max_delay_seconds", 0),
         ("ws_reconnect_max_delay_seconds", 301),
         ("ws_reconnect_jitter_seconds", -1),
@@ -134,6 +139,59 @@ def test_every_rate_limit_has_the_same_lower_boundary(field: str) -> None:
     assert getattr(replace(SystemSettings(), **{field: 1_000_000}), field) == 1_000_000
     with pytest.raises(DomainError):
         replace(SystemSettings(), **{field: 1_000_001})
+
+
+@pytest.mark.parametrize(
+    "pack_format,level",
+    [("zip", 10), ("zip", 22), ("tar.zst", 23), ("tar.zst", -1)],
+)
+def test_compression_level_upper_bound_follows_the_pack_format(
+    pack_format: str, level: int
+) -> None:
+    with pytest.raises(DomainError) as caught:
+        SystemSettings(pack_format=pack_format, pack_compression_level=level)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    expected_max = 9 if pack_format == "zip" else 22
+    assert str(caught.value) == f"{pack_format} 打包压缩级别必须在 0 到 {expected_max} 之间"
+
+
+@pytest.mark.parametrize("pack_format,level", [("zip", 0), ("zip", 9), ("tar.zst", 0), ("tar.zst", 22)])
+def test_compression_level_boundaries_are_accepted(pack_format: str, level: int) -> None:
+    assert SystemSettings(pack_format=pack_format, pack_compression_level=level).pack_compression_level == level
+
+
+def test_compression_defaults_are_level_three_and_all_cores() -> None:
+    settings = SystemSettings()
+    assert settings.pack_compression_level == 3
+    assert settings.pack_compression_threads == 0
+
+
+@pytest.mark.parametrize(
+    "value,cpu_count,expected",
+    [
+        (4, 8, 4),
+        (PACK_COMPRESSION_THREADS_MAX, 8, 256),
+        (0, 8, 8),
+        (0, 1, 1),
+        (0, None, 1),
+        (-2, 8, 6),
+        (-8, 8, 1),
+        (-100, 8, 1),
+        (PACK_COMPRESSION_THREADS_MIN, 8, 1),
+        (-1, None, 1),
+        (-5, 2, 1),
+    ],
+)
+def test_pack_compression_threads_resolution(
+    value: int, cpu_count: int | None, expected: int
+) -> None:
+    """正值原样；0 等于核数；负数为核数减 N；结果至少 1；核数未知按 1。"""
+    assert resolve_pack_compression_threads(value, cpu_count) == expected
+
+
+@pytest.mark.parametrize("threads", [PACK_COMPRESSION_THREADS_MIN, 0, PACK_COMPRESSION_THREADS_MAX])
+def test_thread_setting_boundaries_are_accepted(threads: int) -> None:
+    assert SystemSettings(pack_compression_threads=threads).pack_compression_threads == threads
 
 
 def test_valid_boundaries_and_urls_are_accepted() -> None:

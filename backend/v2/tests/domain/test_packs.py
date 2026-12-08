@@ -20,6 +20,7 @@ from aria2deck.domain.packs import (
     mark_output_deleted,
     plan_source_cleanup,
     prepare_output,
+    resolve_pack_output_name,
     retry_delay_ms,
     transition_pack,
     validate_prepared_values,
@@ -112,6 +113,7 @@ def test_pack_output_deletion_reuses_done_history_with_a_dedicated_code() -> Non
         ("task_too_large", "打包输出超出大小限制"),
         ("quota_exceeded", "存储配额不足"),
         ("duplicate_resource", "已有相同的打包任务"),
+        ("retry_exhausted", "多次重试后仍然失败"),
         # 产物物理删除后的历史改写码。
         ("pack_output_deleted", "打包产物已删除"),
         # 非 DomainError 与未知码一律通用文案，内部代号不外泄。
@@ -138,6 +140,48 @@ def test_pack_output_deletion_rejects_non_done_history(status: PackStatus) -> No
     with pytest.raises(DomainError) as caught:
         mark_output_deleted(status)
     assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize(
+    "name,pack_format,expected",
+    [
+        ("", "zip", "archive.zip"),
+        ("", "tar.zst", "archive.tar.zst"),
+        ("x.zip", "zip", "x.zip"),
+        ("x.tar.zst", "tar.zst", "x.tar.zst"),
+        ("备份.tar.zst", "tar.zst", "备份.tar.zst"),
+    ],
+)
+def test_pack_output_name_defaults_and_keeps_matching_suffixes(
+    name: str, pack_format: str, expected: str
+) -> None:
+    assert resolve_pack_output_name(name, pack_format) == expected
+
+
+@pytest.mark.parametrize(
+    "name,pack_format,suffix",
+    [
+        ("x.zip", "tar.zst", ".tar.zst"),
+        ("x.tar.zst", "zip", ".zip"),
+        ("x.ZIP", "zip", ".zip"),
+        ("archive", "zip", ".zip"),
+    ],
+)
+def test_pack_output_name_rejects_a_mismatched_suffix(
+    name: str, pack_format: str, suffix: str
+) -> None:
+    """后缀不匹配（含大小写不同）直接拒绝：不补全、不替换用户输入。"""
+    with pytest.raises(DomainError) as caught:
+        resolve_pack_output_name(name, pack_format)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == f"输出文件名必须以 {suffix} 结尾"
+
+
+@pytest.mark.parametrize("name", ["a/b.zip", "a\\b.zip", "x.zip\x00", ".", ".."])
+def test_pack_output_name_still_applies_display_name_rules(name: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        resolve_pack_output_name(name, "zip")
+    assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
 def snapshot() -> PackSourceSnapshot:

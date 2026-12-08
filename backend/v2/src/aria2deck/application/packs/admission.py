@@ -4,12 +4,13 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
-from ...domain.content import ContentDeletionState, ContentKind, validate_display_name
+from ...domain.content import ContentDeletionState, ContentKind
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.packs import (
     ArchiveBudget,
     ArchiveEntrySummary,
     ArchiveItem,
+    resolve_pack_output_name,
 )
 from ...domain.quota import (
     PhysicalDownload,
@@ -90,6 +91,7 @@ class PackAdmissionService:
         machine_space: MachineSpacePort,
         settings: SettingsGetter,
         clock_ms: ClockMs,
+        wake: Callable[[], None] | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
@@ -98,6 +100,8 @@ class PackAdmissionService:
         self.machine_space = machine_space
         self.settings = settings
         self.clock_ms = clock_ms
+        # 事务提交后叫醒 dispatcher；None 表示没有可唤醒的调度者（单测与离线场景）。
+        self.wake = wake
 
     async def precompute(self, user_id: int, user_file_ids: list[int]) -> PrecomputeResultView:
         unique_ids = list(dict.fromkeys(user_file_ids))
@@ -156,7 +160,8 @@ class PackAdmissionService:
     ) -> int:
         if not 1 <= len(user_file_ids) <= MAX_PACK_SOURCES:
             raise DomainError(ErrorCode.INVALID_INPUT, "打包来源数量必须在 1 到 100 之间")
-        validate_display_name(output_name)
+        pack_format = self.settings().pack_format
+        resolved_name = resolve_pack_output_name(output_name, pack_format)
         unique_ids = list(dict.fromkeys(user_file_ids))
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
@@ -179,8 +184,8 @@ class PackAdmissionService:
                 raise DomainError(ErrorCode.PHYSICAL_SPACE_EXCEEDED, "机器可用空间不足")
             pack_id = await repository.create_job(
                 owner_id=user_id,
-                output_name=output_name,
-                pack_format=self.settings().pack_format,
+                output_name=resolved_name,
+                pack_format=pack_format,
                 source_size=sum(source.size for source in sources),
                 reserved_bytes=reserved,
                 physical_reserved_bytes=reserved,
@@ -190,6 +195,9 @@ class PackAdmissionService:
             for source in sources:
                 await repository.add_source(pack_id, source.snapshot())
             await self.quota_repository_factory(uow).reserve(user_id, reserved)
+        if self.wake is not None:
+            # 事务已提交才叫醒调度者：worker 读不到未提交的任务。
+            self.wake()
         return pack_id
 
     async def _directory_summaries(

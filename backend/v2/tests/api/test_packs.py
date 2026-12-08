@@ -4,9 +4,11 @@ import sqlite3
 import time
 from contextlib import closing
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from aria2deck.bootstrap import create_app
 from aria2deck.infrastructure.config import Settings
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
 from tests.api.test_files import seed_file
@@ -127,6 +129,7 @@ def test_create_contract_success_and_failures(client: TestClient, settings) -> N
 
     assert client.post("/api/v2/packs", json={"items": [999], "output_name": "x.zip", "delete_source": False}).status_code == 404
     assert client.post("/api/v2/packs", json={"items": [first[1]], "output_name": "a/b", "delete_source": False}).status_code == 422
+    assert client.post("/api/v2/packs", json={"items": [first[1]], "output_name": "x" * 201, "delete_source": False}).status_code == 422
     assert client.post("/api/v2/packs", json={"items": [first[1]] * 101, "output_name": "many.zip", "delete_source": False}).status_code == 422
     assert client.post("/api/v2/packs", json={"items": [], "output_name": "none.zip", "delete_source": False}).status_code == 422
 
@@ -292,18 +295,28 @@ def test_clear_pack_records_endpoint_removes_terminal_and_keeps_outputs(
         json={"items": [first[1]], "output_name": "clear-done.zip", "delete_source": False},
     ).json()["id"]
     _wait_pack_then_verify_api(client, settings, done, ("done",))
-    live_id = client.post(
-        "/api/v2/packs",
-        json={"items": [second[1]], "output_name": "clear-live.zip", "delete_source": False},
-    ).json()["id"]
-    # 推迟认领让「活动」确定化：小节拍下 dispatcher 会在断言前跑完未推迟的任务。
-    _delay_pack_claim(settings, live_id)
-    cancelled_view = client.post(
-        "/api/v2/packs",
-        json={"items": [second[1]], "output_name": "clear-cancel.zip", "delete_source": False},
-    ).json()["id"]
-    _delay_pack_claim(settings, cancelled_view)
-    client.post(f"/api/v2/packs/{cancelled_view}/cancel")
+    # 唤醒后 dispatcher 不再等满节拍，创建响应返回时它就可能已经认领；
+    # 用真实步进锁覆盖「创建 → 推迟认领」的整个窗口，让「活动」确定化。
+    dispatcher = client.app.state.pack_dispatcher
+    client.portal.call(dispatcher._step_lock.acquire)
+
+    async def release_step_lock() -> None:
+        dispatcher._step_lock.release()
+
+    try:
+        live_id = client.post(
+            "/api/v2/packs",
+            json={"items": [second[1]], "output_name": "clear-live.zip", "delete_source": False},
+        ).json()["id"]
+        _delay_pack_claim(settings, live_id)
+        cancelled_view = client.post(
+            "/api/v2/packs",
+            json={"items": [second[1]], "output_name": "clear-cancel.zip", "delete_source": False},
+        ).json()["id"]
+        _delay_pack_claim(settings, cancelled_view)
+        client.post(f"/api/v2/packs/{cancelled_view}/cancel")
+    finally:
+        client.portal.call(release_step_lock)
 
     response = client.delete("/api/v2/packs/records")
 
@@ -320,3 +333,78 @@ def test_clear_pack_records_endpoint_removes_terminal_and_keeps_outputs(
     assert "clear-done.zip" in names
     # 重复清理为 0。
     assert client.delete("/api/v2/packs/records").json()["cleared_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "pack_format,output_name,expected",
+    [
+        ("zip", "", "archive.zip"),
+        ("tar.zst", "", "archive.tar.zst"),
+        ("tar.zst", "自定义.tar.zst", "自定义.tar.zst"),
+    ],
+)
+def test_output_name_defaults_to_the_pack_format(
+    client: TestClient, settings: Settings, pack_format: str, output_name: str, expected: str
+) -> None:
+    """AC5：空名由后端按当前格式生成；后缀匹配的原样保存。"""
+    admin = create_admin(client)
+    login(client)
+    assert client.patch("/api/v2/settings", json={"pack_format": pack_format}).status_code == 200
+    first = seed_file(settings, user_id=int(admin["id"]), index=41)
+
+    response = client.post(
+        "/api/v2/packs", json={"items": [first[1]], "output_name": output_name}
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["output_name"] == expected
+    assert response.json()["error_message"] == ""
+
+
+def test_admission_wakes_the_dispatcher_within_the_poll_interval(
+    settings: Settings,
+) -> None:
+    """AC9：轮询节拍被拉到 10 秒时，任务仍能在 1 秒内进入终态，证明 wake 生效。"""
+    slow = Settings(
+        database_path=settings.database_path,
+        download_directory=settings.download_directory,
+        static_directory=settings.static_directory,
+        debug=True,
+        background_poll_interval_seconds=10.0,
+    )
+    app = create_app(settings=slow)
+    with TestClient(app) as client:
+        admin = create_admin(client)
+        login(client)
+        first = seed_file(slow, user_id=int(admin["id"]), index=43, payload=b"wake" * 4)
+
+        created = client.post(
+            "/api/v2/packs", json={"items": [first[1]], "output_name": "wake.zip"}
+        )
+        assert created.status_code == 201
+        pack_id = int(created.json()["id"])
+
+        started = time.monotonic()
+        _wait_pack_status_in_db(slow, pack_id, ("done",), timeout=1.0)
+        elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"唤醒未生效：等待 {elapsed:.2f}s"
+
+
+def test_output_name_suffix_mismatch_is_rejected(
+    client: TestClient, settings: Settings
+) -> None:
+    """AC5：后缀与格式不符返回 422，错误信息带期望后缀。"""
+    admin = create_admin(client)
+    login(client)
+    assert client.patch("/api/v2/settings", json={"pack_format": "tar.zst"}).status_code == 200
+    first = seed_file(settings, user_id=int(admin["id"]), index=42)
+
+    rejected = client.post(
+        "/api/v2/packs", json={"items": [first[1]], "output_name": "x.zip"}
+    )
+
+    assert rejected.status_code == 422
+    error = rejected.json()["error"]
+    assert error["code"] == "invalid_input"
+    assert ".tar.zst" in error["message"]
+    assert client.get("/api/v2/packs").json()["items"] == [], "被拒绝的创建不得落任务"

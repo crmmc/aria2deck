@@ -1,9 +1,10 @@
 """启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
 
-夹具从当前代码建出的 (6,1) 库反向退回更低版本，不手写任何整库 DDL：
-- (5,0)：删两条新索引、删 `schema_minor` 列、版本写回 5；
+夹具从当前代码建出的 (7,0) 库反向退回更低版本，不手写任何整库 DDL：
+- (5,0)：删两条新索引、删 `schema_minor` 与 `pack_compression_threads` 列、版本写回 5；
 - (1,0)/(4,0)/(9,9)：在 (5,0) 库上只改 `schema_version`；
-- (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」。
+- (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」；
+- (6,1)：在 (6,0) 库上再执行步骤 (6,1)，模拟「停在 (6,1)」。
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ FIXED_TIME = datetime(2026, 12, 6, 2, 30, tzinfo=UTC)
 TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 USERS_INDEX = "ix_users_pending_delete"
 NEW_INDEXES = sorted([TOMBSTONED_INDEX, USERS_INDEX])
+THREADS_COLUMN = "pack_compression_threads"
 STEP_IDS = [f"{step.version[0]}.{step.version[1]}" for step in STEPS]
 
 
@@ -85,12 +87,12 @@ def query(path: Path, sql: str, parameters: tuple[object, ...] = ()) -> list[tup
         connection.close()
 
 
-def execute(path: Path, *statements: str) -> None:
+def execute(path: Path, *statements: str, parameters: tuple[object, ...] = ()) -> None:
     """autocommit 连接：DDL 逐条立即生效，最后 checkpoint 保证读得到。"""
     connection = sqlite3.connect(path, isolation_level=None)
     try:
         for statement in statements:
-            connection.execute(statement)
+            connection.execute(statement, parameters)
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         connection.close()
@@ -134,8 +136,15 @@ def schema_meta_ddl(path: Path) -> str:
     return str(rows[0][0])
 
 
+def app_settings_ddl(path: Path) -> str:
+    rows = query(
+        path, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'"
+    )
+    return str(rows[0][0])
+
+
 async def make_current(path: Path) -> Path:
-    """用当前代码建一份 (6,1) 库；下面所有旧版本都由它退回。"""
+    """用当前代码建一份 (7,0) 库；下面所有旧版本都由它退回。"""
     database = SQLiteDatabase(path)
     try:
         await initialize_database(database)
@@ -154,6 +163,8 @@ async def make_version(path: Path, version: tuple[int, int]) -> Path:
     statements = [
         f"DROP INDEX IF EXISTS {TOMBSTONED_INDEX}",
         f"DROP INDEX IF EXISTS {USERS_INDEX}",
+        # 新列只属于 (7,0)：退回更低版本时必须一起删掉，否则夹具不是真实的旧结构。
+        f"ALTER TABLE app_settings DROP COLUMN {THREADS_COLUMN}",
         # 版本号来自本文件的参数化用例，值都是整数常量。
         f"UPDATE schema_meta SET schema_version = {int(version[0])}",  # noqa: S608
     ]
@@ -167,21 +178,33 @@ async def make_version(path: Path, version: tuple[int, int]) -> Path:
     return path
 
 
-async def make_interrupted_after_first_step(path: Path) -> Path:
-    """模拟「步骤 (6,0) 已提交、进程随即中断」：库停在 (6,0)，两条索引都不存在。"""
-    await make_version(path, (5, 0))
+async def _apply_step_and_write_version(path: Path, step: upgrade_module.Step) -> Path:
+    """在一次性实例上执行一个步骤并提交版本，模拟「该步骤已提交、进程随即中断」。"""
     database = SQLiteDatabase(path)
     try:
         async with database.connection() as connection:
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
-            await STEPS[0].apply(connection)
+            await step.apply(connection)
             await connection.exec_driver_sql(
-                "UPDATE schema_meta SET schema_version = 6, schema_minor = 0 WHERE id = 1"
+                "UPDATE schema_meta SET schema_version = :major, schema_minor = :minor WHERE id = 1",
+                {"major": step.version[0], "minor": step.version[1]},
             )
             await connection.commit()
     finally:
         await database.close()
     return path
+
+
+async def make_interrupted_after_first_step(path: Path) -> Path:
+    """模拟「步骤 (6,0) 已提交、进程随即中断」：库停在 (6,0)，两条索引都不存在。"""
+    await make_version(path, (5, 0))
+    return await _apply_step_and_write_version(path, STEPS[0])
+
+
+async def make_interrupted_after_second_step(path: Path) -> Path:
+    """模拟「停在 (6,1)」：(6,0)、(6,1) 已提交，只剩 (7,0) 要执行。"""
+    await make_interrupted_after_first_step(path)
+    return await _apply_step_and_write_version(path, STEPS[1])
 
 
 @pytest.fixture
@@ -193,18 +216,20 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (6, 1)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (7, 0)
     assert MINIMUM_VERSION == (5, 0)
-    assert [step.version for step in STEPS] == [(6, 0), (6, 1)]
+    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0)]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
         "新增删除候选与待删除用户的部分索引",
+        "新增打包压缩线程数设置列并钳制 zip 压缩等级",
     ]
 
 
 @pytest.mark.parametrize(
     "versions",
     [
+        ((7, 0), (6, 1)),
         ((6, 1), (6, 0)),
         ((6, 0), (6, 0)),
         ((6, 0), (6, 2), (6, 2)),
@@ -252,7 +277,7 @@ async def test_schema_five_fixture_really_lacks_the_minor_column(schema_5: Path)
     assert "schema_minor" not in schema_meta_ddl(schema_5)
 
 
-# ---------- AC1：(5,0) → (6,1) ----------
+# ---------- AC1：(5,0) → (7,0) ----------
 
 
 async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
@@ -261,7 +286,16 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
     assert report.changed is True
     assert report.version == SCHEMA_CURRENT
     assert report.backup_path is not None and report.backup_path.is_file()
-    assert report.steps == ("新增 schema_minor 列", "新增删除候选与待删除用户的部分索引")
+    assert report.steps == (
+        "新增 schema_minor 列",
+        "新增删除候选与待删除用户的部分索引",
+        "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+    )
+    # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
+    assert normalized(app_settings_ddl(schema_5)) == normalized(
+        create_table_statement("app_settings")
+    )
+    assert column_names(schema_5, "app_settings")[-1] == THREADS_COLUMN
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
     assert query(schema_5, "PRAGMA foreign_key_check") == []
@@ -368,6 +402,8 @@ async def test_each_step_is_idempotent_when_reapplied(
 
     if step.version == (6, 0):
         assert column_names(schema_5, "schema_meta").count("schema_minor") == 1
+    if step.version == (7, 0):
+        assert column_names(schema_5, "app_settings").count(THREADS_COLUMN) == 1
     expected = NEW_INDEXES if step.version == (6, 1) else []
     assert new_index_names(schema_5) == expected
 
@@ -389,21 +425,109 @@ async def test_index_creation_twice_leaves_exactly_two_indexes(schema_5: Path) -
     assert index_count(schema_5, "users", USERS_INDEX) == 1
 
 
-# ---------- AC3：中断在 (6,0) 后只执行 (6,1) ----------
+# ---------- AC3：中断后恢复只执行剩余步骤 ----------
 
 
-async def test_interrupted_after_first_step_resumes_from_the_second(tmp_path: Path) -> None:
+async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: Path) -> None:
+    """停在 (6,0)：恢复后必须把 (6,1) 与 (7,0) 都执行完。"""
     path = await make_interrupted_after_first_step(tmp_path / "v2.db")
     assert version_of(path) == (6, 0)
     assert new_index_names(path) == []
+    assert THREADS_COLUMN not in column_names(path, "app_settings")
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增删除候选与待删除用户的部分索引",)
+    assert report.steps == (
+        "新增删除候选与待删除用户的部分索引",
+        "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+    )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
     assert column_names(path, "schema_meta").count("schema_minor") == 1
+    database = SQLiteDatabase(path)
+    try:
+        await validate_database(database)
+    finally:
+        await database.close()
+
+
+@pytest.mark.parametrize(
+    "pack_format,stored_level,expected_level",
+    [
+        # 合法现值仍不迁移：zip 的 0 到 9 与 tar.zst 的 10 到 22 原样保留。
+        ("zip", 6, 6),
+        ("zip", 9, 9),
+        ("tar.zst", 15, 15),
+        ("tar.zst", 22, 22),
+        # 旧契约允许落库、新领域校验会拒绝启动的组合，升级时钳到 zlib 上限。
+        ("zip", 15, 9),
+        ("zip", 22, 9),
+    ],
+)
+async def test_upgrade_keeps_legal_levels_and_clamps_only_zip_over_the_deflate_limit(
+    tmp_path: Path, pack_format: str, stored_level: int, expected_level: int
+) -> None:
+    """既有库的合法等级不改；(zip, 10..22) 钳到 9；新列回填 0（全核）。"""
+    # (6,1) 形态本来就没有新列，升级必须真的执行 (7,0)：钳制语句写在 ADD COLUMN 的守卫之外，
+    # 列已存在的库也会被修正，但这里要连同 ALTER 一起验证。
+    path = await make_interrupted_after_second_step(tmp_path / "v2.db")
+    execute(
+        path,
+        "UPDATE app_settings SET pack_format = ?, pack_compression_level = ?",
+        parameters=(pack_format, stored_level),
+    )
+    assert version_of(path) == (6, 1)
+
+    await upgrade_to_current(path, now=FIXED_TIME)
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert again.changed is False, "重跑升级流程不得再改动任何值"
+    assert query(path, "SELECT pack_format, pack_compression_level FROM app_settings") == [
+        (pack_format, expected_level)
+    ]
+    assert query(path, "SELECT pack_compression_threads FROM app_settings") == [(0,)]
+    assert version_of(path) == SCHEMA_CURRENT
+
+
+async def test_zip_level_clamp_is_idempotent_when_the_step_is_replayed(tmp_path: Path) -> None:
+    """数据修正幂等：同一步重放两次，等级与线程数都不再变化。"""
+    path = await make_interrupted_after_second_step(tmp_path / "v2.db")
+    execute(
+        path,
+        "UPDATE app_settings SET pack_format = ?, pack_compression_level = ?",
+        parameters=("zip", 20),
+    )
+    database = SQLiteDatabase(path)
+    try:
+        for _ in range(2):
+            async with database.connection() as connection:
+                await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                await STEPS[-1].apply(connection)
+                await connection.commit()
+    finally:
+        await database.close()
+
+    assert query(path, "SELECT pack_compression_level FROM app_settings") == [(9,)]
+    assert query(path, "SELECT pack_compression_threads FROM app_settings") == [(0,)]
+
+
+async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Path) -> None:
+    """停在 (6,1)：恢复后只执行 (7,0)，新列追加在 app_settings 表尾。"""
+    path = await make_interrupted_after_second_step(tmp_path / "v2.db")
+    assert version_of(path) == (6, 1)
+    assert new_index_names(path) == NEW_INDEXES
+    assert THREADS_COLUMN not in column_names(path, "app_settings")
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.steps == ("新增打包压缩线程数设置列并钳制 zip 压缩等级",)
+    assert version_of(path) == SCHEMA_CURRENT
+    assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
+    assert normalized(app_settings_ddl(path)) == normalized(
+        create_table_statement("app_settings")
+    )
     database = SQLiteDatabase(path)
     try:
         await validate_database(database)
@@ -442,7 +566,7 @@ async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> N
 
     message = str(caught.value)
     assert "(9,9)" in message
-    assert "(6,1)" in message
+    assert "(7,0)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -479,7 +603,7 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
     assert "(9,9)" in message
-    assert "(6,1)" in message
+    assert "(7,0)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -504,21 +628,27 @@ async def test_validation_reports_a_missing_version_row_explicitly(tmp_path: Pat
     assert "schema_meta 必须恰好一行" in str(caught.value)
 
 
-async def test_lower_minor_version_is_upgraded_automatically(tmp_path: Path) -> None:
-    """结构已是最新、minor 落后：版本被补到程序版本，不新建无意义的全量步骤。"""
+async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
+    tmp_path: Path,
+) -> None:
+    """结构已是最新、版本号落后时按版本补步骤：幂等步骤不破坏已有结构。"""
     path = await make_current(tmp_path / "v2.db")
-    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    execute(path, "UPDATE schema_meta SET schema_version = 6, schema_minor = 0")
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增删除候选与待删除用户的部分索引",)
+    assert report.steps == (
+        "新增删除候选与待删除用户的部分索引",
+        "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+    )
     assert version_of(path) == SCHEMA_CURRENT
+    assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
 
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    execute(path, "UPDATE schema_meta SET schema_minor = 1")
     database = SQLiteDatabase(path)
     try:
         with pytest.raises(DomainError) as caught:
@@ -527,8 +657,8 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
         await database.close()
 
     message = str(caught.value)
-    assert "(6,0)" in message
-    assert "(6,1)" in message
+    assert "(7,1)" in message
+    assert "(7,0)" in message
 
 
 async def test_backup_failure_is_reported_without_touching_the_database(
@@ -792,10 +922,10 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     assert "结构校验失败" in message
     assert TOMBSTONED_INDEX in message
     assert "定义不同" in message
-    # 两条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
+    # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -839,7 +969,10 @@ async def test_repaired_database_continues_from_the_failed_step(
     report = await upgrade_to_current(schema_5, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增删除候选与待删除用户的部分索引",)
+    assert report.steps == (
+        "新增删除候选与待删除用户的部分索引",
+        "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+    )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
 
@@ -945,7 +1078,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "6.1" in output
+    assert "7.0" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1054,7 +1187,8 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
     assert error.count("本次已提交的步骤") == 1
     assert (
         "本次已提交的步骤：(6,0) 新增 schema_minor 列、"
-        "(6,1) 新增删除候选与待删除用户的部分索引。" in error
+        "(6,1) 新增删除候选与待删除用户的部分索引、"
+        "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1114,7 +1248,11 @@ async def test_step_connection_state_never_leaks_into_the_caller_pool(schema_5: 
             apply_with_pragma,
         )
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(upgrade_module, "STEPS", (upgrade_module.STEPS[0], replaced))
+            patch.setattr(
+                upgrade_module,
+                "STEPS",
+                (upgrade_module.STEPS[0], replaced, *upgrade_module.STEPS[2:]),
+            )
             await initialize_database(caller)
 
         async with caller.connection() as connection:
@@ -1140,7 +1278,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (6,1) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert message.startswith("升级到 (7,0) 后结构校验失败：索引 ix_content_objects_tombstoned")
     assert "定义不同" in message
 
 

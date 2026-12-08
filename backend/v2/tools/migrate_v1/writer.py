@@ -212,6 +212,7 @@ async def _apply_settings(connection: AsyncConnection, settings: SystemSettings)
             aria2_bt_stop_timeout_seconds=settings.aria2_bt_stop_timeout_seconds,
             pack_format=settings.pack_format,
             pack_compression_level=settings.pack_compression_level,
+            pack_compression_threads=settings.pack_compression_threads,
             ws_reconnect_max_delay_seconds=settings.ws_reconnect_max_delay_seconds,
             ws_reconnect_jitter_seconds=settings.ws_reconnect_jitter_seconds,
             ws_reconnect_factor=settings.ws_reconnect_factor,

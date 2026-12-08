@@ -171,6 +171,7 @@ export interface SettingsForm {
   aria2BtStopTimeoutSeconds: string;
   packFormat: PackFormat;
   packCompressionLevel: string;
+  packCompressionThreads: string;
   wsReconnectMaxDelaySeconds: string;
   /** WS 抖动/倍数为 V2 独有语义（秒/整数倍），不进入界面，仅原值往返。 */
   wsReconnectJitterSeconds: string;
@@ -212,7 +213,8 @@ export const initialSettingsFormState: SettingsForm = {
   aria2RpcSecret: "",
   aria2BtStopTimeoutSeconds: "300",
   packFormat: "zip",
-  packCompressionLevel: "6",
+  packCompressionLevel: "3",
+  packCompressionThreads: "0",
   wsReconnectMaxDelaySeconds: "30",
   wsReconnectJitterSeconds: "1",
   wsReconnectFactor: "2",
@@ -266,6 +268,7 @@ export function formFromSettings(settings: SettingsResponse): SettingsForm {
     aria2BtStopTimeoutSeconds: String(settings.aria2_bt_stop_timeout_seconds),
     packFormat: settings.pack_format,
     packCompressionLevel: String(settings.pack_compression_level),
+    packCompressionThreads: String(settings.pack_compression_threads),
     wsReconnectMaxDelaySeconds: String(settings.ws_reconnect_max_delay_seconds),
     wsReconnectJitterSeconds: String(settings.ws_reconnect_jitter_seconds),
     wsReconnectFactor: String(settings.ws_reconnect_factor),
@@ -316,9 +319,24 @@ export function buildUpdatePayload(form: SettingsForm): PayloadResult {
 
   payload.pack_format = form.packFormat;
 
-  const packLevel = parseIntInRange(form.packCompressionLevel, "压缩级别", 0, 22);
+  // 等级上限由格式决定：zip 的 deflate 只接受 0-9，tar.zst 接受 0-22。
+  const packLevel = parseIntInRange(
+    form.packCompressionLevel,
+    "压缩级别",
+    0,
+    form.packFormat === "zip" ? 9 : 22,
+  );
   if (packLevel.error !== null) return { ok: false, error: packLevel.error };
   payload.pack_compression_level = packLevel.value;
+
+  const packThreads = parseIntInRange(
+    form.packCompressionThreads,
+    "压缩线程数",
+    -1024,
+    256,
+  );
+  if (packThreads.error !== null) return { ok: false, error: packThreads.error };
+  payload.pack_compression_threads = packThreads.value;
 
   const wsMaxDelay = parseIntInRange(form.wsReconnectMaxDelaySeconds, "重连最大延迟", 1, 300);
   if (wsMaxDelay.error !== null) return { ok: false, error: wsMaxDelay.error };

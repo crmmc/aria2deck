@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
 from functools import partial
@@ -18,7 +20,7 @@ from ...domain.packs import (
     retry_delay_ms,
 )
 from ...domain.quota import Quota
-from ...domain.settings import SystemSettings
+from ...domain.settings import SystemSettings, resolve_pack_compression_threads
 from ..ports import UnitOfWork
 from .models import (
     ArchiveResult,
@@ -32,6 +34,11 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 2.0
+# 空闲等待按小片睡眠：新任务创建后最多一个小片就开始下一轮，而不是等满整个轮询节拍。
+IDLE_SLICE_SECONDS = 0.05
+# 暂态失败的重试上限：超过后落 failed，避免编程/数据错误无限重排。
+MAX_TRANSIENT_RETRIES = 5
+RETRY_EXHAUSTED_ERROR_CODE = "retry_exhausted"
 
 _DETERMINISTIC_CODES = frozenset(
     {
@@ -52,6 +59,7 @@ class ArchiveWriterPort(Protocol):
         sources: list[ArchiveSource],
         pack_format: str,
         compression_level: int,
+        compression_threads: int,
         max_output_bytes: int,
         min_free_bytes: int,
         cancel_event: threading.Event,
@@ -140,8 +148,28 @@ def _part_path(pack_id: int) -> str:
     return f"packs/prepared-{pack_id}.part"
 
 
-def _deterministic(error: Exception) -> bool:
-    return isinstance(error, DomainError) and error.code in _DETERMINISTIC_CODES
+def _permanent_failure(error: Exception, retry_count: int) -> bool:
+    """重试耗尽、确定性业务码与「既不是 IO 也不是 DomainError」的异常都不再重排。"""
+    if retry_count >= MAX_TRANSIENT_RETRIES:
+        return True
+    if isinstance(error, DomainError):
+        return error.code in _DETERMINISTIC_CODES
+    return not isinstance(error, OSError)
+
+
+def _failure_error_code(error: Exception, retry_count: int) -> str:
+    """落库的 error_code：异常类型优先，重试耗尽只兜住 IO 异常。
+
+    重试耗尽排在异常类型之前会丢掉信息量：第 6 次尝试抛出的确定性 DomainError 本来是
+    `invalid_state`，落库成 `retry_exhausted` 只会说"重试很多次"。所以 DomainError 一律用
+    自身错误码，既不是 OSError 也不是 DomainError 的用 `internal`，只有 IO 异常耗尽重试
+    才落 `retry_exhausted`（用户据此知道可以重新创建任务）。
+    """
+    if isinstance(error, DomainError):
+        return str(error.code)
+    if isinstance(error, OSError) and retry_count >= MAX_TRANSIENT_RETRIES:
+        return RETRY_EXHAUSTED_ERROR_CODE
+    return "internal"
 
 
 def _raise_if_stopped(cancel_event: threading.Event) -> None:
@@ -167,6 +195,7 @@ class PackDispatcher:
         clock_ms: ClockMs,
         sleep: Sleep = asyncio.sleep,
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
+        cpu_count: Callable[[], int | None] = os.cpu_count,
     ) -> None:
         self.uow_factory = uow_factory
         self.read_factory = read_factory
@@ -179,14 +208,31 @@ class PackDispatcher:
         self.clock_ms = clock_ms
         self.sleep = sleep
         self.poll_interval_seconds = poll_interval_seconds
+        self.cpu_count = cpu_count
+        # 准入提交后置位：空闲等待不等满整个轮询节拍就进入下一轮。
+        self._wake = asyncio.Event()
         # dispatcher 是唯一推进者：串行化 step_once，避免把同进程内在途的 packing 任务
         # 误判为崩溃残留（恢复逻辑会清 part 并重排）。
         self._step_lock = asyncio.Lock()
 
+    def wake(self) -> None:
+        """请求尽快推进一轮；必须在事件循环线程内调用（准入事务提交后就是）。"""
+        self._wake.set()
+
     async def run_worker(self) -> None:
         while True:
             await self.step_once()
-            await self.sleep(self.poll_interval_seconds)
+            await self._idle()
+
+    async def _idle(self) -> None:
+        """轮询节拍内按小片睡眠，新任务创建后最多一个小片就开始下一轮。"""
+        deadline = time.monotonic() + self.poll_interval_seconds
+        while not self._wake.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await self.sleep(min(IDLE_SLICE_SECONDS, remaining))
+        self._wake.clear()
 
     async def step_once(self) -> None:
         """One scheduling tick: resume stale packing jobs first, then claim at most one job."""
@@ -341,8 +387,8 @@ class PackDispatcher:
         if not await self._advance(pack_id, PackStep.COMPRESSING, PackStep.VERIFYING):
             return
         _raise_if_stopped(cancel_event)
-        await self._verify(pack_id)
-        await self._install(pack_id, cancel_event=cancel_event)
+        part_state = await self._verify(pack_id)
+        await self._install(pack_id, cancel_event=cancel_event, part_state=part_state)
 
     async def _advance(self, pack_id: int, source: PackStep, target: PackStep) -> bool:
         async with self.uow_factory() as uow:
@@ -381,6 +427,9 @@ class PackDispatcher:
         ]
         loop = asyncio.get_running_loop()
         settings = self.settings()
+        compression_threads = resolve_pack_compression_threads(
+            settings.pack_compression_threads, self.cpu_count()
+        )
 
         def save_progress(percent: int) -> None:
             # 写入线程内同步回调：桥接回事件循环落库。
@@ -394,6 +443,7 @@ class PackDispatcher:
                 sources=archive_sources,
                 pack_format=job.pack_format,
                 compression_level=settings.pack_compression_level,
+                compression_threads=compression_threads,
                 max_output_bytes=job.reserved_bytes,
                 min_free_bytes=settings.min_free_disk,
                 cancel_event=cancel_event,
@@ -411,7 +461,8 @@ class PackDispatcher:
                 pack_id, step=PackStep.COMPRESSING, progress=percent, now_ms=self.clock_ms()
             )
 
-    async def _verify(self, pack_id: int) -> None:
+    async def _verify(self, pack_id: int) -> tuple[int, str]:
+        """读回产物一次拿 (size, digest) 并登记 prepared，结果直接交给安装步骤。"""
         async with self.uow_factory() as uow:
             job = await self.repository_factory(uow).get_job(pack_id)
         size, digest = await self.content_store.verify_prepared(_part_path(pack_id))
@@ -420,24 +471,41 @@ class PackDispatcher:
             await self.repository_factory(uow).set_prepared(
                 pack_id, PreparedOutput(_part_path(pack_id), size, digest), now_ms=self.clock_ms()
             )
+        return size, digest
 
     async def _install(
-        self, pack_id: int, *, cancel_event: threading.Event | None = None
+        self,
+        pack_id: int,
+        *,
+        cancel_event: threading.Event | None = None,
+        part_state: tuple[int, str] | None = None,
     ) -> None:
         async with self.uow_factory() as uow:
             job = await self.repository_factory(uow).get_job(pack_id)
-        await self._install_and_complete(job, cancel_event or threading.Event())
+        await self._install_and_complete(
+            job, cancel_event or threading.Event(), part_state=part_state
+        )
 
     async def _install_and_complete(
-        self, job: PackJobRecord, cancel_event: threading.Event
+        self,
+        job: PackJobRecord,
+        cancel_event: threading.Event,
+        *,
+        part_state: tuple[int, str] | None = None,
     ) -> None:
-        """校验、安装并结算一个 prepared 输出；正常执行与恢复共用同一条安装路径。"""
+        """校验、安装并结算一个 prepared 输出；正常执行与恢复共用同一条安装路径。
+
+        `part_state` 由连续路径的读回校验直接给出：part 是本进程刚写出、位于私有目录的
+        文件，两次读回之间没有外部写入者，无需再探测一次。恢复路径跨重启，必须传 None
+        让这里重新探测。
+        """
         _raise_if_stopped(cancel_event)
         prepared = job.prepared
         if prepared is None:
             raise DomainError(ErrorCode.INVALID_STATE, "prepared 输出缺失，不能安装")
         canonical = f"objects/file-{prepared.digest}"
-        part_state = await self._probe(prepared.path)
+        if part_state is None:
+            part_state = await self._probe(prepared.path)
         outcome: InstallOutcome | None = None
         try:
             if part_state is None:
@@ -535,9 +603,12 @@ class PackDispatcher:
                 raise
             # 行已被外部清理删除：防御性返回，绝不触碰复用 ID 的新任务。
             return
-        if not _deterministic(error):
+        if not _permanent_failure(error, job.retry_count):
             logger.warning(
-                "打包任务暂态失败 pack_id=%s error_type=%s", pack_id, type(error).__name__
+                "打包任务暂态失败 pack_id=%s error_type=%s retry_count=%s",
+                pack_id,
+                type(error).__name__,
+                job.retry_count,
             )
             try:
                 # 仍在 packing 时先清现场；删除失败保留 PACKING 与预留，交给恢复重试。
@@ -551,10 +622,13 @@ class PackDispatcher:
                 return
             await self._requeue(job)
             return
+        error_code = _failure_error_code(error, job.retry_count)
         logger.warning(
-            "打包任务失败 pack_id=%s error_type=%s deterministic=True",
+            "打包任务失败 pack_id=%s error_type=%s error_code=%s retry_count=%s",
             pack_id,
             type(error).__name__,
+            error_code,
+            job.retry_count,
         )
         try:
             # 仍在 packing 时先清现场；删除失败不得提交 FAILED，否则物理清理再无入口。
@@ -590,7 +664,5 @@ class PackDispatcher:
                     fresh.owner_id,
                 )
             await self.repository_factory(uow).fail_job(
-                pack_id,
-                error_code=str(error.code) if isinstance(error, DomainError) else "internal",
-                now_ms=self.clock_ms(),
+                pack_id, error_code=error_code, now_ms=self.clock_ms()
             )

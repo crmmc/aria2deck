@@ -1228,8 +1228,7 @@
         "output_name"
       ],
       "required": [
-        "items",
-        "output_name"
+        "items"
       ]
     },
     "PackListResponse": {
@@ -1526,6 +1525,7 @@
         "max_task_size",
         "min_free_disk",
         "pack_compression_level",
+        "pack_compression_threads",
         "pack_format",
         "public_api_rate_limit",
         "rpc_rate_limit",
@@ -1556,6 +1556,7 @@
         "max_task_size",
         "min_free_disk",
         "pack_compression_level",
+        "pack_compression_threads",
         "pack_format",
         "public_api_rate_limit",
         "rpc_rate_limit",
@@ -1588,6 +1589,7 @@
         "max_task_size",
         "min_free_disk",
         "pack_compression_level",
+        "pack_compression_threads",
         "pack_format",
         "public_api_rate_limit",
         "rpc_rate_limit",

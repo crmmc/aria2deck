@@ -311,6 +311,8 @@ def test_settings_columns_match_v1(v1_sample: SampleLayout, migrated) -> None:
     assert settings["aria2_rpc_url"] == snapshot.settings.aria2_rpc_url
     assert settings["pack_format"] == snapshot.settings.pack_format
     assert settings["pack_compression_level"] == snapshot.settings.pack_compression_level
+    # V1 没有线程数设置：写入 V2 的必须是领域默认值 0（全核）。
+    assert settings["pack_compression_threads"] == 0
     assert settings["history_retention_days"] == snapshot.settings.history_retention_days
     assert settings["max_task_size"] == snapshot.settings.max_task_size_bytes
     assert settings["min_free_disk"] == snapshot.settings.min_free_disk_bytes

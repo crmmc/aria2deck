@@ -197,6 +197,7 @@ def test_full_settings_round_trip_survives_restart(settings: Settings) -> None:
         "aria2_bt_stop_timeout_seconds": 1,
         "pack_format": "tar.zst",
         "pack_compression_level": 22,
+        "pack_compression_threads": -2,
         "ws_reconnect_max_delay_seconds": 60,
         "ws_reconnect_jitter_seconds": 2,
         "ws_reconnect_factor": 3,
@@ -227,6 +228,7 @@ def test_full_settings_round_trip_survives_restart(settings: Settings) -> None:
         assert saved["aria2_rpc_secret"] == SECRET_MASK
         assert "hidden_file_extensions" not in saved
         assert saved["tracker_fixed_list"] == ["udp://tracker.example:80"]
+        assert saved["pack_compression_threads"] == -2
         assert saved["updated_at_ms"] > 0
         assert first.get("/api/v2/public/site-info").json() == {
             "site_title": "新站点",
@@ -275,6 +277,8 @@ def test_masked_and_null_secret_never_erase_existing_secret(client: TestClient) 
         {"download_connection_limits": {"HTTP": 1}},
         {"download_connection_limits": {"authenticated_per_user_connections": 1}},
         {"pack_format": "7z"},
+        {"pack_compression_threads": 257},
+        {"pack_compression_threads": -1025},
         {"extra": True},
     ],
 )
@@ -288,6 +292,51 @@ def test_invalid_settings_return_stable_input_error(
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_input"
+
+
+def test_compression_level_limit_follows_the_pack_format(client: TestClient) -> None:
+    """zip 只允许 0 到 9，tar.zst 允许 0 到 22；错误文案带格式名与范围。"""
+    create_admin(client)
+    login(client)
+    assert client.patch("/api/v2/settings", json={"pack_format": "zip"}).status_code == 200
+
+    rejected = client.patch("/api/v2/settings", json={"pack_compression_level": 10})
+
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "invalid_input"
+    assert "0 到 9" in rejected.json()["error"]["message"]
+    assert client.get("/api/v2/settings").json()["pack_compression_level"] != 10
+
+    accepted = client.patch(
+        "/api/v2/settings", json={"pack_format": "tar.zst", "pack_compression_level": 22}
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["pack_compression_level"] == 22
+
+
+@pytest.mark.parametrize("level", [0, 9])
+def test_zip_level_boundaries_are_accepted(client: TestClient, level: int) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.patch(
+        "/api/v2/settings", json={"pack_format": "zip", "pack_compression_level": level}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["pack_compression_level"] == level
+
+
+@pytest.mark.parametrize("threads", [0, -100, 4, 256, -1024])
+def test_compression_threads_round_trip(client: TestClient, threads: int) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.patch("/api/v2/settings", json={"pack_compression_threads": threads})
+
+    assert response.status_code == 200
+    assert response.json()["pack_compression_threads"] == threads
+    assert client.get("/api/v2/settings").json()["pack_compression_threads"] == threads
 
 
 def test_failed_settings_save_is_not_reported_as_success(

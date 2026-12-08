@@ -23,8 +23,8 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 6
-SCHEMA_MINOR_VERSION = 1
+SCHEMA_VERSION = 7
+SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
@@ -113,7 +113,7 @@ app_settings = Table(
     Column("aria2_rpc_secret_ciphertext", Text),
     Column("aria2_bt_stop_timeout_seconds", Integer, nullable=False, default=300),
     Column("pack_format", Text, nullable=False, default="zip"),
-    Column("pack_compression_level", Integer, nullable=False, default=6),
+    Column("pack_compression_level", Integer, nullable=False, default=3),
     Column("ws_reconnect_max_delay_seconds", Integer, nullable=False, default=30),
     Column("ws_reconnect_jitter_seconds", Integer, nullable=False, default=1),
     Column("ws_reconnect_factor", Integer, nullable=False, default=2),
@@ -134,6 +134,10 @@ app_settings = Table(
     Column("file_search_rate_limit", Integer, nullable=False, default=120),
     Column("create_share_rate_limit", Integer, nullable=False, default=60),
     Column("updated_at_ms", BigInteger, nullable=False, default=0),
+    # 必须排在表尾：`ALTER TABLE ADD COLUMN` 只能追加到末尾，升级后的建表语句才能与
+    # 全新库逐字相等（最终结构校验按规范化 DDL 比对）。用 `server_default` 而不是
+    # `default`：后者不进 DDL，升级库的 `DEFAULT 0` 会与全新库的结构比对失败。
+    Column("pack_compression_threads", Integer, nullable=False, server_default=text("0")),
     CheckConstraint("id = 1", name="ck_app_settings_singleton"),
     CheckConstraint("max_task_size >= 0", name="ck_app_settings_task_size"),
     CheckConstraint("min_free_disk >= 0", name="ck_app_settings_free_disk"),

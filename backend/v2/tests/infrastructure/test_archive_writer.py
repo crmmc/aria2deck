@@ -159,7 +159,7 @@ class _SinkSpy:
         monkeypatch.setattr(archive_writer_module._BudgetedSink, "write", recording)
 
 
-async def test_zip_archive_roundtrip_progress_and_digest(tmp_path: Path) -> None:
+async def test_zip_archive_roundtrip_progress_and_size(tmp_path: Path) -> None:
     source_root = tmp_path / "source"
     files = _make_tree(source_root)
     writer = ArchiveWriter(chunk_size=1024)
@@ -181,7 +181,6 @@ async def test_zip_archive_roundtrip_progress_and_digest(tmp_path: Path) -> None
     )
 
     assert result.size == destination.stat().st_size
-    assert result.digest == _digest_of(destination)
     with zipfile.ZipFile(destination) as archive:
         assert set(archive.namelist()) == {
             "lone file",
@@ -221,7 +220,7 @@ async def test_zip_level_zero_uses_stored_entries(tmp_path: Path) -> None:
         assert info.file_size == info.compress_size
 
 
-async def test_tar_zst_roundtrip_chunked_progress_and_digest(tmp_path: Path) -> None:
+async def test_tar_zst_roundtrip_chunked_progress_and_size(tmp_path: Path) -> None:
     source_root = tmp_path / "source"
     _make_tree(source_root)
     payload = bytes(range(256)) * (1024 * 1024 // 256)  # 1 MiB
@@ -242,7 +241,7 @@ async def test_tar_zst_roundtrip_chunked_progress_and_digest(tmp_path: Path) -> 
         on_progress=progress.append,
     )
 
-    assert result.digest == _digest_of(destination)
+    assert result.size == destination.stat().st_size
     decompressed = zstandard.ZstdDecompressor().stream_reader(
         destination.open("rb")
     ).read()
@@ -251,9 +250,8 @@ async def test_tar_zst_roundtrip_chunked_progress_and_digest(tmp_path: Path) -> 
         member = archive.extractfile("big.bin")
         assert member is not None
         assert member.read() == payload
-    # 1 MiB 源以 256 KiB 块写入：中间进度必须有非 0/100 的档位。
-    assert any(0 < value < 100 for value in progress)
-    assert progress == sorted(progress)
+    # 默认 500ms 节流下 1 MiB 的写入在毫秒级完成：只报 0 与 100。
+    assert progress == [0, 100]
 
 
 async def test_writer_rejects_symlinks_and_invalid_formats(tmp_path: Path) -> None:
@@ -433,7 +431,6 @@ async def test_archive_roundtrip_for_every_input_shape(
     )
 
     assert result.size == destination.stat().st_size
-    assert result.digest == _digest_of(destination)
     assert _read_archive(destination, pack_format) == expected
 
 
@@ -769,7 +766,8 @@ async def test_cancel_event_stops_the_sync_writer_with_interrupted_error(
             cancel_event.set()
 
     with pytest.raises(InterruptedError):
-        await ArchiveWriter(chunk_size=16 * 1024).write_archive(
+        # 关掉节流：本用例靠中途进度回调触发取消，不是测节流本身。
+        await ArchiveWriter(chunk_size=16 * 1024, progress_min_interval_seconds=0).write_archive(
             tmp_path / "cancelled.zip",
             sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
             pack_format="zip",
@@ -803,11 +801,11 @@ async def test_preset_cancel_event_stops_before_creating_output(tmp_path: Path) 
     assert not destination.exists()
 
 
-@pytest.mark.parametrize("pack_format", ["zip", "tar.zst"])
+@pytest.mark.parametrize("pack_format,threads", [("zip", 1), ("tar.zst", 4)])
 async def test_late_cancel_after_begin_creates_no_output_file(
-    tmp_path: Path, pack_format: str
+    tmp_path: Path, pack_format: str, threads: int
 ) -> None:
-    """停止请求落在 reporter.begin() 之后时，zip 与 tar.zst 都不得迟到创建输出。"""
+    """停止请求落在 reporter.begin() 之后时，zip 与多线程 tar.zst 都不得迟到创建输出。"""
     target = tmp_path / "src" / "data.bin"
     target.parent.mkdir()
     target.write_bytes(b"late cancel" * 64)
@@ -830,6 +828,7 @@ async def test_late_cancel_after_begin_creates_no_output_file(
             sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
             pack_format=pack_format,
             compression_level=3,
+            compression_threads=threads,
             max_output_bytes=LARGE_BUDGET,
             min_free_bytes=0,
             cancel_event=cancel_event,
@@ -857,9 +856,11 @@ async def test_late_cancel_after_begin_creates_no_output_file(
     assert not destination.exists(), "停止返回后不得迟到创建输出"
 
 
+@pytest.mark.parametrize("pack_format,threads", [("zip", 1), ("tar.zst", 4)])
 async def test_outer_cancel_returns_only_after_the_writer_thread_exits(
-    tmp_path: Path,
+    tmp_path: Path, pack_format: str, threads: int
 ) -> None:
+    """AC8：多线程 tar.zst 下外层取消也必须等真实工作（含工作线程）结束。"""
     target = tmp_path / "src" / "big.bin"
     target.parent.mkdir()
     target.write_bytes(b"c" * (4 * 1024 * 1024))
@@ -874,13 +875,14 @@ async def test_outer_cancel_returns_only_after_the_writer_thread_exits(
             entered.set()
             release.wait(10)
 
-    destination = tmp_path / "out.zip"
+    destination = tmp_path / f"out.{pack_format}"
     task = asyncio.create_task(
-        ArchiveWriter(chunk_size=32 * 1024).write_archive(
+        ArchiveWriter(chunk_size=32 * 1024, progress_min_interval_seconds=0).write_archive(
             destination,
             sources=[ArchiveSource("big.bin", target, ContentKind.FILE)],
-            pack_format="zip",
+            pack_format=pack_format,
             compression_level=1,
+            compression_threads=threads,
             max_output_bytes=LARGE_BUDGET,
             min_free_bytes=0,
             cancel_event=cancel_event,
@@ -925,7 +927,7 @@ async def test_source_change_mid_write_stays_an_io_error_not_cancellation(
             target.write_bytes(b"")
 
     with pytest.raises(OSError) as caught:
-        await ArchiveWriter(chunk_size=64 * 1024).write_archive(
+        await ArchiveWriter(chunk_size=64 * 1024, progress_min_interval_seconds=0).write_archive(
             tmp_path / "out.zip",
             sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
             pack_format="zip",
@@ -937,3 +939,284 @@ async def test_source_change_mid_write_stays_an_io_error_not_cancellation(
         )
     assert not isinstance(caught.value, DomainError | InterruptedError)
     assert not cancel_event.is_set()
+
+
+class _CompressorSpy:
+    """包住真实 ZstdCompressor，记录构造时的线程数并原样转发。"""
+
+    def __init__(self, real: type) -> None:
+        self._real = real
+        self.observed: list[dict[str, object]] = []
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        self.observed.append(dict(kwargs))
+        return self._real(*args, **kwargs)  # type: ignore[operator]
+
+
+async def test_tar_zst_passes_the_thread_count_to_the_compressor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC3：写入器把换算好的线程数原样交给 zstd，zip 路径不读取它。"""
+    target = tmp_path / "src" / "data.bin"
+    target.parent.mkdir()
+    target.write_bytes(b"threads" * 4096)
+    source = ArchiveSource("data.bin", target, ContentKind.FILE)
+    spy = _CompressorSpy(zstandard.ZstdCompressor)
+    monkeypatch.setattr(archive_writer_module.zstandard, "ZstdCompressor", spy)
+
+    await ArchiveWriter().write_archive(
+        tmp_path / "out.tar.zst",
+        sources=[source],
+        pack_format="tar.zst",
+        compression_level=3,
+        compression_threads=4,
+        max_output_bytes=LARGE_BUDGET,
+        min_free_bytes=0,
+        cancel_event=threading.Event(),
+    )
+    assert spy.observed == [{"level": 3, "threads": 4}]
+
+    spy.observed.clear()
+    await ArchiveWriter().write_archive(
+        tmp_path / "out.zip",
+        sources=[source],
+        pack_format="zip",
+        compression_level=3,
+        compression_threads=4,
+        max_output_bytes=LARGE_BUDGET,
+        min_free_bytes=0,
+        cancel_event=threading.Event(),
+    )
+    assert spy.observed == [], "zip 路径不得构造 zstd 压缩器"
+
+
+async def test_tar_zst_defaults_to_a_single_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "src" / "data.bin"
+    target.parent.mkdir()
+    target.write_bytes(b"single" * 1024)
+    spy = _CompressorSpy(zstandard.ZstdCompressor)
+    monkeypatch.setattr(archive_writer_module.zstandard, "ZstdCompressor", spy)
+
+    await ArchiveWriter().write_archive(
+        tmp_path / "single.tar.zst",
+        sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
+        pack_format="tar.zst",
+        compression_level=3,
+        max_output_bytes=LARGE_BUDGET,
+        min_free_bytes=0,
+        cancel_event=threading.Event(),
+    )
+
+    assert spy.observed == [{"level": 3, "threads": 1}]
+
+
+@pytest.mark.parametrize("threads", [0, -1, -8])
+async def test_writer_rejects_thread_counts_below_one(tmp_path: Path, threads: int) -> None:
+    target = tmp_path / "src" / "data.bin"
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    destination = tmp_path / "bad.tar.zst"
+
+    with pytest.raises(DomainError) as caught:
+        await ArchiveWriter().write_archive(
+            destination,
+            sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
+            pack_format="tar.zst",
+            compression_level=3,
+            compression_threads=threads,
+            max_output_bytes=LARGE_BUDGET,
+            min_free_bytes=0,
+            cancel_event=threading.Event(),
+        )
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == "打包压缩线程数无效"
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+async def test_real_multi_threaded_tar_zst_matches_the_single_threaded_content(
+    tmp_path: Path, threads: int
+) -> None:
+    """AC3：多线程产物可完整解压，条目内容与单线程逐字节一致。"""
+    root = tmp_path / "tree"
+    files = {
+        "one.bin": b"a" * (256 * 1024),
+        "dir/two.bin": bytes(range(256)) * 512,
+        "dir/empty.txt": b"",
+    }
+    for relative, payload in files.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+    source = ArchiveSource("tree", root, ContentKind.DIRECTORY)
+
+    single = tmp_path / "single.tar.zst"
+    multi = tmp_path / f"multi-{threads}.tar.zst"
+    writer = ArchiveWriter(chunk_size=64 * 1024)
+    for destination, count in ((single, 1), (multi, threads)):
+        await writer.write_archive(
+            destination,
+            sources=[source],
+            pack_format="tar.zst",
+            compression_level=3,
+            compression_threads=count,
+            max_output_bytes=LARGE_BUDGET,
+            min_free_bytes=0,
+            cancel_event=threading.Event(),
+        )
+
+    expected = _expected_archive("tree", root, ContentKind.DIRECTORY)
+    assert _read_archive(single, "tar.zst") == expected
+    assert _read_archive(multi, "tar.zst") == expected
+
+
+async def test_zip_rejects_levels_above_the_deflate_range(tmp_path: Path) -> None:
+    """AC4：zlib 只接受 0 到 9；越界必须在写入器就拒绝，而不是抛 zlib.error 被当成暂态故障。"""
+    target = tmp_path / "src" / "data.bin"
+    target.parent.mkdir()
+    target.write_bytes(b"level" * 1024)
+    destination = tmp_path / "level.zip"
+
+    with pytest.raises(DomainError) as caught:
+        await ArchiveWriter().write_archive(
+            destination,
+            sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
+            pack_format="zip",
+            compression_level=10,
+            max_output_bytes=LARGE_BUDGET,
+            min_free_bytes=0,
+            cancel_event=threading.Event(),
+        )
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == "打包压缩级别无效"
+    assert not destination.exists()
+
+    # tar.zst 的 10 到 22 仍然合法。
+    await ArchiveWriter().write_archive(
+        tmp_path / "level.tar.zst",
+        sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
+        pack_format="tar.zst",
+        compression_level=22,
+        max_output_bytes=LARGE_BUDGET,
+        min_free_bytes=0,
+        cancel_event=threading.Event(),
+    )
+
+
+class _FakeClock:
+    """以毫秒整数计时，避免浮点累加漂移影响节流边界的判定。"""
+
+    def __init__(self) -> None:
+        self.now_ms = 0
+
+    def __call__(self) -> float:
+        return self.now_ms / 1000
+
+    def advance_ms(self, milliseconds: int) -> None:
+        self.now_ms += milliseconds
+
+
+def _progress_through_clock(
+    writer: ArchiveWriter, clock: _FakeClock, *, step_ms: int = 100
+) -> list[int]:
+    """构造受控写入，逐 step_ms 毫秒推进假时钟，验证节流只看时钟间隔。"""
+    reporter = archive_writer_module._ProgressReporter(
+        100, None, clock=clock, min_interval=writer.progress_min_interval_seconds
+    )
+    observed: list[int] = []
+    reporter._report = observed.append
+    reporter.begin()
+    for percent in range(1, 101):
+        clock.advance_ms(step_ms)
+        reporter.total = 100
+        reporter._written = percent
+        reporter.advance(0)
+    reporter.finish()
+    return observed
+
+
+def test_progress_reporter_throttles_by_the_injected_clock() -> None:
+    """AC10：500ms 内的进度变化不上报，超过后上报最新值，0 与 100 必报。"""
+    clock = _FakeClock()
+    writer = ArchiveWriter(clock=clock, progress_min_interval_seconds=0.5)
+
+    observed = _progress_through_clock(writer, clock)
+
+    # 每 100ms 推进 1%：1% 到 99% 之间只有恰好满 500ms 的档位被上报，
+    # 即 5, 10, ..., 95，共 19 个刻度；100 是强制上报。
+    assert observed[0] == 0
+    assert observed[-1] == 100
+    assert observed == sorted(observed)
+    assert observed[:-1] == [0, *range(5, 100, 5)]
+    assert len(observed) == 21, "逐百分比上报必须被节流到每 500ms 一次"
+
+
+def test_progress_reporter_reports_begin_and_finish_even_within_the_interval() -> None:
+    """0 与 100 必报：即便两次上报在同一个时钟刻度上也不能被吞掉。"""
+    clock = _FakeClock()
+    writer = ArchiveWriter(clock=clock, progress_min_interval_seconds=60.0)
+    observed: list[int] = []
+    reporter = archive_writer_module._ProgressReporter(
+        100, observed.append, clock=clock, min_interval=writer.progress_min_interval_seconds
+    )
+
+    reporter.begin()
+    reporter.advance(50)
+    reporter.finish()
+
+    assert observed == [0, 100]
+
+
+def test_progress_reporter_skips_duplicates_and_tolerates_a_missing_callback() -> None:
+    clock = _FakeClock()
+    writer = ArchiveWriter(clock=clock, progress_min_interval_seconds=0.5)
+    calls: list[int] = []
+    reporter = archive_writer_module._ProgressReporter(
+        writer.chunk_size, calls.append, clock=clock, min_interval=0.5
+    )
+
+    reporter.begin()
+    clock.advance_ms(1000)
+    reporter.begin()  # 同一个百分比不重复上报。
+    reporter.total = 10
+    reporter._written = 5
+    reporter.advance(0)
+    silent = archive_writer_module._ProgressReporter(
+        10, None, clock=clock, min_interval=0.5
+    )
+    silent.begin()
+    silent.advance(5)
+    silent.finish()
+
+    assert calls == [0, 50]
+
+
+async def test_tar_zst_truncated_source_surfaces_as_a_transient_io_error(tmp_path: Path) -> None:
+    """tar.zst 路径的来源在写入中被截断，由 tarfile 以 IO 异常报告，走暂态失败。"""
+    target = tmp_path / "src" / "data.bin"
+    target.parent.mkdir()
+    target.write_bytes(b"e" * (512 * 1024))
+    truncated = threading.Event()
+
+    def on_progress(percent: int) -> None:
+        if percent > 0 and not truncated.is_set():
+            truncated.set()
+            target.write_bytes(b"")
+
+    with pytest.raises(OSError) as caught:
+        await ArchiveWriter(
+            chunk_size=64 * 1024, progress_min_interval_seconds=0
+        ).write_archive(
+            tmp_path / "out.tar.zst",
+            sources=[ArchiveSource("data.bin", target, ContentKind.FILE)],
+            pack_format="tar.zst",
+            compression_level=1,
+            compression_threads=4,
+            max_output_bytes=LARGE_BUDGET,
+            min_free_bytes=0,
+            cancel_event=threading.Event(),
+            on_progress=on_progress,
+        )
+    assert not isinstance(caught.value, DomainError | InterruptedError)

@@ -24,6 +24,7 @@ function settings(overrides: Partial<SettingsResponse> = {}): SettingsResponse {
     aria2_bt_stop_timeout_seconds: 60,
     pack_format: "zip",
     pack_compression_level: 5,
+    pack_compression_threads: 0,
     ws_reconnect_max_delay_seconds: 30,
     ws_reconnect_jitter_seconds: 3,
     ws_reconnect_factor: 2,
@@ -93,6 +94,15 @@ describe("formFromSettings（V1 换算行为保留）", () => {
     const result = formFromSettings(settings());
     expect(result.wsReconnectJitterSeconds).toBe("3");
     expect(result.wsReconnectFactor).toBe("2");
+  });
+
+  it("backfills the compression thread count as text and defaults it to zero", () => {
+    expect(formFromSettings(settings()).packCompressionThreads).toBe("0");
+    expect(formFromSettings(settings({ pack_compression_threads: -4 })).packCompressionThreads).toBe(
+      "-4",
+    );
+    expect(initialSettingsFormState.packCompressionThreads).toBe("0");
+    expect(initialSettingsFormState.packCompressionLevel).toBe("3");
   });
 });
 
@@ -187,7 +197,6 @@ describe("buildUpdatePayload", () => {
     { name: "non numeric max task size", patch: { maxTaskSizeGib: "abc" }, message: "最大任务大小" },
     { name: "negative min disk", patch: { minFreeDiskGib: "-1" }, message: "最小剩余磁盘空间" },
     { name: "bt timeout zero", patch: { aria2BtStopTimeoutSeconds: "0" }, message: "BT 停止超时" },
-    { name: "pack level out of range", patch: { packCompressionLevel: "23" }, message: "压缩级别" },
     { name: "ws delay out of range", patch: { wsReconnectMaxDelaySeconds: "301" }, message: "重连最大延迟" },
     { name: "ws jitter out of range", patch: { wsReconnectJitterSeconds: "-1" }, message: "重连抖动" },
     { name: "ws factor out of range", patch: { wsReconnectFactor: "0" }, message: "重连退避倍数" },
@@ -240,6 +249,43 @@ describe("buildUpdatePayload", () => {
       expect(result.payload.ws_reconnect_jitter_seconds).toBe(3);
       expect(result.payload.ws_reconnect_factor).toBe(4);
     }
+  });
+
+  it.each(["-1024", "0", "256"])("submits the compression thread boundary %s", (threads) => {
+    const result = buildUpdatePayload(form({ packCompressionThreads: threads }));
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.payload.pack_compression_threads).toBe(Number(threads));
+  });
+
+  it.each([
+    { name: "below the floor", threads: "-1025" },
+    { name: "above the ceiling", threads: "257" },
+    { name: "fractional", threads: "1.5" },
+    { name: "blank", threads: "" },
+  ])("rejects a compression thread count that is $name", ({ threads }) => {
+    const result = buildUpdatePayload(form({ packCompressionThreads: threads }));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("压缩线程数");
+  });
+
+  it("rejects zip level 10 and accepts the same level once the format is tar.zst", () => {
+    const zip = buildUpdatePayload(form({ packFormat: "zip", packCompressionLevel: "10" }));
+    expect(zip).toEqual({ ok: false, error: "压缩级别必须在 0 到 9 之间" });
+
+    const zstd = buildUpdatePayload(form({ packFormat: "tar.zst", packCompressionLevel: "10" }));
+    expect(zstd.ok).toBe(true);
+    if (zstd.ok) expect(zstd.payload.pack_compression_level).toBe(10);
+  });
+
+  it("accepts tar.zst level 22 and rejects 23 for both formats", () => {
+    const zstdTop = buildUpdatePayload(form({ packFormat: "tar.zst", packCompressionLevel: "22" }));
+    expect(zstdTop.ok).toBe(true);
+    if (zstdTop.ok) expect(zstdTop.payload.pack_compression_level).toBe(22);
+
+    const zstdOver = buildUpdatePayload(form({ packFormat: "tar.zst", packCompressionLevel: "23" }));
+    expect(zstdOver).toEqual({ ok: false, error: "压缩级别必须在 0 到 22 之间" });
+    const zipOver = buildUpdatePayload(form({ packFormat: "zip", packCompressionLevel: "23" }));
+    expect(zipOver).toEqual({ ok: false, error: "压缩级别必须在 0 到 9 之间" });
   });
 });
 

@@ -121,6 +121,7 @@ class SettingsResponse(BaseModel):
     aria2_bt_stop_timeout_seconds: int
     pack_format: Literal["zip", "tar.zst"]
     pack_compression_level: int
+    pack_compression_threads: int
     ws_reconnect_max_delay_seconds: int
     ws_reconnect_jitter_seconds: int
     ws_reconnect_factor: int
@@ -153,6 +154,7 @@ class SettingsUpdateRequest(BaseModel):
     aria2_bt_stop_timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
     pack_format: Literal["zip", "tar.zst"] | None = None
     pack_compression_level: int | None = Field(default=None, ge=0, le=22)
+    pack_compression_threads: int | None = Field(default=None, ge=-1024, le=256)
     ws_reconnect_max_delay_seconds: int | None = Field(default=None, ge=1, le=300)
     ws_reconnect_jitter_seconds: int | None = Field(default=None, ge=0, le=30)
     ws_reconnect_factor: int | None = Field(default=None, ge=1, le=10)
@@ -596,7 +598,7 @@ class PackPrecomputeResponse(BaseModel):
 class PackCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[int] = Field(min_length=1, max_length=100)
-    output_name: str = Field(min_length=1, max_length=200)
+    output_name: str = Field(default="", max_length=200)
     delete_source: bool = False
 
 

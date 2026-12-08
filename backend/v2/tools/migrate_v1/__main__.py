@@ -110,6 +110,7 @@ def _settings_view(settings: SystemSettings) -> dict[str, object]:
         "aria2_rpc_url": settings.aria2_rpc_url,
         "pack_format": settings.pack_format,
         "pack_compression_level": settings.pack_compression_level,
+        "pack_compression_threads": settings.pack_compression_threads,
         "history_retention_days": settings.history_retention_days,
         "authenticated_api_rate_limit": settings.authenticated_api_rate_limit,
         "rpc_rate_limit": settings.rpc_rate_limit,

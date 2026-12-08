@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from aria2deck.domain.torrents import parse_torrent
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
@@ -98,6 +100,7 @@ def make_admission(
     *,
     min_free_disk: int = 0,
     pack_format: str = "zip",
+    wake=None,
 ) -> PackAdmissionService:
     settings = SystemSettings(min_free_disk=min_free_disk, pack_format=pack_format)
     return PackAdmissionService(
@@ -108,6 +111,7 @@ def make_admission(
         machine_space=store,
         settings=lambda: settings,
         clock_ms=clock,
+        wake=wake,
     )
 
 
@@ -196,6 +200,140 @@ async def test_create_snapshots_non_default_pack_format(tmp_path: Path) -> None:
     async with SQLiteUnitOfWork(database) as uow:
         job = await PackRepository(uow.connection).get_job(pack_id)
     assert job.pack_format == "tar.zst"
+
+
+@pytest.mark.parametrize(
+    "pack_format,output_name,expected",
+    [
+        ("zip", "", "archive.zip"),
+        ("tar.zst", "", "archive.tar.zst"),
+        ("tar.zst", "备份.tar.zst", "备份.tar.zst"),
+        ("zip", "x.zip", "x.zip"),
+    ],
+)
+async def test_create_resolves_the_output_name_from_the_pack_format(
+    tmp_path: Path, pack_format: str, output_name: str, expected: str
+) -> None:
+    """AC5：空名按格式生成默认名，匹配的后缀原样保存。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, file_id = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(
+        database, clock, DownloadContentStore(root), pack_format=pack_format
+    )
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[file_id], output_name=output_name, delete_source=False
+    )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        job = await PackRepository(uow.connection).get_job(pack_id)
+    assert job.output_name == expected
+    assert job.pack_format == pack_format
+
+
+@pytest.mark.parametrize(
+    "pack_format,output_name,suffix",
+    [("tar.zst", "x.zip", ".tar.zst"), ("zip", "x.tar.zst", ".zip")],
+)
+async def test_create_rejects_a_suffix_that_does_not_match_the_format(
+    tmp_path: Path, pack_format: str, output_name: str, suffix: str
+) -> None:
+    """AC5：后缀错配直接拒绝，不自动补全也不替换用户输入。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, file_id = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(
+        database, clock, DownloadContentStore(root), pack_format=pack_format
+    )
+
+    with pytest.raises(DomainError) as caught:
+        await service.create(
+            user_id, user_file_ids=[file_id], output_name=output_name, delete_source=False
+        )
+
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == f"输出文件名必须以 {suffix} 结尾"
+    async with SQLiteUnitOfWork(database) as uow:
+        count = (
+            await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))
+        ).scalar_one()
+    assert count == 0, "被拒绝的创建不得落半任务"
+
+
+async def test_create_wakes_the_dispatcher_only_after_the_commit(tmp_path: Path) -> None:
+    """R7：唤醒回调里用独立连接必须已经能读到新任务，否则唤醒早于提交。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, file_id = await seed_pack_file(database, root, user_id, 1)
+    # 独立实例 + 独立只读会话：与准入的事务连接不共享任何状态，读得到就说明已提交。
+    observer = SQLiteDatabase(database.path)
+    observed: list[tuple[int, ...]] = []
+    woken: list[int] = []
+
+    async def read_committed_job_ids() -> tuple[int, ...]:
+        async with SQLiteReadSession(observer) as read:
+            rows = (await read.connection.execute(text("SELECT id FROM pack_jobs ORDER BY id"))).all()
+        return tuple(int(row[0]) for row in rows)
+
+    def wake() -> None:
+        woken.append(1)
+        # wake 是同步回调，事件循环正被占用：另起线程跑一次独立读取，读不到就让用例失败。
+        seen: list[tuple[int, ...]] = []
+        reader = threading.Thread(target=lambda: seen.append(asyncio.run(read_committed_job_ids())))
+        reader.start()
+        reader.join(timeout=10)
+        assert not reader.is_alive(), "唤醒时的独立读取必须完成"
+        assert seen, "唤醒时新任务必须已经提交且可见"
+        observed.extend(seen)
+
+    try:
+        service = make_admission(database, clock, DownloadContentStore(root), wake=wake)
+
+        pack_id = await service.create(
+            user_id, user_file_ids=[file_id], output_name="wake.zip", delete_source=False
+        )
+
+        assert woken == [1], "创建成功后必须恰好唤醒一次"
+        assert observed == [(pack_id,)], "唤醒时新任务必须已经提交且可见"
+        async with SQLiteUnitOfWork(database) as uow:
+            job = await PackRepository(uow.connection).get_job(pack_id)
+        assert job.status == "pending"
+    finally:
+        await observer.close()
+
+
+async def test_create_skips_the_wake_when_none_is_configured(tmp_path: Path) -> None:
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, file_id = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[file_id], output_name="nowake.zip", delete_source=False
+    )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        assert (await PackRepository(uow.connection).get_job(pack_id)).status == "pending"
+
+
+@pytest.mark.parametrize(
+    "output_name", ["a/b", "x" * 201, ".", "..", "bad\x00name.zip"]
+)
+async def test_create_still_applies_the_display_name_rules(
+    tmp_path: Path, output_name: str
+) -> None:
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, file_id = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    with pytest.raises(DomainError) as caught:
+        await service.create(
+            user_id, user_file_ids=[file_id], output_name=output_name, delete_source=False
+        )
+
+    assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
 async def test_create_rejects_when_quota_or_disk_insufficient(tmp_path: Path) -> None:

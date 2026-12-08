@@ -560,9 +560,8 @@ export function FilesPage() {
     setPacking(true);
     try {
       const fileIds = visibleFiles.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
-      // P1：归档参考实现的默认输出名由后端生成（base="archive" + "." + pack_format，默认 zip）。
-      // V2 必填 output_name，前端按 归档参考规则复刻默认值。
-      await createPack(fileIds, packOutputName || "archive.zip", packDeleteSource);
+      // 输出名留空由后端按当前打包格式生成 archive.<format>。
+      await createPack(fileIds, packOutputName, packDeleteSource);
       showToast("打包任务已创建", "success");
       requestModalClose(trigger);
       clearRootSelection();
