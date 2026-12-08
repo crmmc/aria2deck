@@ -134,6 +134,7 @@ def test_create_contract_success_and_failures(client: TestClient, settings) -> N
     assert client.post("/api/v2/packs", json={"items": [], "output_name": "none.zip", "delete_source": False}).status_code == 422
 
 
+@pytest.mark.background_workers
 def test_pack_execution_progress_and_output(client: TestClient, app: FastAPI, settings) -> None:
     _, user_id = _setup_two_users(client)
     payload_a, payload_b = b"a" * 10, b"b" * 25
@@ -162,6 +163,7 @@ def test_pack_execution_progress_and_output(client: TestClient, app: FastAPI, se
         assert archive.read("file-2") == payload_b
 
 
+@pytest.mark.background_workers
 def test_pack_failure_progress_and_lifecycle(client: TestClient, app: FastAPI, settings) -> None:
     _, user_id = _setup_two_users(client)
     first = seed_file(settings, user_id=user_id, index=1, payload=b"a" * 10)
@@ -282,6 +284,7 @@ def test_list_recent_packs_scopes_to_owner_and_orders_newest_first(
     assert client.get("/api/v2/packs").status_code == 401
 
 
+@pytest.mark.background_workers
 def test_clear_pack_records_endpoint_removes_terminal_and_keeps_outputs(
     client: TestClient, settings
 ) -> None:
@@ -361,6 +364,7 @@ def test_output_name_defaults_to_the_pack_format(
     assert response.json()["error_message"] == ""
 
 
+@pytest.mark.background_workers
 def test_admission_wakes_the_dispatcher_within_the_poll_interval(
     settings: Settings,
 ) -> None:

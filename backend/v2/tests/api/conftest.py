@@ -83,8 +83,9 @@ def settings(tmp_path: Path) -> Settings:
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=True,
-        # 后台循环小节拍：收敛从「秒级碰运气」变为确定快速，
-        # 消除高负载 CI 上的轮询超时型 flaky。
+        # 后台循环小节拍：只对带 `background_workers` 标记的用例生效，未标记的用例
+        # 根本不启动 worker（见下方 `app` fixture），于是收敛从「秒级碰运气」变为
+        # 确定快速，消除高负载 CI 上的轮询超时型 flaky。
         # 不低于 0.2s：创建响应等「初始态」断言依赖请求窗口内不被认领，
         # 请求内两次 DB 操作 <5ms，0.2s 留 40 倍余量。
         background_poll_interval_seconds=0.2,
@@ -92,8 +93,20 @@ def settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture
-def app(settings: Settings) -> FastAPI:
-    return create_app(settings=settings)
+def app(
+    settings: Settings, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> FastAPI:
+    application = create_app(settings=settings)
+    if request.node.get_closest_marker("background_workers") is None:
+        # 默认不启动后台 worker：API 测试与 0.2 秒节拍竞争的根源在此关掉，
+        # 需要 worker 推进的用例显式标记 background_workers（见 testing-guidelines.md）。
+        from aria2deck.application.system.supervisor import WorkerSupervisor
+
+        async def no_start(self: WorkerSupervisor) -> None:
+            return None
+
+        monkeypatch.setattr(WorkerSupervisor, "start", no_start)
+    return application
 
 
 class PortalClient:

@@ -387,6 +387,7 @@ def _session_headers(session_id: str) -> dict[str, str]:
     return {"Cookie": f"{SESSION_COOKIE}={session_id}"}
 
 
+@pytest.mark.background_workers
 def test_ws_pack_update_reaches_owner_only(client: TestClient, app: FastAPI, settings) -> None:
     """R3 端到端：WS 连接期间完成一个打包，所有者收到 pack_update(done)，帧体五字段。"""
     from tests.api.test_files import seed_file
@@ -423,6 +424,7 @@ def test_ws_pack_update_reaches_owner_only(client: TestClient, app: FastAPI, set
     assert {frame["step"] for frame in step_frames} <= {"validating", "compressing", "verifying"}
 
 
+@pytest.mark.background_workers
 def test_ws_pack_update_is_not_delivered_to_another_user(
     client: TestClient, app: FastAPI, settings
 ) -> None:

@@ -75,6 +75,7 @@ def prepare_database(settings: Settings, *, mode: str) -> int:
     return user_id
 
 
+@pytest.mark.background_workers
 def test_restart_recovers_planned_existing_and_uncertain_stop(settings: Settings) -> None:
     prepare_database(settings, mode="mixed")
     app = create_app(settings=settings)

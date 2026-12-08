@@ -384,20 +384,13 @@ def test_links_are_recovered_from_database_when_memory_cache_is_empty(
 
 
 def test_cache_hit_skips_token_select_but_normal_request_updates_it(
-    client: TestClient, app: FastAPI, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, app: FastAPI, settings: Settings
 ) -> None:
     """缓存命中只允许 UPDATE last_used_ms；token 表的 SELECT 只发生在缓存未命中时。
 
-    监听器挂在 engine 上，账户删除 worker 每 0.2 秒一轮的 list_pending_users 也是
-    SELECT ... FROM users，落到监听窗口就会被误判成缓存命中查了用户表，先挡掉那一轮。
+    监听器挂在 engine 上，账户删除 worker 每轮的 list_pending_users 也是 SELECT ... FROM users，
+    落到监听窗口就会被误判成缓存命中查了用户表。本用例不能加 `background_workers` 标记。
     """
-    from aria2deck.application.accounts.models import CleanupReport
-    from aria2deck.application.accounts.service import AccountService
-
-    async def no_cleanup(self: AccountService) -> CleanupReport:
-        return CleanupReport(0, 0, 0)
-
-    monkeypatch.setattr(AccountService, "cleanup_pending_users", no_cleanup)
     _, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"cached")
     url = _link(client, file_id)

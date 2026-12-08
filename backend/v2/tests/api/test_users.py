@@ -399,25 +399,13 @@ def test_manual_password_edit_matches_reset_transitions(client: TestClient, sett
     ).status_code == 403
 
 
-def test_reset_rejects_non_admins_missing_and_pending_targets(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_reset_rejects_non_admins_missing_and_pending_targets(client: TestClient) -> None:
     """待删除用户重置返回 409：断言的是「受理后、worker 未跑」的中间态。
 
-    挡掉账户删除 worker 的清理轮次，否则它每 `background_poll_interval_seconds`（测试里 0.2 秒）
-    一轮，在 `DELETE` 与重置两次往返之间把待删除用户物理删除，重置先撞 `get_user` 的 NOT_FOUND
-    变成 404。物理删除后的 404 是正确语义（`test_user_delete_is_accepted_and_revokes_session`
-    也断言不存在的用户 404），但本用例要验的是 409 分支，与后台节拍赛跑没有意义。
-    清理轮次本身的行为由 `tests/application/test_account_cleanup.py` 直接覆盖。
+    物理删除后这里会变成 404（`get_user` 的 NOT_FOUND），那是另一个分支，由
+    `test_user_delete_is_accepted_and_revokes_session` 对不存在的用户断言。本用例不能加
+    `background_workers` 标记，否则账户删除 worker 会在 DELETE 与重置两次往返之间把用户删掉。
     """
-    from aria2deck.application.accounts.models import CleanupReport
-    from aria2deck.application.accounts.service import AccountService
-
-    async def no_cleanup(self: AccountService) -> CleanupReport:
-        return CleanupReport(0, 0, 0)
-
-    monkeypatch.setattr(AccountService, "cleanup_pending_users", no_cleanup)
-
     admin = create_admin(client)
     login(client)
     user = create_user(client)
