@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
-from ...domain.content import ContentKind
+from ...domain.content import ContentDeletionState, ContentKind
 from ...domain.errors import DomainError, ErrorCode
 from ..ports import UnitOfWork
 from .models import (
@@ -15,8 +16,11 @@ from .models import (
     RootFilePage,
     RootFileQuery,
     SearchHitView,
+    StorageDeleteTarget,
     StorageFileView,
     StorageObjectRecord,
+    StorageReclaimCandidate,
+    StorageReclaimItem,
     StorageReferencingUser,
     StorageReferencingUserView,
     UserFileRecord,
@@ -53,6 +57,10 @@ class LibraryQueryRepository(Protocol):
 
     async def list_referencing_users(self, content_id: int) -> list[StorageReferencingUser]: ...
 
+    async def storage_reclaim_candidates(
+        self, content_ids: list[int]
+    ) -> dict[int, StorageReclaimCandidate]: ...
+
 
 class StoragePresence(Protocol):
     def on_disk(self, storage_path: str) -> bool: ...
@@ -67,10 +75,12 @@ class LibraryQueryService:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         storage_presence: StoragePresence,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.storage_presence = storage_presence
 
@@ -183,6 +193,45 @@ class LibraryQueryService:
             )
             for row in users
         ]
+
+    async def preview_storage_reclaim(
+        self, targets: dict[int, StorageDeleteTarget]
+    ) -> list[StorageReclaimItem]:
+        async with self.read_factory() as session:
+            candidates = await self.repository_factory(session).storage_reclaim_candidates(
+                list(targets)
+            )
+        return await asyncio.to_thread(self._storage_reclaim_items, targets, candidates)
+
+    def _storage_reclaim_items(
+        self, targets: dict[int, StorageDeleteTarget], candidates: dict[int, StorageReclaimCandidate]
+    ) -> list[StorageReclaimItem]:
+        return [
+            self._storage_reclaim_item(target, candidates.get(content_id))
+            for content_id, target in targets.items()
+        ]
+
+    def _storage_reclaim_item(
+        self, target: StorageDeleteTarget, candidate: StorageReclaimCandidate | None
+    ) -> StorageReclaimItem:
+        content_id = target.content_id
+        if candidate is None:
+            return StorageReclaimItem(content_id, "missing")
+        if not target.matches(candidate.content_key, candidate.created_at_ms):
+            return StorageReclaimItem(content_id, "changed")
+        if candidate.deletion_state is not ContentDeletionState.ACTIVE:
+            return StorageReclaimItem(content_id, "deleting")
+        if candidate.referenced:
+            return StorageReclaimItem(content_id, "referenced")
+        if candidate.in_use:
+            return StorageReclaimItem(content_id, "in_use")
+        try:
+            on_disk = self.storage_presence.on_disk(candidate.storage_path)
+        except OSError:
+            return StorageReclaimItem(content_id, "unknown")
+        if not on_disk:
+            return StorageReclaimItem(content_id, "missing_on_disk")
+        return StorageReclaimItem(content_id, "reclaimable", candidate.size)
 
 
 def _entry_view(entry: ContentEntryRecord) -> DirectoryEntryView:

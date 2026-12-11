@@ -121,7 +121,8 @@ export function ModalOverlay({
     if (!dialog.open) dialog.showModal();
     setModalDialogOpen(dialog, true);
 
-    const focusTarget = content.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+    const focusTarget = content.querySelector<HTMLElement>("[data-modal-initial-focus]:not([disabled])")
+      ?? content.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
     const motion = overlayTriggerMotion(content, invokerRef.current);
     const entryMotion = {
       ...(motion ?? {

@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import ColumnElement, Row, String, and_, case, delete, func, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Exists,
+    Row,
+    String,
+    and_,
+    case,
+    delete,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -14,6 +26,7 @@ from ....application.library.models import (
     RootFilePage,
     RootFileQuery,
     StorageObjectRecord,
+    StorageReclaimCandidate,
     StorageReferencingUser,
     UserFileRecord,
     UserFileSearchHit,
@@ -62,6 +75,24 @@ SEARCH_LIMIT = 200
 def _like_pattern(term: str) -> str:
     escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
+
+
+def _orphan_delete_blockers(exclude_attempt_id: int | None = None) -> tuple[Exists, Exists, Exists]:
+    content_id = content_objects.c.id
+    unconsumed_attempts = select(download_attempts.c.id).where(
+        download_attempts.c.completed_content_id == content_id,
+        download_attempts.c.result_consumed_at_ms.is_(None),
+    )
+    if exclude_attempt_id is not None:
+        unconsumed_attempts = unconsumed_attempts.where(download_attempts.c.id != exclude_attempt_id)
+    return (
+        select(user_files.c.id).where(user_files.c.content_id == content_id).exists(),
+        select(pack_sources.c.id).where(
+            pack_sources.c.source_content_id == content_id,
+            pack_sources.c.cleanup_status == "pending",
+        ).exists(),
+        unconsumed_attempts.exists(),
+    )
 
 
 class ContentRepository:
@@ -124,6 +155,7 @@ class ContentRepository:
                 else int(row.delete_lease_expires_at_ms)
             ),
             tombstone_path=row.tombstone_path,
+            created_at_ms=int(row.created_at_ms),
         )
 
     async def find_object_by_key(self, content_key: str) -> ContentRecord | None:
@@ -627,6 +659,35 @@ class ContentRepository:
         truncated = len(hits) > SEARCH_LIMIT
         return hits[:SEARCH_LIMIT], truncated
 
+    async def storage_reclaim_candidates(
+        self, content_ids: list[int]
+    ) -> dict[int, StorageReclaimCandidate]:
+        referenced, pending_pack, unconsumed_attempt = _orphan_delete_blockers()
+        rows = await self.connection.execute(
+            select(
+                content_objects.c.id,
+                content_objects.c.content_key,
+                content_objects.c.created_at_ms,
+                content_objects.c.storage_path,
+                content_objects.c.size,
+                content_objects.c.deletion_state,
+                referenced.label("referenced"),
+                or_(pending_pack, unconsumed_attempt).label("in_use"),
+            ).where(content_objects.c.id.in_(content_ids))
+        )
+        return {
+            row.id: StorageReclaimCandidate(
+                row.content_key,
+                row.created_at_ms,
+                row.storage_path,
+                row.size,
+                ContentDeletionState(row.deletion_state),
+                row.referenced,
+                row.in_use,
+            )
+            for row in rows
+        }
+
     async def claim_orphan_delete(
         self,
         content_id: int,
@@ -644,27 +705,11 @@ class ContentRepository:
         """
         if lease_ttl_ms < 0:
             raise DomainError(ErrorCode.INVALID_INPUT, "删除租约时长不能为负数")
-        unconsumed_attempts = (
-            select(download_attempts.c.id)
-            .where(download_attempts.c.completed_content_id == content_id)
-            .where(download_attempts.c.result_consumed_at_ms.is_(None))
-        )
-        if exclude_attempt_id is not None:
-            unconsumed_attempts = unconsumed_attempts.where(
-                download_attempts.c.id != exclude_attempt_id
-            )
         result = await self.connection.execute(
             update(content_objects)
             .where(content_objects.c.id == content_id)
             .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
-            .where(~select(user_files.c.id).where(user_files.c.content_id == content_id).exists())
-            .where(
-                ~select(pack_sources.c.id)
-                .where(pack_sources.c.source_content_id == content_id)
-                .where(pack_sources.c.cleanup_status == "pending")
-                .exists()
-            )
-            .where(~unconsumed_attempts.exists())
+            .where(*(~blocker for blocker in _orphan_delete_blockers(exclude_attempt_id)))
             .values(
                 deletion_state=ContentDeletionState.PENDING_DELETE,
                 delete_lease_owner=lease_owner,

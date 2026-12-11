@@ -509,6 +509,21 @@ export interface StorageDeleteResultResponse {
   error: ApiError | null;
 }
 
+export interface StorageDeleteTarget {
+  content_id: number;
+  content_key: string;
+  created_at_ms: number;
+}
+
+export type StorageReclaimStatus =
+  | "reclaimable" | "referenced" | "in_use" | "deleting"
+  | "missing_on_disk" | "missing" | "changed" | "unknown";
+
+export interface StorageReclaimPreviewResponse {
+  estimated_reclaimable_bytes: number;
+  items: { content_id: number; status: StorageReclaimStatus; estimated_bytes: number }[];
+}
+
 export interface StorageDeleteResponse {
   accepted_count: number;
   rejected_count: number;

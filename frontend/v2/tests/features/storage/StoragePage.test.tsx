@@ -58,10 +58,20 @@ function isResponse(value: unknown): boolean {
     typeof (value as { json?: unknown }).json === "function";
 }
 
-function setup(handler: Handler, me: UserResponse = ME) {
+function setup(handler: Handler, me: UserResponse = ME, preview?: Handler) {
   mockFetch.mockReset();
   mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     if (url === "/api/v2/auth/me") return json(200, me);
+    if (url === "/api/v2/storage/files/delete/preview") {
+      if (preview) return await preview(url, init);
+      const { targets } = JSON.parse(init?.body ?? "{}");
+      return json(200, {
+        estimated_reclaimable_bytes: 0,
+        items: targets.map((target: { content_id: number }) => ({
+          content_id: target.content_id, status: "referenced", estimated_bytes: 0,
+        })),
+      });
+    }
     const result = await handler(url, init);
     return isResponse(result) ? result : json(200, result);
   });
@@ -84,6 +94,17 @@ function deleteCalls(): Array<[string, { method?: string; body?: string }]> {
   return mockFetch.mock.calls.filter(
     ([url, init]) => init?.method === "POST" && url === "/api/v2/storage/files/delete",
   ) as Array<[string, { method?: string; body?: string }]>;
+}
+
+function target(id: number) {
+  const { content_id, content_key, created_at_ms } = content(id);
+  return { content_id, content_key, created_at_ms };
+}
+
+async function confirmDelete(dialog = screen.getByRole("dialog", { name: "删除存储文件" })) {
+  const button = within(dialog).getByRole("button", { name: "删除文件" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
 }
 
 function accepted(contentId: number) {
@@ -603,24 +624,24 @@ describe("StoragePage 删除确认与 202 受理", () => {
           results: [accepted(1), rejected(2)],
         });
       }
-      return list([content(1), content(2)]);
+      return list([content(1), content(2, { file_names: [] })]);
     });
     await screen.findByTestId("storage-row-1");
     fireEvent.click(screen.getByLabelText("选择当前页筛选结果"));
     const before = listCalls().length;
     fireEvent.click(screen.getByRole("button", { name: "删除选中(2)" }));
     const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "删除文件" }));
+    await confirmDelete(dialog);
 
     expect(await screen.findByText("已受理删除 1 个文件")).toBeInTheDocument();
     // 失败项改为独立明细弹窗逐条列出：对象名 + 原因
     const failures = await screen.findByRole("dialog", { name: "批量操作失败明细" });
-    expect(within(failures).getByText("user-file-2.bin")).toBeInTheDocument();
+    expect(within(failures).getByText("内容 2")).toBeInTheDocument();
     expect(within(failures).getByText("内容被引用")).toBeInTheDocument();
     fireEvent.click(within(failures).getByRole("button", { name: "知道了" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await waitFor(() => expect(listCalls()).toHaveLength(before + 1));
-    expect(JSON.parse(deleteCalls()[0][1].body as string)).toEqual({ content_ids: [1, 2] });
+    expect(JSON.parse(deleteCalls()[0][1].body as string)).toEqual({ targets: [target(1), target(2)] });
     expect(screen.getByRole("button", { name: "删除选中(0)" })).toBeDisabled();
   });
 
@@ -634,7 +655,7 @@ describe("StoragePage 删除确认与 202 受理", () => {
     await screen.findByTestId("storage-row-1");
     fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "删除文件" }));
+    await confirmDelete();
     expect(await screen.findByText("已受理删除 1 个文件")).toBeInTheDocument();
     expect(screen.queryByText(/删除完成/)).not.toBeInTheDocument();
   });
@@ -653,7 +674,7 @@ describe("StoragePage 删除确认与 202 受理", () => {
     await screen.findByTestId("storage-row-1");
     fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "删除文件" }));
+    await confirmDelete();
     expect(await screen.findByText("删除失败")).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "删除存储文件" })).toBeInTheDocument();
     expect(screen.getByLabelText("选择文件 user-file-1.bin")).toBeChecked();
@@ -681,7 +702,7 @@ describe("StoragePage 删除确认与 202 受理", () => {
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
     const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
     const before = listCalls().length;
-    fireEvent.click(within(dialog).getByRole("button", { name: "删除文件" }));
+    await confirmDelete(dialog);
     const failures = await screen.findByRole("dialog", { name: "批量操作失败明细" });
     expect(
       within(failures).getByText("暂时无法删除", { selector: ".batch-failure-list span" }),
@@ -714,7 +735,7 @@ describe("StoragePage 删除确认与 202 受理", () => {
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
     const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
     const before = listCalls().length;
-    fireEvent.click(within(dialog).getByRole("button", { name: "删除文件" }));
+    await confirmDelete(dialog);
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "删除存储文件" })).toBeInTheDocument();
     expect(screen.getByLabelText("选择文件 user-file-1.bin")).toBeChecked();
@@ -730,7 +751,7 @@ describe("StoragePage 删除确认与 202 受理", () => {
     fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
     const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "删除文件" }));
+    await confirmDelete(dialog);
     expect(await within(dialog).findByRole("button", { name: "删除中..." })).toBeDisabled();
     expect(within(dialog).getByRole("button", { name: "返回" })).toBeDisabled();
     expect(within(dialog).getByRole("button", { name: "关闭对话框" })).toBeDisabled();
@@ -757,7 +778,7 @@ describe("StoragePage 删除确认与 202 受理", () => {
     await screen.findByTestId("storage-row-2");
     fireEvent.click(screen.getByLabelText("选择文件 user-file-2.bin"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "删除文件" }));
+    await confirmDelete();
     await waitFor(() => expect(listCalls().at(-1)).toContain("page=1"));
   });
 });
@@ -842,9 +863,9 @@ describe("StoragePage 移动卡片布局", () => {
     expect(dialog).toHaveTextContent("确定删除当前筛选结果中选中的 1 个文件吗？");
     expect(screen.getByLabelText("选择文件 user-file-2.bin")).toBeChecked();
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "删除文件" }));
+    await confirmDelete(dialog);
     expect(await screen.findByText("已受理删除 1 个文件")).toBeInTheDocument();
-    expect(JSON.parse(deleteCalls()[0][1].body as string)).toEqual({ content_ids: [2] });
+    expect(JSON.parse(deleteCalls()[0][1].body as string)).toEqual({ targets: [target(2)] });
   });
 
   it("卡片上的引用按钮打开同一套引用用户弹窗", async () => {
@@ -926,7 +947,7 @@ describe("storage model 与卸载保护", () => {
     await screen.findByTestId("storage-row-1");
     fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "删除文件" }));
+    await confirmDelete();
     await waitFor(() => expect(deleteCalls()).toHaveLength(1));
     const before = listCalls().length;
     view.unmount();
@@ -948,7 +969,7 @@ describe("storage model 与卸载保护", () => {
     await screen.findByTestId("storage-row-1");
     fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "删除文件" }));
+    await confirmDelete();
     await waitFor(() => expect(deleteCalls()).toHaveLength(1));
     view.unmount();
     rejectDelete(new Error("整批失败"));
@@ -956,4 +977,67 @@ describe("storage model 与卸载保护", () => {
     expect(showToast).not.toHaveBeenCalled();
     useToastSpy.mockRestore();
   });
+});
+
+
+it("汇总可回收大小并标明各对象状态", async () => {
+  const statuses = ["reclaimable", "referenced", "in_use", "deleting", "missing_on_disk", "missing", "changed", "unknown"];
+  const files = statuses.map((_, index) => content(index + 1, index === 7 ? { file_names: [] } : {}));
+  setup(() => list(files), ME, (_url, init) => {
+    expect(JSON.parse(init?.body ?? "{}")).toEqual({ targets: files.map((file) => target(file.content_id)) });
+    return json(200, { estimated_reclaimable_bytes: 2 ** 31, items: statuses.map((status, index) => ({
+      content_id: index + 1, status, estimated_bytes: index === 0 ? 2 ** 31 : 0,
+    })) });
+  });
+  await screen.findByTestId("storage-row-1");
+  fireEvent.click(screen.getByLabelText("选择当前页筛选结果"));
+  fireEvent.click(screen.getByRole("button", { name: "删除选中(8)" }));
+  const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
+  expect(await within(dialog).findByText("预计可回收 2.0 GiB")).toBeVisible();
+  const rows = within(dialog).getAllByRole("listitem");
+  const labels = ["可回收", "仍有引用", "内容正在使用", "已在删除流程中", "磁盘文件已缺失", "记录已移除", "内容已变化", "暂无法确认磁盘状态"];
+  for (const [index, row] of rows.entries()) expect(row).toHaveTextContent(labels[index]);
+  expect(rows[7]).toHaveTextContent("内容 8");
+  expect(deleteCalls()).toHaveLength(0);
+});
+
+it("预估失败可以重试或确认清理", async () => {
+  const preview = jest.fn()
+    .mockReturnValueOnce(json(503, { error: { code: "service_unavailable", message: "服务暂不可用" } }))
+    .mockReturnValueOnce(json(200, { estimated_reclaimable_bytes: 0, items: [] }));
+  setup(() => list([content(1)]), ME, preview);
+  await screen.findByTestId("storage-row-1");
+  fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
+  fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
+  const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent("服务暂不可用");
+  expect(within(dialog).getByRole("button", { name: "删除文件" })).toBeEnabled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "重试预估" }));
+  expect(await within(dialog).findByText("预计可回收 0 B")).toBeVisible();
+  expect(preview.mock.calls[0][1].body).toEqual(preview.mock.calls[1][1].body);
+  expect(deleteCalls()).toHaveLength(0);
+});
+
+it.each([true, false])("关闭弹窗后忽略迟到的预估响应（成功=%s）", async (success) => {
+  let release!: (value: unknown) => void;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const preview = jest.fn().mockReturnValueOnce(pending)
+    .mockReturnValueOnce(json(200, { estimated_reclaimable_bytes: 0, items: [] }));
+  setup(() => list([content(1)]), ME, preview);
+  await screen.findByTestId("storage-row-1");
+  fireEvent.click(screen.getByLabelText("选择文件 user-file-1.bin"));
+  const opener = screen.getByRole("button", { name: "删除选中(1)" });
+  fireEvent.click(opener);
+  const dialog = await screen.findByRole("dialog", { name: "删除存储文件" });
+  expect(within(dialog).getByRole("button", { name: "删除文件" })).toBeDisabled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "返回" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  fireEvent.click(opener);
+  expect(await screen.findByText("预计可回收 0 B")).toBeVisible();
+  await act(async () => {
+    release(success ? json(200, { estimated_reclaimable_bytes: 900, items: [] }) : json(500, {}));
+    await pending;
+  });
+  expect(screen.getByText("预计可回收 0 B")).toBeVisible();
+  expect(deleteCalls()).toHaveLength(0);
 });

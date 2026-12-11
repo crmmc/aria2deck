@@ -189,6 +189,7 @@ def _make_services(
 
     queries = LibraryQueryService(
         uow_factory=uow_factory,
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=repository,
         storage_presence=store,
     )

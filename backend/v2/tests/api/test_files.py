@@ -571,3 +571,105 @@ def test_batch_delete_files_validates_size_boundaries(client: TestClient) -> Non
 
     assert _delete({"file_ids": []}).status_code == 422
     assert _delete({"file_ids": list(range(1, 1002))}).status_code == 422
+
+
+def test_storage_reclaim_previews_and_rechecks_selected_objects(client, settings, monkeypatch) -> None:
+    from aria2deck.infrastructure.content_store import DownloadContentStore
+    from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+    from aria2deck.infrastructure.sqlite.schema import content_objects
+
+    admin, user = setup_users(client)
+    root = settings.download_directory / "objects"
+    root.mkdir(parents=True, exist_ok=True)
+    ids = {}
+    for index, (name, size) in enumerate([
+        ("free", 2 << 30), ("referenced", 3 << 30), ("missing_on_disk", 1 << 30),
+        ("deleting", 90), ("pack", 91), ("download", 92), ("unknown", 93), ("changed", 94),
+    ], 1):
+        content_id, file_id = seed_file(settings, user_id=user, index=index, recorded_size=size)
+        ids[name] = content_id
+        if name != "missing_on_disk":
+            (root / f"file-{index}").touch()
+        if name == "pack":
+            seed_pack_source(settings, user_id=user, file_id=file_id, content_id=content_id)
+        if name != "referenced":
+            remove_reference(settings, user_id=user, file_id=file_id)
+
+    async def add_blockers_and_change(*, during_confirm: bool = False) -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                repo = ContentRepository(uow.connection)
+                if during_confirm:
+                    await repo.add_user_file(user_id=user, content_id=ids["free"], display_name="new", now_ms=2)
+                    await uow.connection.execute(
+                        content_objects.update().where(content_objects.c.id == ids["changed"])
+                        .values(content_key=f"file:{_digest(800)}", created_at_ms=2)
+                    )
+                    return
+                downloads = DownloadRepository(uow.connection)
+                source = await downloads.create_source(
+                    kind="http", resource_key="http:preview", payload_json="{}", options_json="{}",
+                    selected_file_indexes_json=None, display_name="used", display_uri=None, now_ms=1,
+                )
+                attempt = await downloads.create_attempt(source_id=source, resource_key="http:preview", gid="0123456789abcdef", now_ms=1)
+                await downloads.complete_attempt(attempt, content_id=ids["download"], now_ms=2)
+                assert await repo.claim_orphan_delete(ids["deleting"], now_ms=1, lease_owner="test", lease_ttl_ms=1)
+        finally:
+            await database.close()
+
+    asyncio.run(add_blockers_and_change())
+    login(client)
+    listed = {row["content_id"]: row for row in client.get("/api/v2/storage/files").json()["items"]}
+    targets = {name: {key: listed[cid][key] for key in ("content_id", "content_key", "created_at_ms")} for name, cid in ids.items()}
+    targets["missing"] = {**targets["free"], "content_id": 999}
+    real_disk_check = DownloadContentStore.on_disk
+
+    def disk_check(store, storage_path):
+        if storage_path == "objects/file-7":
+            raise PermissionError
+        return real_disk_check(store, storage_path)
+
+    monkeypatch.setattr(DownloadContentStore, "on_disk", disk_check)
+    preview_url = "/api/v2/storage/files/delete/preview"
+    delete_url = "/api/v2/storage/files/delete"
+    observed = ["free", "referenced", "missing_on_disk", "deleting", "pack", "download", "unknown", "missing"]
+    payload = {"targets": [targets[name] for name in observed] + [targets["free"]]}
+    initial = read_row(settings, "SELECT * FROM content_objects WHERE id=:id", {"id": ids["free"]})
+    for _ in range(2):
+        response = client.post(preview_url, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "estimated_reclaimable_bytes": 2 << 30,
+            "items": [
+                {"content_id": targets[name]["content_id"], "status": status, "estimated_bytes": size}
+                for name, status, size in zip(observed, [
+                    "reclaimable", "referenced", "missing_on_disk", "deleting", "in_use", "in_use", "unknown", "missing"
+                ], [2 << 30, 0, 0, 0, 0, 0, 0, 0], strict=True)
+            ],
+        }
+    assert read_row(settings, "SELECT * FROM content_objects WHERE id=:id", {"id": ids["free"]}) == initial
+    assert (root / "file-1").is_file()
+    invalid = {"targets": [targets["free"], {**targets["free"], "created_at_ms": -1}]}
+    for endpoint in (preview_url, delete_url):
+        assert client.post(endpoint, json=invalid).status_code == 422
+        assert client.post(endpoint, json={"targets": []}).status_code == 422
+
+    asyncio.run(add_blockers_and_change(during_confirm=True))
+    zero = {"targets": [targets[name] for name in ("free", "changed", "missing_on_disk")]}
+    response = client.post(preview_url, json=zero)
+    assert response.json()["estimated_reclaimable_bytes"] == 0
+    assert [row["status"] for row in response.json()["items"]] == ["referenced", "changed", "missing_on_disk"]
+    confirm = {"targets": [targets[name] for name in ("free", "changed", "missing_on_disk", "pack", "deleting")]}
+    response = client.post(delete_url, json=confirm)
+    assert response.status_code == 202
+    assert [result["error"]["code"] if result["error"] else "accepted" for result in response.json()["results"]] == [
+        "content_busy", "invalid_state", "accepted", "content_busy", "content_pending_delete",
+    ]
+    assert response.json()["results"][3]["error"]["message"] == "内容正在使用"
+    assert read_row(settings, "SELECT deletion_state FROM content_objects WHERE id=:id", {"id": ids["changed"]}) == ("active",)
+    for endpoint in (preview_url, delete_url):
+        assert portal_client(client).post(endpoint, json=zero).status_code == 401
+    login(client, "user", OTHER_PASSWORD)
+    for endpoint in (preview_url, delete_url):
+        assert client.post(endpoint, json=zero).status_code == 403

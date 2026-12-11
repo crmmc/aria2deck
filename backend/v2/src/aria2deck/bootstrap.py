@@ -327,6 +327,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     supervisor.register("tracker-refresh", tracker_service.run_worker)
     library_queries = LibraryQueryService(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=content_repository,
         storage_presence=content_store,
     )

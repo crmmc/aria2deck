@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..application.library.models import StorageReclaimStatus
 from ..domain.accounts import AccountStatus
 from ..domain.downloads import SubscriptionStatus
 
@@ -516,6 +517,29 @@ class StorageReferencingUserListResponse(BaseModel):
 class StorageDeleteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content_ids: list[int] = Field(min_length=1, max_length=1000)
+
+
+class StorageDeleteTargetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content_id: int = Field(strict=True, ge=1, le=2**63 - 1)
+    content_key: str = Field(min_length=1, max_length=74)
+    created_at_ms: int = Field(strict=True, ge=-(2**63), le=2**63 - 1)
+
+
+class StorageDeleteTargetsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    targets: list[StorageDeleteTargetRequest] = Field(min_length=1, max_length=1000)
+
+
+class StorageReclaimItemResponse(BaseModel):
+    content_id: int
+    status: StorageReclaimStatus
+    estimated_bytes: int
+
+
+class StorageReclaimPreviewResponse(BaseModel):
+    estimated_reclaimable_bytes: int
+    items: list[StorageReclaimItemResponse]
 
 
 class StorageDeleteResultResponse(BaseModel):

@@ -697,6 +697,19 @@
         }
       }
     },
+    "/api/v2/storage/files/delete/preview": {
+      "post": {
+        "parameters": [],
+        "responses": {
+          "200": "StorageReclaimPreviewResponse",
+          "401": "ErrorResponse",
+          "403": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
     "/api/v2/storage/files/{content_id}/users": {
       "get": {
         "parameters": [
@@ -1916,6 +1929,26 @@
         "content_id"
       ]
     },
+    "StorageDeleteTargetRequest": {
+      "fields": [
+        "content_id",
+        "content_key",
+        "created_at_ms"
+      ],
+      "required": [
+        "content_id",
+        "content_key",
+        "created_at_ms"
+      ]
+    },
+    "StorageDeleteTargetsRequest": {
+      "fields": [
+        "targets"
+      ],
+      "required": [
+        "targets"
+      ]
+    },
     "StorageFileListResponse": {
       "fields": [
         "items",
@@ -1950,6 +1983,28 @@
         "on_disk",
         "reference_count",
         "size"
+      ]
+    },
+    "StorageReclaimItemResponse": {
+      "fields": [
+        "content_id",
+        "estimated_bytes",
+        "status"
+      ],
+      "required": [
+        "content_id",
+        "estimated_bytes",
+        "status"
+      ]
+    },
+    "StorageReclaimPreviewResponse": {
+      "fields": [
+        "estimated_reclaimable_bytes",
+        "items"
+      ],
+      "required": [
+        "estimated_reclaimable_bytes",
+        "items"
       ]
     },
     "StorageReferencingUserListResponse": {
