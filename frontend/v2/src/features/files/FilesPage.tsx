@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
+import { useLocation } from "react-router-dom";
 
 import { useToast } from "@/shared/components/toast-context";
 import { BatchFailureDialog, type BatchFailure } from "@/shared/components/BatchFailureDialog";
@@ -49,8 +50,27 @@ const INITIAL_ROOT_QUERY: RootFileQuery = {
   page: 1, pageSize: ROOT_PAGE_SIZE, sort: "created_at", order: "desc", filters: "",
 };
 
+interface HistoryFileLocation {
+  fileId: number;
+  historyId: number;
+}
+
+function parseLocationId(value: string | null): number {
+  return /^[1-9]\d*$/.test(value ?? "") ? Number(value) : NaN;
+}
+
+function historyFileLocation(search: string): HistoryFileLocation | null {
+  const params = new URLSearchParams(search);
+  const fileId = parseLocationId(params.get("locate_id"));
+  const historyId = parseLocationId(params.get("locate_history_id"));
+  return Number.isSafeInteger(fileId) && Number.isSafeInteger(historyId)
+    ? { fileId, historyId }
+    : null;
+}
+
 export function FilesPage() {
   const { showToast, showConfirm } = useToast();
+  const { search: routeSearch } = useLocation();
   const [files, setFiles] = useState<FileView[]>([]);
   const [typeOptions, setTypeOptions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -61,6 +81,7 @@ export function FilesPage() {
   const [rootQuery, setRootQuery] = useState(INITIAL_ROOT_QUERY);
   const rootQueryRef = useRef(rootQuery);
   const rootRequestIdRef = useRef(0);
+  const historyRetryRef = useRef<HistoryFileLocation | null>(null);
   const { page: currentPage, pageSize, sort: sortField, order: sortOrder } = rootQuery;
 
   // Search state（toolbar 是唯一输入源；弹窗只展示结果）
@@ -199,6 +220,7 @@ export function FilesPage() {
 
   const loadFiles = useCallback(async (query = rootQueryRef.current) => {
     const id = ++rootRequestIdRef.current;
+    historyRetryRef.current = null;
     rootQueryRef.current = query;
     setRootQuery(query);
     clearRootSelection();
@@ -220,14 +242,6 @@ export function FilesPage() {
       if (id === rootRequestIdRef.current) setLoading(false);
     }
   }, [applyRootPage, clearRootSelection]);
-
-  useEffect(() => {
-    void loadFiles();
-    return () => {
-      rootRequestIdRef.current += 1;
-      window.clearTimeout(rootHighlightTimeout.current);
-    };
-  }, [loadFiles]);
 
   const changeFilters = (next: FilterCondition[]) => {
     setConditions(next);
@@ -355,40 +369,74 @@ export function FilesPage() {
     }
   }, [browseContext, showToast, loadBrowsePage, clearRootSelection, clearBrowseSelection]);
 
-  const locateRootFile = async (fileId: number, trigger: Element) => {
+  const locateRootFile = useCallback(async (source: HistoryFileLocation | { fileId: number; trigger: Element }) => {
+    const { fileId } = source;
+    const trigger = "trigger" in source ? source.trigger : null;
+    const historyId = "historyId" in source ? source.historyId : undefined;
     const requestId = ++rootRequestIdRef.current;
-    const isCurrent = () => requestId === rootRequestIdRef.current && trigger === searchCloseTargetRef.current;
+    const isCurrent = () => (
+      requestId === rootRequestIdRef.current && (trigger === null || trigger === searchCloseTargetRef.current)
+    );
     let query = rootQueryRef.current;
+    if (historyId !== undefined) {
+      historyRetryRef.current = { fileId, historyId };
+      setLoading(true);
+      setError(null);
+      setHighlightUserFileId(null);
+    }
     try {
-      const response = await fetchFiles(query, fileId).catch((err: unknown) => {
+      const response = await fetchFiles(query, fileId, historyId).catch((err: unknown) => {
         if (!(err instanceof ApiRequestError) || err.status !== 404 || !query.filters || !isCurrent()) throw err;
         query = { ...query, filters: "" };
-        return fetchFiles(query, fileId);
+        return fetchFiles(query, fileId, historyId);
       });
       if (!isCurrent()) return;
       if (!response.items.some((file) => file.id === fileId)) {
-        showToast("定位失败：未在当前列表找到该文件", "error");
-        return;
+        throw new Error("未在当前列表找到该文件");
       }
-      if (browseContext) clearBrowseState();
+      clearBrowseState();
       if (query.filters !== rootQueryRef.current.filters) setConditions([]);
+      historyRetryRef.current = null;
       setError(null);
       applyRootPage(response, query);
       setHighlightUserFileId(fileId);
       window.clearTimeout(rootHighlightTimeout.current);
       rootHighlightTimeout.current = window.setTimeout(() => setHighlightUserFileId(null), LOCATE_HIGHLIGHT_MS);
-      requestModalClose(trigger);
+      if (trigger !== null) requestModalClose(trigger);
     } catch (err) {
-      if (isCurrent()) showToast(`定位失败：${errorMessage(err, "读取文件失败")}`, "error");
+      if (!isCurrent()) return;
+      if (historyId !== undefined) {
+        setError(err instanceof ApiRequestError && err.status === 404 ? "文件已移除" : "加载文件失败");
+        return;
+      }
+      showToast(`定位失败：${errorMessage(err, "读取文件失败")}`, "error");
     } finally {
       if (requestId === rootRequestIdRef.current) setLoading(false);
     }
+  }, [applyRootPage, clearBrowseState, showToast]);
+
+  useEffect(() => {
+    const target = historyFileLocation(routeSearch);
+    void (target ? locateRootFile(target) : loadFiles());
+    return () => {
+      rootRequestIdRef.current += 1;
+      window.clearTimeout(rootHighlightTimeout.current);
+    };
+  }, [loadFiles, locateRootFile, routeSearch]);
+
+  const retryRootPage = () => {
+    const target = historyRetryRef.current;
+    if (target) {
+      void locateRootFile(target);
+      return;
+    }
+    void loadFiles();
   };
 
   const handleLocate = (item: SearchHitView, trigger: Element) => {
     searchCloseTargetRef.current = trigger;
     if (item.entryPath === null) {
-      void locateRootFile(item.userFileId, trigger);
+      void locateRootFile({ fileId: item.userFileId, trigger });
       return;
     }
     void locateInsideFolder(item, trigger);
@@ -731,7 +779,7 @@ export function FilesPage() {
   };
 
   const handlePackTaskComplete = useCallback(() => {
-    void loadFiles();
+    if (!historyRetryRef.current) void loadFiles();
   }, [loadFiles]);
 
   const hasBulkSelection = isInsideFolder ? selectedBrowseFiles.size > 0 : !loading && !error && selectedFiles.size > 0;
@@ -803,7 +851,7 @@ export function FilesPage() {
             sortedFiles={files}
             filteredEmpty={activeFilterCount > 0}
             onClearFilter={() => changeFilters([])}
-            onRetry={() => { void loadFiles(); }}
+            onRetry={retryRootPage}
             selectedFiles={selectedFiles}
             renaming={renaming}
             newName={newName}

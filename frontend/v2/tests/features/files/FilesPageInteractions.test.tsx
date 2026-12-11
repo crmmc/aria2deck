@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { gsap } from "gsap";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { FilesPage } from "@/features/files/FilesPage";
@@ -86,9 +86,9 @@ function setup(handler: Handler): void {
   });
 }
 
-function renderPage() {
+function renderPage(path = "/files") {
   return render(
-    <MemoryRouter initialEntries={["/files"]}>
+    <MemoryRouter initialEntries={[path]}>
       <AppProviders>
         <FilesPage />
       </AppProviders>
@@ -521,6 +521,95 @@ describe("FilesPage 搜索定位", () => {
     await screen.findByText("搜索 “x”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
     expect(await screen.findByText("定位失败: 读取失败")).toBeInTheDocument();
+  });
+});
+
+describe("FilesPage 历史定位", () => {
+  it("加载失败后用同一个历史和文件 ID 重试，并定位到目录条目", async () => {
+    const requested: string[] = [];
+    setup((url) => {
+      if (!url.startsWith("/api/v2/files?")) return { items: [] };
+      requested.push(url);
+      if (requested.length === 1) return json(500, { error: { code: "internal_error", message: "服务器错误" } });
+      return filesEnvelope([fileItem(7, "下载目录", { kind: "directory" })], 25, 2);
+    });
+    renderPage("/files?locate_id=7&locate_history_id=33");
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载文件失败");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("下载目录")).toBeInTheDocument();
+    expect(document.querySelector('[data-file-id="7"]')).toHaveClass("file-locate-highlight");
+    expect(requested).toEqual(Array(2).fill(
+      "/api/v2/files?page=1&page_size=10&sort=created_at&order=desc&locate_id=7&locate_history_id=33",
+    ));
+  });
+
+  it("手机视图将历史定位的目标卡片滚入可视区", async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 500, configurable: true });
+    const scroll = jest.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => undefined);
+    try {
+      setup(() => filesEnvelope([fileItem(7, "下载目录", { kind: "directory" })]));
+      renderPage("/files?locate_id=7&locate_history_id=33");
+      const folder = await screen.findByRole("button", { name: "下载目录" });
+      const card = folder.closest(".mobile-file-card");
+      expect(card).toHaveClass("file-locate-highlight");
+      await waitFor(() => expect(scroll.mock.contexts).toContain(card));
+    } finally {
+      scroll.mockRestore();
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+    }
+  });
+
+  it("历史产物失效时显示移除，并且不高亮同编号的其他文件", async () => {
+    setup(() => json(404, { error: { code: "not_found", message: "文件不存在或不符合筛选条件" } }));
+    renderPage("/files?locate_id=7&locate_history_id=33");
+    expect(await screen.findByRole("alert")).toHaveTextContent("文件已移除");
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
+  });
+
+  it("定位响应缺少目标时显示加载失败", async () => {
+    setup(() => filesEnvelope([fileItem(8, "其他文件.txt")]));
+    renderPage("/files?locate_id=7&locate_history_id=33");
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载文件失败");
+    expect(screen.queryByText("其他文件.txt")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    "/files?locate_id=7",
+    "/files?locate_id=9007199254740992&locate_history_id=33",
+    "/files?locate_id=7&locate_history_id=0",
+  ])("无效参数打开普通根列表 %s", async (path) => {
+    setup(() => filesEnvelope([fileItem(8, "普通文件.txt")]));
+    renderPage(path);
+    expect(await screen.findByText("普通文件.txt")).toBeInTheDocument();
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
+    expect(mockFetch.mock.calls.some(([url]) => String(url).startsWith("/api/v2/files?") && String(url).includes("locate_id="))).toBe(false);
+  });
+
+  it.each([200, 500])("进入新目标后丢弃旧历史定位的迟到响应 (%s)", async (status) => {
+    const first: { resolve?: (value: unknown) => void } = {};
+    setup((url) => {
+      if (url.includes("locate_id=7")) return new Promise((resolve) => { first.resolve = resolve; });
+      return filesEnvelope([fileItem(8, "新的定位.txt")]);
+    });
+    render(
+      <MemoryRouter initialEntries={["/files?locate_id=7&locate_history_id=33"]}>
+        <AppProviders>
+          <Link to="/files?locate_id=8&locate_history_id=34">打开另一个文件</Link>
+          <FilesPage />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(first.resolve).toBeDefined());
+    fireEvent.click(screen.getByRole("link", { name: "打开另一个文件" }));
+    await screen.findByText("新的定位.txt");
+    const response = status === 200
+      ? filesEnvelope([fileItem(7, "旧的定位.txt")])
+      : json(500, { error: { code: "internal_error", message: "旧请求失败" } });
+    await act(async () => first.resolve?.(response));
+    expect(screen.queryByText("旧的定位.txt")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-file-id="8"]')).toHaveClass("file-locate-highlight");
   });
 });
 
@@ -1584,9 +1673,10 @@ describe("FilesPage 跨文件夹定位", () => {
 });
 
 describe("FilesPage 打包任务完成后的刷新", () => {
-  it("活跃打包任务转为完成时重新拉取根列表", async () => {
+  it.each([false, true])("打包完成时保留尚未完成的历史定位 (history=%s)", async (locating) => {
     jest.useFakeTimers();
     let packPolls = 0;
+    let finishLocation: (response: unknown) => void = () => {};
     try {
       mockFetch.mockReset();
       mockFetch.mockImplementation(async (url: string) => {
@@ -1611,10 +1701,13 @@ describe("FilesPage 打包任务完成后的刷新", () => {
             }],
           });
         }
+        if (url.includes("locate_history_id=9")) {
+          return new Promise((resolve) => { finishLocation = resolve; });
+        }
         return json(200, filesEnvelope([fileItem(1, "a.txt")]));
       });
 
-      renderPage();
+      renderPage(locating ? "/files?locate_id=7&locate_history_id=9" : "/files");
       await act(async () => {
         await Promise.resolve();
       });
@@ -1627,6 +1720,13 @@ describe("FilesPage 打包任务完成后的刷新", () => {
         jest.advanceTimersByTime(2000);
         await Promise.resolve();
       });
+      if (locating) {
+        expect(packPolls).toBeGreaterThan(1);
+        expect(listCalls()).toBe(before);
+        await act(async () => finishLocation(json(200, filesEnvelope([fileItem(7, "历史目标.txt")]))));
+        expect(screen.getByText("历史目标.txt")).toBeInTheDocument();
+        return;
+      }
       await waitFor(() => expect(listCalls()).toBeGreaterThan(before));
     } finally {
       jest.useRealTimers();

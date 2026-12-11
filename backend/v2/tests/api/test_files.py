@@ -311,6 +311,10 @@ def test_root_files_sort_filter_and_locate_use_the_same_owned_collection(
     {"sort": "storage_path"}, {"order": "random"}, {"type_eq": ""},
     {"type_ne": ""}, {"type_ne": "x" * 401}, {"size_gte": -1},
     {"size_lt": 2**63}, {"locate_id": 0}, {"locate_id": 2**63},
+    {"locate_history_id": 0}, {"locate_history_id": 2**63},
+    {"locate_history_id": 1},
+    {"locate_history_id": 1, "locate_id": 1, "search": "x"},
+    {"locate_history_id": 1, "locate_id": 1, "scope": 1},
 ])
 def test_root_files_rejects_invalid_read_parameters(
     client: TestClient, params: dict[str, str | int],

@@ -257,6 +257,7 @@
       },
       "get": {
         "parameters": [
+          "locate_history_id",
           "locate_id",
           "order",
           "page",
@@ -347,7 +348,7 @@
           "status"
         ],
         "responses": {
-          "200": "TaskListResponse",
+          "200": "HistoryListResponse",
           "401": "ErrorResponse",
           "422": "ErrorResponse",
           "429": "ErrorResponse",
@@ -1201,6 +1202,60 @@
       "required": [
         "hits",
         "truncated"
+      ]
+    },
+    "HistoryItemResponse": {
+      "fields": [
+        "completed_bytes",
+        "created_at_ms",
+        "download_speed",
+        "error_code",
+        "error_message",
+        "finished_at_ms",
+        "id",
+        "name",
+        "reserved_bytes",
+        "retryable",
+        "status",
+        "status_label",
+        "total_bytes",
+        "updated_at_ms",
+        "upload_speed",
+        "uri",
+        "user_file_id"
+      ],
+      "required": [
+        "completed_bytes",
+        "created_at_ms",
+        "download_speed",
+        "error_code",
+        "error_message",
+        "finished_at_ms",
+        "id",
+        "name",
+        "reserved_bytes",
+        "retryable",
+        "status",
+        "status_label",
+        "total_bytes",
+        "updated_at_ms",
+        "upload_speed",
+        "uri",
+        "user_file_id"
+      ]
+    },
+    "HistoryListResponse": {
+      "fields": [
+        "items",
+        "page",
+        "page_size",
+        "total"
+      ],
+      "required": [
+        "items",
+        "page",
+        "page_size",
+        "total"
       ]
     },
     "LiveResponse": {

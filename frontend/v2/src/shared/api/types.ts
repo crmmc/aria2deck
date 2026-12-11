@@ -79,6 +79,16 @@ export interface TaskListResponse {
   page_size: number;
 }
 
+export interface HistoryItemResponse extends Omit<
+  TaskResponse, "peer_count" | "connection_count" | "files" | "observation_fresh"
+> {
+  user_file_id: number | null;
+}
+
+export interface HistoryListResponse extends Omit<TaskListResponse, "items"> {
+  items: HistoryItemResponse[];
+}
+
 export interface TaskStatusCountsResponse {
   queued: number;
   active: number;

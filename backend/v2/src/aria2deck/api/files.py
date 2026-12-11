@@ -198,11 +198,14 @@ async def list_files(
     size_gte: int | None = Query(default=None, ge=0, le=_SQLITE_INTEGER_MAX),
     size_lt: int | None = Query(default=None, ge=0, le=_SQLITE_INTEGER_MAX),
     locate_id: int | None = Query(default=None, ge=1, le=_SQLITE_INTEGER_MAX),
+    locate_history_id: int | None = Query(default=None, ge=1, le=_SQLITE_INTEGER_MAX),
     principal: Principal = Depends(required_principal),
     service: LibraryQueryService = Depends(library_queries),
     queries: DownloadQueryService = Depends(download_queries),
     limiter: RateLimiter = Depends(rate_limiter),
 ) -> FileListResponse | FileSearchResponse:
+    if locate_history_id is not None and (locate_id is None or search is not None or scope is not None):
+        raise DomainError(ErrorCode.INVALID_INPUT, "历史定位必须指定文件，并使用根列表")
     if search is not None:
         limiter.check_file_search(user_id=principal.user.id)
         hits, truncated = await service.search(
@@ -227,6 +230,7 @@ async def list_files(
             page=page, page_size=page_size, sort=sort, order=order,
             type_eq=type_eq, type_ne=tuple(type_ne or ()),
             size_gte=size_gte, size_lt=size_lt, locate_id=locate_id,
+            locate_history_id=locate_history_id,
         ),
     )
     return FileListResponse(

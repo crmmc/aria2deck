@@ -206,7 +206,7 @@ class TaskFileResponse(BaseModel):
     selected: bool
 
 
-class TaskResponse(BaseModel):
+class TaskSummaryResponse(BaseModel):
     id: int
     status: SubscriptionStatus
     status_label: str
@@ -216,10 +216,6 @@ class TaskResponse(BaseModel):
     completed_bytes: int
     download_speed: int
     upload_speed: int
-    peer_count: int
-    connection_count: int
-    files: list[TaskFileResponse]
-    observation_fresh: bool
     reserved_bytes: int
     error_code: str | None
     error_message: str = Field(description="error_code 对应的中文原因；无错误时为空串")
@@ -229,8 +225,26 @@ class TaskResponse(BaseModel):
     finished_at_ms: int | None
 
 
+class TaskResponse(TaskSummaryResponse):
+    peer_count: int
+    connection_count: int
+    files: list[TaskFileResponse]
+    observation_fresh: bool
+
+
 class TaskListResponse(BaseModel):
     items: list[TaskResponse]
+    total: int
+    page: int
+    page_size: int
+
+
+class HistoryItemResponse(TaskSummaryResponse):
+    user_file_id: int | None
+
+
+class HistoryListResponse(BaseModel):
+    items: list[HistoryItemResponse]
     total: int
     page: int
     page_size: int

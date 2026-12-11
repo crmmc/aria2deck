@@ -51,6 +51,7 @@ def seed_task(
     attempt_id: int | None = None,
     created_at_ms: int | None = None,
     error_code: str | None = None,
+    completed_content_id: int | None = None,
 ) -> tuple[int, int]:
     async def write() -> tuple[int, int]:
         # 默认使用当前时间：1970 时间戳会被历史保留 worker 立即过期，与断言竞态（已知坑）。
@@ -84,7 +85,7 @@ def seed_task(
                     await uow.connection.execute(
                         update(download_attempts)
                         .where(download_attempts.c.id == current_attempt_id)
-                        .values(completed_length=completed_bytes)
+                        .values(completed_length=completed_bytes, completed_content_id=completed_content_id)
                     )
                 subscription_id = await repository.create_subscription(
                     attempt_id=current_attempt_id,

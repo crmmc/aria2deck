@@ -151,6 +151,7 @@ class RootFileQuery:
     size_gte: int | None = None
     size_lt: int | None = None
     locate_id: int | None = None
+    locate_history_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

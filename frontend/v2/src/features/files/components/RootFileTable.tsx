@@ -111,7 +111,7 @@ function RootFileMobileList({
       {sortedFiles.map((file, index) => {
         const isHighlighted = highlightUserFileId != null && file.id === highlightUserFileId;
         return (
-          <div key={file.id} className={`mobile-file-card${isHighlighted ? " file-locate-highlight" : ""}`} aria-current={isHighlighted ? "true" : undefined}>
+          <div key={file.id} data-file-id={file.id} className={`mobile-file-card${isHighlighted ? " file-locate-highlight" : ""}`} aria-current={isHighlighted ? "true" : undefined}>
             <div className="card-header">
               <input type="checkbox" checked={selectedFiles.has(file.id)} onChange={(event) => onToggleFileSelection(file.id, isShiftClick(event.nativeEvent))} data-select-index={index} className="checkbox-sm cursor-pointer" aria-label={`选择 ${file.name}`} />
               <div className="file-title">

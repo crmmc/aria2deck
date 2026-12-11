@@ -1,8 +1,8 @@
 /**
- * H1 历史视图模型：V2 TaskResponse（历史分页项）→ 归档参考 HistoryCard 视图。
+ * H1 历史视图模型：V2 HistoryItemResponse → HistoryCard 视图。
  * C13：cancelled/expired 集中映射到 归档参考 既有展示语义；C16 错误原因取后端中文映射，前端不编造文本。
  */
-import type { TaskResponse } from "@/shared/api/types";
+import type { HistoryItemResponse } from "@/shared/api/types";
 
 export type HistoryResult = "completed" | "cancelled" | "failed";
 
@@ -16,16 +16,17 @@ export interface HistoryRecordView {
   reason: string | null;
   retryable: boolean;
   uri: string | null;
+  userFileId: number | null;
 }
 
 /** C13：expired 归到失败展示（归档参考 无 expired 枚举）。 */
-export function toHistoryResult(status: TaskResponse["status"]): HistoryResult {
+export function toHistoryResult(status: HistoryItemResponse["status"]): HistoryResult {
   if (status === "completed") return "completed";
   if (status === "cancelled") return "cancelled";
   return "failed";
 }
 
-export function toHistoryRecordView(item: TaskResponse): HistoryRecordView {
+export function toHistoryRecordView(item: HistoryItemResponse): HistoryRecordView {
   return {
     id: item.id,
     taskName: item.name || "未知文件",
@@ -37,6 +38,7 @@ export function toHistoryRecordView(item: TaskResponse): HistoryRecordView {
     reason: item.error_message || (item.error_code ? "下载失败" : null),
     retryable: item.retryable,
     uri: item.uri,
+    userFileId: item.user_file_id,
   };
 }
 

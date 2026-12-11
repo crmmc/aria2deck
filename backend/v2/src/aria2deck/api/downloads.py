@@ -22,6 +22,8 @@ from ..domain.quota import available_user_bytes
 from .contracts import (
     DiskSpaceResponse,
     ErrorBody,
+    HistoryItemResponse,
+    HistoryListResponse,
     TaskActionRequest,
     TaskBatchCreateRequest,
     TaskBatchResponse,
@@ -275,7 +277,7 @@ async def retry_task(
 
 @router.get(
     "/history",
-    response_model=TaskListResponse,
+    response_model=HistoryListResponse,
     responses=error_responses(401, 422, 429, 500),
 )
 async def list_history(
@@ -285,7 +287,7 @@ async def list_history(
     q: str = Query(default="", max_length=200),
     principal: Principal = Depends(required_principal),
     service: HistoryService = Depends(download_history),
-) -> TaskListResponse:
+) -> HistoryListResponse:
     result = await service.list_history(
         user_id=principal.user.id,
         status=status,
@@ -293,8 +295,13 @@ async def list_history(
         page=page,
         page_size=page_size,
     )
-    return TaskListResponse(
-        items=[_task(task) for task in result.items],
+    return HistoryListResponse(
+        items=[
+            HistoryItemResponse.model_validate(
+                task_message(item.task).payload | {"user_file_id": item.user_file_id}
+            )
+            for item in result.items
+        ],
         total=result.total,
         page=result.page,
         page_size=result.page_size,

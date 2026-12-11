@@ -446,6 +446,15 @@ class DownloadRepository:
         )
         return [self._task(row) for row in result.mappings().all()]
 
+    async def user_file_ids_for_contents(
+        self, *, user_id: int, content_ids: set[int]
+    ) -> dict[int, int]:
+        rows = await self.connection.execute(
+            select(user_files.c.content_id, user_files.c.id)
+            .where(user_files.c.user_id == user_id, user_files.c.content_id.in_(content_ids))
+        )
+        return {int(row.content_id): int(row.id) for row in rows}
+
     async def count_tasks_by_status(self, *, user_id: int) -> dict[SubscriptionStatus, int]:
         """按投影口径的有效状态分组计数：SQL 只回聚合行，不回任务明细。
 

@@ -58,6 +58,11 @@ class Repository:
         start = (page - 1) * page_size
         return rows[start : start + page_size], len(rows)
 
+    async def user_file_ids_for_contents(
+        self, *, user_id: int, content_ids: set[int]
+    ) -> dict[int, int]:
+        pytest.fail("本组测试的历史记录没有产物，不应查询个人文件")
+
     async def delete_history(self, *, user_id: int, task_id: int, now_ms: int) -> bool:
         for item in self.records:
             if item.id == task_id:
@@ -100,13 +105,13 @@ async def test_history_query_filters_searches_and_pages_terminal_records() -> No
     page = await service.list_history(user_id=1, status=None, search="", page=1, page_size=1)
     assert page.total == 2
     # 历史默认 updated_at desc：record(2) 的 updated_at_ms 更靠后。
-    assert [item.id for item in page.items] == [2]
+    assert [(item.task.id, item.user_file_id) for item in page.items] == [(2, None)]
     second = await service.list_history(user_id=1, status=None, search="", page=2, page_size=1)
-    assert [item.id for item in second.items] == [1]
+    assert [(item.task.id, item.user_file_id) for item in second.items] == [(1, None)]
     failed = await service.list_history(user_id=1, status=SubscriptionStatus.FAILED, search="", page=1, page_size=20)
-    assert [item.id for item in failed.items] == [2]
+    assert [item.task.id for item in failed.items] == [2]
     by_uri = await service.list_history(user_id=1, status=None, search="archive", page=1, page_size=20)
-    assert [item.id for item in by_uri.items] == [2]
+    assert [item.task.id for item in by_uri.items] == [2]
     with pytest.raises(DomainError):
         await service.list_history(user_id=1, status=SubscriptionStatus.ACTIVE, search="", page=1, page_size=20)
 

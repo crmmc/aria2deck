@@ -25,13 +25,18 @@ export interface RootFileQuery {
   filters: string;
 }
 
-export function fetchFiles(query: RootFileQuery, locateId?: number): Promise<FileListResponse> {
+export function fetchFiles(
+  query: RootFileQuery,
+  locateId?: number,
+  locateHistoryId?: number,
+): Promise<FileListResponse> {
   const params = new URLSearchParams(query.filters);
   params.set("page", String(query.page));
   params.set("page_size", String(query.pageSize));
   params.set("sort", query.sort);
   params.set("order", query.order);
   if (locateId !== undefined) params.set("locate_id", String(locateId));
+  if (locateHistoryId !== undefined) params.set("locate_history_id", String(locateHistoryId));
   return api.get<FileListResponse>(`/api/v2/files?${params.toString()}`);
 }
 

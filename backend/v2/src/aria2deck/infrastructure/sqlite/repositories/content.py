@@ -29,7 +29,12 @@ from ....domain.content import (
     normalize_relative_path,
     validate_display_name,
 )
-from ....domain.downloads import LIVE_SUBSCRIPTION_STATUSES
+from ....domain.downloads import (
+    LIVE_SUBSCRIPTION_STATUSES,
+    AttemptStatus,
+    SubscriptionStatus,
+    effective_task_status,
+)
 from ....domain.errors import DomainError, ErrorCode
 from ....domain.packs import (
     PACK_OUTPUT_DELETED_ERROR_CODE,
@@ -207,6 +212,26 @@ class ContentRepository:
             content_objects.c.digest,
         )
 
+    async def _completed_history_content(self, *, user_id: int, task_id: int) -> int:
+        result = await self.connection.execute(
+            select(
+                task_subscriptions.c.status.label("subscription_status"),
+                download_attempts.c.status.label("attempt_status"),
+                download_attempts.c.completed_content_id,
+            )
+            .join_from(
+                task_subscriptions, download_attempts,
+                task_subscriptions.c.attempt_id == download_attempts.c.id,
+            )
+            .where(task_subscriptions.c.user_id == user_id, task_subscriptions.c.id == task_id)
+        )
+        row = result.one_or_none()
+        if row is not None and row.completed_content_id is not None and effective_task_status(
+            SubscriptionStatus(row.subscription_status), AttemptStatus(row.attempt_status)
+        ) is SubscriptionStatus.COMPLETED:
+            return int(row.completed_content_id)
+        raise DomainError(ErrorCode.NOT_FOUND, "文件不存在或不符合筛选条件")
+
     async def list_user_files(
         self, *, user_id: int, query: RootFileQuery
     ) -> RootFilePage:
@@ -244,12 +269,19 @@ class ContentRepository:
         page = query.page
         if query.locate_id is not None:
             ranked = (
-                select(user_files.c.id, func.row_number().over(order_by=order).label("position"))
+                select(
+                    user_files.c.id, user_files.c.content_id,
+                    func.row_number().over(order_by=order).label("position"),
+                )
                 .select_from(join).where(*filters).subquery()
             )
-            position = (await self.connection.execute(
-                select(ranked.c.position).where(ranked.c.id == query.locate_id)
-            )).scalar_one_or_none()
+            target = select(ranked.c.position).where(ranked.c.id == query.locate_id)
+            if query.locate_history_id is not None:
+                content_id = await self._completed_history_content(
+                    user_id=user_id, task_id=query.locate_history_id
+                )
+                target = target.where(ranked.c.content_id == content_id)
+            position = (await self.connection.execute(target)).scalar_one_or_none()
             if position is None:
                 raise DomainError(ErrorCode.NOT_FOUND, "文件不存在或不符合筛选条件")
             page = (int(position) - 1) // query.page_size + 1

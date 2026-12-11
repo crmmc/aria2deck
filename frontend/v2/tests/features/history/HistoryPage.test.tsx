@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
+import { FilesPage } from "@/features/files/FilesPage";
 import { HistoryPage } from "@/features/history/HistoryPage";
 import { sortHistoryRecords, type HistoryRecordView } from "@/features/history/model";
-import type { TaskResponse, UserResponse } from "@/shared/api/types";
+import type { HistoryItemResponse, UserResponse } from "@/shared/api/types";
 import * as toastContext from "@/shared/components/toast-context";
 
 const mockFetch = jest.fn();
@@ -17,14 +19,18 @@ const ME: UserResponse = {
   used_bytes: 0, reserved_bytes: 0, available_bytes: 1,
 };
 
-function historyItem(id: number, status: TaskResponse["status"] = "completed", overrides: Partial<TaskResponse> = {}): TaskResponse {
+function historyItem(
+  id: number,
+  status: HistoryItemResponse["status"] = "completed",
+  overrides: Partial<HistoryItemResponse> = {},
+): HistoryItemResponse {
   return {
     id, status, status_label: status === "completed" ? "已完成" : status === "cancelled" ? "已取消" : "已失败",
     name: `item-${id}.zip`, uri: `https://example.com/${id}.zip`,
     total_bytes: 100, completed_bytes: 100, download_speed: 0, upload_speed: 0,
-    peer_count: 0, connection_count: 0, files: [], observation_fresh: true,
     reserved_bytes: 0, error_code: null, error_message: "", retryable: false,
     created_at_ms: id, updated_at_ms: id, finished_at_ms: 1700000000000 + id,
+    user_file_id: null,
     ...overrides,
   };
 }
@@ -33,7 +39,7 @@ function json(status: number, body: unknown): unknown {
   return { status, ok: status >= 200 && status < 300, json: () => Promise.resolve(body) };
 }
 
-function listEnvelope(items: TaskResponse[], total = items.length): unknown {
+function listEnvelope(items: HistoryItemResponse[], total = items.length): unknown {
   return { items, total, page: 1, page_size: 20 };
 }
 
@@ -994,6 +1000,7 @@ describe("sortHistoryRecords（V1 排序口径）", () => {
     reason: null,
     retryable: false,
     uri: null,
+    userFileId: null,
   });
 
   it("按 created_at_ms 降序、id 降序排列", () => {
@@ -1004,6 +1011,62 @@ describe("sortHistoryRecords（V1 排序口径）", () => {
 });
 
 describe("HistoryCard 交互分支", () => {
+  it("从历史用键盘打开已改名的产物，并按文件 ID 高亮目标", async () => {
+    const user = userEvent.setup();
+    const clipboard = jest.spyOn(navigator.clipboard, "writeText");
+    setup((url) => {
+      if (url.startsWith("/api/v2/history?")) {
+        return listEnvelope([historyItem(19, "completed", { user_file_id: 5 })]);
+      }
+      if (url.startsWith("/api/v2/files?")) {
+        return {
+          items: [
+            { id: 8, display_name: "item-19.zip", kind: "file", size: 10, created_at_ms: 2, file_type: "zip" },
+            { id: 5, display_name: "已改名.zip", kind: "file", size: 12, created_at_ms: 1, file_type: "zip" },
+          ],
+          type_options: ["zip"], total: 12, page: 2, page_size: 10,
+          space: { quota_bytes: 100, used_bytes: 12, reserved_bytes: 0, available_bytes: 88, limited: false },
+        };
+      }
+      return { items: [] };
+    });
+    render(
+      <MemoryRouter initialEntries={["/history"]}>
+        <AppProviders>
+          <Routes>
+            <Route path="/history" element={<HistoryPage />} />
+            <Route path="/files" element={<FilesPage />} />
+          </Routes>
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    const link = await screen.findByRole("link", { name: "查看文件" });
+    expect(link).toHaveAttribute("href", "/files?locate_id=5&locate_history_id=19");
+    link.focus();
+    await user.keyboard("{Enter}");
+    await screen.findByText("已改名.zip");
+    expect(document.querySelector('[data-file-id="5"]')).toHaveClass("file-locate-highlight");
+    expect(document.querySelector('[data-file-id="8"]')).not.toHaveClass("file-locate-highlight");
+    expect(screen.getByRole("button", { name: "上一页" })).toBeEnabled();
+    expect(clipboard).not.toHaveBeenCalled();
+    const filesRequests = mockFetch.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/v2/files?"));
+    expect(filesRequests).toEqual([
+      "/api/v2/files?page=1&page_size=10&sort=created_at&order=desc&locate_id=5&locate_history_id=19",
+    ]);
+  });
+
+  it("已完成但文件缺失时显示移除，其他终态没有文件入口", async () => {
+    setup(() => listEnvelope([
+      historyItem(1),
+      historyItem(2, "failed"),
+      historyItem(3, "cancelled"),
+      historyItem(4, "expired"),
+    ]));
+    renderPage();
+    expect(await screen.findByText("文件已移除")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看文件" })).not.toBeInTheDocument();
+  });
+
   it("uri 为空时不渲染可复制区域", async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
