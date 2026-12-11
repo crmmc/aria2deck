@@ -25,7 +25,7 @@ router = APIRouter(prefix="/api/v2", tags=["shares"])
 
 
 def _share(view: ShareView) -> ShareItemResponse:
-    return ShareItemResponse(
+    fields = ShareItemResponse(
         id=view.id,
         code=view.code,
         file_name=view.file_name,
@@ -38,6 +38,9 @@ def _share(view: ShareView) -> ShareItemResponse:
         created_at_ms=view.created_at_ms,
         has_password=view.has_password,
     )
+    if view.member_count is not None:
+        fields.member_count = view.member_count
+    return fields
 
 
 def _batch(items: list[ShareBatchItem]) -> ShareBatchResponse:
@@ -63,6 +66,7 @@ def _batch(items: list[ShareBatchItem]) -> ShareBatchResponse:
 @router.post(
     "/shares",
     response_model=ShareCreatedResponse,
+    response_model_exclude_unset=True,
     status_code=201,
     responses=error_responses(401, 404, 409, 422, 429, 500),
 )
@@ -76,16 +80,18 @@ async def create_share(
     created = await service.create(
         principal.user.id,
         user_file_id=payload.user_file_id,
+        user_file_ids=payload.user_file_ids,
         expires_in_seconds=payload.expires_in_seconds,
         max_downloads=payload.max_downloads,
         password=payload.password,
     )
-    return ShareCreatedResponse(**_share(created.view).model_dump())
+    return ShareCreatedResponse(**_share(created.view).model_dump(exclude_unset=True))
 
 
 @router.get(
     "/shares",
     response_model=ShareListResponse,
+    response_model_exclude_unset=True,
     responses=error_responses(401, 422, 429, 500),
 )
 async def list_shares(

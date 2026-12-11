@@ -4,9 +4,10 @@ import type { ShareInfoView } from "../model";
 
 type ShareHeaderProps = {
   shareInfo: ShareInfoView;
+  isGroup?: boolean;
 };
 
-export function ShareHeader({ shareInfo }: ShareHeaderProps) {
+export function ShareHeader({ shareInfo, isGroup }: ShareHeaderProps) {
   return (
     <div className="row mb-6">
       <div className="text-3xl">{shareInfo.is_directory ? "📁" : "📄"}</div>
@@ -14,7 +15,7 @@ export function ShareHeader({ shareInfo }: ShareHeaderProps) {
         <h2 className="text-lg mb-1" style={{ wordBreak: "break-all", margin: 0 }}>
           {shareInfo.file_name}
         </h2>
-        <p className="muted">{formatBytes(shareInfo.file_size)}</p>
+        {!isGroup && <p className="muted">{formatBytes(shareInfo.file_size)}</p>}
       </div>
     </div>
   );

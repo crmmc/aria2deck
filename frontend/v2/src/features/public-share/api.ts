@@ -2,6 +2,7 @@ import { api } from "@/shared/api/client";
 import type {
   PublicEntryListResponse,
   PublicShareInfoResponse,
+  PublicShareMembersResponse,
   ShareVerifyResponse,
 } from "@/shared/api/types";
 
@@ -33,5 +34,12 @@ export function browseShare(
   return api.get<PublicEntryListResponse>(
     `/api/s/${encodeURIComponent(code)}/entries?${query.toString()}`,
     token === "" ? undefined : { headers: { Authorization: `Bearer ${token}` } },
+  );
+}
+
+export function fetchShareMembers(code: string, token: string): Promise<PublicShareMembersResponse> {
+  return api.get<PublicShareMembersResponse>(
+    `/api/s/${encodeURIComponent(code)}/members`,
+    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
   );
 }

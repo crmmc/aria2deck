@@ -16,6 +16,7 @@ from .models import (
     PublicShareEntryView,
     PublicShareInfoView,
     ShareEntryBreadcrumb,
+    ShareMemberView,
     ShareRecord,
 )
 from .tokens import ShareAccessTokenStore
@@ -23,6 +24,10 @@ from .tokens import ShareAccessTokenStore
 
 class ShareRepositoryPort(Protocol):
     async def find_share_by_code(self, code: str) -> ShareRecord | None: ...
+
+    async def list_members(self, share_id: int) -> list[ShareMemberView]: ...
+
+    async def member_file_id(self, share_id: int, member_id: int) -> int: ...
 
     async def increment_download_count(
         self, share_id: int, *, expected_count: int, now_ms: int
@@ -71,6 +76,12 @@ class PublicShareService:
 
     async def info(self, code: str) -> PublicShareInfoView:
         record = await self._active_share(code)
+        if record.file_kind == "group":
+            return PublicShareInfoView(
+                file_name=record.file_name, file_size=0, file_kind=record.file_kind,
+                has_password=record.password_hash is not None, expires_at_ms=record.expires_at_ms,
+                max_downloads=None, download_count=0,
+            )
         async with self.uow_factory() as uow:
             file_record = await self._owned_file(self.content_repository_factory(uow), record)
         if file_record is None:  # pragma: no cover
@@ -92,6 +103,15 @@ class PublicShareService:
         record = await self._active_share(code)
         require_password(record.password_hash, code, password)
         return self.tokens.issue(code)
+
+    async def members(self, code: str, token: str) -> list[ShareMemberView]:
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            record = await self._require_active(repository, code)
+            self._require_token(record, token)
+            if record.file_kind != "group":
+                raise DomainError(ErrorCode.INVALID_INPUT, "该分享不包含文件组")
+            return await repository.list_members(record.id)
 
     async def browse(
         self, code: str, token: str | None, path: str, page: int, page_size: int
@@ -133,10 +153,15 @@ class PublicShareService:
         range_header: str | None,
         *,
         count_request: bool = True,
+        member_id: str | None = None,
     ) -> PublicShareDownload:
         now_ms = self.clock_ms()
         record = await self._active_share(code)
         self._require_token(record, token)
+        if record.file_kind == "group":
+            return await self._download_group(code, token, member_id, path, range_header)
+        if member_id is not None:
+            raise DomainError(ErrorCode.INVALID_INPUT, "该分享不包含文件组")
         async with self.uow_factory() as uow:
             content = self.content_repository_factory(uow)
             file_record = await self._owned_file(content, record)
@@ -180,13 +205,46 @@ class PublicShareService:
             ),
         )
 
-    async def _active_share(self, code: str) -> ShareRecord:
+    async def _download_group(
+        self, code: str, token: str | None, member_id: str | None, path: str | None,
+        range_header: str | None,
+    ) -> PublicShareDownload:
+        if path:
+            raise DomainError(ErrorCode.INVALID_INPUT, "多文件分享不支持子路径")
+        if member_id is None or len(member_id) > 3 or not member_id.isascii() or not member_id.isdecimal():
+            raise DomainError(ErrorCode.INVALID_INPUT, "请选择要下载的分享文件")
+        ordinal = int(member_id)
+        if not 1 <= ordinal <= 100:
+            raise DomainError(ErrorCode.INVALID_INPUT, "分享文件编号无效")
         async with self.uow_factory() as uow:
-            record = await self.repository_factory(uow).find_share_by_code(code)
+            repository = self.repository_factory(uow)
+            record = await self._require_active(repository, code)
+            self._require_token(record, token)
+            file_id = await repository.member_file_id(record.id, ordinal)
+            content = self.content_repository_factory(uow)
+            file = await content.get_user_file(user_id=record.owner_id, file_id=file_id)
+            now_ms = self.clock_ms()
+            decision = plan_share_download(record.as_domain(), now_ms=now_ms, size=file.size, range_header=range_header)
+            await content.register_download_handoff(file.content_id, now_ms=now_ms, grace_ms=self.handoff_grace_ms)
+        return PublicShareDownload(
+            decision=replace(decision, count_download=False),
+            content_id=file.content_id,
+            target=DownloadTarget(
+                content_id=file.content_id, storage_path=file.storage_path, entry_relative_path=None,
+                display_name=file.display_name, total_size=file.size,
+            ),
+        )
+
+    async def _require_active(self, repository: ShareRepositoryPort, code: str) -> ShareRecord:
+        record = await repository.find_share_by_code(code)
         if record is None:
             raise DomainError(ErrorCode.NOT_FOUND, "分享不存在")
         require_share_available(record.as_domain(), self.clock_ms())
         return record
+
+    async def _active_share(self, code: str) -> ShareRecord:
+        async with self.uow_factory() as uow:
+            return await self._require_active(self.repository_factory(uow), code)
 
     def _require_token(self, record: ShareRecord, token: str | None) -> None:
         # 无密码分享凭分享码直接访问：token 是「过密码门」的证明，无门则无需证明。

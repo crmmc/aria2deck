@@ -80,11 +80,11 @@ export async function issueDownloadLinks(
 }
 
 export async function createShare(
-  userFileId: number,
+  selection: number | number[],
   options: ShareCreateOptions,
 ): Promise<ShareItemResponse> {
   return api.post<ShareItemResponse>("/api/v2/shares", {
-    user_file_id: userFileId,
+    ...(Array.isArray(selection) ? { user_file_ids: selection } : { user_file_id: selection }),
     expires_in_seconds: options.expires_in_seconds ?? null,
     max_downloads: options.max_downloads ?? null,
     password: options.password ?? null,

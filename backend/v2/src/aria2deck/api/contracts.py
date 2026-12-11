@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -661,7 +661,10 @@ class MachineStatsResponse(BaseModel):
 
 class ShareCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    user_file_id: int
+    user_file_id: int | None = None
+    user_file_ids: list[Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]] | None = Field(
+        default=None, min_length=2, max_length=100
+    )
     expires_in_seconds: int | None = Field(default=None, ge=1, le=30 * 24 * 60 * 60)
     max_downloads: int | None = Field(default=None, ge=1, le=10000)
     password: str | None = Field(default=None, min_length=1, max_length=100)
@@ -679,6 +682,7 @@ class ShareItemResponse(BaseModel):
     download_count: int
     created_at_ms: int
     has_password: bool
+    member_count: int | None = None
 
 
 class ShareCreatedResponse(ShareItemResponse):
@@ -722,6 +726,16 @@ class PublicShareInfoResponse(BaseModel):
     expires_at_ms: int | None
     max_downloads: int | None
     download_count: int
+
+
+class PublicShareMemberResponse(BaseModel):
+    member_id: int
+    name: str
+    size: int
+
+
+class PublicShareMembersResponse(BaseModel):
+    items: list[PublicShareMemberResponse]
 
 
 class ShareVerifyRequest(BaseModel):

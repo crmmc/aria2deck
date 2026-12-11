@@ -38,7 +38,7 @@ import { FileToolbar, type BrowseContext, type SortField, type SortOrder } from 
 import { PackDialog } from "./components/PackDialog";
 import { RootFileTable } from "./components/RootFileTable";
 import { PackEntryButton } from "./components/PackEntryButton";
-import { CreateShareDialog } from "./components/CreateShareDialog";
+import { CreateShareDialog, type ShareSelection } from "./components/CreateShareDialog";
 import { DownloadLinksDialog, type DownloadLinksDialogState } from "./components/DownloadLinksDialog";
 import { FilterPopover } from "./components/FilterPopover";
 
@@ -165,7 +165,7 @@ export function FilesPage() {
   );
 
   // Share dialog state
-  const [shareDialogFile, setShareDialogFile] = useState<{ id: number; name: string } | null>(null);
+  const [shareSelection, setShareSelection] = useState<ShareSelection | null>(null);
   // Pack dialog state
   const [packDialogOpen, setPackDialogOpen] = useState(false);
   const [packSize, setPackSize] = useState<number | null>(null);
@@ -868,7 +868,7 @@ export function FilesPage() {
             onStartRename={startRename}
             onEnterFolder={(file) => { void enterFolder(file); }}
             onDownload={(file) => { void handleDownload(file.id); }}
-            onShare={(file) => setShareDialogFile({ id: file.id, name: file.name })}
+            onShare={(file) => setShareSelection({ userFileId: file.id, fileName: file.name })}
             onDelete={(file) => { void handleDelete(file); }}
             formatDate={formatFileDate}
           />
@@ -921,6 +921,22 @@ export function FilesPage() {
             </button>
             {!isInsideFolder && (
               <>
+                {selectedFiles.size >= 2 && (
+                  <>
+                    <button
+                      type="button"
+                      className="button secondary btn-sm"
+                      disabled={rootSelectionHasFolder || isBatchOperating}
+                      aria-describedby={rootSelectionHasFolder ? "group-share-selection-hint" : undefined}
+                      onClick={() => setShareSelection({
+                        userFileIds: files.filter((file) => selectedFiles.has(file.id)).map((file) => file.id),
+                      })}
+                    >
+                      创建分享
+                    </button>
+                    {rootSelectionHasFolder && <span id="group-share-selection-hint">多文件分享只支持普通文件</span>}
+                  </>
+                )}
                 <button
                   type="button"
                   className="button secondary btn-sm"
@@ -1007,11 +1023,10 @@ export function FilesPage() {
         <DownloadLinksDialog state={linksDialog} onClose={() => setLinksDialog(null)} />
       )}
       {/* Share Dialog */}
-      {shareDialogFile && (
+      {shareSelection && (
         <CreateShareDialog
-          userFileId={shareDialogFile.id}
-          fileName={shareDialogFile.name}
-          onClose={() => setShareDialogFile(null)}
+          {...shareSelection}
+          onClose={() => setShareSelection(null)}
         />
       )}
       <BatchFailureDialog failures={batchFailures} onClose={() => setBatchFailures([])} />

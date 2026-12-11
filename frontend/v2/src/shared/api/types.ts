@@ -328,6 +328,7 @@ export interface ShareItemResponse {
   download_count: number;
   created_at_ms: number;
   has_password: boolean;
+  member_count?: number;
 }
 
 export interface ShareListResponse {
@@ -364,6 +365,16 @@ export interface PublicShareInfoResponse {
   expires_at_ms: number | null;
   max_downloads: number | null;
   download_count: number;
+}
+
+export interface PublicShareMember {
+  member_id: number;
+  name: string;
+  size: number;
+}
+
+export interface PublicShareMembersResponse {
+  items: PublicShareMember[];
 }
 
 export interface ShareVerifyResponse {

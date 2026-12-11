@@ -17,7 +17,7 @@ class ShareRecord:
     file_name: str
     file_size: int
     file_kind: str
-    content_key: str
+    content_key: str | None
     password_hash: str | None
     expires_at_ms: int | None
     revoked_at_ms: int | None
@@ -25,6 +25,7 @@ class ShareRecord:
     download_count: int
     created_at_ms: int
     file_pending_delete: bool
+    member_count: int | None = None
 
     def as_domain(self) -> Share:
         return Share(
@@ -62,6 +63,7 @@ class ShareView:
     download_count: int
     created_at_ms: int
     has_password: bool
+    member_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,3 +104,10 @@ class PublicShareDownload:
     decision: DownloadDecision
     content_id: int
     target: DownloadTarget
+
+
+@dataclass(frozen=True, slots=True)
+class ShareMemberView:
+    member_id: int
+    name: str
+    size: int

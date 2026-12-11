@@ -31,6 +31,7 @@
           "Range",
           "authorization",
           "code",
+          "member_id",
           "path"
         ],
         "responses": {
@@ -94,6 +95,23 @@
         ],
         "responses": {
           "200": "PublicShareInfoResponse",
+          "404": "ErrorResponse",
+          "410": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
+    "/api/s/{code}/members": {
+      "get": {
+        "parameters": [
+          "authorization",
+          "code"
+        ],
+        "responses": {
+          "200": "PublicShareMembersResponse",
+          "401": "ErrorResponse",
           "404": "ErrorResponse",
           "410": "ErrorResponse",
           "422": "ErrorResponse",
@@ -1454,6 +1472,26 @@
         "max_downloads"
       ]
     },
+    "PublicShareMemberResponse": {
+      "fields": [
+        "member_id",
+        "name",
+        "size"
+      ],
+      "required": [
+        "member_id",
+        "name",
+        "size"
+      ]
+    },
+    "PublicShareMembersResponse": {
+      "fields": [
+        "items"
+      ],
+      "required": [
+        "items"
+      ]
+    },
     "PublicSiteInfoResponse": {
       "fields": [
         "site_title",
@@ -1742,11 +1780,10 @@
         "expires_in_seconds",
         "max_downloads",
         "password",
-        "user_file_id"
+        "user_file_id",
+        "user_file_ids"
       ],
-      "required": [
-        "user_file_id"
-      ]
+      "required": []
     },
     "ShareCreatedResponse": {
       "fields": [
@@ -1760,6 +1797,7 @@
         "has_password",
         "id",
         "max_downloads",
+        "member_count",
         "status"
       ],
       "required": [
@@ -1788,6 +1826,7 @@
         "has_password",
         "id",
         "max_downloads",
+        "member_count",
         "status"
       ],
       "required": [

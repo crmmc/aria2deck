@@ -2169,3 +2169,32 @@ describe("FilesPage 多选快捷键", () => {
     expect(checkedStates()).toEqual([false, true]);
   });
 });
+
+it("只把当前页选中的普通文件提交为一个分享组", async () => {
+  setup((url) => {
+    if (url === "/api/v2/shares") return json(201, { code: "group-link", has_password: false });
+    if (url.includes("page=2")) return filesEnvelope([fileItem(11, "d.txt"), fileItem(12, "e.txt")], 12, 2);
+    return filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt"), fileItem(3, "folder", { kind: "directory" })], 12);
+  });
+  renderPage();
+  await screen.findByText("a.txt");
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="1"]')!).getByRole("checkbox"));
+  expect(screen.queryByRole("button", { name: "创建分享" })).not.toBeInTheDocument();
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="3"]')!).getByRole("checkbox"));
+  expect(screen.getByRole("button", { name: "创建分享" })).toBeDisabled();
+  expect(screen.getByText("多文件分享只支持普通文件")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("e.txt");
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="12"]')!).getByRole("checkbox"));
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="11"]')!).getByRole("checkbox"));
+  fireEvent.click(screen.getByRole("button", { name: "创建分享" }));
+  const dialog = screen.getByRole("dialog", { name: "创建分享" });
+  expect(within(dialog).queryByLabelText("下载次数限制")).not.toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建分享" }));
+  expect(await screen.findByRole("textbox", { name: "分享链接" })).toHaveValue(`${window.location.origin}/s/group-link`);
+  const requests = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/shares");
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(requests[0][1].body)).toEqual({
+    user_file_ids: [11, 12], expires_in_seconds: 604800, max_downloads: null, password: null,
+  });
+});

@@ -154,3 +154,15 @@ describe("triggerFormDownload", () => {
     }
   });
 });
+
+it("提交单个分享成员时省略未提供的令牌", () => {
+  const submit = jest.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function (this: HTMLFormElement) {
+    expect([...new FormData(this).entries()]).toEqual([["member_id", "2"]]);
+  });
+  try {
+    triggerFormDownload("/api/s/abc/download", { token: undefined, member_id: 2 });
+    expect(submit).toHaveBeenCalledTimes(1);
+  } finally {
+    submit.mockRestore();
+  }
+});

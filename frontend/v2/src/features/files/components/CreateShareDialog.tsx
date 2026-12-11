@@ -9,12 +9,14 @@ import { requestModalClose } from "@/shared/ui/modalClose";
 import { createShare } from "../api";
 import type { ShareItemResponse } from "@/shared/api/types";
 
-interface CreateShareDialogProps {
-  userFileId: number;
-  fileName: string;
+export type ShareSelection =
+  | { userFileId: number; fileName: string; userFileIds?: never }
+  | { userFileIds: number[]; userFileId?: never; fileName?: never };
+
+type CreateShareDialogProps = ShareSelection & {
   onClose: () => void;
   onCreated?: (share: ShareItemResponse) => void;
-}
+};
 
 const EXPIRE_OPTIONS = [
   { label: "1 小时", value: 3600 },
@@ -26,6 +28,7 @@ const EXPIRE_OPTIONS = [
 
 export function CreateShareDialog({
   userFileId,
+  userFileIds,
   fileName,
   onClose,
   onCreated,
@@ -39,7 +42,7 @@ export function CreateShareDialog({
   const handleCreate = async () => {
     setCreating(true);
     try {
-      const share = await createShare(userFileId, {
+      const share = await createShare(userFileIds === undefined ? userFileId : userFileIds, {
         password: password || null,
         expires_in_seconds: expiresIn || null,
         max_downloads: maxDownloads ? parseInt(maxDownloads, 10) : null,
@@ -77,7 +80,7 @@ export function CreateShareDialog({
           </button>
         </div>
         <div className="modal-body">
-          <p className="text-sm muted mb-3">文件: {fileName}</p>
+          <p className="text-sm muted mb-3">{userFileIds ? `已选 ${userFileIds.length} 个文件` : `文件：${fileName}`}</p>
           {createdShare ? (
             <div>
               <div className="mb-3">
@@ -144,31 +147,33 @@ export function CreateShareDialog({
                   maxLength={100}
                 />
               </div>
-              <div className="mb-3">
-                <label className="label" htmlFor="share-max-downloads">下载次数限制（可选）</label>
-                <input
-                  id="share-max-downloads"
-                  aria-label="下载次数限制"
-                  type="number"
-                  className="input"
-                  style={{ width: "100%" }}
-                  placeholder="留空则不限"
-                  value={maxDownloads}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === "") {
-                      setMaxDownloads(val);
-                      return;
-                    }
-                    const num = Number(val);
-                    if (Number.isInteger(num) && num >= 1 && num <= 10000) {
-                      setMaxDownloads(val);
-                    }
-                  }}
-                  min={1}
-                  max={10000}
-                />
-              </div>
+              {!userFileIds && (
+                <div className="mb-3">
+                  <label className="label" htmlFor="share-max-downloads">下载次数限制（可选）</label>
+                  <input
+                    id="share-max-downloads"
+                    aria-label="下载次数限制"
+                    type="number"
+                    className="input"
+                    style={{ width: "100%" }}
+                    placeholder="留空则不限"
+                    value={maxDownloads}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "") {
+                        setMaxDownloads(val);
+                        return;
+                      }
+                      const num = Number(val);
+                      if (Number.isInteger(num) && num >= 1 && num <= 10000) {
+                        setMaxDownloads(val);
+                      }
+                    }}
+                    min={1}
+                    max={10000}
+                  />
+                </div>
+              )}
               <button
                 type="button"
                 className={`button primary${creating ? " opacity-60" : ""}`}

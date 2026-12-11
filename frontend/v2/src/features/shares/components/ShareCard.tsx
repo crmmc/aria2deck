@@ -50,14 +50,16 @@ export const ShareCard = memo(function ShareCard({
         <span className="task-name">
           <strong className="share-card-title" title={record.fileName}>{record.fileName}</strong>
           <span className="task-meta muted tabular-nums text-sm share-card-details">
-            <span>{formatBytes(record.fileSize)}</span>
+            <span>{record.memberCount === undefined ? formatBytes(record.fileSize) : `${record.memberCount} 个文件`}</span>
             <span className="share-code" title={record.hasPassword ? "有密码" : undefined}>
               <Icon name={record.hasPassword ? "lock" : "link"} className="icon-sm" />
               {record.shareCode}
             </span>
-            <span>
-              下载 {record.downloadCount}{record.maxDownloads != null && record.maxDownloads > 0 ? ` / ${record.maxDownloads}` : ""} 次
-            </span>
+            {record.memberCount === undefined && (
+              <span>
+                下载 {record.downloadCount}{record.maxDownloads != null && record.maxDownloads > 0 ? ` / ${record.maxDownloads}` : ""} 次
+              </span>
+            )}
             <span suppressHydrationWarning>创建于 {new Date(record.createdAtMs).toLocaleString()}</span>
           </span>
         </span>
