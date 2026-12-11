@@ -12,6 +12,8 @@ from .contracts import (
     PublicEntryItemResponse,
     PublicEntryListResponse,
     PublicShareInfoResponse,
+    PublicShareMemberResponse,
+    PublicShareMembersResponse,
     ShareVerifyRequest,
     ShareVerifyResponse,
 )
@@ -111,6 +113,30 @@ async def browse_share(
     )
 
 
+@router.get(
+    "/{code}/members",
+    response_model=PublicShareMembersResponse,
+    responses=error_responses(401, 404, 410, 422, 429, 500),
+)
+async def list_share_members(
+    request: Request,
+    response: Response,
+    code: str = Path(min_length=1, max_length=64),
+    authorization: Annotated[str | None, Header()] = None,
+    limiter: RateLimiter = Depends(rate_limiter),
+    service: PublicShareService = Depends(public_shares),
+) -> PublicShareMembersResponse:
+    ip = client_ip(request)
+    limiter.check_public(ip)
+    limiter.check_share_access(ip)
+    members = await service.members(code, _bearer_token(authorization))
+    response.headers["Cache-Control"] = "no-store"
+    return PublicShareMembersResponse(items=[
+        PublicShareMemberResponse(member_id=member.member_id, name=member.name, size=member.size)
+        for member in members
+    ])
+
+
 async def _download_response(
     request: Request,
     code: str,
@@ -121,12 +147,13 @@ async def _download_response(
     service: PublicShareService,
     *,
     count_request: bool,
+    member_id: str | None,
 ) -> Response:
     ip = client_ip(request)
     limiter.check_public(ip)
     limiter.check_share_access(ip)
     result = await service.download(
-        code, token, path, range_header, count_request=count_request
+        code, token, path, range_header, count_request=count_request, member_id=member_id
     )
     return download_response(result.target, fallback_id=result.content_id)
 
@@ -139,6 +166,7 @@ async def download_share(
     request: Request,
     code: str = Path(min_length=1, max_length=64),
     path: str | None = Query(default=None),
+    member_id: str | None = Query(default=None),
     range_header: str | None = Header(default=None, alias="Range"),
     authorization: Annotated[str | None, Header()] = None,
     limiter: RateLimiter = Depends(rate_limiter),
@@ -153,6 +181,7 @@ async def download_share(
         limiter,
         service,
         count_request=True,
+        member_id=member_id,
     )
 
 
@@ -180,8 +209,10 @@ async def download_share_form(
         raise DomainError(ErrorCode.INVALID_INPUT, "表单下载请求体不是 UTF-8 编码") from exc
     token = next((value for key, value in fields if key == "token"), "")
     path = next((value for key, value in fields if key == "path"), None)
+    member_id = next((value for key, value in fields if key == "member_id"), None)
     return await _download_response(
-        request, code, path, range_header, token, limiter, service, count_request=True
+        request, code, path, range_header, token, limiter, service,
+        count_request=True, member_id=member_id,
     )
 
 
@@ -193,6 +224,7 @@ async def download_share_head(
     request: Request,
     code: str = Path(min_length=1, max_length=64),
     path: str | None = Query(default=None),
+    member_id: str | None = Query(default=None),
     range_header: str | None = Header(default=None, alias="Range"),
     authorization: Annotated[str | None, Header()] = None,
     limiter: RateLimiter = Depends(rate_limiter),
@@ -207,4 +239,5 @@ async def download_share_head(
         limiter,
         service,
         count_request=False,
+        member_id=member_id,
     )

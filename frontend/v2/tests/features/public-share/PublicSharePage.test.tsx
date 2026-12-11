@@ -66,7 +66,7 @@ function setup(
         ws_reconnect_factor: 2,
       });
     }
-    const result = handler(url, init);
+    const result = await handler(url, init);
     if (
       typeof result === "object" &&
       result !== null &&
@@ -493,4 +493,86 @@ describe("public-share model 映射", () => {
     expect(goneCardFor(new Error("boom"))).toBeNull();
     expect(goneCardFor(new ApiRequestError(404, "not_found", "分享不存在"))).toBeNull();
   });
+});
+
+it("验密一次后列出组成员，点击只请求指定成员", async () => {
+  setup((url, init) => {
+    if (url.endsWith("/verify")) {
+      return init?.body === JSON.stringify({ password: "secure" })
+        ? json(200, { access_token: "group-token" })
+        : json(403, { error: { code: "invalid_credentials", message: "分享密码错误" } });
+    }
+    if (url.endsWith("/members")) return { items: [
+      { member_id: 1, name: "a.txt", size: 10 },
+      { member_id: 3, name: "b.txt", size: 20 },
+    ] };
+    return info({ file_name: "文件组", file_kind: "group", file_size: 0, has_password: true });
+  });
+  const password = await screen.findByLabelText("提取码");
+  expect(mockFetch.mock.calls.some(([url]) => String(url).endsWith("/members"))).toBe(false);
+  fireEvent.change(password, { target: { value: "wrong" } });
+  fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+  expect(await screen.findByText("分享密码错误")).toBeVisible();
+  expect(screen.queryByText("b.txt")).not.toBeInTheDocument();
+  fireEvent.change(password, { target: { value: "secure" } });
+  fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+  fireEvent.click(await screen.findByRole("button", { name: "下载 b.txt" }));
+  expect(triggerFormDownload).toHaveBeenCalledTimes(1);
+  expect(triggerFormDownload).toHaveBeenCalledWith("/api/s/abc123/download", { token: "group-token", member_id: 3 });
+  expect(mockFetch).toHaveBeenCalledWith("/api/s/abc123/members", expect.objectContaining({
+    headers: expect.objectContaining({ Authorization: "Bearer group-token" }),
+  }));
+});
+
+it("公开组列表加载失败后可以重试，链接失效时显示提示", async () => {
+  let attempts = 0;
+  setup((url) => {
+    if (url.endsWith("/members")) {
+      attempts++;
+      if (attempts === 1) return json(500, { error: { code: "internal", message: "读取失败" } });
+      return json(410, { error: { code: "share_unavailable", message: "分享文件已删除" } });
+    }
+    return info({ file_name: "文件组", file_kind: "group", file_size: 0 });
+  });
+  expect(await screen.findByText("读取失败")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  expect(await screen.findByText("分享文件已删除")).toBeVisible();
+  expect(attempts).toBe(2);
+});
+
+it("组列表令牌失效后请求重新验密", async () => {
+  setup((url) => {
+    if (url.endsWith("/verify")) return { access_token: "expired" };
+    if (url.endsWith("/members")) return json(401, { error: { code: "unauthenticated", message: "令牌已过期" } });
+    return info({ file_name: "文件组", file_kind: "group", has_password: true });
+  });
+  fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "password" } });
+  fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+  expect(await screen.findByText("请重新输入提取码")).toBeVisible();
+  expect(screen.getByLabelText("提取码")).toHaveValue("");
+});
+
+it("无密码组提交成员编号，不附带令牌", async () => {
+  setup((url) => url.endsWith("/members")
+    ? { items: [{ member_id: 2, name: "open.txt", size: 20 }] }
+    : info({ file_name: "文件组", file_kind: "group" }));
+  fireEvent.click(await screen.findByRole("button", { name: "下载 open.txt" }));
+  expect(triggerFormDownload).toHaveBeenCalledWith("/api/s/abc123/download", {
+    token: undefined, member_id: 2,
+  });
+});
+
+it("离开分享页后忽略迟到的成员列表错误", async () => {
+  let finish!: (result: unknown) => void;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const view = setup((url) => url.endsWith("/members")
+    ? pending
+    : info({ file_name: "文件组", file_kind: "group" }));
+  await screen.findByText("加载文件中…");
+  view.unmount();
+  await act(async () => {
+    finish(json(401, { error: { code: "unauthenticated", message: "令牌已过期" } }));
+    await pending;
+  });
+  expect(screen.queryByText("请重新输入提取码")).not.toBeInTheDocument();
 });

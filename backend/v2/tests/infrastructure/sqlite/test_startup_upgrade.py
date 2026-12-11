@@ -1,6 +1,6 @@
 """启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
 
-夹具从当前代码建出的 (7,0) 库反向退回更低版本，不手写任何整库 DDL：
+夹具从当前代码建出的 (8,0) 库反向退回更低版本，不手写任何整库 DDL：
 - (5,0)：删两条新索引、删 `schema_minor` 与 `pack_compression_threads` 列、版本写回 5；
 - (1,0)/(4,0)/(9,9)：在 (5,0) 库上只改 `schema_version`；
 - (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」；
@@ -38,6 +38,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     SCHEMA_CURRENT,
     SCHEMA_MINOR_VERSION,
     SCHEMA_VERSION,
+    SHARE_DOWNLOAD_COUNT_TRIGGER,
     create_table_statement,
     index_statement,
 )
@@ -146,12 +147,32 @@ def app_settings_ddl(path: Path) -> str:
 
 
 async def make_current(path: Path) -> Path:
-    """用当前代码建一份 (7,0) 库；下面所有旧版本都由它退回。"""
+    """用当前代码建一份 (8,0) 库；下面所有旧版本都由它退回。"""
     database = SQLiteDatabase(path)
     try:
         await initialize_database(database)
     finally:
         await database.close()
+    return path
+
+
+async def make_schema_7(path: Path) -> Path:
+    await make_current(path)
+    old_ddl = (
+        create_table_statement("share_links")
+        .replace("content_key TEXT,", "content_key TEXT NOT NULL,")
+        .replace("'file', 'directory', 'group'", "'file', 'directory'")
+    )
+    old_ddl = "\n".join(line for line in old_ddl.splitlines() if "ck_share_group_fields" not in line)
+    execute(
+        path,
+        "DROP TABLE share_members",
+        "DROP TABLE share_links",
+        old_ddl,
+        index_statement("ix_share_links_active_file"),
+        SHARE_DOWNLOAD_COUNT_TRIGGER,
+        "UPDATE schema_meta SET schema_version = 7",
+    )
     return path
 
 
@@ -161,7 +182,7 @@ async def make_version(path: Path, version: tuple[int, int]) -> Path:
     minor 非 0 的版本（如 (9,9)）保留 `schema_minor` 列再写入，这样读取方看到的就是
     真实的两列版本，而不是被列缺失压成 0 的假值。
     """
-    await make_current(path)
+    await make_schema_7(path)
     statements = [
         f"DROP INDEX IF EXISTS {TOMBSTONED_INDEX}",
         f"DROP INDEX IF EXISTS {USERS_INDEX}",
@@ -218,13 +239,14 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (7, 0)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (8, 0)
     assert MINIMUM_VERSION == (5, 0)
-    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0)]
+    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0), (8, 0)]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+        "支持多文件分享成员",
     ]
 
 
@@ -292,6 +314,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "新增 schema_minor 列",
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+        "支持多文件分享成员",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -443,6 +466,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
     assert report.steps == (
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+        "支持多文件分享成员",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -505,7 +529,7 @@ async def test_zip_level_clamp_is_idempotent_when_the_step_is_replayed(tmp_path:
         for _ in range(2):
             async with database.connection() as connection:
                 await connection.exec_driver_sql("BEGIN IMMEDIATE")
-                await STEPS[-1].apply(connection)
+                await STEPS[2].apply(connection)
                 await connection.commit()
     finally:
         await database.close()
@@ -524,7 +548,7 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增打包压缩线程数设置列并钳制 zip 压缩等级",)
+    assert report.steps == ("新增打包压缩线程数设置列并钳制 zip 压缩等级", "支持多文件分享成员")
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
     assert normalized(app_settings_ddl(path)) == normalized(
@@ -568,7 +592,7 @@ async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> N
 
     message = str(caught.value)
     assert "(9,9)" in message
-    assert "(7,0)" in message
+    assert "(8,0)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -605,7 +629,7 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
     assert "(9,9)" in message
-    assert "(7,0)" in message
+    assert "(8,0)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -643,6 +667,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
     assert report.steps == (
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+        "支持多文件分享成员",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -659,8 +684,8 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
         await database.close()
 
     message = str(caught.value)
-    assert "(7,1)" in message
-    assert "(7,0)" in message
+    assert "(8,1)" in message
+    assert "(8,0)" in message
 
 
 async def test_backup_failure_is_reported_without_touching_the_database(
@@ -927,7 +952,7 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -974,6 +999,7 @@ async def test_repaired_database_continues_from_the_failed_step(
     assert report.steps == (
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+        "支持多文件分享成员",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1080,7 +1106,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "7.0" in output
+    assert "8.0" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1190,7 +1216,7 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
     assert (
         "本次已提交的步骤：(6,0) 新增 schema_minor 列、"
         "(6,1) 新增删除候选与待删除用户的部分索引、"
-        "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级。" in error
+        "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级、(8,0) 支持多文件分享成员。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1280,7 +1306,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (7,0) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert message.startswith("升级到 (8,0) 后结构校验失败：索引 ix_content_objects_tombstoned")
     assert "定义不同" in message
 
 
@@ -1465,3 +1491,49 @@ async def test_missing_column_description_names_default_and_primary_key(tmp_path
     assert "PRIMARY KEY(1)" in described
     minor = bootstrap_module._describe_column(columns["schema_minor"])
     assert "DEFAULT 0" in minor
+
+
+async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path: Path) -> None:
+    path = await make_schema_7(tmp_path / "v2.db")
+    execute(path, """
+        INSERT INTO users (id, username, username_key, password_hash, is_admin, quota_bytes,
+                           is_initial_password, credential_generation, pending_delete, delete_retry_count,
+                           created_at_ms, updated_at_ms)
+        VALUES (1, 'user', 'user', 'hash', 0, 0, 0, 1, 0, 0, 0, 0)
+    """, """
+        INSERT INTO share_links (id, code, owner_id, file_name, file_size, file_kind, content_key,
+                                 password_hash, expires_at_ms, max_downloads, download_count,
+                                 revoked_at_ms, created_at_ms, last_accessed_at_ms)
+        VALUES (4, 'regular', 1, 'a.bin', 12, 'file', 'key-a', NULL, 20, 5, 3, 17, 1, 10),
+               (9, 'folder', 1, 'docs', 48, 'directory', 'key-b', 'hash', NULL, NULL, 0, NULL, 2, NULL)
+    """)
+    rows = query(path, "SELECT * FROM share_links ORDER BY id")
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+    assert report.steps == ("支持多文件分享成员",)
+    assert query(path, "SELECT * FROM share_links ORDER BY id") == rows
+    assert query(path, "PRAGMA foreign_key_check") == []
+    assert report.backup_path is not None
+    assert query(report.backup_path, "SELECT * FROM share_links ORDER BY id") == rows
+    with pytest.raises(sqlite3.IntegrityError, match="share download count invariant"):
+        execute(path, "UPDATE share_links SET download_count = 2 WHERE id = 4")
+
+
+async def test_share_table_rebuild_rolls_back_on_migration_error(tmp_path: Path, monkeypatch) -> None:
+    path = await make_schema_7(tmp_path / "v2.db")
+    original = query(path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'share_links' ORDER BY name")
+    run_sql = upgrade_module._execute
+
+    async def fail_at_member_index(connection, operation, statement, parameters=None):
+        if operation == "创建分享成员索引":
+            await run_sql(connection, operation, "INVALID SQL")
+            return
+        await run_sql(connection, operation, statement, parameters)
+
+    monkeypatch.setattr(upgrade_module, "_execute", fail_at_member_index)
+    with pytest.raises(UpgradeRefused, match="创建分享成员索引"):
+        await upgrade_to_current(path, now=FIXED_TIME)
+    assert version_of(path) == (7, 0)
+    assert query(path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'share_links' ORDER BY name") == original
+    assert query(path, "SELECT name FROM sqlite_master WHERE name IN ('share_members', 'share_links_v7')") == []
+    monkeypatch.setattr(upgrade_module, "_execute", run_sql)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == (8, 0)

@@ -79,6 +79,16 @@ export interface TaskListResponse {
   page_size: number;
 }
 
+export interface HistoryItemResponse extends Omit<
+  TaskResponse, "peer_count" | "connection_count" | "files" | "observation_fresh"
+> {
+  user_file_id: number | null;
+}
+
+export interface HistoryListResponse extends Omit<TaskListResponse, "items"> {
+  items: HistoryItemResponse[];
+}
+
 export interface TaskStatusCountsResponse {
   queued: number;
   active: number;
@@ -163,11 +173,16 @@ export interface FileItemResponse {
 }
 
 export interface FileListResponse {
-  items: FileItemResponse[];
+  items: RootFileItemResponse[];
+  type_options: string[];
   total: number;
   page: number;
   page_size: number;
   space: TaskQuotaResponse;
+}
+
+export interface RootFileItemResponse extends FileItemResponse {
+  file_type: string;
 }
 
 export interface FileEntryItemResponse {
@@ -313,6 +328,7 @@ export interface ShareItemResponse {
   download_count: number;
   created_at_ms: number;
   has_password: boolean;
+  member_count?: number;
 }
 
 export interface ShareListResponse {
@@ -349,6 +365,16 @@ export interface PublicShareInfoResponse {
   expires_at_ms: number | null;
   max_downloads: number | null;
   download_count: number;
+}
+
+export interface PublicShareMember {
+  member_id: number;
+  name: string;
+  size: number;
+}
+
+export interface PublicShareMembersResponse {
+  items: PublicShareMember[];
 }
 
 export interface ShareVerifyResponse {

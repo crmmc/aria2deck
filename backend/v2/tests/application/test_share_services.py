@@ -726,3 +726,53 @@ async def test_download_cancellation_propagates(
     with pytest.raises(asyncio.CancelledError) as caught:
         await world.public.download(shared.code, token, None, range_header)
     assert caught.value is cancelled
+
+
+async def test_group_expiry_and_revoke_between_lookup_and_download(tmp_path: Path, monkeypatch) -> None:
+    world, owner = await _world(tmp_path)
+    first = (await _seed_file(world.database, world.root, owner, 1, b"first"))[1]
+    second = (await _seed_file(world.database, world.root, owner, 2, b"second"))[1]
+    share = await world.manage.create(
+        owner, user_file_ids=[first, second], password=SHARE_PASSWORD,
+        expires_in_seconds=1, max_downloads=None,
+    )
+    token, _ = await world.public.verify(share.code, SHARE_PASSWORD)
+    assert len(await world.public.members(share.code, token)) == 2
+    world.clock.advance(1000)
+    with pytest.raises(DomainError) as expired:
+        await world.public.members(share.code, token)
+    assert expired.value.code is ErrorCode.SHARE_EXPIRED
+
+    next_share = await world.manage.create(
+        owner, user_file_ids=[first, second], password=None,
+        expires_in_seconds=None, max_downloads=None,
+    )
+    original_lookup = world.public._active_share
+
+    async def revoke_after_lookup(code: str) -> ShareRecord:
+        record = await original_lookup(code)
+        await world.manage.revoke(owner, [record.id])
+        return record
+
+    monkeypatch.setattr(world.public, "_active_share", revoke_after_lookup)
+    with pytest.raises(DomainError) as revoked:
+        await world.public.download(next_share.code, "", None, None, member_id="1")
+    assert revoked.value.code is ErrorCode.SHARE_REVOKED
+
+
+async def test_group_share_code_collision_creates_no_record(tmp_path: Path, monkeypatch) -> None:
+    world, owner = await _world(tmp_path)
+    first = (await _seed_file(world.database, world.root, owner, 1, b"a"))[1]
+    second = (await _seed_file(world.database, world.root, owner, 2, b"b"))[1]
+    legacy = await world.manage.create(
+        owner, user_file_id=first, password=None, expires_in_seconds=None, max_downloads=None,
+    )
+    monkeypatch.setattr(world.manage, "_new_code", lambda: legacy.code)
+    with pytest.raises(DomainError) as caught:
+        await world.manage.create(
+            owner, user_file_ids=[first, second], password=None,
+            expires_in_seconds=None, max_downloads=None,
+        )
+    assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+    shares, total = await world.manage.list_shares(owner, status=None, page=1, page_size=20)
+    assert total == 1 and shares == [legacy.view]

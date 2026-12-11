@@ -100,6 +100,20 @@ class TaskPage:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryItem:
+    task: TaskProjection
+    user_file_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryPage:
+    items: list[HistoryItem]
+    total: int
+    page: int
+    page_size: int
+
+
+@dataclass(frozen=True, slots=True)
 class TaskStats:
     counts: dict[SubscriptionStatus, int]
     total: int

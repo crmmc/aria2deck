@@ -14,6 +14,7 @@ export interface ShareRecordView {
   id: number;
   shareCode: string;
   fileName: string;
+  memberCount?: number;
   fileSize: number;
   hasPassword: boolean;
   expiresAtMs: number | null;
@@ -40,6 +41,7 @@ export function toShareRecordView(item: ShareItemResponse): ShareRecordView {
     id: item.id,
     shareCode: item.code,
     fileName: item.file_name,
+    memberCount: item.member_count,
     fileSize: item.file_size,
     hasPassword: item.has_password,
     expiresAtMs: item.expires_at_ms,

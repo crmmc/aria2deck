@@ -25,6 +25,17 @@ class ShareRepositoryPort(Protocol):
         now_ms: int,
     ) -> int: ...
 
+    async def create_group(
+        self,
+        *,
+        user_id: int,
+        user_file_ids: list[int],
+        code: str,
+        password_hash: str | None,
+        expires_at_ms: int | None,
+        now_ms: int,
+    ) -> int: ...
+
     async def get_share(self, share_id: int) -> ShareRecord: ...
 
     async def page_shares(
@@ -72,6 +83,7 @@ def _view(record: ShareRecord, now_ms: int) -> ShareView:
         download_count=record.download_count,
         created_at_ms=record.created_at_ms,
         has_password=record.password_hash is not None,
+        member_count=record.member_count,
     )
 
 
@@ -91,11 +103,19 @@ class ShareManageService:
         self,
         user_id: int,
         *,
-        user_file_id: int,
+        user_file_id: int | None = None,
+        user_file_ids: list[int] | None = None,
         expires_in_seconds: int | None,
         max_downloads: int | None,
         password: str | None,
     ) -> ShareCreatedView:
+        if (user_file_id is None) == (user_file_ids is None):
+            raise DomainError(ErrorCode.INVALID_INPUT, "请选择一个文件或一组文件")
+        if user_file_ids is not None:
+            if len(set(user_file_ids)) != len(user_file_ids):
+                raise DomainError(ErrorCode.INVALID_INPUT, "分享组不能包含重复文件")
+            if max_downloads is not None:
+                raise DomainError(ErrorCode.INVALID_INPUT, "多文件分享不支持下载次数限制")
         validate_share_options(expires_in_seconds, max_downloads, password)
         now_ms = self.clock_ms()
         expires_at_ms = (
@@ -108,15 +128,16 @@ class ShareManageService:
             password_hash = (
                 None if password is None else hash_share_password(code, password)
             )
-            share_id = await repository.create_share(
-                user_id=user_id,
-                user_file_id=user_file_id,
-                code=code,
-                password_hash=password_hash,
-                expires_at_ms=expires_at_ms,
-                max_downloads=max_downloads,
-                now_ms=now_ms,
-            )
+            if user_file_id is not None:
+                share_id = await repository.create_share(
+                    user_id=user_id, user_file_id=user_file_id, code=code, password_hash=password_hash,
+                    expires_at_ms=expires_at_ms, max_downloads=max_downloads, now_ms=now_ms,
+                )
+            if user_file_ids is not None:
+                share_id = await repository.create_group(
+                    user_id=user_id, user_file_ids=user_file_ids, code=code, password_hash=password_hash,
+                    expires_at_ms=expires_at_ms, now_ms=now_ms,
+                )
             record = await repository.get_share(share_id)
         return ShareCreatedView(code=code, view=_view(record, now_ms))
 

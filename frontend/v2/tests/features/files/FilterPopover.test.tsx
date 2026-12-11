@@ -3,16 +3,9 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { FilterPopover } from "@/features/files/components/FilterPopover";
-import { matchesCondition, type FilterCondition, type FileView } from "@/features/files/model";
+import { type FilterCondition } from "@/features/files/model";
 
 const MB = 1024 * 1024;
-const FILES: FileView[] = [
-  { id: 1, name: "small.zip", size: MB, isDirectory: false, createdAtMs: 0 },
-  { id: 2, name: "big.zip", size: 200 * MB, isDirectory: false, createdAtMs: 0 },
-  { id: 3, name: "movie.mp4", size: 300 * MB, isDirectory: false, createdAtMs: 0 },
-  { id: 4, name: "素材", size: 0, isDirectory: true, createdAtMs: 0 },
-];
-
 beforeEach(() => {
   // 每个用例重置为减少动态效果；动画用例自行覆盖为 matches: false
   Object.defineProperty(window, "matchMedia", {
@@ -40,12 +33,10 @@ function Harness({
   onClosed?: jest.Mock;
 }) {
   const [conditions, setConditions] = useState(initial);
-  const visibleCount = FILES.filter((file) => conditions.every((c) => matchesCondition(file, c))).length;
   return (
     <FilterPopover
       conditions={conditions}
-      files={FILES}
-      visibleCount={visibleCount}
+      typeOptions={["文件夹", "mp4", "zip"]}
       trigger={trigger}
       closing={closing}
       onChange={setConditions}
@@ -66,7 +57,7 @@ describe("FilterPopover 条件编辑", () => {
     expect(screen.getByRole("button", { name: "＋ 添加条件" })).toBeDisabled();
   });
 
-  it("选择规则与指标后即时显示隐藏计数，可继续添加且行间出现 AND", async () => {
+  it("选择规则与指标后可继续添加且行间出现 AND", async () => {
     const user = userEvent.setup();
     render(<Harness />);
     await user.click(screen.getByRole("button", { name: "＋ 添加条件" }));
@@ -74,8 +65,7 @@ describe("FilterPopover 条件编辑", () => {
     await user.click(screen.getByRole("option", { name: "≠" }));
     await user.click(screen.getByRole("button", { name: "条件 1 指标" }));
     await user.click(screen.getByRole("option", { name: "zip" }));
-    // small.zip 与 big.zip 被隐藏，剩 movie.mp4 与素材文件夹
-    expect(screen.getByText(/已隐藏 2 项/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "条件 1 指标" })).toHaveTextContent("zip");
     expect(screen.getByRole("button", { name: "＋ 添加条件" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "＋ 添加条件" }));
     expect(screen.getByText("AND")).toBeInTheDocument();

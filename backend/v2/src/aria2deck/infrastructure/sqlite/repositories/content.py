@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import ColumnElement, Row, and_, case, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, Row, String, and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -11,12 +11,16 @@ from ....application.library.models import (
     ContentRecord,
     DeletionCandidate,
     EntryDiff,
+    RootFilePage,
+    RootFileQuery,
     StorageObjectRecord,
     StorageReferencingUser,
     UserFileRecord,
     UserFileSearchHit,
+    UserFileView,
 )
 from ....domain.content import (
+    DIRECTORY_FILE_TYPE,
     ContentDeletionState,
     ContentEntryIdentity,
     ContentKind,
@@ -25,7 +29,12 @@ from ....domain.content import (
     normalize_relative_path,
     validate_display_name,
 )
-from ....domain.downloads import LIVE_SUBSCRIPTION_STATUSES
+from ....domain.downloads import (
+    LIVE_SUBSCRIPTION_STATUSES,
+    AttemptStatus,
+    SubscriptionStatus,
+    effective_task_status,
+)
 from ....domain.errors import DomainError, ErrorCode
 from ....domain.packs import (
     PACK_OUTPUT_DELETED_ERROR_CODE,
@@ -203,28 +212,99 @@ class ContentRepository:
             content_objects.c.digest,
         )
 
-    async def list_user_files(
-        self, *, user_id: int, offset: int, limit: int
-    ) -> tuple[list[UserFileRecord], int]:
-        join = user_files.join(content_objects, content_objects.c.id == user_files.c.content_id)
-        total = int(
-            (
-                await self.connection.execute(
-                    select(func.count()).select_from(join).where(user_files.c.user_id == user_id)
-                )
-            ).scalar_one()
-        )
-        rows = (
-            await self.connection.execute(
-                select(*self._user_file_columns())
-                .select_from(join)
-                .where(user_files.c.user_id == user_id)
-                .order_by(content_objects.c.kind, user_files.c.display_name)
-                .offset(offset)
-                .limit(limit)
+    async def _completed_history_content(self, *, user_id: int, task_id: int) -> int:
+        result = await self.connection.execute(
+            select(
+                task_subscriptions.c.status.label("subscription_status"),
+                download_attempts.c.status.label("attempt_status"),
+                download_attempts.c.completed_content_id,
             )
-        ).all()
-        return [self._user_file(row) for row in rows], total
+            .join_from(
+                task_subscriptions, download_attempts,
+                task_subscriptions.c.attempt_id == download_attempts.c.id,
+            )
+            .where(task_subscriptions.c.user_id == user_id, task_subscriptions.c.id == task_id)
+        )
+        row = result.one_or_none()
+        if row is not None and row.completed_content_id is not None and effective_task_status(
+            SubscriptionStatus(row.subscription_status), AttemptStatus(row.attempt_status)
+        ) is SubscriptionStatus.COMPLETED:
+            return int(row.completed_content_id)
+        raise DomainError(ErrorCode.NOT_FOUND, "文件不存在或不符合筛选条件")
+
+    async def list_user_files(
+        self, *, user_id: int, query: RootFileQuery
+    ) -> RootFilePage:
+        join = user_files.join(content_objects, content_objects.c.id == user_files.c.content_id)
+        owner = user_files.c.user_id == user_id
+        kind = content_objects.c.kind
+        size = content_objects.c.size
+        name = user_files.c.display_name
+        file_type = func.file_type_label(name, kind, type_=String)
+        filters = [owner]
+        if query.type_eq is not None:
+            filters.append(file_type == query.type_eq)
+        if query.type_ne:
+            filters.append(file_type.not_in(query.type_ne))
+        if query.size_gte is not None or query.size_lt is not None:
+            filters.append(kind == ContentKind.FILE)
+        if query.size_gte is not None:
+            filters.append(size >= query.size_gte)
+        if query.size_lt is not None:
+            filters.append(size < query.size_lt)
+
+        sort_columns = {
+            "name": (name.collate("NOCASE"),),
+            "type": (file_type.collate("NOCASE"), name.collate("NOCASE")),
+            "size": (size,),
+            "created_at": (user_files.c.created_at_ms,),
+            None: (name,),
+        }
+        order = (
+            kind.asc(),
+            *(column.desc() if query.order == "desc" else column.asc()
+              for column in sort_columns[query.sort]),
+            user_files.c.id.asc(),
+        )
+        page = query.page
+        if query.locate_id is not None:
+            ranked = (
+                select(
+                    user_files.c.id, user_files.c.content_id,
+                    func.row_number().over(order_by=order).label("position"),
+                )
+                .select_from(join).where(*filters).subquery()
+            )
+            target = select(ranked.c.position).where(ranked.c.id == query.locate_id)
+            if query.locate_history_id is not None:
+                content_id = await self._completed_history_content(
+                    user_id=user_id, task_id=query.locate_history_id
+                )
+                target = target.where(ranked.c.content_id == content_id)
+            position = (await self.connection.execute(target)).scalar_one_or_none()
+            if position is None:
+                raise DomainError(ErrorCode.NOT_FOUND, "文件不存在或不符合筛选条件")
+            page = (int(position) - 1) // query.page_size + 1
+
+        total = (await self.connection.execute(
+            select(func.count()).select_from(join).where(*filters)
+        )).scalar_one()
+        types = (await self.connection.execute(
+            select(file_type).select_from(join).where(owner).distinct()
+        )).scalars()
+        type_options = sorted(types, key=lambda label: (label != DIRECTORY_FILE_TYPE, label))
+        offset = (page - 1) * query.page_size
+        if offset >= total:
+            return RootFilePage([], total, page, type_options)
+        rows = (await self.connection.execute(
+            select(user_files.c.id, name, kind, size, user_files.c.created_at_ms)
+            .select_from(join).where(*filters).order_by(*order).offset(offset).limit(query.page_size)
+        )).all()
+        items = [
+            UserFileView(row.id, row.display_name, ContentKind(row.kind), row.size, row.created_at_ms)
+            for row in rows
+        ]
+        return RootFilePage(items, total, page, type_options)
 
     async def get_user_file(self, *, user_id: int, file_id: int) -> UserFileRecord:
         row = (

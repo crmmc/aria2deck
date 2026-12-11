@@ -9,12 +9,13 @@ function file(overrides: Partial<FileView> = {}): FileView {
     name: "a.txt",
     size: 2048,
     isDirectory: false,
+    fileType: "txt",
     createdAtMs: new Date(2026, 10, 19, 9, 5).getTime(),
     ...overrides,
   };
 }
 
-const DIR = file({ id: 2, name: "素材", size: 0, isDirectory: true, createdAtMs: 2 });
+const DIR = file({ id: 2, name: "素材", size: 0, isDirectory: true, fileType: "文件夹", createdAtMs: 2 });
 
 function baseProps() {
   return {
@@ -289,7 +290,7 @@ describe("RootFileTable 类型列", () => {
   it("筛选至空时显示专属空态并可清除筛选", () => {
     const onClearFilter = jest.fn();
     render(<RootFileTable {...baseProps()} sortedFiles={[]} filteredEmpty onClearFilter={onClearFilter} />);
-    expect(screen.getByText("当前页没有符合筛选条件的文件")).toBeInTheDocument();
+    expect(screen.getByText("没有符合筛选条件的文件")).toBeInTheDocument();
     expect(screen.queryByText("暂无文件")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
     expect(onClearFilter).toHaveBeenCalled();

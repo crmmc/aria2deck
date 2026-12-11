@@ -2,7 +2,7 @@ import { type KeyboardEvent, type MouseEvent, useEffect, useRef, useState } from
 import { formatBytes } from "@/shared/lib/format";
 import { isShiftClick } from "@/shared/lib/selection";
 import { Icon, SortIcon, type SortDirection } from "@/shared/components/Icon";
-import { fileTypeLabel, type FileView } from "../model";
+import type { FileView } from "../model";
 import type { SortField } from "./FileToolbar";
 import { useColumnWidths, type ResizableColumn } from "./useColumnWidths";
 
@@ -32,9 +32,9 @@ type RootFileTableProps = {
   onShare: (file: FileView) => void;
   onDelete: (file: FileView) => void;
   formatDate: (ms: number) => string;
-  /** 当前页有条目但全部被筛选隐藏：显示专属空态而非「暂无文件」。 */
   filteredEmpty?: boolean;
   onClearFilter?: () => void;
+  onRetry?: () => void;
 };
 
 type RootFileListProps = Omit<RootFileTableProps, "isMobile" | "loading" | "error">;
@@ -111,7 +111,7 @@ function RootFileMobileList({
       {sortedFiles.map((file, index) => {
         const isHighlighted = highlightUserFileId != null && file.id === highlightUserFileId;
         return (
-          <div key={file.id} className={`mobile-file-card${isHighlighted ? " file-locate-highlight" : ""}`} aria-current={isHighlighted ? "true" : undefined}>
+          <div key={file.id} data-file-id={file.id} className={`mobile-file-card${isHighlighted ? " file-locate-highlight" : ""}`} aria-current={isHighlighted ? "true" : undefined}>
             <div className="card-header">
               <input type="checkbox" checked={selectedFiles.has(file.id)} onChange={(event) => onToggleFileSelection(file.id, isShiftClick(event.nativeEvent))} data-select-index={index} className="checkbox-sm cursor-pointer" aria-label={`选择 ${file.name}`} />
               <div className="file-title">
@@ -254,7 +254,7 @@ function RootFileDesktopTable({
                   )}
                 </div>
               </div>
-              <span className="file-type" data-label="类型">{fileTypeLabel(file.name, file.isDirectory)}</span>
+              <span className="file-type" data-label="类型">{file.fileType}</span>
               <span className="file-size" data-label="大小">{formatBytes(file.size)}</span>
               <span className="file-date" data-label="添加时间">{formatDate(file.createdAtMs)}</span>
               <div className="row-actions">
@@ -278,13 +278,17 @@ function RootFileDesktopTable({
 export function RootFileTable(props: RootFileTableProps) {
   const columnResize = useColumnWidths();
   if (props.loading) return <div className="card text-center py-8"><p className="muted">加载中...</p></div>;
-  if (props.error) return <div className="card text-center py-8"><p className="text-danger">{props.error}</p></div>;
+  if (props.error) return (
+    <div className="card text-center py-8">
+      <p className="text-danger" role="alert">{props.error}</p>
+      <button type="button" className="button secondary btn-sm" onClick={props.onRetry}>重试</button>
+    </div>
+  );
   if (props.sortedFiles.length === 0) {
     if (props.filteredEmpty) {
       return (
         <div className="empty-state">
-          <p className="font-medium mb-1">当前页没有符合筛选条件的文件</p>
-          <p className="muted text-base mb-3">对象没有被删除，只是被筛选条件隐藏了</p>
+          <p className="font-medium mb-3">没有符合筛选条件的文件</p>
           <button type="button" className="button secondary btn-sm" onClick={props.onClearFilter}>清除筛选</button>
         </div>
       );

@@ -1,9 +1,8 @@
 import {
   defaultRule,
-  distinctTypeLabels,
   isRuleDisabled,
   isValueDisabled,
-  matchesCondition,
+  rootFileFilters,
   SIZE_PRESETS,
   type FilterCondition,
 } from "@/features/files/model";
@@ -12,47 +11,25 @@ function condition(overrides: Partial<FilterCondition> = {}): FilterCondition {
   return { id: 1, field: "type", rule: "eq", value: "zip", ...overrides };
 }
 
-const file = { name: "a.zip", size: 200 * 1024 * 1024, isDirectory: false };
-const folder = { name: "素材", size: 0, isDirectory: true };
 const MB = 1024 * 1024;
 
-describe("matchesCondition", () => {
-  it("未选指标的条件不生效", () => {
-    expect(matchesCondition(file, condition({ value: "" }))).toBe(true);
-    expect(matchesCondition(folder, condition({ field: "size", rule: "gt", value: String(MB) }))).toBe(false);
-  });
-
-  it.each([
-    ["eq", "zip", true],
-    ["eq", "mp4", false],
-    ["ne", "zip", false],
-    ["ne", "mp4", true],
-  ] as const)("类型 %s %s → %s", (rule, value, expected) => {
-    expect(matchesCondition(file, condition({ rule, value }))).toBe(expected);
-  });
-
-  it("文件夹的类型标签是「文件夹」", () => {
-    expect(matchesCondition(folder, condition({ rule: "eq", value: "文件夹" }))).toBe(true);
-    expect(matchesCondition(folder, condition({ rule: "ne", value: "文件夹" }))).toBe(false);
-  });
-
-  it.each([
-    ["gt", String(100 * MB), true],
-    ["gt", String(300 * MB), false],
-    ["lt", String(300 * MB), true],
-    ["lt", String(100 * MB), false],
-  ] as const)("大小 %s %s → %s", (rule, value, expected) => {
-    expect(matchesCondition(file, condition({ field: "size", rule, value }))).toBe(expected);
-  });
-
-  it("大小条件对文件夹恒不匹配", () => {
-    expect(matchesCondition(folder, condition({ field: "size", rule: "lt", value: String(10 * MB) }))).toBe(false);
-  });
-
-  it("大小等于边界时 ≥ 命中、< 不命中", () => {
-    const exact = { name: "b.bin", size: 100 * MB, isDirectory: false };
-    expect(matchesCondition(exact, condition({ field: "size", rule: "gt", value: String(100 * MB) }))).toBe(true);
-    expect(matchesCondition(exact, condition({ field: "size", rule: "lt", value: String(100 * MB) }))).toBe(false);
+describe("rootFileFilters", () => {
+  it("编码精确类型、去重排除项并合并同向大小条件", () => {
+    const params = new URLSearchParams(rootFileFilters([
+      condition({ value: "tar.zst" }),
+      condition({ rule: "ne", value: "文件夹" }),
+      condition({ rule: "ne", value: "文件夹" }),
+      condition({ rule: "ne", value: "mp4" }),
+      condition({ field: "size", rule: "gt", value: "10" }),
+      condition({ field: "size", rule: "gt", value: "20" }),
+      condition({ field: "size", rule: "lt", value: "100" }),
+      condition({ field: "size", rule: "lt", value: "90" }),
+      condition({ field: "size", rule: "gt", value: "" }),
+    ]));
+    expect(params.get("type_eq")).toBe("tar.zst");
+    expect(params.getAll("type_ne")).toEqual(["mp4", "文件夹"]);
+    expect(params.get("size_gte")).toBe("20");
+    expect(params.get("size_lt")).toBe("90");
   });
 });
 
@@ -119,16 +96,7 @@ describe("isValueDisabled", () => {
   });
 });
 
-describe("distinctTypeLabels / SIZE_PRESETS", () => {
-  it("去重、文件夹在前、其余字母序", () => {
-    expect(distinctTypeLabels([
-      { id: 1, name: "b.zip", size: 0, isDirectory: false, createdAtMs: 0 },
-      { id: 2, name: "a.zip", size: 0, isDirectory: false, createdAtMs: 0 },
-      { id: 3, name: "a.mp4", size: 0, isDirectory: false, createdAtMs: 0 },
-      { id: 4, name: "素材", size: 0, isDirectory: true, createdAtMs: 0 },
-    ])).toEqual(["文件夹", "mp4", "zip"]);
-  });
-
+describe("SIZE_PRESETS", () => {
   it("大小档位固定四档且字节数递增", () => {
     expect(SIZE_PRESETS.map((preset) => preset.label)).toEqual(["10 MB", "100 MB", "500 MB", "1 GB"]);
     const bytes = SIZE_PRESETS.map((preset) => Number(preset.value));

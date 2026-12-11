@@ -14,6 +14,20 @@ class ContentKind(StrEnum):
     DIRECTORY = "directory"
 
 
+DIRECTORY_FILE_TYPE = "文件夹"
+
+
+def file_type_label(name: str, kind: str) -> str:
+    if kind == ContentKind.DIRECTORY:
+        return DIRECTORY_FILE_TYPE
+    name = name.lower()
+    for suffix in ("tar.gz", "tar.bz2", "tar.xz", "tar.zst"):
+        if name.endswith(f".{suffix}"):
+            return suffix
+    dot = name.rfind(".")
+    return name[dot + 1 :] if 0 < dot < len(name) - 1 else "-"
+
+
 @dataclass(frozen=True, slots=True)
 class ContentIdentity:
     kind: ContentKind

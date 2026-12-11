@@ -2862,13 +2862,7 @@ dialog.confirm-overlay {
 }
 
 .filter-pop .pack-pop-footer {
-  justify-content: space-between;
-  align-items: center;
-}
-
-.filter-pop .filter-hidden-note {
-  color: var(--muted);
-  font-size: 11px;
+  justify-content: flex-end;
 }
 
 /* 自定义下拉 FilterSelect：触发器 + fixed 定位选项列表，与 pack-pop 同视觉体系 */

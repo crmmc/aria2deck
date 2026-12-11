@@ -49,7 +49,12 @@ from ...domain.errors import DomainError
 from ..instance_lock import InstanceLock
 from .bootstrap import STRUCTURE_MISMATCH_PREFIX, validate_database
 from .engine import SQLiteDatabase
-from .schema import SCHEMA_CURRENT, index_statement
+from .schema import (
+    SCHEMA_CURRENT,
+    SHARE_DOWNLOAD_COUNT_TRIGGER,
+    create_table_statement,
+    index_statement,
+)
 
 # 只支持从这一版起升级：更旧的库结构差异太大，用上一发布版本升到这一版更安全。
 MINIMUM_VERSION = (5, 0)
@@ -190,10 +195,35 @@ async def _add_pack_compression_threads_column(connection: AsyncConnection) -> N
     )
 
 
+async def _add_share_members(connection: AsyncConnection) -> None:
+    existing = await connection.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'share_members'"
+    )
+    if existing.scalar() is not None:
+        return
+    columns = (
+        "id, code, owner_id, user_file_id, file_name, file_size, file_kind, content_key, "
+        "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
+        "created_at_ms, last_accessed_at_ms"
+    )
+    for operation, statement in (
+        ("暂存旧分享表", "ALTER TABLE share_links RENAME TO share_links_v7"),
+        ("创建分享链接表", create_table_statement("share_links")),
+        ("复制现有分享记录", f"INSERT INTO share_links ({columns}) SELECT {columns} FROM share_links_v7"),  # noqa: S608
+        ("移除旧分享表", "DROP TABLE share_links_v7"),
+        ("重建旧分享索引", index_statement("ix_share_links_active_file")),
+        ("重建下载计数触发器", SHARE_DOWNLOAD_COUNT_TRIGGER),
+        ("创建分享成员表", create_table_statement("share_members")),
+        ("创建分享成员索引", index_statement("ix_share_members_user_file")),
+    ):
+        await _execute(connection, operation, statement)
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
     Step((7, 0), "新增打包压缩线程数设置列并钳制 zip 压缩等级", _add_pack_compression_threads_column),
+    Step((8, 0), "支持多文件分享成员", _add_share_members),
 )
 
 

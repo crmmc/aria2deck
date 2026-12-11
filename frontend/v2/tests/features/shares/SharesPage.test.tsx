@@ -814,3 +814,15 @@ describe("SharesPage 逐项结果与竞态守卫", () => {
     }
   });
 });
+
+it("一组显示为一条记录，失效操作传组链接 ID", async () => {
+  const group = share(12, { file_kind: "group", file_name: "文件组", member_count: 3 });
+  setup((url) => url.includes("/revoke") ? batchResponse([[12, true, null]]) : list([group]));
+  expect(await screen.findByText("3 个文件")).toBeVisible();
+  expect(screen.getAllByRole("article")).toHaveLength(1);
+  expect(screen.queryByText(/下载 \d/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "失效" }));
+  await waitFor(() => expect(mockFetch).toHaveBeenCalledWith("/api/v2/shares/revoke", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ share_ids: [12] }),
+  })));
+});

@@ -1,4 +1,4 @@
-import { fileTypeLabel, sortBrowseItems, sortFiles, type BrowseItemView, type FileView } from "@/features/files/model";
+import { fileTypeLabel, sortBrowseItems, type BrowseItemView } from "@/features/files/model";
 
 describe("fileTypeLabel", () => {
   it.each([
@@ -44,40 +44,5 @@ describe("sortBrowseItems 类型排序", () => {
       "a.zip",
       "c.mp4",
     ]);
-  });
-});
-
-describe("sortFiles 类型排序", () => {
-  const files: FileView[] = [
-    { id: 1, name: "b.zip", size: 10, isDirectory: false, createdAtMs: 1 },
-    { id: 2, name: "a.mp4", size: 20, isDirectory: false, createdAtMs: 2 },
-    { id: 3, name: "c.tar.gz", size: 30, isDirectory: false, createdAtMs: 3 },
-    { id: 4, name: "素材", size: 0, isDirectory: true, createdAtMs: 4 },
-  ];
-
-  it("升序按显示文本排序且文件夹在前", () => {
-    expect(sortFiles(files, "type", "asc").map((file) => file.name)).toEqual([
-      "素材",
-      "a.mp4",
-      "c.tar.gz",
-      "b.zip",
-    ]);
-  });
-
-  it("降序反转文件顺序但文件夹仍在前", () => {
-    expect(sortFiles(files, "type", "desc").map((file) => file.name)).toEqual([
-      "素材",
-      "b.zip",
-      "c.tar.gz",
-      "a.mp4",
-    ]);
-  });
-
-  it("同类型时按名称排序", () => {
-    const sameType: FileView[] = [
-      { id: 1, name: "b.zip", size: 0, isDirectory: false, createdAtMs: 0 },
-      { id: 2, name: "a.zip", size: 0, isDirectory: false, createdAtMs: 0 },
-    ];
-    expect(sortFiles(sameType, "type", "asc").map((file) => file.name)).toEqual(["a.zip", "b.zip"]);
   });
 });

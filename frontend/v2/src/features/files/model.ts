@@ -1,17 +1,14 @@
-/**
- * F1 文件功能模型：归档参考 视图形状、排序规则、搜索命中映射与逐页定位。
- */
 import type {
   DownloadLinkItemResponse,
-  FileItemResponse,
   FileSearchHitResponse,
+  RootFileItemResponse,
 } from "@/shared/api/types";
 import { absoluteUrl } from "@/shared/api/urls";
 
 export type SortField = "name" | "size" | "created_at" | "type";
 export type SortOrder = "asc" | "desc";
 
-export const FOLDER_TYPE_LABEL = "文件夹";
+const FOLDER_TYPE_LABEL = "文件夹";
 const COMPOUND_EXTENSIONS = ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"];
 
 /** 文件类型列的显示文本：白名单取复合后缀，其余取最后一段，无后缀为 "-"。 */
@@ -62,28 +59,26 @@ export const SIZE_PRESETS = [
   { value: String(GB), label: "1 GB" },
 ] as const;
 
-/** 当前页去重类型：文件夹在前，其余按字母序。 */
-export function distinctTypeLabels(files: readonly FileView[]): string[] {
-  const labels = new Set(files.map((file) => fileTypeLabel(file.name, file.isDirectory)));
-  return [...labels].sort((a, b) => {
-    if (a === FOLDER_TYPE_LABEL) return -1;
-    if (b === FOLDER_TYPE_LABEL) return 1;
-    return a.localeCompare(b);
-  });
-}
-
-export function matchesCondition(
-  item: Pick<FileView, "name" | "size" | "isDirectory">,
-  condition: Pick<FilterCondition, "field" | "rule" | "value">,
-): boolean {
-  if (condition.value === "") return true;
-  if (condition.field === "type") {
-    const label = fileTypeLabel(item.name, item.isDirectory);
-    return condition.rule === "eq" ? label === condition.value : label !== condition.value;
+export function rootFileFilters(conditions: readonly FilterCondition[]): string {
+  const params = new URLSearchParams();
+  const excludedTypes = new Set<string>();
+  let lower: number | undefined;
+  let upper: number | undefined;
+  for (const { field, rule, value } of conditions) {
+    if (value === "") continue;
+    if (field === "type") {
+      if (rule === "eq") params.set("type_eq", value);
+      if (rule === "ne") excludedTypes.add(value);
+      continue;
+    }
+    const bytes = Number(value);
+    if (rule === "gt") lower = Math.max(lower ?? bytes, bytes);
+    if (rule === "lt") upper = Math.min(upper ?? bytes, bytes);
   }
-  if (item.isDirectory) return false;
-  const bytes = Number(condition.value);
-  return condition.rule === "gt" ? item.size >= bytes : item.size < bytes;
+  for (const type of [...excludedTypes].sort()) params.append("type_ne", type);
+  if (lower !== undefined) params.set("size_gte", String(lower));
+  if (upper !== undefined) params.set("size_lt", String(upper));
+  return params.toString();
 }
 
 /** 类型的「=」全局唯一：两个 = 条件必然为空集或重复。 */
@@ -139,6 +134,7 @@ export interface FileView {
   size: number;
   isDirectory: boolean;
   createdAtMs: number;
+  fileType: string;
 }
 
 export interface BrowseItemView {
@@ -163,13 +159,14 @@ export function browseItemKey(path: readonly string[], name: string): string {
   return [...path, name].join("/");
 }
 
-export function toFileView(item: FileItemResponse): FileView {
+export function toFileView(item: RootFileItemResponse): FileView {
   return {
     id: item.id,
     name: item.display_name,
     size: item.size,
     isDirectory: item.kind === "directory",
     createdAtMs: item.created_at_ms,
+    fileType: item.file_type,
   };
 }
 
@@ -210,22 +207,6 @@ export function collectIssuedLinks(links: readonly DownloadLinkItemResponse[]): 
 }
 
 /** 归档参考 排序：文件夹永远在前，然后按字段与方向。 */
-export function sortFiles(files: readonly FileView[], field: SortField, order: SortOrder): FileView[] {
-  const factor = order === "asc" ? 1 : -1;
-  return [...files].sort((a, b) => {
-    if (a.isDirectory && !b.isDirectory) return -1;
-    if (!a.isDirectory && b.isDirectory) return 1;
-    let cmp = 0;
-    if (field === "name") cmp = a.name.localeCompare(b.name);
-    else if (field === "type") {
-      cmp = fileTypeLabel(a.name, a.isDirectory).localeCompare(fileTypeLabel(b.name, b.isDirectory))
-        || a.name.localeCompare(b.name);
-    } else if (field === "size") cmp = a.size - b.size;
-    else cmp = a.createdAtMs - b.createdAtMs;
-    return cmp * factor;
-  });
-}
-
 /** 目录内排序：目录优先；created_at 在目录项不可用，回退名称（归档参考 原逻辑）。 */
 export function sortBrowseItems(
   items: readonly BrowseItemView[],
@@ -256,24 +237,4 @@ export function formatFileDate(ms: number): string {
   const hh = String(date.getHours()).padStart(2, "0");
   const mm = String(date.getMinutes()).padStart(2, "0");
   return `${y}/${m}/${d} ${hh}:${mm}`;
-}
-
-/**
- * C31：V2 搜索命中没有 root_index，根列表定位改为按 id 逐页扫描。
- * 返回目标所在页（1 起）；未找到返回 null。调用方负责设页码并高亮。
- */
-export async function locateFilePage(
-  fetchPage: (page: number) => Promise<{ items: { id: number }[]; total: number }>,
-  targetId: number,
-  pageSize: number,
-): Promise<number | null> {
-  const first = await fetchPage(1);
-  if (first.items.some((item) => item.id === targetId)) return 1;
-  const totalPages = Math.max(1, Math.ceil(first.total / pageSize));
-  for (let page = 2; page <= totalPages; page += 1) {
-    const result = await fetchPage(page);
-    if (result.items.some((item) => item.id === targetId)) return page;
-    if (result.items.length === 0) break;
-  }
-  return null;
 }

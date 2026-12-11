@@ -493,3 +493,79 @@ def test_bearer_header_with_non_bearer_scheme_is_ignored(client: TestClient, set
     assert ok.status_code != 401
 
 
+
+
+def test_group_share_password_member_download_and_removal(client: TestClient, settings) -> None:
+    user_id = _setup(client)
+    first = seed_file(settings, user_id=user_id, index=1, payload=b"first")[1]
+    second = seed_file(settings, user_id=user_id, index=2, payload=b"second")[1]
+    created = client.post("/api/v2/shares", json={"user_file_ids": [second, first], "password": PASSWORD})
+    assert created.status_code == 201, created.text
+    share = created.json()
+    assert (share["file_kind"], share["member_count"], share["file_size"]) == ("group", 2, 11)
+    assert client.get("/api/v2/shares").json()["items"] == [share]
+
+    anon = portal_client(client)
+    base = f"/api/s/{share['code']}"
+    assert anon.get(f"{base}/info").json() == {
+        "file_name": "文件组", "file_size": 0, "file_kind": "group", "has_password": True,
+        "expires_at_ms": None, "max_downloads": None, "download_count": 0,
+    }
+    assert anon.post(f"{base}/verify", json={"password": "错误"}).status_code == 403
+    assert anon.get(f"{base}/members").status_code == 401
+    assert anon.get(f"{base}/download?member_id=1").status_code == 401
+    token = anon.post(f"{base}/verify", json={"password": PASSWORD}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    assert anon.get(f"{base}/members", params={"token": token}).status_code == 401
+    members = anon.get(f"{base}/members", headers=headers)
+    assert members.headers["cache-control"] == "no-store"
+    assert members.json() == {"items": [
+        {"member_id": 1, "name": "file-2", "size": 6},
+        {"member_id": 2, "name": "file-1", "size": 5},
+    ]}
+    assert anon.get(f"{base}/entries", headers=headers).status_code == 422
+    for query in ("", "?member_id=0", "?member_id=abc", "?member_id=1&path=elsewhere", "?member_id=1000"):
+        assert anon.get(f"{base}/download{query}", headers=headers).status_code == 422
+    assert anon.get(f"{base}/download?member_id=3", headers=headers).status_code == 404
+    downloaded = anon.post(f"{base}/download", data={"token": token, "member_id": 1})
+    assert downloaded.status_code == 200
+    assert "file-2" in downloaded.headers["content-disposition"]
+    assert downloaded.headers["x-accel-redirect"].endswith("/objects/file-2")
+    head = anon.head(f"{base}/download?member_id=2", headers=headers)
+    assert head.status_code == 200
+    assert head.headers["x-accel-redirect"].endswith("/objects/file-1")
+    assert anon.get(f"{base}/download?member_id=1", headers={**headers, "Range": "bytes=1-2"}).status_code == 200
+    assert anon.get(f"{base}/download?member_id=1", headers={**headers, "Range": "bytes=99-"}).status_code == 416
+    assert client.get("/api/v2/shares").json()["items"][0]["download_count"] == 0
+
+    assert client.request("DELETE", "/api/v2/files", json={"file_ids": [second]}).json()["accepted_count"] == 1
+    seed_file(settings, user_id=user_id, index=3, name="file-2", payload=b"second")
+    assert anon.get(f"{base}/members", headers=headers).json()["items"] == [
+        {"member_id": 2, "name": "file-1", "size": 5},
+    ]
+    assert anon.get(f"{base}/download?member_id=1", headers=headers).status_code == 404
+    assert anon.get(f"{base}/download?member_id=2", headers=headers).status_code == 200
+    assert client.request("DELETE", "/api/v2/files", json={"file_ids": [first]}).json()["accepted_count"] == 1
+    dead = anon.get(f"{base}/members", headers=headers)
+    assert dead.status_code == 410 and dead.json()["error"]["code"] == "share_unavailable"
+
+
+def test_group_share_revoke_delete_and_legacy_member_route(client: TestClient, settings) -> None:
+    user_id = _setup(client)
+    first = seed_file(settings, user_id=user_id, index=1)[1]
+    second = seed_file(settings, user_id=user_id, index=2)[1]
+    legacy = _make_share(client, first)
+    share = client.post("/api/v2/shares", json={"user_file_ids": [first, second]}).json()
+    anon = portal_client(client)
+    base = f"/api/s/{share['code']}"
+    assert anon.get(f"{base}/members").status_code == 200
+    assert anon.get(f"/api/s/{legacy}/members").status_code == 422
+    assert anon.get(f"/api/s/{legacy}/download?member_id=1").status_code == 422
+    assert client.post("/api/v2/shares/revoke", json={"share_ids": [share["id"]]}).status_code == 200
+    assert anon.get(f"{base}/info").status_code == 410
+    assert anon.get(f"{base}/members").status_code == 410
+    assert anon.head(f"{base}/download?member_id=1").status_code == 410
+    assert client.request("DELETE", "/api/v2/shares", json={"share_ids": [share["id"]]}).status_code == 200
+    assert anon.get(f"{base}/members").status_code == 404
+    assert anon.get(f"/api/s/{legacy}/info").status_code == 200
+    assert client.get("/api/v2/files").json()["total"] == 2

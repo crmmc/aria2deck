@@ -1,4 +1,5 @@
 import { memo, useCallback } from "react";
+import { Link } from "react-router-dom";
 
 import { formatBytes } from "@/shared/lib/format";
 import { copyTargetUri } from "@/shared/lib/uri";
@@ -62,18 +63,16 @@ export const HistoryCard = memo(function HistoryCard({
 
   return (
     <article
-      className={`task-card-inner record-row${isSelected ? " selected" : ""}${record.uri ? " cursor-pointer" : ""}`}
-      {...interactiveProps}
+      className={`task-card-inner record-row${isSelected ? " selected" : ""}`}
     >
       <input
         type="checkbox"
         aria-label={`选择 ${record.taskName}`}
         checked={isSelected}
         onChange={handleCheckboxChange}
-        onClick={(event) => event.stopPropagation()}
         className="checkbox-sm cursor-pointer"
       />
-      <div className="task-main">
+      <div className={`task-main${record.uri ? " cursor-pointer" : ""}`} {...interactiveProps}>
         <span className="file-mark"><Icon name="file" /></span>
         <div className="task-name">
           <h3 className="task-name-heading" title={record.taskName}>{record.taskName}</h3>
@@ -95,7 +94,19 @@ export const HistoryCard = memo(function HistoryCard({
         {historyStatusText(record.result)}
       </span>
       <span className="record-time" suppressHydrationWarning>{formatFinishedAt(record.finishedAtMs)}</span>
-      <div className="task-footer-right record-actions" role="presentation" onClick={(event) => event.stopPropagation()}>
+      <div className="task-footer-right record-actions">
+        {record.result === "completed" && (
+          record.userFileId === null ? (
+            <span className="muted text-sm whitespace-nowrap">文件已移除</span>
+          ) : (
+            <Link
+              className="button secondary btn-sm whitespace-nowrap"
+              to={`/files?locate_id=${record.userFileId}&locate_history_id=${record.id}`}
+            >
+              查看文件
+            </Link>
+          )
+        )}
         {record.uri && (
           <button type="button" className="icon-btn" onClick={handleCopyClick} title="复制链接" aria-label="复制">
             <Icon name="copy" className="icon-sm" />

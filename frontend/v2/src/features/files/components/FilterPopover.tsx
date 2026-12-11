@@ -4,7 +4,6 @@ import { createPortal } from "react-dom";
 import { Icon } from "@/shared/components/Icon";
 import {
   defaultRule,
-  distinctTypeLabels,
   FIELD_RULES,
   isRuleDisabled,
   isValueDisabled,
@@ -12,7 +11,6 @@ import {
   type FilterCondition,
   type FilterField,
   type FilterRule,
-  type FileView,
 } from "../model";
 import { FilterSelect } from "./FilterSelect";
 
@@ -24,9 +22,7 @@ const MAX_HEIGHT_PX = 660;
 
 interface FilterPopoverProps {
   conditions: readonly FilterCondition[];
-  /** 当前页全部条目（提供类型指标与隐藏计数）。 */
-  files: readonly FileView[];
-  visibleCount: number;
+  typeOptions: readonly string[];
   trigger: HTMLElement | null;
   closing: boolean;
   onChange: (conditions: FilterCondition[]) => void;
@@ -34,11 +30,9 @@ interface FilterPopoverProps {
   onClosed: () => void;
 }
 
-/** 本页条件筛选浮层：字段/规则/指标三段条件行，条件间固定 AND，实时生效。 */
 export function FilterPopover({
   conditions,
-  files,
-  visibleCount,
+  typeOptions,
   trigger,
   closing,
   onChange,
@@ -158,9 +152,7 @@ export function FilterPopover({
     ]);
   };
 
-  const activeCount = conditions.filter((condition) => condition.value !== "").length;
   const hasIncomplete = conditions.some((condition) => condition.value === "");
-  const hiddenCount = files.length - visibleCount;
 
   return createPortal(
     <div
@@ -171,7 +163,7 @@ export function FilterPopover({
     >
       <div className="filter-head">
         <span className="font-medium text-sm">按条件筛选</span>
-        <span className="scope">仅筛选当前页 · 条件间为 AND</span>
+        <span className="scope">筛选整个文件库</span>
       </div>
       <div className="pack-pop-body">
         {conditions.length === 0 ? (
@@ -207,7 +199,7 @@ export function FilterPopover({
                     className="cond-value"
                     ariaLabel={`条件 ${index + 1} 指标`}
                     options={(condition.field === "type"
-                      ? distinctTypeLabels(files).map((label) => ({ value: label, label }))
+                      ? typeOptions.map((label) => ({ value: label, label }))
                       : SIZE_PRESETS.map((preset) => ({ value: preset.value, label: preset.label }))
                     ).map((option) => ({
                       ...option,
@@ -233,15 +225,12 @@ export function FilterPopover({
           type="button"
           className="filter-add-row"
           onClick={addRow}
-          disabled={hasIncomplete}
+          disabled={hasIncomplete || conditions.length >= 100}
         >
           ＋ 添加条件
         </button>
       </div>
       <div className="pack-pop-footer">
-        <span className="filter-hidden-note">
-          {activeCount > 0 ? `已隐藏 ${hiddenCount} 项 · 隐藏项不参与批量操作` : "即时生效，仅筛选当前页"}
-        </span>
         <button type="button" className="button secondary btn-sm" onClick={() => onChange([])}>
           清除筛选
         </button>

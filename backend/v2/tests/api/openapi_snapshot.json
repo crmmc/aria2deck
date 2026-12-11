@@ -31,6 +31,7 @@
           "Range",
           "authorization",
           "code",
+          "member_id",
           "path"
         ],
         "responses": {
@@ -94,6 +95,23 @@
         ],
         "responses": {
           "200": "PublicShareInfoResponse",
+          "404": "ErrorResponse",
+          "410": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
+    "/api/s/{code}/members": {
+      "get": {
+        "parameters": [
+          "authorization",
+          "code"
+        ],
+        "responses": {
+          "200": "PublicShareMembersResponse",
+          "401": "ErrorResponse",
           "404": "ErrorResponse",
           "410": "ErrorResponse",
           "422": "ErrorResponse",
@@ -257,10 +275,18 @@
       },
       "get": {
         "parameters": [
+          "locate_history_id",
+          "locate_id",
+          "order",
           "page",
           "page_size",
           "scope",
-          "search"
+          "search",
+          "size_gte",
+          "size_lt",
+          "sort",
+          "type_eq",
+          "type_ne"
         ],
         "responses": {
           "200": "none",
@@ -340,7 +366,7 @@
           "status"
         ],
         "responses": {
-          "200": "TaskListResponse",
+          "200": "HistoryListResponse",
           "401": "ErrorResponse",
           "422": "ErrorResponse",
           "429": "ErrorResponse",
@@ -1150,14 +1176,16 @@
         "page",
         "page_size",
         "space",
-        "total"
+        "total",
+        "type_options"
       ],
       "required": [
         "items",
         "page",
         "page_size",
         "space",
-        "total"
+        "total",
+        "type_options"
       ]
     },
     "FileRenameRequest": {
@@ -1192,6 +1220,60 @@
       "required": [
         "hits",
         "truncated"
+      ]
+    },
+    "HistoryItemResponse": {
+      "fields": [
+        "completed_bytes",
+        "created_at_ms",
+        "download_speed",
+        "error_code",
+        "error_message",
+        "finished_at_ms",
+        "id",
+        "name",
+        "reserved_bytes",
+        "retryable",
+        "status",
+        "status_label",
+        "total_bytes",
+        "updated_at_ms",
+        "upload_speed",
+        "uri",
+        "user_file_id"
+      ],
+      "required": [
+        "completed_bytes",
+        "created_at_ms",
+        "download_speed",
+        "error_code",
+        "error_message",
+        "finished_at_ms",
+        "id",
+        "name",
+        "reserved_bytes",
+        "retryable",
+        "status",
+        "status_label",
+        "total_bytes",
+        "updated_at_ms",
+        "upload_speed",
+        "uri",
+        "user_file_id"
+      ]
+    },
+    "HistoryListResponse": {
+      "fields": [
+        "items",
+        "page",
+        "page_size",
+        "total"
+      ],
+      "required": [
+        "items",
+        "page",
+        "page_size",
+        "total"
       ]
     },
     "LiveResponse": {
@@ -1390,6 +1472,26 @@
         "max_downloads"
       ]
     },
+    "PublicShareMemberResponse": {
+      "fields": [
+        "member_id",
+        "name",
+        "size"
+      ],
+      "required": [
+        "member_id",
+        "name",
+        "size"
+      ]
+    },
+    "PublicShareMembersResponse": {
+      "fields": [
+        "items"
+      ],
+      "required": [
+        "items"
+      ]
+    },
     "PublicSiteInfoResponse": {
       "fields": [
         "site_title",
@@ -1507,6 +1609,24 @@
         "ok"
       ],
       "required": []
+    },
+    "RootFileItemResponse": {
+      "fields": [
+        "created_at_ms",
+        "display_name",
+        "file_type",
+        "id",
+        "kind",
+        "size"
+      ],
+      "required": [
+        "created_at_ms",
+        "display_name",
+        "file_type",
+        "id",
+        "kind",
+        "size"
+      ]
     },
     "RpcAccessResponse": {
       "fields": [
@@ -1660,11 +1780,10 @@
         "expires_in_seconds",
         "max_downloads",
         "password",
-        "user_file_id"
+        "user_file_id",
+        "user_file_ids"
       ],
-      "required": [
-        "user_file_id"
-      ]
+      "required": []
     },
     "ShareCreatedResponse": {
       "fields": [
@@ -1678,6 +1797,7 @@
         "has_password",
         "id",
         "max_downloads",
+        "member_count",
         "status"
       ],
       "required": [
@@ -1706,6 +1826,7 @@
         "has_password",
         "id",
         "max_downloads",
+        "member_count",
         "status"
       ],
       "required": [

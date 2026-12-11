@@ -38,6 +38,7 @@ EXPECTED_TABLES = {
     "content_entries",
     "user_files",
     "share_links",
+    "share_members",
     "pack_jobs",
     "pack_sources",
     "quota_accounts",
@@ -134,7 +135,7 @@ async def test_schema_version_mismatch_is_not_migrated(tmp_path: Path) -> None:
     # 高版本库拒绝启动时打印两个版本号，并提示用备份恢复。
     message = str(caught.value)
     assert "(99,0)" in message
-    assert "(7,0)" in message
+    assert "(8,0)" in message
     assert "备份恢复" in message
     async with db.connection() as connection:
         assert (await connection.execute(text("SELECT schema_version FROM schema_meta"))).scalar_one() == 99
@@ -204,7 +205,7 @@ async def test_fresh_database_defaults_new_accounts_to_active(database: SQLiteDa
         await connection.commit()
         status = (await connection.execute(text("SELECT status FROM users"))).scalar_one()
     assert status == "active"
-    assert SCHEMA_CURRENT == (7, 0)
+    assert SCHEMA_CURRENT == (8, 0)
 
 
 def test_users_status_column_is_required_with_active_default() -> None:

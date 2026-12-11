@@ -1,7 +1,7 @@
 import { api } from "@/shared/api/client";
 import type {
   TaskBatchResponse,
-  TaskListResponse,
+  HistoryListResponse,
   TaskWriteResultResponse,
   TaskResponse,
   HistoryStatus,
@@ -12,7 +12,7 @@ export async function fetchHistory(
   search: string,
   page: number,
   pageSize: number,
-): Promise<TaskListResponse> {
+): Promise<HistoryListResponse> {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
@@ -20,7 +20,7 @@ export async function fetchHistory(
   if (status !== null) params.set("status", status);
   const trimmed = search.trim();
   if (trimmed !== "") params.set("q", trimmed);
-  return api.get<TaskListResponse>(`/api/v2/history?${params.toString()}`);
+  return api.get<HistoryListResponse>(`/api/v2/history?${params.toString()}`);
 }
 
 export async function deleteHistory(taskIds: number[]): Promise<TaskBatchResponse> {

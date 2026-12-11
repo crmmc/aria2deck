@@ -12,7 +12,7 @@ from ...domain.downloads import (
 )
 from ...domain.errors import DomainError, ErrorCode
 from ..ports import UnitOfWork
-from .models import DownloadRecord, DownloadWriteResult, HistoryExpiration, TaskPage
+from .models import DownloadRecord, DownloadWriteResult, HistoryExpiration, HistoryItem, HistoryPage
 from .projection import TaskProjector
 
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
@@ -32,6 +32,10 @@ class HistoryRepository(Protocol):
         page_size: int,
     ) -> tuple[list[DownloadRecord], int]: ...
 
+    async def user_file_ids_for_contents(
+        self, *, user_id: int, content_ids: set[int]
+    ) -> dict[int, int]: ...
+
     async def delete_history(self, *, user_id: int, task_id: int, now_ms: int) -> bool: ...
 
     async def clear_history(self, *, user_id: int, now_ms: int) -> int: ...
@@ -40,6 +44,29 @@ class HistoryRepository(Protocol):
 
 
 RepositoryFactory = Callable[[UnitOfWork], HistoryRepository]
+
+
+async def _search_history(
+    repository: HistoryRepository,
+    *,
+    user_id: int,
+    statuses: tuple[SubscriptionStatus, ...],
+    keyword: str,
+    page: int,
+    page_size: int,
+) -> tuple[list[DownloadRecord], int]:
+    records = await repository.list_tasks(user_id=user_id)
+    matches = [
+        record
+        for record in records
+        if effective_task_status(record.subscription_status, record.attempt_status) in statuses
+        and (
+            keyword in record.name.casefold()
+            or (record.display_uri is not None and keyword in record.display_uri.casefold())
+        )
+    ]
+    start = (page - 1) * page_size
+    return matches[start : start + page_size], len(matches)
 
 
 class HistoryService:
@@ -66,7 +93,7 @@ class HistoryService:
         search: str,
         page: int,
         page_size: int,
-    ) -> TaskPage:
+    ) -> HistoryPage:
         if status is not None and status not in TERMINAL_SUBSCRIPTION_STATUSES:
             raise DomainError(ErrorCode.INVALID_INPUT, "历史状态筛选无效")
         statuses = (
@@ -74,9 +101,16 @@ class HistoryService:
             if status is not None
             else tuple(TERMINAL_SUBSCRIPTION_STATUSES)
         )
-        if not search.strip().casefold():
-            async with self.uow_factory() as uow:
-                records, total = await self.repository_factory(uow).page_tasks(
+        keyword = search.strip().casefold()
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            records, total = (
+                await _search_history(
+                    repository, user_id=user_id, statuses=statuses,
+                    keyword=keyword, page=page, page_size=page_size,
+                )
+                if keyword
+                else await repository.page_tasks(
                     user_id=user_id,
                     statuses=statuses,
                     sort="updated_at",
@@ -84,32 +118,27 @@ class HistoryService:
                     page=page,
                     page_size=page_size,
                 )
-            return TaskPage(
-                [self.projector.project(record) for record in records],
-                total,
-                page,
-                page_size,
             )
-        # 搜索保持服务层精确语义（Unicode casefold 无法下推到 SQLite LIKE）。
-        async with self.uow_factory() as uow:
-            records = await self.repository_factory(uow).list_tasks(user_id=user_id)
-        tasks = [
-            self.projector.project(record)
-            for record in records
-            if effective_task_status(record.subscription_status, record.attempt_status)
-            in TERMINAL_SUBSCRIPTION_STATUSES
-        ]
-        if status is not None:
-            tasks = [task for task in tasks if task.status is status]
-        keyword = search.strip().casefold()
-        tasks = [
-            task
-            for task in tasks
-            if keyword in task.name.casefold()
-            or (task.display_uri is not None and keyword in task.display_uri.casefold())
-        ]
-        start = (page - 1) * page_size
-        return TaskPage(tasks[start : start + page_size], len(tasks), page, page_size)
+            projected = []
+            for record in records:
+                task = self.projector.project(record)
+                content_id = record.completed_content_id if task.status is SubscriptionStatus.COMPLETED else None
+                projected.append((task, content_id))
+            content_ids = {content_id for _, content_id in projected if content_id is not None}
+            file_ids = (
+                await repository.user_file_ids_for_contents(user_id=user_id, content_ids=content_ids)
+                if content_ids
+                else {}
+            )
+        return HistoryPage(
+            [
+                HistoryItem(task, file_ids.get(content_id) if content_id is not None else None)
+                for task, content_id in projected
+            ],
+            total,
+            page,
+            page_size,
+        )
 
     async def delete(
         self, *, user_id: int, task_ids: list[int]

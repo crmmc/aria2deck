@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
+import { useLocation } from "react-router-dom";
 
 import { useToast } from "@/shared/components/toast-context";
 import { BatchFailureDialog, type BatchFailure } from "@/shared/components/BatchFailureDialog";
@@ -11,19 +12,18 @@ import { useIsMobile } from "@/shared/hooks/useIsMobile";
 import { Icon, type SortDirection } from "@/shared/components/Icon";
 import { useMounted } from "@/shared/hooks/useMounted";
 import { useListSelection } from "@/shared/hooks/useListSelection";
-import type { DownloadLinkEntry } from "@/shared/api/types";
+import { ApiRequestError, errorMessage } from "@/shared/api/client";
+import type { DownloadLinkEntry, FileListResponse } from "@/shared/api/types";
 import { triggerBatchDownloads, triggerFileDownload } from "@/shared/lib/download";
 import { formatBytes } from "@/shared/lib/format";
 import { requestModalClose } from "@/shared/ui/modalClose";
-import { batchDeleteFiles, createPack, fetchEntries, fetchFiles, issueDownloadLinks, precomputePack, renameFile, searchFiles } from "./api";
+import { batchDeleteFiles, createPack, fetchEntries, fetchFiles, issueDownloadLinks, precomputePack, renameFile, searchFiles, type RootFileQuery } from "./api";
 import {
   browseItemKey,
   collectIssuedLinks,
   formatFileDate,
-  locateFilePage,
-  matchesCondition,
+  rootFileFilters,
   sortBrowseItems,
-  sortFiles,
   toBrowseItemView,
   toFileView,
   toSearchHitView,
@@ -38,7 +38,7 @@ import { FileToolbar, type BrowseContext, type SortField, type SortOrder } from 
 import { PackDialog } from "./components/PackDialog";
 import { RootFileTable } from "./components/RootFileTable";
 import { PackEntryButton } from "./components/PackEntryButton";
-import { CreateShareDialog } from "./components/CreateShareDialog";
+import { CreateShareDialog, type ShareSelection } from "./components/CreateShareDialog";
 import { DownloadLinksDialog, type DownloadLinksDialogState } from "./components/DownloadLinksDialog";
 import { FilterPopover } from "./components/FilterPopover";
 
@@ -46,18 +46,43 @@ const LOCATE_HIGHLIGHT_MS = 1800;
 const BROWSE_PAGE_SIZE = 200;
 const ROOT_PAGE_SIZE = 10;
 const BATCH_DOWNLOAD_INTERVAL_MS = 1200;
+const INITIAL_ROOT_QUERY: RootFileQuery = {
+  page: 1, pageSize: ROOT_PAGE_SIZE, sort: "created_at", order: "desc", filters: "",
+};
+
+interface HistoryFileLocation {
+  fileId: number;
+  historyId: number;
+}
+
+function parseLocationId(value: string | null): number {
+  return /^[1-9]\d*$/.test(value ?? "") ? Number(value) : NaN;
+}
+
+function historyFileLocation(search: string): HistoryFileLocation | null {
+  const params = new URLSearchParams(search);
+  const fileId = parseLocationId(params.get("locate_id"));
+  const historyId = parseLocationId(params.get("locate_history_id"));
+  return Number.isSafeInteger(fileId) && Number.isSafeInteger(historyId)
+    ? { fileId, historyId }
+    : null;
+}
 
 export function FilesPage() {
   const { showToast, showConfirm } = useToast();
+  const { search: routeSearch } = useLocation();
   const [files, setFiles] = useState<FileView[]>([]);
+  const [typeOptions, setTypeOptions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<number | null>(null);
   const [newName, setNewName] = useState("");
 
-  // Sort state
-  const [sortField, setSortField] = useState<SortField>("created_at");
-  const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
+  const [rootQuery, setRootQuery] = useState(INITIAL_ROOT_QUERY);
+  const rootQueryRef = useRef(rootQuery);
+  const rootRequestIdRef = useRef(0);
+  const historyRetryRef = useRef<HistoryFileLocation | null>(null);
+  const { page: currentPage, pageSize, sort: sortField, order: sortOrder } = rootQuery;
 
   // Search state（toolbar 是唯一输入源；弹窗只展示结果）
   const [toolbarSearchKeyword, setToolbarSearchKeyword] = useState("");
@@ -69,8 +94,8 @@ export function FilesPage() {
   const [searchTruncated, setSearchTruncated] = useState(false);
   const [searchGlobal, setSearchGlobal] = useState(false);
   const [highlightUserFileId, setHighlightUserFileId] = useState<number | null>(null);
+  const rootHighlightTimeout = useRef<number | undefined>(undefined);
   const [highlightName, setHighlightName] = useState<string | null>(null);
-  const pendingRootLocateRef = useRef<number | null>(null);
   const searchCloseTargetRef = useRef<Element | null>(null);
   const toolbarSearchInputRef = useRef<HTMLInputElement>(null);
 
@@ -93,22 +118,11 @@ export function FilesPage() {
   const [packTasksKey, setPackTasksKey] = useState(0);
   const [downloadingFile, setDownloadingFile] = useState<number | null>(null);
 
-  // 本页条件筛选：条件只作用于当前页已加载数据，翻页保留、刷新不保留
   const [conditions, setConditions] = useState<FilterCondition[]>([]);
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterClosing, setFilterClosing] = useState(false);
   const filterButtonRef = useRef<HTMLButtonElement>(null);
 
-  // 排序与多选：选择集挂在筛选后的可见顺序上，范围选择与方向键扩缩都用同一数组算下标。
-  const sortedFiles = useMemo(
-    () => sortFiles(files, sortField, sortOrder),
-    [files, sortField, sortOrder],
-  );
-
-  const visibleFiles = useMemo(
-    () => sortedFiles.filter((file) => conditions.every((condition) => matchesCondition(file, condition))),
-    [sortedFiles, conditions],
-  );
   const activeFilterCount = conditions.filter((condition) => condition.value !== "").length;
 
   const sortedBrowseContents = useMemo(
@@ -116,7 +130,7 @@ export function FilesPage() {
     [browseContents, sortField, sortOrder],
   );
 
-  const rootSelectionIds = useMemo(() => visibleFiles.map((file) => file.id), [visibleFiles]);
+  const rootSelectionIds = useMemo(() => files.map((file) => file.id), [files]);
   const browseSelectionIds = useMemo(
     () => sortedBrowseContents.map((item) => browseItemKey(browseContext?.path ?? [], item.name)),
     [browseContext, sortedBrowseContents],
@@ -130,7 +144,6 @@ export function FilesPage() {
     toggle: toggleFileSelection,
     toggleAll: toggleRootSelectionAll,
     handleKeyDown: handleRootSelectionKeyDown,
-    setSelected: setRootSelected,
   } = rootSelection;
   const {
     clear: clearBrowseSelection,
@@ -141,8 +154,8 @@ export function FilesPage() {
 
   // 批量下载与导出链接都不接受文件夹：两处入口共用同一判定，文案各自保留。
   const rootSelectionHasFolder = useMemo(
-    () => visibleFiles.some((file) => file.isDirectory && selectedFiles.has(file.id)),
-    [visibleFiles, selectedFiles],
+    () => files.some((file) => file.isDirectory && selectedFiles.has(file.id)),
+    [files, selectedFiles],
   );
   const browseSelectionHasFolder = useMemo(
     () => browseContents.some(
@@ -151,18 +164,8 @@ export function FilesPage() {
     [browseContents, browseContext, selectedBrowseFiles],
   );
 
-  // 筛选/翻页导致可见集合变化时，剔除已不可见的选中项：隐藏项不参与任何批量操作
-  useEffect(() => {
-    setRootSelected((prev) => {
-      if (prev.size === 0) return prev;
-      const visibleIds = new Set(visibleFiles.map((file) => file.id));
-      const next = new Set([...prev].filter((id) => visibleIds.has(id)));
-      return next.size === prev.size ? prev : next;
-    });
-  }, [visibleFiles, setRootSelected]);
-
   // Share dialog state
-  const [shareDialogFile, setShareDialogFile] = useState<{ id: number; name: string } | null>(null);
+  const [shareSelection, setShareSelection] = useState<ShareSelection | null>(null);
   // Pack dialog state
   const [packDialogOpen, setPackDialogOpen] = useState(false);
   const [packSize, setPackSize] = useState<number | null>(null);
@@ -173,8 +176,6 @@ export function FilesPage() {
   const [packLoading, setPackLoading] = useState(false);
 
   // Pagination state
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(ROOT_PAGE_SIZE);
   const [totalFiles, setTotalFiles] = useState(0);
 
   const closeSearchModal = useCallback(() => {
@@ -207,39 +208,47 @@ export function FilesPage() {
     return () => cancelAnimationFrame(frame);
   }, [highlightUserFileId]);
 
-  const loadFiles = useCallback(async (page: number, size: number) => {
+  const applyRootPage = useCallback((response: FileListResponse, query: RootFileQuery) => {
+    const resolved = { ...query, page: response.page };
+    rootQueryRef.current = resolved;
+    setRootQuery(resolved);
+    setFiles(response.items.map(toFileView));
+    setTotalFiles(response.total);
+    setTypeOptions(response.type_options);
+    clearRootSelection();
+  }, [clearRootSelection]);
+
+  const loadFiles = useCallback(async (query = rootQueryRef.current) => {
+    const id = ++rootRequestIdRef.current;
+    historyRetryRef.current = null;
+    rootQueryRef.current = query;
+    setRootQuery(query);
+    clearRootSelection();
+    setHighlightUserFileId(null);
     setLoading(true);
     setError(null);
     try {
-      const response = await fetchFiles(page, size);
-      const views = response.items.map(toFileView);
-      setFiles(views);
-      setTotalFiles(response.total);
-      clearRootSelection();
-      const pendingLocateId = pendingRootLocateRef.current;
-      if (pendingLocateId !== null) {
-        pendingRootLocateRef.current = null;
-        if (views.some((f) => f.id === pendingLocateId)) {
-          // 定位目标可能被筛选隐藏：先清条件再高亮，避免定位静默失败
-          setConditions((prev) => (prev.length === 0 ? prev : []));
-          setHighlightUserFileId(pendingLocateId);
-          window.setTimeout(() => setHighlightUserFileId(null), LOCATE_HIGHLIGHT_MS);
-          requestModalClose(searchCloseTargetRef.current);
-          searchCloseTargetRef.current = null;
-        } else {
-          showToast("定位失败：未在当前列表找到该文件", "error");
-        }
+      let response = await fetchFiles(query);
+      if (id !== rootRequestIdRef.current) return;
+      const lastPage = Math.max(1, Math.ceil(response.total / query.pageSize));
+      if (query.page > lastPage) {
+        response = await fetchFiles({ ...query, page: lastPage });
+        if (id !== rootRequestIdRef.current) return;
       }
+      applyRootPage(response, query);
     } catch (err) {
-      setError((err as Error).message);
+      if (id === rootRequestIdRef.current) setError(errorMessage(err, "读取文件失败"));
     } finally {
-      setLoading(false);
+      if (id === rootRequestIdRef.current) setLoading(false);
     }
-  }, [showToast, clearRootSelection, setConditions]);
+  }, [applyRootPage, clearRootSelection]);
 
-  useEffect(() => {
-    loadFiles(currentPage, pageSize);
-  }, [currentPage, pageSize, loadFiles]);
+  const changeFilters = (next: FilterCondition[]) => {
+    setConditions(next);
+    const query = rootQueryRef.current;
+    const filters = rootFileFilters(next);
+    if (filters !== query.filters) void loadFiles({ ...query, page: 1, filters });
+  };
 
   // Keyboard shortcut for search (Cmd/Ctrl + F)
   useEffect(() => {
@@ -253,14 +262,19 @@ export function FilesPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  const handleSort = (field: SortField) => {
-    if (sortField === field) {
-      setSortOrder(sortOrder === "asc" ? "desc" : "asc");
-    } else {
-      setSortField(field);
-      setSortOrder(field === "name" || field === "type" ? "asc" : "desc");
+  const changeSort = (sort: SortField, order: SortOrder) => {
+    const query = rootQueryRef.current;
+    if (query.sort !== sort || query.order !== order) {
+      void loadFiles({ ...query, page: 1, sort, order });
     }
   };
+
+  const handleSort = (field: SortField) => changeSort(
+    field,
+    sortField === field
+      ? (sortOrder === "asc" ? "desc" : "asc")
+      : (field === "name" || field === "type" ? "asc" : "desc"),
+  );
 
   const getSortIcon = (field: SortField): SortDirection => {
     if (sortField !== field) return "none";
@@ -355,38 +369,78 @@ export function FilesPage() {
     }
   }, [browseContext, showToast, loadBrowsePage, clearRootSelection, clearBrowseSelection]);
 
-  const handleLocate = useCallback((item: SearchHitView, trigger: Element) => {
+  const locateRootFile = useCallback(async (source: HistoryFileLocation | { fileId: number; trigger: Element }) => {
+    const { fileId } = source;
+    const trigger = "trigger" in source ? source.trigger : null;
+    const historyId = "historyId" in source ? source.historyId : undefined;
+    const requestId = ++rootRequestIdRef.current;
+    const isCurrent = () => (
+      requestId === rootRequestIdRef.current && (trigger === null || trigger === searchCloseTargetRef.current)
+    );
+    let query = rootQueryRef.current;
+    if (historyId !== undefined) {
+      historyRetryRef.current = { fileId, historyId };
+      setLoading(true);
+      setError(null);
+      setHighlightUserFileId(null);
+    }
+    try {
+      const response = await fetchFiles(query, fileId, historyId).catch((err: unknown) => {
+        if (!(err instanceof ApiRequestError) || err.status !== 404 || !query.filters || !isCurrent()) throw err;
+        query = { ...query, filters: "" };
+        return fetchFiles(query, fileId, historyId);
+      });
+      if (!isCurrent()) return;
+      if (!response.items.some((file) => file.id === fileId)) {
+        throw new Error("未在当前列表找到该文件");
+      }
+      clearBrowseState();
+      if (query.filters !== rootQueryRef.current.filters) setConditions([]);
+      historyRetryRef.current = null;
+      setError(null);
+      applyRootPage(response, query);
+      setHighlightUserFileId(fileId);
+      window.clearTimeout(rootHighlightTimeout.current);
+      rootHighlightTimeout.current = window.setTimeout(() => setHighlightUserFileId(null), LOCATE_HIGHLIGHT_MS);
+      if (trigger !== null) requestModalClose(trigger);
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (historyId !== undefined) {
+        setError(err instanceof ApiRequestError && err.status === 404 ? "文件已移除" : "加载文件失败");
+        return;
+      }
+      showToast(`定位失败：${errorMessage(err, "读取文件失败")}`, "error");
+    } finally {
+      if (requestId === rootRequestIdRef.current) setLoading(false);
+    }
+  }, [applyRootPage, clearBrowseState, showToast]);
+
+  useEffect(() => {
+    const target = historyFileLocation(routeSearch);
+    void (target ? locateRootFile(target) : loadFiles());
+    return () => {
+      rootRequestIdRef.current += 1;
+      window.clearTimeout(rootHighlightTimeout.current);
+    };
+  }, [loadFiles, locateRootFile, routeSearch]);
+
+  const retryRootPage = () => {
+    const target = historyRetryRef.current;
+    if (target) {
+      void locateRootFile(target);
+      return;
+    }
+    void loadFiles();
+  };
+
+  const handleLocate = (item: SearchHitView, trigger: Element) => {
     searchCloseTargetRef.current = trigger;
     if (item.entryPath === null) {
-      // C31：V2 无 root_index，逐页扫描定位目标页。
-      const locate = async () => {
-        const targetPage = await locateFilePage(
-          (page) => fetchFiles(page, pageSize),
-          item.userFileId,
-          pageSize,
-        );
-        if (targetPage === null) {
-          showToast("定位失败：未在当前列表找到该文件", "error");
-          return;
-        }
-        if (browseContext) {
-          clearBrowseState();
-        }
-        if (targetPage !== currentPage) {
-          pendingRootLocateRef.current = item.userFileId;
-          setCurrentPage(targetPage);
-          return;
-        }
-        setConditions((prev) => (prev.length === 0 ? prev : []));
-        setHighlightUserFileId(item.userFileId);
-        window.setTimeout(() => setHighlightUserFileId(null), LOCATE_HIGHLIGHT_MS);
-        requestModalClose(trigger);
-      };
-      void locate();
+      void locateRootFile({ fileId: item.userFileId, trigger });
       return;
     }
     void locateInsideFolder(item, trigger);
-  }, [browseContext, pageSize, currentPage, showToast, locateInsideFolder, clearBrowseState]);
+  };
 
   const handleToolbarSearchKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
@@ -414,7 +468,7 @@ export function FilesPage() {
         showToast(`删除失败：${item?.error?.message ?? "未知错误"}`, "error");
         return;
       }
-      loadFiles(currentPage, pageSize);
+      void loadFiles();
     } catch (err) {
       showToast(`删除失败: ${(err as Error).message}`, "error");
     }
@@ -426,7 +480,7 @@ export function FilesPage() {
       return;
     }
 
-    const selectedList = visibleFiles.filter((f) => selectedFiles.has(f.id));
+    const selectedList = files.filter((f) => selectedFiles.has(f.id));
     const confirmed = await showConfirm({
       title: "批量删除",
       message: `确定要删除选中的 ${selectedList.length} 个文件吗？`,
@@ -455,14 +509,7 @@ export function FilesPage() {
       } else {
         showToast(`已删除 ${result.accepted_count} 个文件`, "success");
       }
-      // 删除后当前页可能已空，计算应回到哪一页
-      const remainingTotal = totalFiles - result.accepted_count;
-      const maxPage = Math.max(1, Math.ceil(remainingTotal / pageSize));
-      const targetPage = Math.min(currentPage, maxPage);
-      if (targetPage !== currentPage) {
-        setCurrentPage(targetPage);
-      }
-      loadFiles(targetPage, pageSize);
+      void loadFiles();
     } catch (err) {
       showToast(`删除失败: ${(err as Error).message}`, "error");
     } finally {
@@ -490,7 +537,7 @@ export function FilesPage() {
     setIssuing(true);
     try {
       const issued = await issueLinks(
-        visibleFiles.filter((file) => selectedFiles.has(file.id)).map((file) => ({ file_id: file.id })),
+        files.filter((file) => selectedFiles.has(file.id)).map((file) => ({ file_id: file.id })),
       );
       if (!issued) return;
       if (issued.failedCount > 0) {
@@ -519,7 +566,7 @@ export function FilesPage() {
     }
     const entries = isInsideFolder && browseContext
       ? Array.from(selectedBrowseFiles, (path) => ({ file_id: browseContext.fileId, path }))
-      : visibleFiles.filter((file) => selectedFiles.has(file.id)).map((file) => ({ file_id: file.id }));
+      : files.filter((file) => selectedFiles.has(file.id)).map((file) => ({ file_id: file.id }));
     if (entries.length === 0) return;
     setLinksDialog({ status: "issuing", count: entries.length });
     setIssuing(true);
@@ -544,7 +591,7 @@ export function FilesPage() {
     setAvailableSpace(null);
     setPackOutputName("");
     try {
-      const fileIds = visibleFiles.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
+      const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       const result = await precomputePack(fileIds);
       setPackSize(result.total_size);
       setAvailableSpace(result.available_bytes);
@@ -559,7 +606,7 @@ export function FilesPage() {
   const handlePackConfirm = async (trigger: Element) => {
     setPacking(true);
     try {
-      const fileIds = visibleFiles.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
+      const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       // 输出名留空由后端按当前打包格式生成 archive.<format>。
       await createPack(fileIds, packOutputName, packDeleteSource);
       showToast("打包任务已创建", "success");
@@ -580,10 +627,10 @@ export function FilesPage() {
   }, [toggleRootSelectionAll]);
 
   const selectedSize = useMemo(() => {
-    return visibleFiles
+    return files
       .filter((f) => selectedFiles.has(f.id))
       .reduce((sum, f) => sum + f.size, 0);
-  }, [visibleFiles, selectedFiles]);
+  }, [files, selectedFiles]);
 
   const selectedBrowseSize = useMemo(() => {
     return browseContents
@@ -601,7 +648,7 @@ export function FilesPage() {
       await renameFile(file.id, newName.trim());
       setRenaming(null);
       setNewName("");
-      loadFiles(currentPage, pageSize);
+      void loadFiles();
     } catch (err) {
       showToast(`重命名失败: ${(err as Error).message}`, "error");
     }
@@ -617,11 +664,11 @@ export function FilesPage() {
     setNewName("");
   };
 
-  const handleDownload = async (file: FileView, subpath?: string) => {
-    setDownloadingFile(file.id);
+  const handleDownload = async (fileId: number, subpath?: string) => {
+    setDownloadingFile(fileId);
     try {
       const issued = await issueLinks([
-        subpath === undefined ? { file_id: file.id } : { file_id: file.id, path: subpath },
+        subpath === undefined ? { file_id: fileId } : { file_id: fileId, path: subpath },
       ]);
       if (!issued) return;
       if (issued.failedCount > 0) {
@@ -697,6 +744,7 @@ export function FilesPage() {
   );
 
   const returnToRoot = () => {
+    searchCloseTargetRef.current = null;
     clearBrowseState();
   };
 
@@ -731,10 +779,10 @@ export function FilesPage() {
   };
 
   const handlePackTaskComplete = useCallback(() => {
-    loadFiles(currentPage, pageSize);
-  }, [loadFiles, currentPage, pageSize]);
+    if (!historyRetryRef.current) void loadFiles();
+  }, [loadFiles]);
 
-  const hasBulkSelection = isInsideFolder ? selectedBrowseFiles.size > 0 : selectedFiles.size > 0;
+  const hasBulkSelection = isInsideFolder ? selectedBrowseFiles.size > 0 : !loading && !error && selectedFiles.size > 0;
 
   return (
     <div className={`glass-frame full-height animate-in${hasBulkSelection ? " has-bulk" : ""}`}>
@@ -761,17 +809,16 @@ export function FilesPage() {
           onToggleFilter={() => (filterOpen ? setFilterClosing(true) : setFilterOpen(true))}
           onReturnToRoot={returnToRoot}
           onNavigateToBreadcrumb={navigateToBreadcrumb}
-          onSortFieldChange={setSortField}
-          onSortOrderChange={setSortOrder}
+          onSortChange={changeSort}
           onToolbarSearchKeywordChange={setToolbarSearchKeyword}
           onToolbarSearchKeyDown={handleToolbarSearchKeyDown}
           onSearchGlobalChange={setSearchGlobal}
           onSearchSubmit={() => { void runSearch(); }}
         />
-        {activeFilterCount > 0 && (
+        {!isInsideFolder && activeFilterCount > 0 && (
           <div className="filter-status">
-            <span>已隐藏 {files.length - visibleFiles.length} / 本页 {files.length} 项</span>
-            <button type="button" className="link-btn" onClick={() => setConditions([])}>清除筛选</button>
+            {!loading && !error && <span role="status">筛选结果共 {totalFiles} 项</span>}
+            <button type="button" className="link-btn" onClick={() => changeFilters([])}>清除筛选</button>
           </div>
         )}
         {isInsideFolder ? (
@@ -790,7 +837,7 @@ export function FilesPage() {
             onSelectionKeyDown={handleBrowseSelectionKeyDown}
             onNavigateIntoSubfolder={navigateIntoSubfolder}
             onDownload={(subpath) => {
-              void handleDownload({ id: browseContext.fileId, name: browseContext.fileName, size: 0, isDirectory: true, createdAtMs: 0 }, subpath);
+              void handleDownload(browseContext.fileId, subpath);
             }}
             onUnavailableDelete={() => {
               showToast("文件夹内暂不支持在此页面单文件直接删除", "warning");
@@ -801,9 +848,10 @@ export function FilesPage() {
             isMobile={isMobile}
             loading={loading}
             error={error}
-            sortedFiles={visibleFiles}
-            filteredEmpty={files.length > 0 && visibleFiles.length === 0}
-            onClearFilter={() => setConditions([])}
+            sortedFiles={files}
+            filteredEmpty={activeFilterCount > 0}
+            onClearFilter={() => changeFilters([])}
+            onRetry={retryRootPage}
             selectedFiles={selectedFiles}
             renaming={renaming}
             newName={newName}
@@ -819,8 +867,8 @@ export function FilesPage() {
             onCancelRename={cancelRename}
             onStartRename={startRename}
             onEnterFolder={(file) => { void enterFolder(file); }}
-            onDownload={(file) => { void handleDownload(file); }}
-            onShare={(file) => setShareDialogFile({ id: file.id, name: file.name })}
+            onDownload={(file) => { void handleDownload(file.id); }}
+            onShare={(file) => setShareSelection({ userFileId: file.id, fileName: file.name })}
             onDelete={(file) => { void handleDelete(file); }}
             formatDate={formatFileDate}
           />
@@ -841,8 +889,11 @@ export function FilesPage() {
           currentPage={currentPage}
           pageSize={pageSize}
           totalFiles={totalFiles}
-          onPageChange={setCurrentPage}
-          onPageSizeChange={setPageSize}
+          onPageChange={(page) => {
+            const query = rootQueryRef.current;
+            if (query.page !== page) void loadFiles({ ...query, page });
+          }}
+          onPageSizeChange={(size) => { void loadFiles({ ...rootQueryRef.current, page: 1, pageSize: size }); }}
         />
       )}
 
@@ -870,6 +921,22 @@ export function FilesPage() {
             </button>
             {!isInsideFolder && (
               <>
+                {selectedFiles.size >= 2 && (
+                  <>
+                    <button
+                      type="button"
+                      className="button secondary btn-sm"
+                      disabled={rootSelectionHasFolder || isBatchOperating}
+                      aria-describedby={rootSelectionHasFolder ? "group-share-selection-hint" : undefined}
+                      onClick={() => setShareSelection({
+                        userFileIds: files.filter((file) => selectedFiles.has(file.id)).map((file) => file.id),
+                      })}
+                    >
+                      创建分享
+                    </button>
+                    {rootSelectionHasFolder && <span id="group-share-selection-hint">多文件分享只支持普通文件</span>}
+                  </>
+                )}
                 <button
                   type="button"
                   className="button secondary btn-sm"
@@ -908,11 +975,10 @@ export function FilesPage() {
       {filterOpen && mounted && (
         <FilterPopover
           conditions={conditions}
-          files={files}
-          visibleCount={visibleFiles.length}
+          typeOptions={typeOptions}
           trigger={filterButtonRef.current}
           closing={filterClosing}
-          onChange={setConditions}
+          onChange={changeFilters}
           onRequestClose={() => setFilterClosing(true)}
           onClosed={() => {
             setFilterOpen(false);
@@ -957,11 +1023,10 @@ export function FilesPage() {
         <DownloadLinksDialog state={linksDialog} onClose={() => setLinksDialog(null)} />
       )}
       {/* Share Dialog */}
-      {shareDialogFile && (
+      {shareSelection && (
         <CreateShareDialog
-          userFileId={shareDialogFile.id}
-          fileName={shareDialogFile.name}
-          onClose={() => setShareDialogFile(null)}
+          {...shareSelection}
+          onClose={() => setShareSelection(null)}
         />
       )}
       <BatchFailureDialog failures={batchFailures} onClose={() => setBatchFailures([])} />

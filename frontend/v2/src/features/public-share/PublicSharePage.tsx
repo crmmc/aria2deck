@@ -20,11 +20,16 @@ import {
 } from "./model";
 import { ShareDirectoryView } from "./components/ShareDirectoryView";
 import { ShareDownloadActions } from "./components/ShareDownloadActions";
+import { ShareMembers } from "./components/ShareMembers";
 import { ShareHeader } from "./components/ShareHeader";
 import { SharePasswordForm } from "./components/SharePasswordForm";
 
 export function PublicSharePage() {
   const { code = "" } = useParams<{ code: string }>();
+  return <ShareContent key={code} code={code} />;
+}
+
+function ShareContent({ code }: { code: string }) {
   const siteTitle = useSiteTitle();
   const [shareInfo, setShareInfo] = useState<ShareInfoView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -36,6 +41,7 @@ export function PublicSharePage() {
   const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
   const [downloading, setDownloading] = useState(false);
+  const [isGroup, setIsGroup] = useState(false);
   const [currentPath, setCurrentPath] = useState("");
   const [dirItems, setDirItems] = useState<ShareEntryView[]>([]);
   const [dirPage, setDirPage] = useState(1);
@@ -96,6 +102,7 @@ export function PublicSharePage() {
     fetchShareInfo(urlCode)
       .then((info) => {
         if (!mountedRef.current) return;
+        setIsGroup(info.file_kind === "group");
         const view = toShareInfoView(info);
         setShareInfo(view);
         if (view.is_directory && !view.has_password) {
@@ -119,6 +126,12 @@ export function PublicSharePage() {
       if (downloadTimerRef.current) clearTimeout(downloadTimerRef.current);
     };
   }, [code, loadDirectory]);
+
+  const requirePassword = useCallback(() => {
+    setAccessToken("");
+    setPassword("");
+    setPasswordError("请重新输入提取码");
+  }, []);
 
   // 标签页标题「文件名 - 站点标题」：站点标题晚到时随 store 更新重算。
   useEffect(() => {
@@ -232,10 +245,19 @@ export function PublicSharePage() {
   return (
     <div className="fixed inset-0 flex-center p-4">
       <div className="glass-frame animate-in w-full" style={{ maxWidth: 520 }}>
-        <ShareHeader shareInfo={shareInfo} />
+        <ShareHeader shareInfo={shareInfo} isGroup={isGroup} />
 
-        {!shareInfo.is_directory && (
+        {!shareInfo.is_directory && !isGroup && (
           <ShareDownloadActions downloading={downloading} onDownload={handleDownload} />
+        )}
+
+        {isGroup && (
+          <ShareMembers
+            code={code}
+            accessToken={accessToken}
+            onGone={setGoneCard}
+            onPasswordRequired={requirePassword}
+          />
         )}
 
         {shareInfo.is_directory && (

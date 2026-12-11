@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { gsap } from "gsap";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { FilesPage } from "@/features/files/FilesPage";
@@ -26,14 +26,16 @@ const ME: UserResponse = {
 };
 
 function fileItem(id: number, name: string, overrides: Record<string, unknown> = {}) {
-  return { id, display_name: name, kind: "file", size: id * 100, created_at_ms: id, ...overrides };
+  return { id, display_name: name, kind: "file", size: id * 100, created_at_ms: id,
+    file_type: overrides.kind === "directory" ? "文件夹" : name.split(".").at(-1), ...overrides };
 }
 
-function filesEnvelope(items: unknown[], total = items.length) {
+function filesEnvelope(items: unknown[], total = items.length, page = 1) {
   return {
     items,
+    type_options: ["文件夹", "mp4", "txt", "zip"],
     total,
-    page: 1,
+    page,
     page_size: 10,
     space: { quota_bytes: 1000, used_bytes: 100, reserved_bytes: 50, available_bytes: 850, limited: false },
   };
@@ -84,9 +86,9 @@ function setup(handler: Handler): void {
   });
 }
 
-function renderPage() {
+function renderPage(path = "/files") {
   return render(
-    <MemoryRouter initialEntries={["/files"]}>
+    <MemoryRouter initialEntries={[path]}>
       <AppProviders>
         <FilesPage />
       </AppProviders>
@@ -150,25 +152,40 @@ describe("FilesPage 排序", () => {
 
     // 点名称表头：切到 name-asc。
     fireEvent.click(headers()[0]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     expect(icons()).toEqual(["chevron-up", "sort", "sort", "sort"]);
 
     // 再点同一个：方向翻转。
     fireEvent.click(headers()[0]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     expect(icons()).toEqual(["chevron-down", "sort", "sort", "sort"]);
 
     // 点类型表头：文本类字段默认升序。
     fireEvent.click(headers()[1]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("type-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("type-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
 
     // 点大小表头：字段切换，非文本字段默认降序。
     fireEvent.click(headers()[2]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("size-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("size-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
 
     // 点时间表头。
     fireEvent.click(headers()[3]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("created_at-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("created_at-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
   });
 });
 
@@ -322,10 +339,8 @@ describe("FilesPage 搜索定位", () => {
             truncated: false,
           };
         }
-        const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-        return page === 1
-          ? filesEnvelope([fileItem(8, "占位.txt")], 25)
-          : filesEnvelope([fileItem(7, "目标.txt")], 25);
+        if (url.includes("locate_id=7")) return filesEnvelope([fileItem(7, "目标.txt")], 25, 2);
+        return filesEnvelope([fileItem(8, "占位.txt")], 25);
       });
       renderPage();
       await screen.findByText("占位.txt");
@@ -338,6 +353,11 @@ describe("FilesPage 搜索定位", () => {
       // 高亮行渲染后滚动到可视区中心。
       await waitFor(() => expect(document.querySelector(".file-locate-highlight")).toBeTruthy());
       expect(rafSpy).toHaveBeenCalled();
+      const requests = mockFetch.mock.calls.map(([url]) => String(url)).filter((url) =>
+        url.startsWith("/api/v2/files?") && !url.includes("search="),
+      );
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toContain("locate_id=7");
     } finally {
       window.requestAnimationFrame = originalRaf;
     }
@@ -351,6 +371,9 @@ describe("FilesPage 搜索定位", () => {
           truncated: false,
         };
       }
+      if (url.includes("locate_id=99")) {
+        return json(404, { error: { code: "not_found", message: "文件不存在或不符合筛选条件" } });
+      }
       return filesEnvelope([fileItem(1, "a.txt")], 12);
     });
     renderPage();
@@ -359,7 +382,8 @@ describe("FilesPage 搜索定位", () => {
     fireEvent.click(screen.getByRole("button", { name: "查询" }));
     await screen.findByText("搜索 “幽灵”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
-    expect(await screen.findByText("定位失败：未在当前列表找到该文件")).toBeInTheDocument();
+    expect(await screen.findByText("定位失败：文件不存在或不符合筛选条件")).toBeInTheDocument();
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
   });
 
   it("在目录视图定位根列表项时先退出目录再高亮", async () => {
@@ -497,6 +521,95 @@ describe("FilesPage 搜索定位", () => {
     await screen.findByText("搜索 “x”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
     expect(await screen.findByText("定位失败: 读取失败")).toBeInTheDocument();
+  });
+});
+
+describe("FilesPage 历史定位", () => {
+  it("加载失败后用同一个历史和文件 ID 重试，并定位到目录条目", async () => {
+    const requested: string[] = [];
+    setup((url) => {
+      if (!url.startsWith("/api/v2/files?")) return { items: [] };
+      requested.push(url);
+      if (requested.length === 1) return json(500, { error: { code: "internal_error", message: "服务器错误" } });
+      return filesEnvelope([fileItem(7, "下载目录", { kind: "directory" })], 25, 2);
+    });
+    renderPage("/files?locate_id=7&locate_history_id=33");
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载文件失败");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("下载目录")).toBeInTheDocument();
+    expect(document.querySelector('[data-file-id="7"]')).toHaveClass("file-locate-highlight");
+    expect(requested).toEqual(Array(2).fill(
+      "/api/v2/files?page=1&page_size=10&sort=created_at&order=desc&locate_id=7&locate_history_id=33",
+    ));
+  });
+
+  it("手机视图将历史定位的目标卡片滚入可视区", async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 500, configurable: true });
+    const scroll = jest.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => undefined);
+    try {
+      setup(() => filesEnvelope([fileItem(7, "下载目录", { kind: "directory" })]));
+      renderPage("/files?locate_id=7&locate_history_id=33");
+      const folder = await screen.findByRole("button", { name: "下载目录" });
+      const card = folder.closest(".mobile-file-card");
+      expect(card).toHaveClass("file-locate-highlight");
+      await waitFor(() => expect(scroll.mock.contexts).toContain(card));
+    } finally {
+      scroll.mockRestore();
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+    }
+  });
+
+  it("历史产物失效时显示移除，并且不高亮同编号的其他文件", async () => {
+    setup(() => json(404, { error: { code: "not_found", message: "文件不存在或不符合筛选条件" } }));
+    renderPage("/files?locate_id=7&locate_history_id=33");
+    expect(await screen.findByRole("alert")).toHaveTextContent("文件已移除");
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
+  });
+
+  it("定位响应缺少目标时显示加载失败", async () => {
+    setup(() => filesEnvelope([fileItem(8, "其他文件.txt")]));
+    renderPage("/files?locate_id=7&locate_history_id=33");
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载文件失败");
+    expect(screen.queryByText("其他文件.txt")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    "/files?locate_id=7",
+    "/files?locate_id=9007199254740992&locate_history_id=33",
+    "/files?locate_id=7&locate_history_id=0",
+  ])("无效参数打开普通根列表 %s", async (path) => {
+    setup(() => filesEnvelope([fileItem(8, "普通文件.txt")]));
+    renderPage(path);
+    expect(await screen.findByText("普通文件.txt")).toBeInTheDocument();
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
+    expect(mockFetch.mock.calls.some(([url]) => String(url).startsWith("/api/v2/files?") && String(url).includes("locate_id="))).toBe(false);
+  });
+
+  it.each([200, 500])("进入新目标后丢弃旧历史定位的迟到响应 (%s)", async (status) => {
+    const first: { resolve?: (value: unknown) => void } = {};
+    setup((url) => {
+      if (url.includes("locate_id=7")) return new Promise((resolve) => { first.resolve = resolve; });
+      return filesEnvelope([fileItem(8, "新的定位.txt")]);
+    });
+    render(
+      <MemoryRouter initialEntries={["/files?locate_id=7&locate_history_id=33"]}>
+        <AppProviders>
+          <Link to="/files?locate_id=8&locate_history_id=34">打开另一个文件</Link>
+          <FilesPage />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(first.resolve).toBeDefined());
+    fireEvent.click(screen.getByRole("link", { name: "打开另一个文件" }));
+    await screen.findByText("新的定位.txt");
+    const response = status === 200
+      ? filesEnvelope([fileItem(7, "旧的定位.txt")])
+      : json(500, { error: { code: "internal_error", message: "旧请求失败" } });
+    await act(async () => first.resolve?.(response));
+    expect(screen.queryByText("旧的定位.txt")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-file-id="8"]')).toHaveClass("file-locate-highlight");
   });
 });
 
@@ -739,7 +852,7 @@ describe("FilesPage 批量操作", () => {
     setup((url, init) =>
       url === ISSUES_PATH
         ? issuedLinks(init, { 2: true })
-        : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]),
+        : filesEnvelope([fileItem(2, "b.txt"), fileItem(1, "a.txt")]),
     );
     renderPage();
     await screen.findByText("a.txt");
@@ -767,7 +880,7 @@ describe("FilesPage 批量操作", () => {
 
   it("导出下载链接：签发一次后弹窗逐行展示绝对链接，关闭后重开换一批", async () => {
     setup((url, init) =>
-      url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+      url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(2, "b.txt"), fileItem(1, "a.txt")]));
     renderPage();
     await screen.findByText("a.txt");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
@@ -803,7 +916,7 @@ describe("FilesPage 批量操作", () => {
     setup((url, init) =>
       url === ISSUES_PATH
         ? issuedLinks(init, { 2: true })
-        : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+        : filesEnvelope([fileItem(2, "b.txt"), fileItem(1, "a.txt")]));
     renderPage();
     await screen.findByText("a.txt");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
@@ -1152,15 +1265,23 @@ describe("FilesPage 竞态与边界", () => {
     await screen.findByText("b.txt");
     const nameHeader = () => document.querySelectorAll(".sortable-header")[0] as HTMLElement;
     fireEvent.click(nameHeader());
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     fireEvent.click(nameHeader());
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     fireEvent.click(nameHeader());
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
   });
 
   it("定位命中页但该页数据里没有目标时提示失败", async () => {
-    let scanCalls = 0;
     setup((url) => {
       if (url.includes("search=")) {
         return {
@@ -1168,12 +1289,7 @@ describe("FilesPage 竞态与边界", () => {
           truncated: false,
         };
       }
-      const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-      // 逐页扫描阶段第 2 页含目标 id，真正加载该页时数据已变化。
-      if (page === 2) scanCalls += 1;
-      if (page === 2 && scanCalls === 1) return filesEnvelope([fileItem(7, "目标.txt")], 25);
-      if (page === 2) return filesEnvelope([fileItem(8, "占位.txt")], 25);
-      return filesEnvelope([fileItem(8, "占位.txt")], 25);
+      return filesEnvelope([fileItem(8, "占位.txt")], 25, url.includes("locate_id=7") ? 2 : 1);
     });
     renderPage();
     await screen.findByText("占位.txt");
@@ -1231,13 +1347,15 @@ describe("FilesPage 竞态与边界", () => {
   });
 
   it("批量删除最后一页全部文件后回到上一页", async () => {
+    let removed = false;
     setup((url, init) => {
       if (url === "/api/v2/files" && init?.method === "DELETE") {
+        removed = true;
         return { accepted_count: 1, rejected_count: 0, results: [{ file_id: 1, accepted: true, error: null }] };
       }
       const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-      if (page === 2) return filesEnvelope([fileItem(1, "末页.txt")], 11);
-      return filesEnvelope([fileItem(50, "首页.txt")], 11);
+      if (page === 2) return removed ? filesEnvelope([], 10, 2) : filesEnvelope([fileItem(1, "末页.txt")], 11, 2);
+      return filesEnvelope([fileItem(50, "首页.txt")], removed ? 10 : 11);
     });
     renderPage();
     await screen.findByText("首页.txt");
@@ -1555,9 +1673,10 @@ describe("FilesPage 跨文件夹定位", () => {
 });
 
 describe("FilesPage 打包任务完成后的刷新", () => {
-  it("活跃打包任务转为完成时重新拉取根列表", async () => {
+  it.each([false, true])("打包完成时保留尚未完成的历史定位 (history=%s)", async (locating) => {
     jest.useFakeTimers();
     let packPolls = 0;
+    let finishLocation: (response: unknown) => void = () => {};
     try {
       mockFetch.mockReset();
       mockFetch.mockImplementation(async (url: string) => {
@@ -1582,10 +1701,13 @@ describe("FilesPage 打包任务完成后的刷新", () => {
             }],
           });
         }
+        if (url.includes("locate_history_id=9")) {
+          return new Promise((resolve) => { finishLocation = resolve; });
+        }
         return json(200, filesEnvelope([fileItem(1, "a.txt")]));
       });
 
-      renderPage();
+      renderPage(locating ? "/files?locate_id=7&locate_history_id=9" : "/files");
       await act(async () => {
         await Promise.resolve();
       });
@@ -1598,6 +1720,13 @@ describe("FilesPage 打包任务完成后的刷新", () => {
         jest.advanceTimersByTime(2000);
         await Promise.resolve();
       });
+      if (locating) {
+        expect(packPolls).toBeGreaterThan(1);
+        expect(listCalls()).toBe(before);
+        await act(async () => finishLocation(json(200, filesEnvelope([fileItem(7, "历史目标.txt")]))));
+        expect(screen.getByText("历史目标.txt")).toBeInTheDocument();
+        return;
+      }
       await waitFor(() => expect(listCalls()).toBeGreaterThan(before));
     } finally {
       jest.useRealTimers();
@@ -1722,7 +1851,7 @@ describe("FilesPage 多选快捷键", () => {
   const checkedStates = () => desktopBoxes().map((box) => box.checked);
 
   it("Shift+点击按当前顺序取闭区间并替换范围外选择", async () => {
-    setup(() => filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt"), fileItem(3, "c.txt")]));
+    setup(() => filesEnvelope([fileItem(3, "c.txt"), fileItem(2, "b.txt"), fileItem(1, "a.txt")]));
     renderPage();
     await screen.findByText("a.txt");
     // 默认按 created_at desc，屏上顺序为 c, b, a。
@@ -1755,18 +1884,13 @@ describe("FilesPage 多选快捷键", () => {
   });
 
   it("排序改变后 Shift+点击按屏幕上的新顺序计算范围", async () => {
-    setup(() =>
-      filesEnvelope([
-        fileItem(1, "d.txt"),
-        fileItem(2, "a.txt"),
-        fileItem(3, "c.txt"),
-        fileItem(4, "b.txt"),
-      ]),
-    );
+    setup((url) => filesEnvelope(url.includes("sort=name&order=asc")
+      ? [fileItem(2, "a.txt"), fileItem(4, "b.txt"), fileItem(3, "c.txt"), fileItem(1, "d.txt")]
+      : [fileItem(4, "b.txt"), fileItem(3, "c.txt"), fileItem(2, "a.txt"), fileItem(1, "d.txt")]));
     renderPage();
     await screen.findByText("d.txt");
     fireEvent.click(screen.getByRole("button", { name: /名称/ }));
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => expect(document.querySelector(".file-row .file-name")).toHaveTextContent("a.txt"));
 
     // 名称升序：a(2), b(4), c(3), d(1)；只按屏幕下标取范围。
     fireEvent.click(desktopBoxes()[0]);
@@ -2043,5 +2167,34 @@ describe("FilesPage 多选快捷键", () => {
     fireEvent.click(desktopBoxes()[1], { shiftKey: true });
     await waitFor(() => expect(bulkBar()).toHaveTextContent("已选 1 项"));
     expect(checkedStates()).toEqual([false, true]);
+  });
+});
+
+it("只把当前页选中的普通文件提交为一个分享组", async () => {
+  setup((url) => {
+    if (url === "/api/v2/shares") return json(201, { code: "group-link", has_password: false });
+    if (url.includes("page=2")) return filesEnvelope([fileItem(11, "d.txt"), fileItem(12, "e.txt")], 12, 2);
+    return filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt"), fileItem(3, "folder", { kind: "directory" })], 12);
+  });
+  renderPage();
+  await screen.findByText("a.txt");
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="1"]')!).getByRole("checkbox"));
+  expect(screen.queryByRole("button", { name: "创建分享" })).not.toBeInTheDocument();
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="3"]')!).getByRole("checkbox"));
+  expect(screen.getByRole("button", { name: "创建分享" })).toBeDisabled();
+  expect(screen.getByText("多文件分享只支持普通文件")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("e.txt");
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="12"]')!).getByRole("checkbox"));
+  fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="11"]')!).getByRole("checkbox"));
+  fireEvent.click(screen.getByRole("button", { name: "创建分享" }));
+  const dialog = screen.getByRole("dialog", { name: "创建分享" });
+  expect(within(dialog).queryByLabelText("下载次数限制")).not.toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建分享" }));
+  expect(await screen.findByRole("textbox", { name: "分享链接" })).toHaveValue(`${window.location.origin}/s/group-link`);
+  const requests = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/shares");
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(requests[0][1].body)).toEqual({
+    user_file_ids: [11, 12], expires_in_seconds: 604800, max_downloads: null, password: null,
   });
 });

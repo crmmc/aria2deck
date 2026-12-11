@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, create_admin, create_user, login
 from tests.api.test_files import seed_file
+from tests.api.test_public_shares import _seed_directory
 
 SHARE_PASSWORD = "测试口令"  # noqa: S105  # 测试夹具口令，非凭据
 
@@ -37,6 +38,7 @@ def test_share_create_contract(client: TestClient, settings) -> None:
     assert body["has_password"] is True
     assert body["file_name"] == "file-1"
     assert body["download_count"] == 0
+    assert "member_count" not in body
 
     assert _create(client, 999).status_code == 404
     foreign = seed_file(settings, user_id=admin_id, index=2, payload=b"x")
@@ -138,3 +140,49 @@ def test_share_revoke_delete_and_revoke_all(client: TestClient, settings) -> Non
     login(client, "searcher", THIRD_PASSWORD)  # searcher 由管理员在本测试开头创建。
     foreign_view = client.get("/api/v2/shares")
     assert foreign_view.json()["total"] == 0
+
+
+
+def test_group_creation_is_atomic_and_shares_the_file_limit(client: TestClient, settings) -> None:
+    admin, user_id = _setup(client)
+    first = seed_file(settings, user_id=user_id, index=1)[1]
+    second = seed_file(settings, user_id=user_id, index=2)[1]
+    foreign = seed_file(settings, user_id=admin, index=3)[1]
+    folder = _seed_directory(settings, user_id, 4)
+    assert client.post("/api/v2/shares", json={"user_file_ids": [first, foreign]}).status_code == 404
+    assert client.post("/api/v2/shares", json={"user_file_ids": [first, second + 1000]}).status_code == 404
+    assert client.post("/api/v2/shares", json={"user_file_ids": [first, folder]}).status_code == 422
+    for payload in (
+        {}, {"user_file_ids": [first]}, {"user_file_ids": [first] * 101},
+        {"user_file_ids": [first, first]}, {"user_file_ids": [first, str(second)]},
+        {"user_file_ids": [first, second], "user_file_id": first},
+        {"user_file_ids": [first, second], "max_downloads": 1},
+    ):
+        assert client.post("/api/v2/shares", json=payload).status_code == 422
+    assert client.get("/api/v2/shares").json()["total"] == 0
+
+    for _ in range(9):
+        assert _create(client, first).status_code == 201
+    payload = {"user_file_ids": [first, second]}
+    group = client.post("/api/v2/shares", json=payload)
+    assert group.status_code == 201
+    assert _create(client, first).status_code == 409
+    overflow = client.post("/api/v2/shares", json=payload)
+    assert overflow.status_code == 409
+    assert overflow.json()["error"]["code"] == "share_limit_exceeded"
+    assert client.get("/api/v2/shares").json()["total"] == 10
+
+    assert client.post("/api/v2/shares/revoke", json={"share_ids": [group.json()["id"]]}).status_code == 200
+    assert client.post("/api/v2/shares", json=payload).status_code == 201
+
+
+def test_group_create_accepts_exactly_one_full_page(client: TestClient, settings) -> None:
+    _, user_id = _setup(client)
+    file_ids = [seed_file(settings, user_id=user_id, index=index)[1] for index in range(1, 101)]
+    response = client.post("/api/v2/shares", json={"user_file_ids": file_ids})
+    assert response.status_code == 201
+    share = response.json()
+    assert share["member_count"] == 100
+    members = client.get(f"/api/s/{share['code']}/members").json()["items"]
+    assert [row["member_id"] for row in members] == list(range(1, 101))
+    assert [row["name"] for row in members] == [f"file-{index}" for index in range(1, 101)]

@@ -15,12 +15,28 @@ import type {
   ShareCreateOptions,
   ShareItemResponse,
 } from "@/shared/api/types";
+import type { SortField, SortOrder } from "./model";
 
-export async function fetchFiles(page: number, pageSize: number): Promise<FileListResponse> {
-  const params = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  });
+export interface RootFileQuery {
+  page: number;
+  pageSize: number;
+  sort: SortField;
+  order: SortOrder;
+  filters: string;
+}
+
+export function fetchFiles(
+  query: RootFileQuery,
+  locateId?: number,
+  locateHistoryId?: number,
+): Promise<FileListResponse> {
+  const params = new URLSearchParams(query.filters);
+  params.set("page", String(query.page));
+  params.set("page_size", String(query.pageSize));
+  params.set("sort", query.sort);
+  params.set("order", query.order);
+  if (locateId !== undefined) params.set("locate_id", String(locateId));
+  if (locateHistoryId !== undefined) params.set("locate_history_id", String(locateHistoryId));
   return api.get<FileListResponse>(`/api/v2/files?${params.toString()}`);
 }
 
@@ -64,11 +80,11 @@ export async function issueDownloadLinks(
 }
 
 export async function createShare(
-  userFileId: number,
+  selection: number | number[],
   options: ShareCreateOptions,
 ): Promise<ShareItemResponse> {
   return api.post<ShareItemResponse>("/api/v2/shares", {
-    user_file_id: userFileId,
+    ...(Array.isArray(selection) ? { user_file_ids: selection } : { user_file_id: selection }),
     expires_in_seconds: options.expires_in_seconds ?? null,
     max_downloads: options.max_downloads ?? null,
     password: options.password ?? null,

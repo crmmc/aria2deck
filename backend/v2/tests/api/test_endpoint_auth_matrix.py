@@ -66,6 +66,7 @@ PUBLIC_ENDPOINTS: dict[tuple[str, str], str] = {
     ("OPTIONS", "/aria2/jsonrpc"): "aria2 兼容 RPC 的 CORS 预检",
     ("GET", "/api/s/{code}/info"): "公开分享：凭分享码访问，无需登录",
     ("POST", "/api/s/{code}/verify"): "公开分享：提交分享密码换取访问令牌",
+    ("GET", "/api/s/{code}/members"): "公开分享：文件组列表；有密码时需 Bearer 令牌",
     ("GET", "/api/s/{code}/entries"): "公开分享：目录浏览；目录分享需令牌",
     ("GET", "/api/s/{code}/download"): "公开分享：下载；有密码时需 Bearer 令牌",
     ("POST", "/api/s/{code}/download"): "公开分享：表单 POST 下载；有密码时需表单 token 字段",

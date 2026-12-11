@@ -23,7 +23,7 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
@@ -348,7 +348,7 @@ share_links = Table(
     Column("file_name", Text, nullable=False),
     Column("file_size", BigInteger, nullable=False),
     Column("file_kind", Text, nullable=False),
-    Column("content_key", Text, nullable=False),
+    Column("content_key", Text),
     Column("password_hash", Text),
     Column("expires_at_ms", BigInteger),
     Column("max_downloads", Integer),
@@ -358,13 +358,29 @@ share_links = Table(
     Column("last_accessed_at_ms", BigInteger),
     UniqueConstraint("code", name="uq_share_links_code"),
     CheckConstraint("file_size >= 0", name="ck_share_file_size"),
-    CheckConstraint("file_kind IN ('file', 'directory')", name="ck_share_file_kind"),
+    CheckConstraint("file_kind IN ('file', 'directory', 'group')", name="ck_share_file_kind"),
+    CheckConstraint(
+        "(file_kind = 'group' AND user_file_id IS NULL AND content_key IS NULL "
+        "AND max_downloads IS NULL AND download_count = 0) OR "
+        "(file_kind != 'group' AND content_key IS NOT NULL)",
+        name="ck_share_group_fields",
+    ),
     CheckConstraint("max_downloads IS NULL OR max_downloads BETWEEN 1 AND 10000", name="ck_share_limit"),
     CheckConstraint("download_count >= 0", name="ck_share_count"),
     CheckConstraint(
         "max_downloads IS NULL OR download_count <= max_downloads",
         name="ck_share_count_limit",
     ),
+)
+
+share_members = Table(
+    "share_members",
+    metadata,
+    Column("share_id", Integer, ForeignKey("share_links.id", ondelete="CASCADE"), primary_key=True),
+    Column("member_id", Integer, primary_key=True),
+    Column("user_file_id", Integer, ForeignKey("user_files.id", ondelete="SET NULL")),
+    UniqueConstraint("share_id", "user_file_id", name="uq_share_member_file"),
+    CheckConstraint("member_id BETWEEN 1 AND 100", name="ck_share_member_id"),
 )
 
 pack_jobs = Table(
@@ -497,6 +513,7 @@ Index(
     share_links.c.revoked_at_ms,
     sqlite_where=share_links.c.revoked_at_ms.is_(None),
 )
+Index("ix_share_members_user_file", share_members.c.user_file_id)
 Index(
     "ix_content_objects_pending_delete",
     content_objects.c.next_delete_attempt_at_ms,
@@ -538,7 +555,7 @@ DOWNLOAD_LINK_TOKEN_REVOKE_TRIGGER = (
     """.strip()
 )
 
-TRIGGER_STATEMENTS = (
+SHARE_DOWNLOAD_COUNT_TRIGGER = (
     """
     CREATE TRIGGER trg_share_links_count_monotonic
     BEFORE UPDATE OF download_count ON share_links
@@ -547,7 +564,11 @@ TRIGGER_STATEMENTS = (
     BEGIN
         SELECT RAISE(ABORT, 'share download count invariant');
     END
-    """.strip(),
+    """.strip()
+)
+
+TRIGGER_STATEMENTS = (
+    SHARE_DOWNLOAD_COUNT_TRIGGER,
     """
     CREATE TRIGGER trg_pack_jobs_prepared_consistency
     BEFORE UPDATE OF prepared_path, prepared_size, prepared_digest ON pack_jobs

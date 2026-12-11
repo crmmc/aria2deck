@@ -36,26 +36,20 @@ export async function triggerBatchDownloads(
  * `_blank` 沿用 归档参考：下载失败时不改变当前标签页。 */
 export function triggerFormDownload(
   action: string,
-  fields: { token?: string; path?: string },
+  fields: { token?: string; path?: string; member_id?: number },
 ): void {
   const form = document.createElement("form");
   form.method = "POST";
   form.action = action;
   form.target = "_blank";
   form.style.display = "none";
-  if (fields.token !== undefined) {
-    const tokenInput = document.createElement("input");
-    tokenInput.type = "hidden";
-    tokenInput.name = "token";
-    tokenInput.value = fields.token;
-    form.appendChild(tokenInput);
-  }
-  if (fields.path !== undefined) {
-    const pathInput = document.createElement("input");
-    pathInput.type = "hidden";
-    pathInput.name = "path";
-    pathInput.value = fields.path;
-    form.appendChild(pathInput);
+  for (const [name, value] of Object.entries(fields)) {
+    if (value === undefined) continue;
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = String(value);
+    form.appendChild(input);
   }
   document.body.appendChild(form);
   form.submit();
