@@ -20,7 +20,8 @@ import { requestModalClose } from "@/shared/ui/modalClose";
 import type { StorageReferencingUserResponse } from "@/shared/api/types";
 
 import { deleteStorageFiles, fetchReferencingUsers, fetchStorageFiles } from "./api";
-import { firstRejectedMessage, toStorageFileView, type StorageFileView } from "./model";
+import { firstRejectedMessage, storageDeleteTarget, toStorageFileView, type StorageFileView } from "./model";
+import { StorageDeleteDialog } from "./StorageDeleteDialog";
 
 const PAGE_SIZE = 20;
 const SEARCH_DEBOUNCE_MS = 300;
@@ -111,7 +112,7 @@ export function StoragePage() {
   const [debouncedKeyword, setDebouncedKeyword] = useState("");
   const [orphanOnly, setOrphanOnly] = useState(false);
   const { selected, setItemSelected, selectAll, clear } = useSelection<number>(EMPTY_FILE_IDS);
-  const [deleteTargetIds, setDeleteTargetIds] = useState<number[] | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<StorageFileView[] | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const [userModalFile, setUserModalFile] = useState<StorageFileView | null>(null);
@@ -123,7 +124,6 @@ export function StoragePage() {
   const referenceRequestIdRef = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const userModalCloseRef = useRef<HTMLButtonElement>(null);
-  const deleteReturnRef = useRef<HTMLButtonElement>(null);
   const searchSettledRef = useRef(true);
 
   const currentPageSelectedCount = files.reduce(
@@ -193,10 +193,6 @@ export function StoragePage() {
     if (userModalFile) userModalCloseRef.current?.focus();
   }, [userModalFile]);
 
-  useEffect(() => {
-    if (deleteTargetIds !== null) deleteReturnRef.current?.focus();
-  }, [deleteTargetIds]);
-
   const handleSearchChange = (value: string) => {
     clear();
     if (value.trim() !== debouncedKeyword) {
@@ -238,25 +234,25 @@ export function StoragePage() {
   };
 
   const openDeleteDialog = () => {
-    setDeleteTargetIds(files.filter((file) => selected.has(file.id)).map((file) => file.id));
+    setDeleteTargets(files.filter((file) => selected.has(file.id)));
   };
 
   /** 移动卡片上的单条删除：先只选中该条，让确认弹窗的文案与真实目标一致。 */
   const openDeleteDialogFor = (file: StorageFileView) => {
     selectAll([file.id]);
-    setDeleteTargetIds([file.id]);
+    setDeleteTargets([file]);
   };
 
-  const handleDelete = async (trigger: Element, targetIds: number[]) => {
+  const handleDelete = async (trigger: Element, targets: StorageFileView[]) => {
     setDeleting(true);
     try {
-      const res = await deleteStorageFiles(targetIds);
+      const res = await deleteStorageFiles(targets.map(storageDeleteTarget));
       if (!mountedRef.current) return;
-      const nameById = new Map(files.map((file) => [file.id, file.namesText]));
+      const nameById = new Map(targets.map((file) => [file.id, file.namesText]));
       const failures = res.results
         .filter((item) => !item.accepted)
         .map((item) => ({
-          label: nameById.get(item.content_id) ?? `内容 ${item.content_id}`,
+          label: nameById.get(item.content_id) || `内容 ${item.content_id}`,
           reason: item.error?.message ?? "未知错误",
         }));
       if (res.accepted_count === 0) {
@@ -557,52 +553,13 @@ export function StoragePage() {
         </DialogShell>
       )}
 
-      {deleteTargetIds !== null && (
-        <DialogShell
-          onClose={() => setDeleteTargetIds(null)}
-          ariaLabel="删除存储文件"
-          contentClassName="modal-content admin-dialog-content"
-          closeDisabled={deleting}
-        >
-          <div className="dialog-shell">
-            <div className="dialog-head">
-              <h2>删除存储文件</h2>
-              <button
-                className="icon-btn"
-                type="button"
-                aria-label="关闭对话框"
-                disabled={deleting}
-                onClick={(event) => requestModalClose(event.currentTarget)}
-              >
-                <Icon name="x" />
-              </button>
-            </div>
-            <div className="dialog-body">
-              <p className="dialog-message">
-                确定删除当前筛选结果中选中的 {deleteTargetIds.length} 个文件吗？
-              </p>
-            </div>
-            <div className="dialog-actions">
-              <button
-                type="button"
-                className="button secondary"
-                ref={deleteReturnRef}
-                disabled={deleting}
-                onClick={(event) => requestModalClose(event.currentTarget)}
-              >
-                返回
-              </button>
-              <button
-                type="button"
-                className="button danger"
-                disabled={deleting}
-                onClick={(event) => void handleDelete(event.currentTarget, deleteTargetIds)}
-              >
-                {deleting ? "删除中..." : "删除文件"}
-              </button>
-            </div>
-          </div>
-        </DialogShell>
+      {deleteTargets !== null && (
+        <StorageDeleteDialog
+          files={deleteTargets}
+          deleting={deleting}
+          onClose={() => setDeleteTargets(null)}
+          onConfirm={(trigger) => void handleDelete(trigger, deleteTargets)}
+        />
       )}
       <BatchFailureDialog failures={batchFailures} onClose={() => setBatchFailures([])} />
     </>

@@ -2,10 +2,11 @@
  * ST1 存储视图模型：V2 StorageFileResponse → 归档参考 存储表格视图。
  * 内容键按管理员 Demo 口径截断展示（悬停全文）；file_names 多名称「、」连接，不冒充唯一原名。
  */
-import type { StorageDeleteResponse, StorageFileResponse } from "@/shared/api/types";
+import type { StorageDeleteResponse, StorageDeleteTarget, StorageFileResponse } from "@/shared/api/types";
 
 export interface StorageFileView {
   id: number;
+  contentKey: string;
   namesText: string;
   size: number;
   hashShort: string;
@@ -30,6 +31,7 @@ export function shortHash(contentKey: string): string {
 export function toStorageFileView(item: StorageFileResponse): StorageFileView {
   return {
     id: item.content_id,
+    contentKey: item.content_key,
     namesText: item.file_names.join("、"),
     size: item.size,
     hashShort: shortHash(item.content_key),
@@ -38,6 +40,10 @@ export function toStorageFileView(item: StorageFileResponse): StorageFileView {
     onDisk: item.on_disk,
     createdAtMs: item.created_at_ms,
   };
+}
+
+export function storageDeleteTarget(file: StorageFileView): StorageDeleteTarget {
+  return { content_id: file.id, content_key: file.contentKey, created_at_ms: file.createdAtMs };
 }
 
 /** C15：202 只表示受理；取首个拒绝原因供错误提示，无拒绝返回 null。 */

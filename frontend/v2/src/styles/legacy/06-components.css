@@ -2004,6 +2004,26 @@ body.col-resizing {
   line-height: 1.7;
 }
 
+.admin-reclaim-summary {
+  margin-top: 16px;
+}
+
+.admin-reclaim-items {
+  padding: 0;
+  margin: 8px 0 0;
+  list-style: none;
+}
+
+.admin-reclaim-items li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
 /* File Icon */
 .file-icon {
   font-size: 18px;

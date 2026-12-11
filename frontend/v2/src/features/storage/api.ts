@@ -5,7 +5,9 @@ import type {
   QueueEnqueueResultResponse,
   QueueSnapshotResponse,
   StorageDeleteResponse,
+  StorageDeleteTarget,
   StorageFileListResponse,
+  StorageReclaimPreviewResponse,
   StorageReferencingUserListResponse,
 } from "@/shared/api/types";
 
@@ -33,10 +35,12 @@ export function fetchReferencingUsers(
   );
 }
 
-export function deleteStorageFiles(contentIds: number[]): Promise<StorageDeleteResponse> {
-  return api.post<StorageDeleteResponse>("/api/v2/storage/files/delete", {
-    content_ids: contentIds,
-  });
+export function previewStorageDelete(targets: StorageDeleteTarget[]): Promise<StorageReclaimPreviewResponse> {
+  return api.post<StorageReclaimPreviewResponse>("/api/v2/storage/files/delete/preview", { targets });
+}
+
+export function deleteStorageFiles(targets: StorageDeleteTarget[]): Promise<StorageDeleteResponse> {
+  return api.post<StorageDeleteResponse>("/api/v2/storage/files/delete", { targets });
 }
 
 export function fetchDiskOrphans(

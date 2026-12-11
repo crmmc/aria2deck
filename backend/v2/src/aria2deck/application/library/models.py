@@ -36,6 +36,7 @@ class ContentRecord:
     delete_lease_owner: str | None = None
     delete_lease_expires_at_ms: int | None = None
     tombstone_path: str | None = None
+    created_at_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +214,39 @@ class StorageDeleteOutcome:
     accepted: bool
     error_code: str | None = None
     message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StorageDeleteTarget:
+    content_id: int
+    content_key: str
+    created_at_ms: int
+
+    def matches(self, content_key: str, created_at_ms: int) -> bool:
+        return (self.content_key, self.created_at_ms) == (content_key, created_at_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class StorageReclaimCandidate:
+    content_key: str
+    created_at_ms: int
+    storage_path: str
+    size: int
+    deletion_state: ContentDeletionState
+    referenced: bool
+    in_use: bool
+
+
+StorageReclaimStatus = Literal[
+    "reclaimable", "referenced", "in_use", "deleting", "missing_on_disk", "missing", "changed", "unknown"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class StorageReclaimItem:
+    content_id: int
+    status: StorageReclaimStatus
+    estimated_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)

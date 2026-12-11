@@ -29,6 +29,7 @@ from ..application.library.models import (
     CanonicalEntry,
     DownloadTarget,
     RootFileQuery,
+    StorageDeleteTarget,
     UserFileView,
     UserGuard,
 )
@@ -65,8 +66,11 @@ from .contracts import (
     StorageDeleteRequest,
     StorageDeleteResponse,
     StorageDeleteResultResponse,
+    StorageDeleteTargetsRequest,
     StorageFileListResponse,
     StorageFileResponse,
+    StorageReclaimItemResponse,
+    StorageReclaimPreviewResponse,
     StorageReferencingUserListResponse,
     StorageReferencingUserResponse,
     TaskQuotaResponse,
@@ -517,6 +521,37 @@ async def list_storage_referencing_users(
     )
 
 
+def _storage_delete_targets(payload: StorageDeleteTargetsRequest) -> dict[int, StorageDeleteTarget]:
+    targets: dict[int, StorageDeleteTarget] = {}
+    for item in payload.targets:
+        target = StorageDeleteTarget(item.content_id, item.content_key, item.created_at_ms)
+        if targets.setdefault(item.content_id, target) != target:
+            raise DomainError(ErrorCode.INVALID_INPUT, "同一内容编号对应多个清理目标")
+    return targets
+
+
+@router.post(
+    "/storage/files/delete/preview",
+    response_model=StorageReclaimPreviewResponse,
+    responses=error_responses(401, 403, 422, 429, 500),
+)
+async def preview_storage_delete(
+    payload: StorageDeleteTargetsRequest,
+    principal: Principal = Depends(required_admin_principal),
+    service: LibraryQueryService = Depends(library_queries),
+) -> StorageReclaimPreviewResponse:
+    items = await service.preview_storage_reclaim(_storage_delete_targets(payload))
+    return StorageReclaimPreviewResponse(
+        estimated_reclaimable_bytes=sum(item.estimated_bytes for item in items),
+        items=[
+            StorageReclaimItemResponse(
+                content_id=item.content_id, status=item.status, estimated_bytes=item.estimated_bytes
+            )
+            for item in items
+        ],
+    )
+
+
 @router.post(
     "/storage/files/delete",
     response_model=StorageDeleteResponse,
@@ -524,12 +559,15 @@ async def list_storage_referencing_users(
     responses=error_responses(401, 403, 422, 429, 500),
 )
 async def delete_storage_files(
-    payload: StorageDeleteRequest,
+    payload: StorageDeleteRequest | StorageDeleteTargetsRequest,
     principal: Principal = Depends(required_admin_principal),
     service: LibraryCommandService = Depends(library_commands),
 ) -> StorageDeleteResponse:
-    unique_ids = list(dict.fromkeys(payload.content_ids))
-    outcomes = await service.storage_delete_orphans(unique_ids)
+    if isinstance(payload, StorageDeleteTargetsRequest):
+        targets = _storage_delete_targets(payload)
+        outcomes = await service.storage_delete_orphans(list(targets), targets=targets)
+    if isinstance(payload, StorageDeleteRequest):
+        outcomes = await service.storage_delete_orphans(list(dict.fromkeys(payload.content_ids)))
     results = [
         StorageDeleteResultResponse(
             content_id=outcome.content_id,

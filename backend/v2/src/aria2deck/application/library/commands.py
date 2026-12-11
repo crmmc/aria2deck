@@ -13,7 +13,13 @@ from ...domain.content import (
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.quota import Quota
 from ..ports import UnitOfWork
-from .models import ContentRecord, StorageDeleteOutcome, UserFileRecord, UserFileView
+from .models import (
+    ContentRecord,
+    StorageDeleteOutcome,
+    StorageDeleteTarget,
+    UserFileRecord,
+    UserFileView,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,39 +120,32 @@ class LibraryCommandService:
                 )
         return outcomes
 
-    async def storage_delete_orphans(self, content_ids: list[int]) -> list[StorageDeleteOutcome]:
+    async def storage_delete_orphans(
+        self, content_ids: list[int], *, targets: dict[int, StorageDeleteTarget] | None = None
+    ) -> list[StorageDeleteOutcome]:
         outcomes: list[StorageDeleteOutcome] = []
         for content_id in content_ids:
             try:
                 async with self.uow_factory() as uow:
                     repository = self.repository_factory(uow)
                     content = await repository.get_object(content_id)
+                    if targets is not None and not targets[content_id].matches(
+                        content.content_key, content.created_at_ms
+                    ):
+                        raise DomainError(ErrorCode.INVALID_STATE, "内容已变化，请刷新列表后重新选择")
                     accepted = await repository.claim_orphan_delete(
                         content_id,
                         now_ms=self.clock_ms(),
                         lease_owner=self.lease_owner,
                         lease_ttl_ms=self.lease_ttl_ms,
                     )
-                if accepted:
-                    outcomes.append(StorageDeleteOutcome(content_id, True))
-                elif content.deletion_state is not ContentDeletionState.ACTIVE:
-                    outcomes.append(
-                        StorageDeleteOutcome(
-                            content_id,
-                            False,
-                            ErrorCode.CONTENT_PENDING_DELETE.value,
-                            "内容已在删除流程中",
-                        )
-                    )
-                else:
-                    outcomes.append(
-                        StorageDeleteOutcome(
-                            content_id,
-                            False,
-                            ErrorCode.CONTENT_BUSY.value,
-                            "内容仍有用户引用",
-                        )
-                    )
+                    if not accepted:
+                        if content.deletion_state is not ContentDeletionState.ACTIVE:
+                            raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "内容已在删除流程中")
+                        referenced = await repository.count_references(content_id)
+                        message = "内容仍有用户引用" if referenced else "内容正在使用"
+                        raise DomainError(ErrorCode.CONTENT_BUSY, message)
+                outcomes.append(StorageDeleteOutcome(content_id, True))
             except DomainError as error:
                 outcomes.append(
                     StorageDeleteOutcome(content_id, False, error.code.value, str(error))
