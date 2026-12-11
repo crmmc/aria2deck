@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import quote
 
 from ...domain.content import ContentDeletionState, ContentKind
@@ -137,6 +138,27 @@ class UserFileView:
     kind: ContentKind
     size: int
     created_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class RootFileQuery:
+    page: int
+    page_size: int
+    sort: Literal["name", "type", "size", "created_at"] | None = None
+    order: Literal["asc", "desc"] = "asc"
+    type_eq: str | None = None
+    type_ne: tuple[str, ...] = ()
+    size_gte: int | None = None
+    size_lt: int | None = None
+    locate_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RootFilePage:
+    items: list[UserFileView]
+    total: int
+    page: int
+    type_options: list[str]
 
 
 @dataclass(frozen=True, slots=True)

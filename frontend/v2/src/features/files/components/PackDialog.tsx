@@ -121,7 +121,7 @@ export function PackDialog({
               type="button"
               className="button primary"
               onClick={(event) => onConfirm(event.currentTarget)}
-              disabled={packing || hasInsufficientSpace}
+              disabled={packing || hasInsufficientSpace || selectedCount === 0}
             >
               {packing ? "创建中..." : "确认打包"}
             </button>

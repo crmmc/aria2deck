@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -64,8 +65,10 @@ def seed_file(
     index: int,
     name: str | None = None,
     payload: bytes | None = None,
+    recorded_size: int = 10,
+    created_at_ms: int | None = None,
 ) -> tuple[int, int]:
-    size = len(payload) if payload is not None else 10
+    size = len(payload) if payload is not None else recorded_size
     if payload is not None:
         target = settings.download_directory / "objects" / f"file-{index}"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +90,7 @@ def seed_file(
                     user_id=user_id,
                     content_id=content_id,
                     display_name=name or f"file-{index}",
-                    now_ms=_now_ms(),
+                    now_ms=created_at_ms if created_at_ms is not None else _now_ms(),
                 )
                 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 
@@ -232,6 +235,90 @@ def test_root_files_list_contract(
 
     anonymous = portal_client(client).get("/api/v2/files")
     assert anonymous.status_code == 401
+
+
+def test_root_files_sort_filter_and_locate_use_the_same_owned_collection(
+    client: TestClient, settings: Settings,
+) -> None:
+    admin, user = setup_users(client)
+    now = _now_ms()
+    threshold = 10 * 1024**2
+    _, alpha = seed_file(
+        settings, user_id=user, index=1, name="alpha.ZIP",
+        recorded_size=threshold, created_at_ms=now - 10,
+    )
+    _, beta = seed_file(
+        settings, user_id=user, index=2, name="Beta.tar.ZST",
+        recorded_size=2 * threshold, created_at_ms=now - 30,
+    )
+    _, gamma = seed_file(
+        settings, user_id=user, index=3, name="Gamma.zip",
+        recorded_size=threshold, created_at_ms=now - 10,
+    )
+    _, lower = seed_file(
+        settings, user_id=user, index=4, name=".gitignore", created_at_ms=now,
+    )
+    _, directory = seed_directory(settings, user_id=user, index=5, entries=[])
+    _, private = seed_file(settings, user_id=admin, index=6, name="admin-only.secret")
+
+    for field, ascending, descending in (
+        ("name", [lower, alpha, beta, gamma], [gamma, beta, alpha, lower]),
+        ("type", [lower, beta, alpha, gamma], [gamma, alpha, beta, lower]),
+        ("size", [lower, alpha, gamma, beta], [beta, alpha, gamma, lower]),
+        ("created_at", [beta, alpha, gamma, lower], [lower, alpha, gamma, beta]),
+    ):
+        for order, ids in (("asc", ascending), ("desc", descending)):
+            observed = []
+            for page in (1, 2, 3):
+                response = client.get("/api/v2/files", params={
+                    "sort": field, "order": order, "page_size": 2, "page": page,
+                })
+                assert response.status_code == 200
+                payload = response.json()
+                assert payload["total"] == 5
+                assert payload["type_options"] == ["文件夹", "-", "tar.zst", "zip"]
+                observed.extend(item["id"] for item in payload["items"])
+            assert observed == [directory, *ids]
+
+    filters = {"type_eq": "zip", "size_gte": threshold, "size_lt": threshold + 1}
+    filtered = client.get("/api/v2/files", params={**filters, "page_size": 1}).json()
+    assert filtered["total"] == 2
+    assert [(item["id"], item["file_type"]) for item in filtered["items"]] == [(gamma, "zip")]
+    located = client.get("/api/v2/files", params={
+        **filters, "sort": "name", "page_size": 1, "locate_id": gamma,
+    }).json()
+    assert located["page"] == 2
+    assert [item["id"] for item in located["items"]] == [gamma]
+    assert located["type_options"] == filtered["type_options"]
+    rejected = []
+    for file_id in (beta, private, 99_999):
+        response = client.get("/api/v2/files", params={**filters, "locate_id": file_id})
+        assert response.status_code == 404
+        rejected.append(response.json())
+    assert rejected[0] == rejected[1] == rejected[2]
+
+    excluded = client.get("/api/v2/files", params=[
+        ("type_ne", "zip"), ("type_ne", "-"), ("size_lt", str(3 * threshold)),
+    ]).json()
+    assert [item["id"] for item in excluded["items"]] == [beta]
+    empty = client.get("/api/v2/files", params={"type_eq": "文件夹", "size_gte": 0}).json()
+    assert empty["items"] == [] and empty["total"] == 0
+    huge = client.get("/api/v2/files", params={"page": 2**70}).json()
+    assert huge["items"] == [] and huge["total"] == 5
+
+
+@pytest.mark.parametrize("params", [
+    {"sort": "storage_path"}, {"order": "random"}, {"type_eq": ""},
+    {"type_ne": ""}, {"type_ne": "x" * 401}, {"size_gte": -1},
+    {"size_lt": 2**63}, {"locate_id": 0}, {"locate_id": 2**63},
+])
+def test_root_files_rejects_invalid_read_parameters(
+    client: TestClient, params: dict[str, str | int],
+) -> None:
+    setup_users(client)
+    response = client.get("/api/v2/files", params=params)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_input"
 
 
 def test_search_contract_scope_and_rate_limit(

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
+from pydantic import Field
 
 from ..application.accounts.models import Principal
 from ..application.downloads.queries import DownloadQueryService
@@ -24,11 +25,17 @@ from ..application.library.download_links import (
     LinkIssued,
     LinkRequest,
 )
-from ..application.library.models import CanonicalEntry, DownloadTarget, UserFileView, UserGuard
+from ..application.library.models import (
+    CanonicalEntry,
+    DownloadTarget,
+    RootFileQuery,
+    UserFileView,
+    UserGuard,
+)
 from ..application.library.queries import LibraryQueryService
 from ..application.settings.rate_limit import RateLimiter
 from ..domain.accounts import require_session
-from ..domain.content import ContentKind
+from ..domain.content import ContentKind, file_type_label
 from ..domain.errors import DomainError, ErrorCode
 from ..domain.quota import VisibleSpace
 from .contracts import (
@@ -54,6 +61,7 @@ from .contracts import (
     QueueEnqueueResultResponse,
     QueueItemResponse,
     QueueSnapshotResponse,
+    RootFileItemResponse,
     StorageDeleteRequest,
     StorageDeleteResponse,
     StorageDeleteResultResponse,
@@ -82,6 +90,8 @@ from .errors import error_responses
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v2", tags=["files"])
+_SQLITE_INTEGER_MAX = 2**63 - 1
+_FileType = Annotated[str, Field(min_length=1, max_length=400)]
 
 
 def _kind(kind: ContentKind) -> Literal["file", "directory"]:
@@ -181,6 +191,13 @@ async def list_files(
     page_size: int = Query(default=20, ge=1, le=100),
     search: str | None = Query(default=None, max_length=200),
     scope: int | None = Query(default=None, ge=1),
+    sort: Literal["name", "type", "size", "created_at"] | None = Query(default=None),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    type_eq: str | None = Query(default=None, min_length=1, max_length=400),
+    type_ne: Annotated[list[_FileType] | None, Query(max_length=100)] = None,
+    size_gte: int | None = Query(default=None, ge=0, le=_SQLITE_INTEGER_MAX),
+    size_lt: int | None = Query(default=None, ge=0, le=_SQLITE_INTEGER_MAX),
+    locate_id: int | None = Query(default=None, ge=1, le=_SQLITE_INTEGER_MAX),
     principal: Principal = Depends(required_principal),
     service: LibraryQueryService = Depends(library_queries),
     queries: DownloadQueryService = Depends(download_queries),
@@ -204,13 +221,29 @@ async def list_files(
             ],
             truncated=truncated,
         )
-    items, total, _quota = await service.list_root_files(
-        user_id=principal.user.id, page=page, page_size=page_size
+    result = await service.list_root_files(
+        user_id=principal.user.id,
+        query=RootFileQuery(
+            page=page, page_size=page_size, sort=sort, order=order,
+            type_eq=type_eq, type_ne=tuple(type_ne or ()),
+            size_gte=size_gte, size_lt=size_lt, locate_id=locate_id,
+        ),
     )
     return FileListResponse(
-        items=[_file(item) for item in items],
-        total=total,
-        page=page,
+        items=[
+            RootFileItemResponse(
+                id=item.id,
+                display_name=item.display_name,
+                kind=_kind(item.kind),
+                size=item.size,
+                created_at_ms=item.created_at_ms,
+                file_type=file_type_label(item.display_name, item.kind),
+            )
+            for item in result.items
+        ],
+        type_options=result.type_options,
+        total=result.total,
+        page=result.page,
         page_size=page_size,
         space=_space(await queries.user_visible_space(user_id=principal.user.id)),
     )

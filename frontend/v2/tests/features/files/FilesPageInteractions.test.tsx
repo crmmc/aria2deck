@@ -26,14 +26,16 @@ const ME: UserResponse = {
 };
 
 function fileItem(id: number, name: string, overrides: Record<string, unknown> = {}) {
-  return { id, display_name: name, kind: "file", size: id * 100, created_at_ms: id, ...overrides };
+  return { id, display_name: name, kind: "file", size: id * 100, created_at_ms: id,
+    file_type: overrides.kind === "directory" ? "文件夹" : name.split(".").at(-1), ...overrides };
 }
 
-function filesEnvelope(items: unknown[], total = items.length) {
+function filesEnvelope(items: unknown[], total = items.length, page = 1) {
   return {
     items,
+    type_options: ["文件夹", "mp4", "txt", "zip"],
     total,
-    page: 1,
+    page,
     page_size: 10,
     space: { quota_bytes: 1000, used_bytes: 100, reserved_bytes: 50, available_bytes: 850, limited: false },
   };
@@ -150,25 +152,40 @@ describe("FilesPage 排序", () => {
 
     // 点名称表头：切到 name-asc。
     fireEvent.click(headers()[0]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     expect(icons()).toEqual(["chevron-up", "sort", "sort", "sort"]);
 
     // 再点同一个：方向翻转。
     fireEvent.click(headers()[0]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     expect(icons()).toEqual(["chevron-down", "sort", "sort", "sort"]);
 
     // 点类型表头：文本类字段默认升序。
     fireEvent.click(headers()[1]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("type-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("type-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
 
     // 点大小表头：字段切换，非文本字段默认降序。
     fireEvent.click(headers()[2]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("size-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("size-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
 
     // 点时间表头。
     fireEvent.click(headers()[3]);
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("created_at-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("created_at-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
   });
 });
 
@@ -322,10 +339,8 @@ describe("FilesPage 搜索定位", () => {
             truncated: false,
           };
         }
-        const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-        return page === 1
-          ? filesEnvelope([fileItem(8, "占位.txt")], 25)
-          : filesEnvelope([fileItem(7, "目标.txt")], 25);
+        if (url.includes("locate_id=7")) return filesEnvelope([fileItem(7, "目标.txt")], 25, 2);
+        return filesEnvelope([fileItem(8, "占位.txt")], 25);
       });
       renderPage();
       await screen.findByText("占位.txt");
@@ -338,6 +353,11 @@ describe("FilesPage 搜索定位", () => {
       // 高亮行渲染后滚动到可视区中心。
       await waitFor(() => expect(document.querySelector(".file-locate-highlight")).toBeTruthy());
       expect(rafSpy).toHaveBeenCalled();
+      const requests = mockFetch.mock.calls.map(([url]) => String(url)).filter((url) =>
+        url.startsWith("/api/v2/files?") && !url.includes("search="),
+      );
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toContain("locate_id=7");
     } finally {
       window.requestAnimationFrame = originalRaf;
     }
@@ -351,6 +371,9 @@ describe("FilesPage 搜索定位", () => {
           truncated: false,
         };
       }
+      if (url.includes("locate_id=99")) {
+        return json(404, { error: { code: "not_found", message: "文件不存在或不符合筛选条件" } });
+      }
       return filesEnvelope([fileItem(1, "a.txt")], 12);
     });
     renderPage();
@@ -359,7 +382,8 @@ describe("FilesPage 搜索定位", () => {
     fireEvent.click(screen.getByRole("button", { name: "查询" }));
     await screen.findByText("搜索 “幽灵”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
-    expect(await screen.findByText("定位失败：未在当前列表找到该文件")).toBeInTheDocument();
+    expect(await screen.findByText("定位失败：文件不存在或不符合筛选条件")).toBeInTheDocument();
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
   });
 
   it("在目录视图定位根列表项时先退出目录再高亮", async () => {
@@ -739,7 +763,7 @@ describe("FilesPage 批量操作", () => {
     setup((url, init) =>
       url === ISSUES_PATH
         ? issuedLinks(init, { 2: true })
-        : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]),
+        : filesEnvelope([fileItem(2, "b.txt"), fileItem(1, "a.txt")]),
     );
     renderPage();
     await screen.findByText("a.txt");
@@ -767,7 +791,7 @@ describe("FilesPage 批量操作", () => {
 
   it("导出下载链接：签发一次后弹窗逐行展示绝对链接，关闭后重开换一批", async () => {
     setup((url, init) =>
-      url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+      url === ISSUES_PATH ? issuedLinks(init) : filesEnvelope([fileItem(2, "b.txt"), fileItem(1, "a.txt")]));
     renderPage();
     await screen.findByText("a.txt");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
@@ -803,7 +827,7 @@ describe("FilesPage 批量操作", () => {
     setup((url, init) =>
       url === ISSUES_PATH
         ? issuedLinks(init, { 2: true })
-        : filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+        : filesEnvelope([fileItem(2, "b.txt"), fileItem(1, "a.txt")]));
     renderPage();
     await screen.findByText("a.txt");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
@@ -1152,15 +1176,23 @@ describe("FilesPage 竞态与边界", () => {
     await screen.findByText("b.txt");
     const nameHeader = () => document.querySelectorAll(".sortable-header")[0] as HTMLElement;
     fireEvent.click(nameHeader());
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     fireEvent.click(nameHeader());
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-desc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
     fireEvent.click(nameHeader());
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+      expect(screen.getByText("b.txt")).toBeInTheDocument();
+    });
   });
 
   it("定位命中页但该页数据里没有目标时提示失败", async () => {
-    let scanCalls = 0;
     setup((url) => {
       if (url.includes("search=")) {
         return {
@@ -1168,12 +1200,7 @@ describe("FilesPage 竞态与边界", () => {
           truncated: false,
         };
       }
-      const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-      // 逐页扫描阶段第 2 页含目标 id，真正加载该页时数据已变化。
-      if (page === 2) scanCalls += 1;
-      if (page === 2 && scanCalls === 1) return filesEnvelope([fileItem(7, "目标.txt")], 25);
-      if (page === 2) return filesEnvelope([fileItem(8, "占位.txt")], 25);
-      return filesEnvelope([fileItem(8, "占位.txt")], 25);
+      return filesEnvelope([fileItem(8, "占位.txt")], 25, url.includes("locate_id=7") ? 2 : 1);
     });
     renderPage();
     await screen.findByText("占位.txt");
@@ -1231,13 +1258,15 @@ describe("FilesPage 竞态与边界", () => {
   });
 
   it("批量删除最后一页全部文件后回到上一页", async () => {
+    let removed = false;
     setup((url, init) => {
       if (url === "/api/v2/files" && init?.method === "DELETE") {
+        removed = true;
         return { accepted_count: 1, rejected_count: 0, results: [{ file_id: 1, accepted: true, error: null }] };
       }
       const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-      if (page === 2) return filesEnvelope([fileItem(1, "末页.txt")], 11);
-      return filesEnvelope([fileItem(50, "首页.txt")], 11);
+      if (page === 2) return removed ? filesEnvelope([], 10, 2) : filesEnvelope([fileItem(1, "末页.txt")], 11, 2);
+      return filesEnvelope([fileItem(50, "首页.txt")], removed ? 10 : 11);
     });
     renderPage();
     await screen.findByText("首页.txt");
@@ -1722,7 +1751,7 @@ describe("FilesPage 多选快捷键", () => {
   const checkedStates = () => desktopBoxes().map((box) => box.checked);
 
   it("Shift+点击按当前顺序取闭区间并替换范围外选择", async () => {
-    setup(() => filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt"), fileItem(3, "c.txt")]));
+    setup(() => filesEnvelope([fileItem(3, "c.txt"), fileItem(2, "b.txt"), fileItem(1, "a.txt")]));
     renderPage();
     await screen.findByText("a.txt");
     // 默认按 created_at desc，屏上顺序为 c, b, a。
@@ -1755,18 +1784,13 @@ describe("FilesPage 多选快捷键", () => {
   });
 
   it("排序改变后 Shift+点击按屏幕上的新顺序计算范围", async () => {
-    setup(() =>
-      filesEnvelope([
-        fileItem(1, "d.txt"),
-        fileItem(2, "a.txt"),
-        fileItem(3, "c.txt"),
-        fileItem(4, "b.txt"),
-      ]),
-    );
+    setup((url) => filesEnvelope(url.includes("sort=name&order=asc")
+      ? [fileItem(2, "a.txt"), fileItem(4, "b.txt"), fileItem(3, "c.txt"), fileItem(1, "d.txt")]
+      : [fileItem(4, "b.txt"), fileItem(3, "c.txt"), fileItem(2, "a.txt"), fileItem(1, "d.txt")]));
     renderPage();
     await screen.findByText("d.txt");
     fireEvent.click(screen.getByRole("button", { name: /名称/ }));
-    await waitFor(() => expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc"));
+    await waitFor(() => expect(document.querySelector(".file-row .file-name")).toHaveTextContent("a.txt"));
 
     // 名称升序：a(2), b(4), c(3), d(1)；只按屏幕下标取范围。
     fireEvent.click(desktopBoxes()[0]);

@@ -27,8 +27,7 @@ type FileToolbarProps = {
   onToggleFilter: () => void;
   onReturnToRoot: () => void;
   onNavigateToBreadcrumb: (index: number) => void;
-  onSortFieldChange: (field: SortField) => void;
-  onSortOrderChange: (order: SortOrder) => void;
+  onSortChange: (field: SortField, order: SortOrder) => void;
   onToolbarSearchKeywordChange: (value: string) => void;
   onToolbarSearchKeyDown: (e: React.KeyboardEvent) => void;
   onSearchGlobalChange: (value: boolean) => void;
@@ -51,8 +50,7 @@ export function FileToolbar({
   onToggleFilter,
   onReturnToRoot,
   onNavigateToBreadcrumb,
-  onSortFieldChange,
-  onSortOrderChange,
+  onSortChange,
   onToolbarSearchKeywordChange,
   onToolbarSearchKeyDown,
   onSearchGlobalChange,
@@ -108,8 +106,7 @@ export function FileToolbar({
             value={`${sortField}-${sortOrder}`}
             onChange={(e) => {
               const [field, order] = e.target.value.split("-") as [SortField, SortOrder];
-              onSortFieldChange(field);
-              onSortOrderChange(order);
+              onSortChange(field, order);
             }}
             aria-label="排序方式"
           >

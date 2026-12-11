@@ -25,8 +25,7 @@ function baseProps() {
     onToggleFilter: jest.fn(),
     onReturnToRoot: jest.fn(),
     onNavigateToBreadcrumb: jest.fn(),
-    onSortFieldChange: jest.fn(),
-    onSortOrderChange: jest.fn(),
+    onSortChange: jest.fn(),
     onToolbarSearchKeywordChange: jest.fn(),
     onToolbarSearchKeyDown: jest.fn(),
     onSearchGlobalChange: jest.fn(),
@@ -52,8 +51,7 @@ describe("FileToolbar 筛选入口与排序选项", () => {
     const select = screen.getByLabelText("排序方式") as HTMLSelectElement;
     expect([...select.options].map((option) => option.value)).toContain("type-asc");
     fireEvent.change(select, { target: { value: "type-asc" } });
-    expect(props.onSortFieldChange).toHaveBeenCalledWith("type");
-    expect(props.onSortOrderChange).toHaveBeenCalledWith("asc");
+    expect(props.onSortChange).toHaveBeenCalledWith("type", "asc");
   });
 });
 
@@ -103,8 +101,7 @@ describe("FileToolbar 排序与搜索", () => {
     const props = baseProps();
     render(<FileToolbar {...props} />);
     fireEvent.change(screen.getByLabelText("排序方式"), { target: { value: "size-asc" } });
-    expect(props.onSortFieldChange).toHaveBeenCalledWith("size");
-    expect(props.onSortOrderChange).toHaveBeenCalledWith("asc");
+    expect(props.onSortChange).toHaveBeenCalledWith("size", "asc");
   });
 
   it("搜索输入、清除、全局开关与提交", () => {

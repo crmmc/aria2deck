@@ -5,12 +5,9 @@ import { SearchModal } from "@/features/files/components/SearchModal";
 import { createShare } from "@/features/files/api";
 import {
   formatFileDate,
-  locateFilePage,
   sortBrowseItems,
-  sortFiles,
   toSearchHitView,
 } from "@/features/files/model";
-import type { FileView } from "@/features/files/model";
 import type { SearchHitView } from "@/features/files/model";
 
 import { ToastProvider } from "@/shared/components/Toast";
@@ -61,16 +58,6 @@ afterEach(() => {
 });
 
 describe("model", () => {
-  const fv = (id: number, name: string, isDirectory = false, size = id): FileView => ({
-    id, name, size, isDirectory, createdAtMs: id,
-  });
-
-  it("sortFiles 目录优先 + 字段排序", () => {
-    const files = [fv(1, "b.txt"), fv(2, "目录", true), fv(3, "a.txt")];
-    expect(sortFiles(files, "name", "asc").map((f) => f.name)).toEqual(["目录", "a.txt", "b.txt"]);
-    expect(sortFiles(files, "size", "desc").map((f) => f.name)).toEqual(["目录", "a.txt", "b.txt"]);
-  });
-
   it("sortBrowseItems created_at 回退名称", () => {
     const items = [
       { name: "b.bin", size: 2, isDirectory: false },
@@ -87,16 +74,6 @@ describe("model", () => {
     expect(inside.entryPath).toBe("素材/b.txt");
   });
 
-  it("locateFilePage 逐页扫描命中与未命中", async () => {
-    const pages: Record<number, { id: number }[]> = {
-      1: [{ id: 1 }, { id: 2 }],
-      2: [{ id: 3 }, { id: 4 }],
-    };
-    const fetchPage = jest.fn(async (page: number) => ({ items: pages[page] ?? [], total: 4 }));
-    expect(await locateFilePage(fetchPage, 4, 2)).toBe(2);
-    expect(await locateFilePage(fetchPage, 9, 2)).toBeNull();
-  });
-
   it("sortBrowseItems 按大小排序（created_at 以外的字段）", () => {
     const items = [
       { name: "b.bin", size: 30, isDirectory: false },
@@ -105,17 +82,6 @@ describe("model", () => {
     ];
     expect(sortBrowseItems(items, "size", "asc").map((i) => i.name)).toEqual(["子目录", "a.bin", "b.bin"]);
     expect(sortBrowseItems(items, "size", "desc").map((i) => i.name)).toEqual(["子目录", "b.bin", "a.bin"]);
-  });
-
-  it("locateFilePage 提前遇到空页时停止扫描", async () => {
-    const fetchPage = jest.fn(async (page: number) => {
-      if (page === 1) return { items: [{ id: 1 }], total: 100 };
-      if (page === 2) return { items: [], total: 100 };
-      return { items: [{ id: 99 }], total: 100 };
-    });
-    expect(await locateFilePage(fetchPage, 99, 10)).toBeNull();
-    // 第 2 页已空：不再继续请求第 3 页。
-    expect(fetchPage).toHaveBeenCalledTimes(2);
   });
 
   it("formatFileDate 输出 y/m/d hh:mm", () => {
@@ -176,12 +142,15 @@ describe("SearchModal", () => {
 });
 
 describe("PackDialog", () => {
-  it("空间不足禁用确认", () => {
+  it.each([
+    { selectedCount: 2, availableSpace: 5, insufficient: true },
+    { selectedCount: 0, availableSpace: 1000, insufficient: false },
+  ])("没有可打包的文件或空间不足时禁用确认", ({ selectedCount, availableSpace, insufficient }) => {
     render(
       <PackDialog
-        selectedCount={2}
+        selectedCount={selectedCount}
         packSize={500}
-        availableSpace={100}
+        availableSpace={availableSpace}
         packOutputName=""
         packDeleteSource={false}
         packLoading={false}
@@ -192,7 +161,7 @@ describe("PackDialog", () => {
         onConfirm={jest.fn()}
       />,
     );
-    expect(screen.getByText("空间不足，无法创建打包任务")).toBeInTheDocument();
+    expect(Boolean(screen.queryByText("空间不足，无法创建打包任务"))).toBe(insufficient);
     expect(screen.getByRole("button", { name: "确认打包" })).toBeDisabled();
   });
 

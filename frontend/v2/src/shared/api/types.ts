@@ -163,11 +163,16 @@ export interface FileItemResponse {
 }
 
 export interface FileListResponse {
-  items: FileItemResponse[];
+  items: RootFileItemResponse[];
+  type_options: string[];
   total: number;
   page: number;
   page_size: number;
   space: TaskQuotaResponse;
+}
+
+export interface RootFileItemResponse extends FileItemResponse {
+  file_type: string;
 }
 
 export interface FileEntryItemResponse {

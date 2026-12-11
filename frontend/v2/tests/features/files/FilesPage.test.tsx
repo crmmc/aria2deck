@@ -16,14 +16,16 @@ const ME: UserResponse = {
 };
 
 function fileItem(id: number, name: string, overrides: Record<string, unknown> = {}) {
-  return { id, display_name: name, kind: "file", size: id * 100, created_at_ms: id, ...overrides };
+  return { id, display_name: name, kind: "file", size: id * 100, created_at_ms: id,
+    file_type: overrides.kind === "directory" ? "文件夹" : name.split(".").at(-1), ...overrides };
 }
 
-function filesEnvelope(items: unknown[], total = items.length) {
+function filesEnvelope(items: unknown[], total = items.length, page = 1) {
   return {
     items,
+    type_options: ["文件夹", "mp4", "txt", "zip"],
     total,
-    page: 1,
+    page,
     page_size: 10,
     space: { quota_bytes: 1000, used_bytes: 100, reserved_bytes: 50, available_bytes: 850, limited: false },
   };
@@ -140,25 +142,21 @@ describe("FilesPage（V1 文件页）", () => {
         return { hits: [{ user_file_id: 7, display_name: "目标文件.txt", path: "目标文件.txt", kind: "file", size: 10 }], truncated: false };
       }
       if (url.startsWith("/api/v2/files?")) {
-        const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
-        return page === 1 ? filesEnvelope([fileItem(8, "占位.txt")], 25) : filesEnvelope([fileItem(7, "目标文件.txt")], 25);
+        return url.includes("locate_id=7")
+          ? filesEnvelope([fileItem(7, "目标文件.txt")], 25, 2)
+          : filesEnvelope([fileItem(8, "占位.txt")], 25);
       }
-        return {};
-      });
+      return {};
+    });
     renderPage();
     await screen.findByText("占位.txt");
     fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "目标" } });
     fireEvent.click(screen.getByRole("button", { name: "查询" }));
     await screen.findByText("搜索 “目标”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
-    // 逐页扫描应翻到目标所在页（请求带 page 参数）
-    await waitFor(() => {
-      const pages = mockFetch.mock.calls
-        .map(([u]) => String(u))
-        .filter((u) => u.startsWith("/api/v2/files?"))
-        .map((u) => new URL(u, "http://localhost").searchParams.get("page"));
-      expect(pages).toContain("2");
-    });
+    await waitFor(() => expect(document.querySelector("[data-file-id='7'].file-locate-highlight")).not.toBeNull());
+    expect(mockFetch.mock.calls.filter(([url]) => String(url).includes("locate_id=7"))).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "2" })).toHaveClass("primary");
   });
 
   it("重命名流程", async () => {

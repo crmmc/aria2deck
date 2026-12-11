@@ -257,10 +257,17 @@
       },
       "get": {
         "parameters": [
+          "locate_id",
+          "order",
           "page",
           "page_size",
           "scope",
-          "search"
+          "search",
+          "size_gte",
+          "size_lt",
+          "sort",
+          "type_eq",
+          "type_ne"
         ],
         "responses": {
           "200": "none",
@@ -1150,14 +1157,16 @@
         "page",
         "page_size",
         "space",
-        "total"
+        "total",
+        "type_options"
       ],
       "required": [
         "items",
         "page",
         "page_size",
         "space",
-        "total"
+        "total",
+        "type_options"
       ]
     },
     "FileRenameRequest": {
@@ -1507,6 +1516,24 @@
         "ok"
       ],
       "required": []
+    },
+    "RootFileItemResponse": {
+      "fields": [
+        "created_at_ms",
+        "display_name",
+        "file_type",
+        "id",
+        "kind",
+        "size"
+      ],
+      "required": [
+        "created_at_ms",
+        "display_name",
+        "file_type",
+        "id",
+        "kind",
+        "size"
+      ]
     },
     "RpcAccessResponse": {
       "fields": [

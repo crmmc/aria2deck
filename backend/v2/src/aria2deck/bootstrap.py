@@ -328,7 +328,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     library_queries = LibraryQueryService(
         uow_factory=uow_factory,
         repository_factory=content_repository,
-        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
         storage_presence=content_store,
     )
     library_commands = LibraryCommandService(

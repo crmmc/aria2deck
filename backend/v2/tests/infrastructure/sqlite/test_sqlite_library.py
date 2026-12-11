@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+from aria2deck.application.library.models import RootFileQuery
 from aria2deck.domain.content import ContentDeletionState, ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.packs import PackSourceSnapshot
@@ -94,15 +95,14 @@ async def test_user_file_listing_pages_with_real_total_and_directories_first(
         await repo.add_user_file(user_id=user_id, content_id=directory_id, display_name="zz-dir", now_ms=1)
         await repo.add_user_file(user_id=user_id, content_id=file_id, display_name="a-file", now_ms=2)
         await repo.add_user_file(user_id=other_id, content_id=file_id, display_name="b-file", now_ms=3)
-        page_one, total = await repo.list_user_files(user_id=user_id, offset=0, limit=1)
-        beyond, beyond_total = await repo.list_user_files(user_id=user_id, offset=10, limit=5)
-    assert total == 2
-    assert beyond_total == 2
-    assert beyond == []
-    assert [item.display_name for item in page_one] == ["zz-dir"]
-    assert page_one[0].kind is ContentKind.DIRECTORY
-    assert page_one[0].size == 5
-    assert page_one[0].created_at_ms == 1
+        page_one = await repo.list_user_files(user_id=user_id, query=RootFileQuery(1, 1))
+        beyond = await repo.list_user_files(user_id=user_id, query=RootFileQuery(3, 5))
+    assert page_one.total == beyond.total == 2
+    assert beyond.items == []
+    assert [item.display_name for item in page_one.items] == ["zz-dir"]
+    assert page_one.items[0].kind is ContentKind.DIRECTORY
+    assert page_one.items[0].size == 5
+    assert page_one.items[0].created_at_ms == 1
 
 
 async def test_get_user_file_only_sees_owned_references(database: SQLiteDatabase) -> None:

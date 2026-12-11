@@ -15,12 +15,23 @@ import type {
   ShareCreateOptions,
   ShareItemResponse,
 } from "@/shared/api/types";
+import type { SortField, SortOrder } from "./model";
 
-export async function fetchFiles(page: number, pageSize: number): Promise<FileListResponse> {
-  const params = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  });
+export interface RootFileQuery {
+  page: number;
+  pageSize: number;
+  sort: SortField;
+  order: SortOrder;
+  filters: string;
+}
+
+export function fetchFiles(query: RootFileQuery, locateId?: number): Promise<FileListResponse> {
+  const params = new URLSearchParams(query.filters);
+  params.set("page", String(query.page));
+  params.set("page_size", String(query.pageSize));
+  params.set("sort", query.sort);
+  params.set("order", query.order);
+  if (locateId !== undefined) params.set("locate_id", String(locateId));
   return api.get<FileListResponse>(`/api/v2/files?${params.toString()}`);
 }
 

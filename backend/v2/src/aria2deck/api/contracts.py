@@ -419,8 +419,13 @@ class FileItemResponse(BaseModel):
     created_at_ms: int
 
 
+class RootFileItemResponse(FileItemResponse):
+    file_type: str
+
+
 class FileListResponse(BaseModel):
-    items: list[FileItemResponse]
+    items: list[RootFileItemResponse]
+    type_options: list[str]
     total: int
     page: int
     page_size: int

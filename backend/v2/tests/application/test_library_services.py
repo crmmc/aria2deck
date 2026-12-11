@@ -13,6 +13,7 @@ from aria2deck.application.library.download import LibraryDownloadService
 from aria2deck.application.library.models import (
     LINK_MAX_MS,
     LinkRecord,
+    RootFileQuery,
     StorageDeleteOutcome,
     UserGuard,
 )
@@ -189,7 +190,6 @@ def _make_services(
     queries = LibraryQueryService(
         uow_factory=uow_factory,
         repository_factory=repository,
-        quota_repository_factory=quota_repository,
         storage_presence=store,
     )
     commands = LibraryCommandService(
@@ -210,26 +210,23 @@ def _make_services(
     return queries, commands, download
 
 
-async def test_list_root_files_returns_views_total_and_quota(tmp_path: Path) -> None:
+async def test_list_root_files_returns_owned_views_and_total(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")
     other_id = await _create_user(database, "other", admin=False)
     first, _ = await _seed_file(database, user_id, 1)
     second, _ = await _seed_file(database, user_id, 2)
     await _seed_file(database, other_id, 3)
-    async with SQLiteUnitOfWork(database) as uow:
-        await QuotaRepository(uow.connection).rebuild(user_id)
     store = FakeStore(tmp_path / "downloads")
     queries, _, _ = _make_services(database, clock, store)
-    views, total, quota = await queries.list_root_files(user_id=user_id, page=1, page_size=10)
-    assert total == 2
-    assert [(view.display_name, view.size) for view in views] == [("file-1", 10), ("file-2", 10)]
-    assert views[0].kind is ContentKind.FILE
-    assert quota == Quota(1000, 20, 0)
+    page = await queries.list_root_files(user_id=user_id, query=RootFileQuery(1, 10))
+    assert page.total == 2
+    assert [(view.display_name, view.size) for view in page.items] == [("file-1", 10), ("file-2", 10)]
+    assert page.items[0].kind is ContentKind.FILE
     assert first != second
-    beyond, beyond_total, _ = await queries.list_root_files(user_id=user_id, page=9, page_size=5)
-    assert beyond == []
-    assert beyond_total == 2
+    beyond = await queries.list_root_files(user_id=user_id, query=RootFileQuery(9, 5))
+    assert beyond.items == []
+    assert beyond.total == 2
 
 
 async def test_browse_directory_builds_breadcrumbs_and_rejects_non_directories(

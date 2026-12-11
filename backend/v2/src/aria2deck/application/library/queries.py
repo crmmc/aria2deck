@@ -6,13 +6,14 @@ from typing import Protocol
 
 from ...domain.content import ContentKind
 from ...domain.errors import DomainError, ErrorCode
-from ...domain.quota import Quota
 from ..ports import UnitOfWork
 from .models import (
     BreadcrumbItem,
     ContentEntryRecord,
     ContentRecord,
     DirectoryEntryView,
+    RootFilePage,
+    RootFileQuery,
     SearchHitView,
     StorageFileView,
     StorageObjectRecord,
@@ -20,7 +21,6 @@ from .models import (
     StorageReferencingUserView,
     UserFileRecord,
     UserFileSearchHit,
-    UserFileView,
 )
 
 
@@ -28,8 +28,8 @@ class LibraryQueryRepository(Protocol):
     async def get_object(self, content_id: int) -> ContentRecord: ...
 
     async def list_user_files(
-        self, *, user_id: int, offset: int, limit: int
-    ) -> tuple[list[UserFileRecord], int]: ...
+        self, *, user_id: int, query: RootFileQuery
+    ) -> RootFilePage: ...
 
     async def get_user_file(self, *, user_id: int, file_id: int) -> UserFileRecord: ...
 
@@ -54,16 +54,11 @@ class LibraryQueryRepository(Protocol):
     async def list_referencing_users(self, content_id: int) -> list[StorageReferencingUser]: ...
 
 
-class QuotaReader(Protocol):
-    async def get(self, user_id: int) -> Quota: ...
-
-
 class StoragePresence(Protocol):
     def on_disk(self, storage_path: str) -> bool: ...
 
 
 RepositoryFactory = Callable[[UnitOfWork], LibraryQueryRepository]
-QuotaRepositoryFactory = Callable[[UnitOfWork], QuotaReader]
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
@@ -73,25 +68,15 @@ class LibraryQueryService:
         *,
         uow_factory: UowFactory,
         repository_factory: RepositoryFactory,
-        quota_repository_factory: QuotaRepositoryFactory,
         storage_presence: StoragePresence,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
-        self.quota_repository_factory = quota_repository_factory
         self.storage_presence = storage_presence
 
-    async def list_root_files(
-        self, *, user_id: int, page: int, page_size: int
-    ) -> tuple[list[UserFileView], int, Quota]:
-        offset = (page - 1) * page_size
+    async def list_root_files(self, *, user_id: int, query: RootFileQuery) -> RootFilePage:
         async with self.uow_factory() as uow:
-            repository = self.repository_factory(uow)
-            records, total = await repository.list_user_files(
-                user_id=user_id, offset=offset, limit=page_size
-            )
-            quota = await self.quota_repository_factory(uow).get(user_id)
-        return [_file_view(record) for record in records], total, quota
+            return await self.repository_factory(uow).list_user_files(user_id=user_id, query=query)
 
     async def browse_directory(
         self, *, user_id: int, file_id: int, path: str, page: int, page_size: int
@@ -198,16 +183,6 @@ class LibraryQueryService:
             )
             for row in users
         ]
-
-
-def _file_view(record: UserFileRecord) -> UserFileView:
-    return UserFileView(
-        id=record.id,
-        display_name=record.display_name,
-        kind=record.kind,
-        size=record.size,
-        created_at_ms=record.created_at_ms,
-    )
 
 
 def _entry_view(entry: ContentEntryRecord) -> DirectoryEntryView:

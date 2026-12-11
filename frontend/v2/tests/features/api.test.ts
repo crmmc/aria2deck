@@ -129,9 +129,19 @@ describe("files api contract shapes", () => {
 });
 
 describe("files api request shapes", () => {
-  it("fetchFiles sends page and page_size", async () => {
-    await fetchFiles(2, 10);
-    expect(mockFetch.mock.calls[0][0]).toBe("/api/v2/files?page=2&page_size=10");
+  it("fetchFiles sends pagination, sorting, filters and an optional locate id", async () => {
+    const query = { page: 2, pageSize: 10, sort: "type", order: "asc", filters: "type_ne=zip&type_ne=mp4" } as const;
+    await fetchFiles(query);
+    await fetchFiles(query, 42);
+    const ordinary = new URL(String(mockFetch.mock.calls[0][0]), "http://localhost");
+    const locate = new URL(String(mockFetch.mock.calls[1][0]), "http://localhost");
+    expect(ordinary.pathname).toBe("/api/v2/files");
+    expect(Object.fromEntries(ordinary.searchParams)).toMatchObject({
+      page: "2", page_size: "10", sort: "type", order: "asc",
+    });
+    expect(ordinary.searchParams.getAll("type_ne")).toEqual(["zip", "mp4"]);
+    expect(ordinary.searchParams.has("locate_id")).toBe(false);
+    expect(locate.searchParams.get("locate_id")).toBe("42");
   });
 
   it("searchFiles omits scope when unscoped and encodes the term", async () => {
