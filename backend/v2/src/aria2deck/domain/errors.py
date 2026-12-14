@@ -55,5 +55,8 @@ class DomainError(Exception):
 
 
 def public_error_message(message: str) -> str:
-    """用户可见错误消息：下载后端产品名不对外暴露，内部日志保留原始描述。"""
-    return message.replace("aria2", "下载后端")
+    """用户可见错误消息：下载后端产品名不对外暴露，内部日志保留原始描述。
+
+    先吃掉产品名后的空格，避免中文文案里留下"下载后端 拒绝"这类多余空白。
+    """
+    return message.replace("aria2 ", "下载后端").replace("aria2", "下载后端")
