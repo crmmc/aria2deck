@@ -438,8 +438,8 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
         # 会写到下载任务上的 DomainError 码。
         ("upstream_failure", "上游下载失败"),
         ("download_unavailable", "下载不可用"),
-        ("rpc_unavailable", "aria2 连接不可用"),
-        ("aria2_rejected", "aria2 拒绝了操作"),
+        ("rpc_unavailable", "服务器后端失败"),
+        ("aria2_rejected", "服务器后端失败"),
         ("task_too_large", "任务超出大小限制"),
         ("quota_exceeded", "存储配额不足"),
         ("physical_space_exceeded", "机器空间不足"),
@@ -451,27 +451,25 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
         ("content_busy", "内容被占用"),
         ("stale_event", "下载事件已过期"),
         # 生命周期与观测产生的运行期码。
-        ("aria2_error", "aria2 报告下载失败"),
-        ("aria2_removed", "任务已从 aria2 移除"),
-        ("aria2_gid_missing", "aria2 里找不到这个下载"),
+        ("aria2_error", "服务器后端失败"),
+        ("aria2_removed", "服务器后端失败"),
+        ("aria2_gid_missing", "服务器后端失败"),
         ("ingestion_timeout", "下载完成后入库超时"),
         ("manifest_unavailable", "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理"),
         ("expired", "任务已过期"),
         # 系统暂停标记（会显示在非失败任务上）。
         ("admission_paused", "系统暂停期间任务未提交"),
         ("metadata_admission_paused", "系统暂停期间元数据未提交"),
-        ("external_paused", "任务在 aria2 中被外部暂停"),
-        # aria2 原生 fault 码并入拒绝语义，数字本身不外泄。
-        ("aria2_1", "aria2 拒绝了操作"),
-        ("aria2_24", "aria2 拒绝了操作"),
-        # 运行期观测到的原生 errorCode：与提交拒绝分开映射。
-        ("aria2_native_3", "下载资源不存在"),
-        ("aria2_native_7", "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"),
-        ("aria2_native_9", "磁盘空间不足"),
-        ("aria2_native_32", "下载内容校验失败"),
-        # 未收录与形态异常的原生码：通用文案，不得落入拒绝语义。
-        ("aria2_native_999", "下载失败"),
-        ("aria2_native_abc", "下载失败"),
+        ("external_paused", "任务被外部暂停"),
+        # aria2 相关内部码一律泛化，后端技术细节不上屏。
+        ("aria2_1", "服务器后端失败"),
+        ("aria2_24", "服务器后端失败"),
+        ("aria2_native_3", "服务器后端失败"),
+        ("aria2_native_7", "服务器后端失败"),
+        ("aria2_native_9", "服务器后端失败"),
+        ("aria2_native_32", "服务器后端失败"),
+        ("aria2_native_999", "服务器后端失败"),
+        ("aria2_native_abc", "服务器后端失败"),
     ],
 )
 def test_task_failure_message_maps_every_recorded_code(code: str, expected: str) -> None:

@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from ..domain.errors import DomainError, ErrorCode
+from ..domain.errors import DomainError, ErrorCode, public_error_message
 from .contracts import ErrorResponse
 
 logger = logging.getLogger(__name__)
@@ -66,7 +66,7 @@ HTTP_MESSAGES = {
 
 
 def error_content(code: str | ErrorCode, message: str) -> dict[str, object]:
-    return {"error": {"code": str(code), "message": message}}
+    return {"error": {"code": str(code), "message": public_error_message(message)}}
 
 
 def domain_error_status(error: DomainError) -> int:

@@ -52,3 +52,8 @@ class DomainError(Exception):
         super().__init__(message)
         self.code = code
         self.retry_after_seconds = retry_after_seconds
+
+
+def public_error_message(message: str) -> str:
+    """用户可见错误消息：下载后端产品名不对外暴露，内部日志保留原始描述。"""
+    return message.replace("aria2", "下载后端")

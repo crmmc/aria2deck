@@ -1043,8 +1043,9 @@ async def test_native_failure_rpc_payload_hides_raw_backend_message(tmp_path: Pa
         )
         payload = tell_status_payload(projection, "virtual-gid")
         assert payload["errorCode"] == "7"
-        assert payload["errorMessage"] == "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"
+        assert payload["errorMessage"] == "服务器后端失败"
         blob = str(payload)
+        assert "aria2" not in blob, "后端产品名不得出现在 RPC 响应里"
         assert raw_message not in blob
         assert "tracker.internal" not in blob
 

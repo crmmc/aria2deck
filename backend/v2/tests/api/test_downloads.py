@@ -499,19 +499,19 @@ def test_attempt_terminal_state_is_projected_for_a_live_subscription(
 
 
 @pytest.mark.parametrize(
-    "error_code,expected",
+    "error_code,public_code,expected",
     [
-        ("submission_timeout", "提交超时，结果无法确认"),
-        ("aria2_error", "aria2 报告下载失败"),
-        ("aria2_native_7", "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"),
-        ("manifest_unavailable", "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理"),
-        ("metadata_admission_paused", "系统暂停期间元数据未提交"),
+        ("submission_timeout", "submission_timeout", "提交超时，结果无法确认"),
+        ("aria2_error", "backend_failure", "服务器后端失败"),
+        ("aria2_native_7", "backend_failure", "服务器后端失败"),
+        ("manifest_unavailable", "manifest_unavailable", "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理"),
+        ("metadata_admission_paused", "metadata_admission_paused", "系统暂停期间元数据未提交"),
         # 未收录的码也要出中文：内部代号不得成为用户可见文案。
-        ("some_unknown_code", "下载失败"),
+        ("some_unknown_code", "some_unknown_code", "下载失败"),
     ],
 )
 def test_failed_task_exposes_localized_error_message(
-    client: TestClient, settings: Settings, error_code: str, expected: str
+    client: TestClient, settings: Settings, error_code: str, public_code: str, expected: str
 ) -> None:
     admin = authenticated_admin(client)
     _, task_id = seed_task(
@@ -524,13 +524,13 @@ def test_failed_task_exposes_localized_error_message(
     )
 
     task = fetch_task(client, task_id)
-    assert task["error_code"] == error_code, "原始码保留给排障（悬停展示）"
+    assert task["error_code"] == public_code, "对外只暴露泛化码，真实码留在数据库与后端日志"
     assert task["error_message"] == expected
     assert task["error_message"] != error_code
 
     history = client.get("/api/v2/history").json()
     item = next(entry for entry in history["items"] if entry["id"] == task_id)
-    assert item["error_code"] == error_code
+    assert item["error_code"] == public_code
     assert item["error_message"] == expected
 
 
@@ -553,8 +553,10 @@ def test_native_failure_does_not_echo_raw_backend_message(client: TestClient, se
         assert response.status_code == 200
         assert raw_message not in response.text
         assert "tracker.internal" not in response.text
+        assert "aria2" not in response.text, "后端产品名不得出现在用户响应里"
     item = next(entry for entry in history.json()["items"] if entry["id"] == task_id)
-    assert item["error_message"] == "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"
+    assert item["error_code"] == "backend_failure"
+    assert item["error_message"] == "服务器后端失败"
 
 
 @pytest.mark.parametrize("error_code", ["admission_paused", "metadata_admission_paused"])
@@ -597,7 +599,7 @@ def test_external_pause_stays_visible_as_a_real_pause(
     assert task["status"] == "paused"
     assert task["status_label"] == "已暂停"
     assert task["error_code"] == "external_paused"
-    assert task["error_message"] == "任务在 aria2 中被外部暂停"
+    assert task["error_message"] == "任务被外部暂停"
 
 
 def test_live_task_without_error_code_has_empty_error_message(
