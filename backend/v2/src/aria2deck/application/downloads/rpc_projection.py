@@ -37,7 +37,9 @@ _ARIA2_ERROR_CODES: dict[str, str] = {
     "quota_exceeded": "9",  # 9 = 磁盘空间不足（配额等价语义）
     "physical_space_exceeded": "9",
 }
-_ARIA2_NATIVE_ERROR_CODE = re.compile(r"aria2_(\d{1,3})")
+# 两种内部码都携带 aria2 原生数字码：aria2_{fault} 来自提交拒绝，
+# aria2_native_{code} 来自运行期观测到的失败，投影回 RPC 时都还原为原生数字。
+_ARIA2_NATIVE_ERROR_CODE = re.compile(r"aria2_(?:native_)?(\d{1,3})")
 
 # 虚拟下载目录：不暴露服务器真实路径（内容寻址存储的绝对路径）。
 # 客户端（Aria2App AriaDirectory.createRoot）按 `path.substring(dir.length() + 1)` 切相对路径，

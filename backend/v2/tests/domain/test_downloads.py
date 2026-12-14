@@ -464,6 +464,14 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
         # aria2 原生 fault 码并入拒绝语义，数字本身不外泄。
         ("aria2_1", "aria2 拒绝了操作"),
         ("aria2_24", "aria2 拒绝了操作"),
+        # 运行期观测到的原生 errorCode：与提交拒绝分开映射。
+        ("aria2_native_3", "下载资源不存在"),
+        ("aria2_native_7", "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"),
+        ("aria2_native_9", "磁盘空间不足"),
+        ("aria2_native_32", "下载内容校验失败"),
+        # 未收录与形态异常的原生码：通用文案，不得落入拒绝语义。
+        ("aria2_native_999", "下载失败"),
+        ("aria2_native_abc", "下载失败"),
     ],
 )
 def test_task_failure_message_maps_every_recorded_code(code: str, expected: str) -> None:

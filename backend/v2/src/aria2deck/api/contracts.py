@@ -152,7 +152,7 @@ class SettingsUpdateRequest(BaseModel):
     min_free_disk: int | None = Field(default=None, ge=0, le=2**63 - 1)
     aria2_rpc_url: str | None = Field(default=None, max_length=2048)
     aria2_rpc_secret: str | None = Field(default=None, max_length=4096)
-    aria2_bt_stop_timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    aria2_bt_stop_timeout_seconds: int | None = Field(default=None, ge=1, le=604800)
     pack_format: Literal["zip", "tar.zst"] | None = None
     pack_compression_level: int | None = Field(default=None, ge=0, le=22)
     pack_compression_threads: int | None = Field(default=None, ge=-1024, le=256)

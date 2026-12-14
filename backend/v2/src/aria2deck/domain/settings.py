@@ -51,7 +51,8 @@ class SystemSettings:
     min_free_disk: int = 1024**3
     aria2_rpc_url: str = "http://127.0.0.1:6800/jsonrpc"
     aria2_rpc_secret: str | None = field(default=None, repr=False)
-    aria2_bt_stop_timeout_seconds: int = 300
+    # BT 停滞停止超时：默认两天。aria2 语义是下载速度连续为 0 超过该时长即终止任务。
+    aria2_bt_stop_timeout_seconds: int = 172800
     pack_format: str = "zip"
     pack_compression_level: int = 3
     pack_compression_threads: int = 0
@@ -86,7 +87,7 @@ class SystemSettings:
         _validate_http_url(self.aria2_rpc_url, "aria2 RPC 地址无效")
         if self.aria2_rpc_secret is not None and not 1 <= len(self.aria2_rpc_secret) <= 4096:
             raise DomainError(ErrorCode.INVALID_INPUT, "aria2 RPC 密钥长度无效")
-        if not 1 <= self.aria2_bt_stop_timeout_seconds <= 86400:
+        if not 1 <= self.aria2_bt_stop_timeout_seconds <= 604800:
             raise DomainError(ErrorCode.INVALID_INPUT, "BT 停止超时时间无效")
         if self.pack_format not in {"zip", "tar.zst"}:
             raise DomainError(ErrorCode.INVALID_INPUT, "打包格式无效")

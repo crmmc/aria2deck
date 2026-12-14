@@ -1360,3 +1360,49 @@ async def test_session_creation_failure_is_mapped_to_uncertain(
         await client.version()
     assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
     assert str(caught.value) == "aria2 连接失败"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("7", "7"),
+        (7, "7"),
+        ("32", "32"),
+        ("0", None),
+        ("", None),
+        (None, None),
+        ("abc", None),
+        ("1234", None),
+        ("７", None),
+        (True, None),
+    ],
+)
+def test_observed_error_code_accepts_only_native_numeric_codes(
+    raw: object, expected: str | None
+) -> None:
+    assert Aria2SubmissionClient._observed_error_code({"errorCode": raw}) == expected
+
+
+def test_observed_error_message_is_truncated_and_typed() -> None:
+    assert Aria2SubmissionClient._observed_error_message({"errorMessage": "boom"}) == "boom"
+    assert Aria2SubmissionClient._observed_error_message({"errorMessage": None}) == ""
+    assert Aria2SubmissionClient._observed_error_message({}) == ""
+    long_message = "x" * 2000
+    assert len(Aria2SubmissionClient._observed_error_message({"errorMessage": long_message})) == 500
+
+
+def test_parse_snapshot_carries_native_error_fields(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    snapshot = client._parse_snapshot(
+        {
+            "gid": "g",
+            "status": "error",
+            "errorCode": "7",
+            "errorMessage": "Stop downloading torrent due to --bt-stop-timeout option.",
+            "files": [],
+        },
+        "g",
+        1,
+    )
+    assert snapshot.error_code == "7"
+    assert snapshot.error_message.startswith("Stop downloading torrent")

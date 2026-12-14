@@ -24,7 +24,7 @@ from sqlalchemy.sql import text
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
 SCHEMA_VERSION = 8
-SCHEMA_MINOR_VERSION = 0
+SCHEMA_MINOR_VERSION = 1
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
@@ -111,7 +111,7 @@ app_settings = Table(
     Column("min_free_disk", BigInteger, nullable=False, default=1024**3),
     Column("aria2_rpc_url", Text, nullable=False, default="http://127.0.0.1:6800/jsonrpc"),
     Column("aria2_rpc_secret_ciphertext", Text),
-    Column("aria2_bt_stop_timeout_seconds", Integer, nullable=False, default=300),
+    Column("aria2_bt_stop_timeout_seconds", Integer, nullable=False, default=172800),
     Column("pack_format", Text, nullable=False, default="zip"),
     Column("pack_compression_level", Integer, nullable=False, default=3),
     Column("ws_reconnect_max_delay_seconds", Integer, nullable=False, default=30),

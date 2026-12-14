@@ -367,7 +367,18 @@ class DownloadLifecycleService:
             await self._handoff(attempt, snapshot)
             return
         if snapshot.status in {"error", "removed"}:
-            await self._fail(attempt, f"aria2_{snapshot.status}", cleanup=True)
+            error_code = f"aria2_{snapshot.status}"
+            if snapshot.status == "error" and snapshot.error_code is not None:
+                # 原生 errorCode 决定用户可见的失败原因；原文只进日志，避免路径与 URI 外泄。
+                error_code = f"aria2_native_{snapshot.error_code}"
+                logger.warning(
+                    "aria2 报告下载失败 gid=%s attempt_id=%s error_code=%s error_message=%s",
+                    snapshot.gid,
+                    attempt_id,
+                    snapshot.error_code,
+                    snapshot.error_message,
+                )
+            await self._fail(attempt, error_code, cleanup=True)
             self.observations.put(snapshot)
             return
         if snapshot.status == "complete":

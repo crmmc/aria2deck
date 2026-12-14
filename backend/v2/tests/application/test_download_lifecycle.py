@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -22,7 +23,7 @@ from aria2deck.application.downloads.models import (
     TaskProjection,
 )
 from aria2deck.application.downloads.projection import TaskProjector
-from aria2deck.application.downloads.rpc_projection import tell_status_payload
+from aria2deck.application.downloads.rpc_projection import slice_window, tell_status_payload
 from aria2deck.application.system.connectivity import BackendConnectivity
 from aria2deck.domain.content import ContentKind
 from aria2deck.domain.downloads import (
@@ -130,6 +131,8 @@ def observation(
     completed: int = 0,
     followed_by: tuple[str, ...] = (),
     files: tuple[ObservedFile, ...] = (),
+    error_code: str | None = None,
+    error_message: str = "",
 ) -> DownloadObservation:
     return DownloadObservation(
         gid=gid,
@@ -143,6 +146,8 @@ def observation(
         completed_length=completed,
         followed_by=followed_by,
         files=files,
+        error_code=error_code,
+        error_message=error_message,
     )
 
 
@@ -1004,6 +1009,67 @@ async def test_completion_wins_a_concurrent_failure_without_double_accounting(
         assert attempt.status is AttemptStatus.COMPLETED
         assert quota.used_bytes == 3
         assert quota.reserved_bytes == 0
+
+
+async def test_error_observation_records_native_aria2_error_code(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """aria2 给出原生 errorCode 时必须落库并写日志，否则失败只剩一句通用文案。"""
+    async with runtime(tmp_path) as state:
+        with caplog.at_level(logging.WARNING):
+            await state.lifecycle.reconcile(
+                observation(status="error", error_code="7", error_message="Stop downloading torrent")
+            )
+
+        attempt, task, _ = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == "aria2_native_7"
+        assert task.error_code == "aria2_native_7"
+        assert f"gid={GID}" in caplog.text
+        assert "error_code=7" in caplog.text
+        assert "Stop downloading torrent" in caplog.text
+
+
+async def test_native_failure_rpc_payload_hides_raw_backend_message(tmp_path: Path) -> None:
+    """tellStatus/tellStopped 共用的投影：原生码还原成数字，原始 errorMessage 不得出现。"""
+    raw_message = "Stop downloading torrent. URI=https://tracker.internal/announce"
+    async with runtime(tmp_path) as state:
+        await state.lifecycle.reconcile(
+            observation(status="error", error_code="7", error_message=raw_message)
+        )
+
+        projection = await DatabaseProjection(state).get_task(
+            user_id=state.user_id, task_id=state.task_id
+        )
+        payload = tell_status_payload(projection, "virtual-gid")
+        assert payload["errorCode"] == "7"
+        assert payload["errorMessage"] == "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"
+        blob = str(payload)
+        assert raw_message not in blob
+        assert "tracker.internal" not in blob
+
+        stopped = slice_window([projection], 0, 10)
+        assert [tell_status_payload(item, "virtual-gid")["errorCode"] for item in stopped] == ["7"]
+        assert raw_message not in str(stopped)
+
+
+async def test_error_observation_without_native_code_keeps_legacy_error_code(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        await state.lifecycle.reconcile(observation(status="error"))
+
+        attempt, task, _ = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == "aria2_error"
+        assert task.error_code == "aria2_error"
+
+
+async def test_removed_observation_keeps_removed_error_code(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        await state.lifecycle.reconcile(observation(status="removed", error_code="31"))
+
+        attempt, _, _ = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == "aria2_removed"
 
 
 async def test_magnet_handoff_fences_old_gid_and_recovers_payload_queue(tmp_path: Path) -> None:

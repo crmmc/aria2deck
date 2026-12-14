@@ -249,6 +249,34 @@ _TASK_FAILURE_MESSAGES: dict[str, str] = {
 }
 
 
+# aria2 运行期原生 errorCode（src/error_code.h）→ 中文原因。
+# 与提交阶段的 aria2_{faultCode} 是两个命名空间：这里只描述下载中途失败。
+_ARIA2_NATIVE_FAILURE_MESSAGES: dict[str, str] = {
+    "1": "下载后端报告未知错误",
+    "2": "下载后端连接或读取超时",
+    "3": "下载资源不存在",
+    "5": "下载速度低于下限被中止",
+    "6": "下载后端网络异常",
+    "7": "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时",
+    "9": "磁盘空间不足",
+    "11": "相同下载已在进行",
+    "12": "相同种子的下载已在进行",
+    "13": "目标文件已存在",
+    "15": "下载后端无法打开目标文件",
+    "16": "下载后端无法创建目标文件",
+    "17": "下载后端读写文件失败",
+    "18": "下载后端无法创建下载目录",
+    "19": "下载后端域名解析失败",
+    "22": "下载后端收到异常 HTTP 响应",
+    "24": "下载后端认证失败",
+    "26": "种子文件解析失败",
+    "27": "磁力链接解析失败",
+    "29": "下载源暂时不可用",
+    "32": "下载内容校验失败",
+}
+_ARIA2_OBSERVED_ERROR_CODE = re.compile(r"aria2_native_(\d{1,3})")
+
+
 def task_failure_message(error_code: str | None) -> str:
     """error_code → 中文原因；无错误空串，未收录的码返回通用文案（不透出内部代号）。"""
     if error_code is None:
@@ -256,6 +284,12 @@ def task_failure_message(error_code: str | None) -> str:
     message = _TASK_FAILURE_MESSAGES.get(error_code)
     if message is not None:
         return message
+    native = _ARIA2_OBSERVED_ERROR_CODE.fullmatch(error_code)
+    if native is not None:
+        return _ARIA2_NATIVE_FAILURE_MESSAGES.get(native.group(1), GENERIC_TASK_FAILURE_MESSAGE)
+    if error_code.startswith("aria2_native_"):
+        # 形态异常的原生码：不属于提交拒绝语义，也不外泄内部代号。
+        return GENERIC_TASK_FAILURE_MESSAGE
     if error_code.startswith("aria2_"):
         # aria2_{数字} 是提交阶段的原生 fault 码，统一按「拒绝」语义呈现。
         return _TASK_FAILURE_MESSAGES["aria2_rejected"]

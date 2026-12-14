@@ -171,7 +171,7 @@ async def make_schema_7(path: Path) -> Path:
         old_ddl,
         index_statement("ix_share_links_active_file"),
         SHARE_DOWNLOAD_COUNT_TRIGGER,
-        "UPDATE schema_meta SET schema_version = 7",
+        "UPDATE schema_meta SET schema_version = 7, schema_minor = 0",
     )
     return path
 
@@ -239,14 +239,15 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (8, 0)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (8, 1)
     assert MINIMUM_VERSION == (5, 0)
-    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0), (8, 0)]
+    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0), (8, 0), (8, 1)]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
     ]
 
 
@@ -315,6 +316,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -467,6 +469,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -548,7 +551,11 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增打包压缩线程数设置列并钳制 zip 压缩等级", "支持多文件分享成员")
+    assert report.steps == (
+        "新增打包压缩线程数设置列并钳制 zip 压缩等级",
+        "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
+    )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
     assert normalized(app_settings_ddl(path)) == normalized(
@@ -592,7 +599,7 @@ async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> N
 
     message = str(caught.value)
     assert "(9,9)" in message
-    assert "(8,0)" in message
+    assert "(8,1)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -629,7 +636,7 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
     assert "(9,9)" in message
-    assert "(8,0)" in message
+    assert "(8,1)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -668,6 +675,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -675,7 +683,8 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    execute(path, "UPDATE schema_meta SET schema_minor = 1")
+    # 程序已是 (8,1)：把 minor 退回 0 才能制造版本漂移。
+    execute(path, "UPDATE schema_meta SET schema_minor = 0")
     database = SQLiteDatabase(path)
     try:
         with pytest.raises(DomainError) as caught:
@@ -952,7 +961,7 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1000,6 +1009,7 @@ async def test_repaired_database_continues_from_the_failed_step(
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1106,7 +1116,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "8.0" in output
+    assert "8.1" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1216,7 +1226,8 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
     assert (
         "本次已提交的步骤：(6,0) 新增 schema_minor 列、"
         "(6,1) 新增删除候选与待删除用户的部分索引、"
-        "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级、(8,0) 支持多文件分享成员。" in error
+        "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级、(8,0) 支持多文件分享成员、"
+        "(8,1) BT 停止超时旧默认值改为两天。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1306,7 +1317,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (8,0) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert message.startswith("升级到 (8,1) 后结构校验失败：索引 ix_content_objects_tombstoned")
     assert "定义不同" in message
 
 
@@ -1509,13 +1520,45 @@ async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path:
     """)
     rows = query(path, "SELECT * FROM share_links ORDER BY id")
     report = await upgrade_to_current(path, now=FIXED_TIME)
-    assert report.steps == ("支持多文件分享成员",)
+    assert report.steps == ("支持多文件分享成员", "BT 停止超时旧默认值改为两天")
     assert query(path, "SELECT * FROM share_links ORDER BY id") == rows
     assert query(path, "PRAGMA foreign_key_check") == []
     assert report.backup_path is not None
     assert query(report.backup_path, "SELECT * FROM share_links ORDER BY id") == rows
     with pytest.raises(sqlite3.IntegrityError, match="share download count invariant"):
         execute(path, "UPDATE share_links SET download_count = 2 WHERE id = 4")
+
+
+async def test_fresh_database_uses_two_day_bt_stop_timeout(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
+
+
+async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    execute(path, "UPDATE app_settings SET aria2_bt_stop_timeout_seconds = 300")
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.steps == ("BT 停止超时旧默认值改为两天",)
+    assert version_of(path) == (8, 1)
+    assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
+
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+    assert again.changed is False
+    assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
+
+
+async def test_bt_stop_timeout_custom_value_is_preserved(tmp_path: Path) -> None:
+    """管理员手工调过的值不是旧默认值，迁移不得覆盖。"""
+    path = await make_current(tmp_path / "v2.db")
+    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    execute(path, "UPDATE app_settings SET aria2_bt_stop_timeout_seconds = 600")
+
+    await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(600,)]
 
 
 async def test_share_table_rebuild_rolls_back_on_migration_error(tmp_path: Path, monkeypatch) -> None:
@@ -1536,4 +1579,4 @@ async def test_share_table_rebuild_rolls_back_on_migration_error(tmp_path: Path,
     assert query(path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'share_links' ORDER BY name") == original
     assert query(path, "SELECT name FROM sqlite_master WHERE name IN ('share_members', 'share_links_v7')") == []
     monkeypatch.setattr(upgrade_module, "_execute", run_sql)
-    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == (8, 0)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == (8, 1)

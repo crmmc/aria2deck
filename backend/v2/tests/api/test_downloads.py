@@ -503,6 +503,7 @@ def test_attempt_terminal_state_is_projected_for_a_live_subscription(
     [
         ("submission_timeout", "提交超时，结果无法确认"),
         ("aria2_error", "aria2 报告下载失败"),
+        ("aria2_native_7", "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"),
         ("manifest_unavailable", "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理"),
         ("metadata_admission_paused", "系统暂停期间元数据未提交"),
         # 未收录的码也要出中文：内部代号不得成为用户可见文案。
@@ -526,6 +527,34 @@ def test_failed_task_exposes_localized_error_message(
     assert task["error_code"] == error_code, "原始码保留给排障（悬停展示）"
     assert task["error_message"] == expected
     assert task["error_message"] != error_code
+
+    history = client.get("/api/v2/history").json()
+    item = next(entry for entry in history["items"] if entry["id"] == task_id)
+    assert item["error_code"] == error_code
+    assert item["error_message"] == expected
+
+
+def test_native_failure_does_not_echo_raw_backend_message(client: TestClient, settings: Settings) -> None:
+    """原始 errorMessage 只进后端日志：任务详情与历史列表都不得出现它。"""
+    raw_message = "Stop downloading torrent. URI=https://tracker.internal/announce"
+    admin = authenticated_admin(client)
+    _, task_id = seed_task(
+        settings,
+        user_id=int(admin["id"]),
+        name="native-failure.bin",
+        subscription_status=SubscriptionStatus.FAILED,
+        attempt_status=AttemptStatus.FAILED,
+        error_code="aria2_native_7",
+    )
+
+    detail = client.get("/api/v2/tasks", params={"page": 1, "page_size": 100})
+    history = client.get("/api/v2/history")
+    for response in (detail, history):
+        assert response.status_code == 200
+        assert raw_message not in response.text
+        assert "tracker.internal" not in response.text
+    item = next(entry for entry in history.json()["items"] if entry["id"] == task_id)
+    assert item["error_message"] == "下载在完成前被中止，BT 任务常见于长时间无进度触发停止超时"
 
 
 @pytest.mark.parametrize("error_code", ["admission_paused", "metadata_admission_paused"])

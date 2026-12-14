@@ -66,6 +66,9 @@ class DownloadObservation:
     following: tuple[str, ...] = ()
     # aria2 观测到的真实下载名（bittorrent.info.name，否则单文件 basename）；未知为 None。
     name: str | None = None
+    # aria2 原生 errorCode（数字字符串）与 errorMessage：失败定因的唯一来源，只进日志，不回显原文。
+    error_code: str | None = None
+    error_message: str = ""
 
 
 @dataclass(frozen=True, slots=True)

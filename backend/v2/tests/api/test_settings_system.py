@@ -279,6 +279,9 @@ def test_masked_and_null_secret_never_erase_existing_secret(client: TestClient) 
         {"pack_format": "7z"},
         {"pack_compression_threads": 257},
         {"pack_compression_threads": -1025},
+        {"aria2_bt_stop_timeout_seconds": 0},
+        {"aria2_bt_stop_timeout_seconds": -1},
+        {"aria2_bt_stop_timeout_seconds": 604801},
         {"extra": True},
     ],
 )
@@ -292,6 +295,17 @@ def test_invalid_settings_return_stable_input_error(
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_input"
+
+
+@pytest.mark.parametrize("value", [172800, 604800])
+def test_bt_stop_timeout_accepts_two_days_and_upper_bound(client: TestClient, value: int) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.patch("/api/v2/settings", json={"aria2_bt_stop_timeout_seconds": value})
+
+    assert response.status_code == 200
+    assert response.json()["aria2_bt_stop_timeout_seconds"] == value
 
 
 def test_compression_level_limit_follows_the_pack_format(client: TestClient) -> None:
