@@ -922,20 +922,17 @@ export function FilesPage() {
             {!isInsideFolder && (
               <>
                 {selectedFiles.size >= 2 && (
-                  <>
-                    <button
-                      type="button"
-                      className="button secondary btn-sm"
-                      disabled={rootSelectionHasFolder || isBatchOperating}
-                      aria-describedby={rootSelectionHasFolder ? "group-share-selection-hint" : undefined}
-                      onClick={() => setShareSelection({
-                        userFileIds: files.filter((file) => selectedFiles.has(file.id)).map((file) => file.id),
-                      })}
-                    >
-                      创建分享
-                    </button>
-                    {rootSelectionHasFolder && <span id="group-share-selection-hint">多文件分享只支持普通文件</span>}
-                  </>
+                  <button
+                    type="button"
+                    className="button secondary btn-sm"
+                    disabled={rootSelectionHasFolder || isBatchOperating}
+                    title={rootSelectionHasFolder ? "多文件分享只支持普通文件" : undefined}
+                    onClick={() => setShareSelection({
+                      userFileIds: files.filter((file) => selectedFiles.has(file.id)).map((file) => file.id),
+                    })}
+                  >
+                    创建分享
+                  </button>
                 )}
                 <button
                   type="button"

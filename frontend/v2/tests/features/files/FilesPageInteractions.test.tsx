@@ -2181,12 +2181,15 @@ it("只把当前页选中的普通文件提交为一个分享组", async () => {
   fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="1"]')!).getByRole("checkbox"));
   expect(screen.queryByRole("button", { name: "创建分享" })).not.toBeInTheDocument();
   fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="3"]')!).getByRole("checkbox"));
-  expect(screen.getByRole("button", { name: "创建分享" })).toBeDisabled();
-  expect(screen.getByText("多文件分享只支持普通文件")).toBeVisible();
+  const shareButton = screen.getByRole("button", { name: "创建分享" });
+  expect(shareButton).toBeDisabled();
+  expect(shareButton).toHaveAttribute("title", "多文件分享只支持普通文件");
+  expect(screen.queryByText("多文件分享只支持普通文件")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "下一页" }));
   await screen.findByText("e.txt");
   fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="12"]')!).getByRole("checkbox"));
   fireEvent.click(within(document.querySelector<HTMLElement>('[data-file-id="11"]')!).getByRole("checkbox"));
+  expect(screen.getByRole("button", { name: "创建分享" })).not.toHaveAttribute("title");
   fireEvent.click(screen.getByRole("button", { name: "创建分享" }));
   const dialog = screen.getByRole("dialog", { name: "创建分享" });
   expect(within(dialog).queryByLabelText("下载次数限制")).not.toBeInTheDocument();
