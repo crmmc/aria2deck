@@ -9,6 +9,7 @@ import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import overload
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from .content import validate_display_name
@@ -218,13 +219,17 @@ def task_status_label(
 # 输入是受控 snake_case 码（DomainError 值 / aria2_{数字} / 生命周期标记），绝不落入
 # 路径、URI 或异常原文；未收录的码一律通用文案，内部代号不出后端。
 GENERIC_TASK_FAILURE_MESSAGE = "下载失败"
+# 下载后端的技术细节不对用户展示：统一文案与统一对外码，
+# 真实错误码只留在数据库 error_code 与后端日志，供排障使用。
+BACKEND_TASK_FAILURE_MESSAGE = "服务器后端失败"
+BACKEND_TASK_FAILURE_CODE = "backend_failure"
 
 _TASK_FAILURE_MESSAGES: dict[str, str] = {
     # 会写到下载任务上的 DomainError 码。
     "upstream_failure": "上游下载失败",
     "download_unavailable": "下载不可用",
-    "rpc_unavailable": "aria2 连接不可用",
-    "aria2_rejected": "aria2 拒绝了操作",
+    "rpc_unavailable": BACKEND_TASK_FAILURE_MESSAGE,
+    "aria2_rejected": BACKEND_TASK_FAILURE_MESSAGE,
     "task_too_large": "任务超出大小限制",
     "quota_exceeded": "存储配额不足",
     "physical_space_exceeded": "机器空间不足",
@@ -236,30 +241,45 @@ _TASK_FAILURE_MESSAGES: dict[str, str] = {
     "content_busy": "内容被占用",
     "stale_event": "下载事件已过期",
     # 生命周期与 aria2 观测产生的运行期码（lifecycle/recovery/下载观察）。
-    "aria2_error": "aria2 报告下载失败",
-    "aria2_removed": "任务已从 aria2 移除",
-    "aria2_gid_missing": "aria2 里找不到这个下载",
+    "aria2_error": BACKEND_TASK_FAILURE_MESSAGE,
+    "aria2_removed": BACKEND_TASK_FAILURE_MESSAGE,
+    "aria2_gid_missing": BACKEND_TASK_FAILURE_MESSAGE,
     "ingestion_timeout": "下载完成后入库超时",
     "manifest_unavailable": "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理",
     "expired": "任务已过期",
     # 系统暂停标记：不是失败原因，但会随暂停态显示在任务上。
     "admission_paused": "系统暂停期间任务未提交",
     "metadata_admission_paused": "系统暂停期间元数据未提交",
-    "external_paused": "任务在 aria2 中被外部暂停",
+    "external_paused": "任务被外部暂停",
 }
 
 
 def task_failure_message(error_code: str | None) -> str:
-    """error_code → 中文原因；无错误空串，未收录的码返回通用文案（不透出内部代号）。"""
+    """error_code → 用户可见中文原因；无错误空串，未收录的码返回通用文案。"""
     if error_code is None:
         return ""
     message = _TASK_FAILURE_MESSAGES.get(error_code)
     if message is not None:
         return message
     if error_code.startswith("aria2_"):
-        # aria2_{数字} 是提交阶段的原生 fault 码，统一按「拒绝」语义呈现。
-        return _TASK_FAILURE_MESSAGES["aria2_rejected"]
+        # 提交 fault、运行期观测与原生 errorCode 都不向用户暴露后端技术细节。
+        return BACKEND_TASK_FAILURE_MESSAGE
     return GENERIC_TASK_FAILURE_MESSAGE
+
+
+@overload
+def public_error_code(error_code: str) -> str: ...
+
+
+@overload
+def public_error_code(error_code: None) -> None: ...
+
+
+def public_error_code(error_code: str | None) -> str | None:
+    """对外错误码：aria2 相关内部码统一泛化，真实码只留在数据库与后端日志。"""
+    if error_code is not None and error_code.startswith("aria2_"):
+        return BACKEND_TASK_FAILURE_CODE
+    return error_code
 
 
 def can_retry(status: SubscriptionStatus) -> bool:

@@ -17,7 +17,8 @@ from ..application.downloads.models import (
     UriDownloadInput,
 )
 from ..application.downloads.queries import DownloadQueryService
-from ..domain.downloads import SubscriptionStatus
+from ..domain.downloads import SubscriptionStatus, public_error_code
+from ..domain.errors import public_error_message
 from ..domain.quota import available_user_bytes
 from .contracts import (
     DiskSpaceResponse,
@@ -143,7 +144,10 @@ async def _write_result(
         task=task,
         outcome=result.outcome.value if result.outcome is not None else None,
         error=(
-            ErrorBody(code=result.error_code, message=result.message)
+            ErrorBody(
+                code=public_error_code(result.error_code),
+                message=public_error_message(result.message),
+            )
             if result.error_code is not None and result.message is not None
             else None
         ),

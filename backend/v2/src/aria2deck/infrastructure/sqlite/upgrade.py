@@ -219,11 +219,23 @@ async def _add_share_members(connection: AsyncConnection) -> None:
         await _execute(connection, operation, statement)
 
 
+async def _update_bt_stop_timeout_default(connection: AsyncConnection) -> None:
+    # 只抬升旧默认值：管理员手工改过的其他取值保持不动，语句可重复执行。
+    await _execute(
+        connection,
+        f"把 {_APP_SETTINGS} 的 BT 停止超时旧默认值改为两天",
+        f"UPDATE {_APP_SETTINGS} SET aria2_bt_stop_timeout_seconds = :new"  # noqa: S608
+        " WHERE aria2_bt_stop_timeout_seconds = :old",
+        {"new": 172800, "old": 300},
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
     Step((7, 0), "新增打包压缩线程数设置列并钳制 zip 压缩等级", _add_pack_compression_threads_column),
     Step((8, 0), "支持多文件分享成员", _add_share_members),
+    Step((8, 1), "BT 停止超时旧默认值改为两天", _update_bt_stop_timeout_default),
 )
 
 

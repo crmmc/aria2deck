@@ -39,6 +39,9 @@ def _uncertain(message: str = "aria2 提交结果无法确认") -> DomainError:
 
 _MISSING = object()
 
+# 原生 errorMessage 只用于日志：tracker 长 URL 会刷屏，截断后仍足够定因。
+_OBSERVED_ERROR_MESSAGE_LIMIT = 500
+
 # aria2 为磁力元数据下载生成的占位文件名（`[METADATA]<info hash>`），不是真名。
 _METADATA_FILE_PREFIX = "[METADATA]"
 
@@ -609,7 +612,29 @@ class Aria2SubmissionClient:
             followed_by=self._gids(result.get("followedBy")),
             following=following,
             name=self._observed_name(result, files),
+            error_code=self._observed_error_code(result),
+            error_message=self._observed_error_message(result),
         )
+
+    @staticmethod
+    def _observed_error_code(result: dict[str, object]) -> str | None:
+        # 无错恒 "0"，按无原生码处理；异常形态不拖垮整份观测。
+        raw = result.get("errorCode")
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            raw = str(raw)
+        if not isinstance(raw, str) or raw == "0":
+            return None
+        if not 1 <= len(raw) <= 3 or not raw.isascii() or not raw.isdigit():
+            return None
+        return raw
+
+    @staticmethod
+    def _observed_error_message(result: dict[str, object]) -> str:
+        # 原文可能带 tracker 长 URL，截断到固定长度供日志排障使用。
+        raw = result.get("errorMessage")
+        return raw[:_OBSERVED_ERROR_MESSAGE_LIMIT] if isinstance(raw, str) else ""
 
     @staticmethod
     def _observed_name(

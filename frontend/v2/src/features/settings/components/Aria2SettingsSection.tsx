@@ -111,10 +111,10 @@ export function Aria2SettingsSection({
         <NumberSettingField
           id="settings-bt-stop-timeout"
           label="BT 停止超时"
-          description="停种时等待 aria2 完成上报的超时时间。"
+          description="下载速度连续为 0 超过该时长，aria2 会停止这个 BT 任务并标记为失败。默认两天，只对之后新建或重试的任务生效。"
           value={form.aria2BtStopTimeoutSeconds}
           min={1}
-          max={86400}
+          max={604800}
           unit="秒"
           onChange={(value) => onFieldChange("aria2BtStopTimeoutSeconds", value)}
         />

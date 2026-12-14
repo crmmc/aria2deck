@@ -104,6 +104,10 @@ describe("formFromSettings（V1 换算行为保留）", () => {
     expect(initialSettingsFormState.packCompressionThreads).toBe("0");
     expect(initialSettingsFormState.packCompressionLevel).toBe("3");
   });
+
+  it("defaults the BT stop timeout to two days", () => {
+    expect(initialSettingsFormState.aria2BtStopTimeoutSeconds).toBe("172800");
+  });
 });
 
 describe("settingsFormReducer（V1 reducer 结构保留）", () => {
@@ -185,6 +189,12 @@ describe("buildUpdatePayload", () => {
     }
   });
 
+  it("accepts the BT stop timeout upper bound of seven days", () => {
+    const result = buildUpdatePayload(form({ aria2BtStopTimeoutSeconds: "604800" }));
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.payload.aria2_bt_stop_timeout_seconds).toBe(604800);
+  });
+
   it("allows the tracker interval to stay 0 (manual only)", () => {
     const result = buildUpdatePayload(form({ trackerRefreshIntervalMinutes: "0" }));
     expect(result.ok).toBe(true);
@@ -197,6 +207,7 @@ describe("buildUpdatePayload", () => {
     { name: "non numeric max task size", patch: { maxTaskSizeGib: "abc" }, message: "最大任务大小" },
     { name: "negative min disk", patch: { minFreeDiskGib: "-1" }, message: "最小剩余磁盘空间" },
     { name: "bt timeout zero", patch: { aria2BtStopTimeoutSeconds: "0" }, message: "BT 停止超时" },
+    { name: "bt timeout above range", patch: { aria2BtStopTimeoutSeconds: "604801" }, message: "BT 停止超时" },
     { name: "ws delay out of range", patch: { wsReconnectMaxDelaySeconds: "301" }, message: "重连最大延迟" },
     { name: "ws jitter out of range", patch: { wsReconnectJitterSeconds: "-1" }, message: "重连抖动" },
     { name: "ws factor out of range", patch: { wsReconnectFactor: "0" }, message: "重连退避倍数" },

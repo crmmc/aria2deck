@@ -211,7 +211,7 @@ export const initialSettingsFormState: SettingsForm = {
   minFreeDiskGib: "",
   aria2RpcUrl: "",
   aria2RpcSecret: "",
-  aria2BtStopTimeoutSeconds: "300",
+  aria2BtStopTimeoutSeconds: "172800",
   packFormat: "zip",
   packCompressionLevel: "3",
   packCompressionThreads: "0",
@@ -313,7 +313,7 @@ export function buildUpdatePayload(form: SettingsForm): PayloadResult {
   const secret = form.aria2RpcSecret.trim();
   if (secret !== "" && !secret.startsWith("*")) payload.aria2_rpc_secret = secret;
 
-  const btStop = parseIntInRange(form.aria2BtStopTimeoutSeconds, "BT 停止超时", 1, 86400);
+  const btStop = parseIntInRange(form.aria2BtStopTimeoutSeconds, "BT 停止超时", 1, 604800);
   if (btStop.error !== null) return { ok: false, error: btStop.error };
   payload.aria2_bt_stop_timeout_seconds = btStop.value;
 

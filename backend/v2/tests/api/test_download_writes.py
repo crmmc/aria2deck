@@ -118,9 +118,10 @@ def test_aria2_definite_rejection_is_partial_not_whole_batch_failure(client: Tes
     assert (body["accepted_count"], body["rejected_count"]) == (1, 1)
     assert body["items"][1]["task"]["status"] == "failed"
     assert body["items"][1]["error"] == {
-        "code": "aria2_1",
-        "message": "aria2 拒绝了下载提交",
+        "code": "backend_failure",
+        "message": "下载后端拒绝了下载提交",
     }
+    assert "aria2" not in response.text, "后端产品名不得出现在用户响应里"
 
 
 @pytest.mark.parametrize("failure", ["submit", "confirm"])

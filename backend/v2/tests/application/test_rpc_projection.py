@@ -153,8 +153,8 @@ def test_slice_window_matches_aria2_man_semantics() -> None:
     [
         ("upstream_failure", "上游下载失败"),
         ("download_unavailable", "下载不可用"),
-        ("rpc_unavailable", "aria2 连接不可用"),
-        ("aria2_rejected", "aria2 拒绝了操作"),
+        ("rpc_unavailable", "服务器后端失败"),
+        ("aria2_rejected", "服务器后端失败"),
         ("task_too_large", "任务超出大小限制"),
         ("quota_exceeded", "存储配额不足"),
         ("physical_space_exceeded", "机器空间不足"),
@@ -165,16 +165,16 @@ def test_slice_window_matches_aria2_man_semantics() -> None:
         ("content_busy", "内容被占用"),
         ("admission_paused", "系统暂停期间任务未提交"),
         ("metadata_admission_paused", "系统暂停期间元数据未提交"),
-        ("external_paused", "任务在 aria2 中被外部暂停"),
+        ("external_paused", "任务被外部暂停"),
         ("submission_timeout", "提交超时，结果无法确认"),
-        ("aria2_error", "aria2 报告下载失败"),
-        ("aria2_removed", "任务已从 aria2 移除"),
-        ("aria2_gid_missing", "aria2 里找不到这个下载"),
+        ("aria2_error", "服务器后端失败"),
+        ("aria2_removed", "服务器后端失败"),
+        ("aria2_gid_missing", "服务器后端失败"),
         ("ingestion_timeout", "下载完成后入库超时"),
         ("stale_event", "下载事件已过期"),
-        # aria2 数字 fault 码并入统一拒绝文案。
-        ("aria2_1", "aria2 拒绝了操作"),
-        ("aria2_17", "aria2 拒绝了操作"),
+        # aria2 相关内部码一律泛化，后端技术细节不上屏。
+        ("aria2_1", "服务器后端失败"),
+        ("aria2_17", "服务器后端失败"),
         # 未收录的码一律通用文案：内部代号不再原样回显。
         ("custom_extension_code", "下载失败"),
         ("some_unknown_code", "下载失败"),
@@ -275,7 +275,7 @@ def _record(
         (
             SubscriptionStatus.PAUSED, AttemptStatus.PAUSED, "external_paused",
             SubscriptionStatus.PAUSED, "已暂停", "external_paused",
-            "任务在 aria2 中被外部暂停", "paused",
+            "任务被外部暂停", "paused",
         ),
         (
             SubscriptionStatus.FAILED, AttemptStatus.FAILED, "submission_timeout",
@@ -456,6 +456,9 @@ def test_error_code_is_zero_without_failure(
         ("quota_exceeded", "9"),
         ("physical_space_exceeded", "9"),
         ("aria2_24", "24"),
+        ("aria2_native_7", "7"),
+        ("aria2_native_32", "32"),
+        ("aria2_native_abc", "1"),
         ("aria2_error", "1"),
         ("admission_paused", "1"),
         ("metadata_admission_paused", "1"),

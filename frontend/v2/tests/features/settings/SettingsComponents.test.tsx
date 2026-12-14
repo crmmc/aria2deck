@@ -495,6 +495,12 @@ describe("Aria2SettingsSection", () => {
     expect(onTestConnection).toHaveBeenCalledTimes(1);
   });
 
+  it("caps the BT stop timeout at seven days and describes the real semantics", () => {
+    renderSection();
+    expect(screen.getByLabelText("BT 停止超时")).toHaveAttribute("max", "604800");
+    expect(screen.getByText(/下载速度连续为 0 超过该时长/)).toBeInTheDocument();
+  });
+
   it("toggles Secret visibility with the Demo eye control", () => {
     renderSection();
     const input = screen.getByLabelText("aria2 RPC Secret");

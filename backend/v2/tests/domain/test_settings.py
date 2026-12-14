@@ -34,7 +34,7 @@ RPC_TEST_VALUE = "test-rpc-value"
         ("aria2_rpc_secret", ""),
         ("aria2_rpc_secret", "x" * 4097),
         ("aria2_bt_stop_timeout_seconds", 0),
-        ("aria2_bt_stop_timeout_seconds", 86401),
+        ("aria2_bt_stop_timeout_seconds", 604801),
         ("pack_format", "7z"),
         ("pack_compression_level", -1),
         ("pack_compression_level", 23),
@@ -194,13 +194,18 @@ def test_thread_setting_boundaries_are_accepted(threads: int) -> None:
     assert SystemSettings(pack_compression_threads=threads).pack_compression_threads == threads
 
 
+def test_bt_stop_timeout_defaults_to_two_days() -> None:
+    """默认值是两天：300 秒会让慢种子在停滞 5 分钟后被误判为失败。"""
+    assert SystemSettings().aria2_bt_stop_timeout_seconds == 172800
+
+
 def test_valid_boundaries_and_urls_are_accepted() -> None:
     settings = SystemSettings(
         max_task_size=2**63 - 1,
         min_free_disk=2**63 - 1,
         aria2_rpc_url="https://[::1]:65535/jsonrpc",
         aria2_rpc_secret=RPC_TEST_VALUE,
-        aria2_bt_stop_timeout_seconds=86400,
+        aria2_bt_stop_timeout_seconds=604800,
         tracker_fixed_list=("http://tracker.example:80", "https://tracker.example/announce"),
         tracker_remote_urls=("https://example.com/list",),
         tracker_refresh_interval_minutes=10080,

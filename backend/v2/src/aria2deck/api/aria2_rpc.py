@@ -11,7 +11,7 @@ from ..application.accounts.models import Principal
 from ..application.accounts.service import AccountService
 from ..application.downloads.rpc_service import Aria2RpcService, RpcMethodError
 from ..application.settings.rate_limit import RateLimiter
-from ..domain.errors import DomainError
+from ..domain.errors import DomainError, public_error_message
 from .dependencies import account_service, client_ip, rate_limiter
 from .rpc_cors import cors_headers
 
@@ -29,7 +29,7 @@ def _result(payload_id: object, result: object) -> dict[str, object]:
 
 
 def _error(payload_id: object | None, code: int, message: str) -> dict[str, object]:
-    return {"jsonrpc": _JSON_RPC_VERSION, "id": payload_id, "error": {"code": code, "message": message}}
+    return {"jsonrpc": _JSON_RPC_VERSION, "id": payload_id, "error": {"code": code, "message": public_error_message(message)}}
 
 
 def _strip_token(params: object) -> tuple[object, str | None]:
@@ -278,9 +278,9 @@ async def _multicall_child(
         result = await rpc_service.dispatch(method, _params_list(params), user_id=principal.user.id)
         return [result]
     except RpcMethodError as error:
-        return {"faultCode": error.code, "faultString": str(error)}
+        return {"faultCode": error.code, "faultString": public_error_message(str(error))}
     except DomainError as error:
-        return {"faultCode": 1, "faultString": str(error)}
+        return {"faultCode": 1, "faultString": public_error_message(str(error))}
     except Exception as error:  # noqa: BLE001
         logger.warning("RPC 子调用错误 method=%s error_type=%s", method, type(error).__name__)
         return {"faultCode": -32603, "faultString": "服务器内部错误"}

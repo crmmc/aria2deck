@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
-from ...domain.downloads import SubscriptionStatus, task_failure_message
+from ...domain.downloads import SubscriptionStatus, public_error_code, task_failure_message
 from .models import TaskProjection
 
 logger = logging.getLogger(__name__)
@@ -68,8 +68,8 @@ def task_message(projection: TaskProjection) -> BroadcastMessage:
             ],
             "observation_fresh": projection.observation_fresh,
             "reserved_bytes": projection.reserved_bytes,
-            "error_code": projection.error_code,
-            # 与 RPC errorMessage 同源的中文原因：error_code 保留给排障，不直接展示。
+            "error_code": public_error_code(projection.error_code),
+            # 用户只见通用失败提示与泛化码；真实错误码留在数据库与后端日志供排障。
             "error_message": task_failure_message(projection.error_code),
             "retryable": projection.retryable,
             "created_at_ms": projection.created_at_ms,
