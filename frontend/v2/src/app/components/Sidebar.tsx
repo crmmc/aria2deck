@@ -3,6 +3,7 @@
 import { Link, useLocation } from "react-router-dom";
 import { useState } from "react";
 import { ModalOverlay } from "@/shared/components/ModalOverlay";
+import { Icon } from "@/shared/components/Icon";
 import { requestModalClose } from "@/shared/ui/modalClose";
 import { useAuth } from "@/shared/auth/hooks";
 import { useSiteTitle } from "@/shared/lib/siteTitle";
@@ -253,6 +254,7 @@ export function Sidebar({ user, sidebarExpanded, setSidebarExpanded }: SidebarPr
         },
         { name: "存储管理", href: "/storage", icon: <StorageIcon /> },
         { name: "未登记文件", href: "/storage/orphans", icon: <DiskOrphanIcon /> },
+        { name: "系统监控", href: "/monitoring", icon: <Icon name="activity" /> },
         { name: "系统设置", href: "/settings", icon: <SettingsIcon /> },
       ]
       : []),
@@ -357,6 +359,16 @@ export function Sidebar({ user, sidebarExpanded, setSidebarExpanded }: SidebarPr
                   未登记文件
                 </Link>
                 <Link
+                  to="/monitoring"
+                  className="more-menu-item"
+                  onClick={(event) => requestModalClose(event.currentTarget)}
+                >
+                  <span className="more-menu-icon">
+                    <Icon name="activity" />
+                  </span>
+                  系统监控
+                </Link>
+                <Link
                   to="/settings"
                   className="more-menu-item"
                   onClick={(event) => requestModalClose(event.currentTarget)}
@@ -405,6 +417,7 @@ export function Sidebar({ user, sidebarExpanded, setSidebarExpanded }: SidebarPr
               {"dividerBefore" in item && item.dividerBefore && <div className="nav-divider" />}
               <Link
                 to={item.href}
+                aria-label={item.name}
                 className={`nav-item ${isActive(item.href) ? "active" : ""}`}
               >
                 <span className="nav-icon">{item.icon}</span>

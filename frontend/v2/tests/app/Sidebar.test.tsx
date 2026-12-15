@@ -132,7 +132,7 @@ describe("Sidebar（V1 侧栏与移动底栏）", () => {
     // 排在「存储管理」之后、「系统设置」之前。
     const labels = Array.from(adminNav!.querySelectorAll(".nav-item .nav-text"))
       .map((node) => node.textContent);
-    expect(labels.slice(-4)).toEqual(["多用户管理", "存储管理", "未登记文件", "系统设置"]);
+    expect(labels.slice(-5)).toEqual(["多用户管理", "存储管理", "未登记文件", "系统监控", "系统设置"]);
     unmount();
 
     await renderSidebar({ user: REGULAR });
@@ -189,7 +189,7 @@ describe("Sidebar（V1 侧栏与移动底栏）", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
-  it.each(["个人设置", "多用户管理", "存储管理", "未登记文件", "系统设置"])(
+  it.each(["个人设置", "多用户管理", "存储管理", "未登记文件", "系统监控", "系统设置"])(
     "更多菜单点击「%s」后收起菜单",
     async (label) => {
       await renderSidebar({ user: ADMIN });
@@ -208,6 +208,7 @@ describe("Sidebar（V1 侧栏与移动底栏）", () => {
     expect(dialog).not.toHaveTextContent("多用户管理");
     expect(dialog).not.toHaveTextContent("存储管理");
     expect(dialog).not.toHaveTextContent("未登记文件");
+    expect(dialog).not.toHaveTextContent("系统监控");
     expect(dialog).not.toHaveTextContent("系统设置");
     expect(dialog).toHaveTextContent("退出登录");
   });

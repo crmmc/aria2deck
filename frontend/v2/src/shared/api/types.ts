@@ -159,6 +159,34 @@ export interface BackendStatusResponse {
   message: string;
 }
 
+export interface SystemMetricsResponse {
+  sampled_at_ms: number;
+  cpu_percent: number | null;
+  rss_bytes: number | null;
+  disk_total_bytes: number | null;
+  disk_free_bytes: number | null;
+  uptime_seconds: number;
+  download_backend: BackendStatusResponse;
+  workers: { name: string; state: string; required: boolean; error_type: string | null }[];
+}
+
+export type LogSource = "app" | "aria2" | "nginx";
+
+export interface LogRecord {
+  timestamp: number | null;
+  level: string;
+  message: string;
+}
+
+export interface LogPageResponse {
+  available: boolean;
+  records: LogRecord[];
+  cursor: string | null;
+  before: string | null;
+  snapshot: string | null;
+  dropped: number;
+}
+
 /** 统一分页参数（§3.1：页码从 1 开始）。 */
 /* ============ 文件库（FILE-02~08） ============ */
 

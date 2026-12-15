@@ -85,6 +85,7 @@ function renderAt(path: string, me: UserResponse = ME) {
     if (url === "/api/v2/system/status") {
       return json(200, { download_backend: { status: "ok", message: "" } });
     }
+    if (url.startsWith("/api/v2/system/")) return json(403, {});
     if (url === "/api/v2/tasks/stats") return json(200, emptyStats());
     if (url.startsWith("/api/v2/tasks") || url.startsWith("/api/v2/history")) {
       return json(200, { items: [], total: 0, page: 1, page_size: 20 });
@@ -234,6 +235,20 @@ describe("batch-3 routes", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "存储管理" })).toBeInTheDocument();
     });
+  });
+
+  it("opens monitoring from the admin route and surfaces permission errors", async () => {
+    renderAt("/monitoring");
+    expect(await screen.findByRole("heading", { name: "系统监控" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "系统监控" })).toHaveAttribute("href", "/monitoring");
+    await waitFor(() => expect(screen.getAllByText(/没有执行该操作的权限/)).toHaveLength(2));
+  });
+
+  it("hides monitoring from regular users and skips privileged requests", async () => {
+    renderAt("/monitoring", { ...ME, is_admin: false });
+    expect(await screen.findByRole("heading", { name: "任务" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "系统监控" })).not.toBeInTheDocument();
+    expect(mockFetch.mock.calls.some(([url]) => /\/system\/(metrics|logs)/.test(url))).toBe(false);
   });
 
   it("renders the disk orphan page for admins", async () => {

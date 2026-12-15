@@ -20,6 +20,9 @@ venv/
 env/
 
 # Backend runtime files
+/data/
+/.env
+/.env.*
 backend/v2/static/*
 !backend/v2/static/.gitkeep
 backend/v2/.coverage

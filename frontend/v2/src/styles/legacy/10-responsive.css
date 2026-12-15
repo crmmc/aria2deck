@@ -681,6 +681,61 @@
     white-space: normal;
     overflow-wrap: anywhere;
   }
+
+  .monitor-values {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .monitor-values > div,
+  .monitor-services {
+    padding: var(--space-3);
+  }
+
+  .monitor-services .muted,
+  .monitor-tools > .row {
+    margin-left: 0;
+  }
+
+  .monitor-filters label,
+  .monitor-logs .segmented {
+    width: 100%;
+  }
+
+  .monitor-logs .segment {
+    flex: 1;
+    min-height: 44px;
+  }
+
+  .monitor-logs .input,
+  .monitor-line .icon-btn {
+    min-height: 44px;
+  }
+
+  .monitor-tools > .row {
+    flex-wrap: wrap;
+  }
+
+  .monitor-tools .button {
+    padding: 0 var(--space-2);
+    font-size: var(--text-sm);
+  }
+
+  .monitor-line {
+    grid-template-columns: 1fr auto;
+    gap: var(--space-1);
+    padding: var(--space-2) 0;
+    font-size: var(--text-xs);
+  }
+
+  .monitor-line .icon-btn {
+    grid-area: 1 / 2 / 3 / 3;
+    width: 44px;
+  }
+
+  .monitor-line code {
+    grid-column: 1 / -1;
+    font-size: var(--text-sm);
+  }
 }
 
 /* ==================== MOBILE FILTER SEGMENTS & ERROR CODES ==================== */

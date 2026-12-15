@@ -25,6 +25,7 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
 const NETWORK_MESSAGE = "网络异常，请检查连接后重试";
 
 export interface RequestOptions {
+  signal?: AbortSignal;
   /** 附加请求头（公开分享页的 Bearer 访问令牌）。 */
   headers?: Record<string, string>;
 }
@@ -45,6 +46,7 @@ async function request<T>(
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
+      signal: options?.signal,
     });
   } catch {
     throw new ApiRequestError(0, "network_error", NETWORK_MESSAGE);

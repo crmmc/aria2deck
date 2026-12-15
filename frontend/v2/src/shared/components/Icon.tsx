@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 export type IconName =
+  | "activity"
   | "alert"
   | "archive"
   | "check"
@@ -38,6 +39,7 @@ export type IconName =
   | "x";
 
 const drawings: Record<IconName, ReactNode> = {
+  activity: <path d="M2 12h5l3-9 4 18 3-9h5" />,
   archive: <><path d="M4 8h16v12H4ZM3 4h18v4H3ZM10 12h4" /></>,
   alert: <><path d="M10.3 4.1 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z" /><path d="M12 9v4M12 17h.01" /></>,
   check: <path d="m5 12 4 4L19 6" />,

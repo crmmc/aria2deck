@@ -110,3 +110,7 @@ variables='$ARIA2DECK_NGINX_PER_LINK_RULE $ARIA2DECK_NGINX_PER_IP_RULE $ARIA2DEC
 envsubst "${variables}" < /etc/nginx/templates/shared/download-locations.conf.template > "${temporary}"
 mv "${temporary}" /etc/nginx/aria2deck/download-locations.conf
 nginx -t
+if [ -d /var/log/monitoring/nginx ]; then
+    chmod 0700 /var/log/monitoring/nginx
+    syslogd -S -s 10000 -b 3 -O /var/log/monitoring/nginx/current
+fi

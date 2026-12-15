@@ -133,7 +133,7 @@ docker-up:
 	bash deploy/nginx/up.sh
 
 docker-down:
-	docker compose down
+	$(PYTHON) deploy/nginx/compose.py down
 
 docker-logs:
-	docker compose logs -f
+	$(PYTHON) deploy/nginx/compose.py logs

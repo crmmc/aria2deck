@@ -1,0 +1,6 @@
+#!/usr/bin/with-contenv sh
+set -eu
+umask "${UMASK_SET:-022}"
+exec s6-setuidgid p3terx aria2c --conf-path=/config/aria2.conf \
+    --console-log-level=warn --enable-color=false --summary-interval=0 \
+    --download-result=hide 2>&1
