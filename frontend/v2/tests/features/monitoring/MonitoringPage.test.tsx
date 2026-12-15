@@ -227,6 +227,7 @@ it("慢请求串行，切换日志来源时取消旧请求并忽略迟到响应"
     await user.click(screen.getByRole("radio", { name: "aria2" }));
     expect(mockFetch.mock.calls[1][1].signal.aborted).toBe(true);
     await user.click(screen.getByRole("radio", { name: "Nginx" }));
+    expect(await screen.findByText(/下载失败 gid/)).toBeInTheDocument();
     await act(async () => {
       finish(response({ ...page, records: [] }));
       fail(new Error());
