@@ -11,6 +11,7 @@ import { SharesPage } from "@/features/shares/SharesPage";
 import { ProfilePage } from "@/features/profile/ProfilePage";
 import { UsersPage } from "@/features/users/UsersPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
+import { MonitoringPage } from "@/features/monitoring/MonitoringPage";
 import { StoragePage } from "@/features/storage/StoragePage";
 import { DiskOrphanPage } from "@/features/storage/DiskOrphanPage";
 import { PublicSharePage } from "@/features/public-share/PublicSharePage";
@@ -63,6 +64,7 @@ export function AppRouter() {
         <Route path="profile" element={<ProfilePage />} />
         <Route path="users" element={<UsersPage />} />
         <Route path="settings/:section?" element={<SettingsPage />} />
+        <Route path="monitoring" element={<MonitoringPage />} />
         <Route path="storage" element={<StoragePage />} />
         <Route path="storage/orphans" element={<DiskOrphanPage />} />
         <Route path="*" element={<NotFoundPage />} />

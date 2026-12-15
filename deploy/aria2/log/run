@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+umask 077
+export TZ=UTC
+exec s6-setuidgid p3terx s6-log -l 8192 n3 s10000000 T /var/log/monitoring/aria2

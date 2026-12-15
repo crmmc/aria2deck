@@ -10,6 +10,20 @@ from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
 
 
+def _initial_password(env: Mapping[str, str]) -> str | None:
+    password = env.get("ARIA2DECK_INITIAL_ADMIN_PASSWORD")
+    filename = env.get("ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE")
+    if password or not filename:
+        return password or None
+    path = Path(filename)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8").rstrip("\r\n") or None
+    except (OSError, UnicodeError):
+        raise DomainError(ErrorCode.CONFIGURATION_INVALID, "初始管理员密码文件读取失败") from None
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     database_path: Path
@@ -111,7 +125,7 @@ class Settings:
             aria2_rpc_secret=aria2_rpc_secret,
             share_jwt_secret=share_secret,
             credential_pepper=pepper,
-            initial_admin_password=env.get("ARIA2DECK_INITIAL_ADMIN_PASSWORD") or None,
+            initial_admin_password=_initial_password(env),
             rpc_allow_all_origins=env.get("ARIA2C_RPC_ALLOW_ALL_ORIGINS", "").strip().lower()
             in {"1", "true", "yes"},
             rpc_allowed_origins=frozenset(

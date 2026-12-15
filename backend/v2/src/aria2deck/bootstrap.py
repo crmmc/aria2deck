@@ -87,7 +87,9 @@ from .application.shares.manage import ShareManageService
 from .application.shares.tokens import ShareAccessTokenStore
 from .application.system.connectivity import BackendConnectivity
 from .application.system.health import HealthService
+from .application.system.logs import LogService
 from .application.system.machine import MachineStatsService
+from .application.system.monitoring import MonitoringService
 from .application.system.supervisor import WorkerSupervisor
 from .domain.settings import SystemSettings
 from .infrastructure.archive_writer import ArchiveWriter
@@ -97,6 +99,8 @@ from .infrastructure.config import Settings
 from .infrastructure.content_store import DownloadContentStore
 from .infrastructure.http import SafeHttpClient
 from .infrastructure.instance_lock import InstanceLock
+from .infrastructure.monitoring import read_process_counters
+from .infrastructure.monitoring_logs import MonitoringLogs
 from .infrastructure.nginx import NginxConfigReloader
 from .infrastructure.observations import InMemoryDownloadObservations
 from .infrastructure.pack_writer import PackWriterControl
@@ -479,6 +483,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         directory_check=partial(_directory_is_ready, config.download_directory),
         supervisor=supervisor,
     )
+    monitoring_logs = MonitoringLogs(config.database_path.parent / "logs")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -486,6 +491,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         instance_lock = InstanceLock(config.instance_lock_path)
         instance_lock.acquire()
         try:
+            monitoring_logs.start()
             await initialize_database(
                 database,
                 initial_settings=SystemSettings(
@@ -511,6 +517,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
             # worker 停稳后再关 aria2 会话：它们的轮询会在会话关闭后调用 _call。
             await submission_backend.close()
             await database.close()
+            await monitoring_logs.stop()
             instance_lock.release()
 
     @dataclass(frozen=True)
@@ -551,6 +558,14 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.supervisor = supervisor
     app.state.connectivity = connectivity
     app.state.machine_stats = machine_stats
+    app.state.monitoring = MonitoringService(
+        machine_space=content_store,
+        process_counters=read_process_counters,
+        connectivity=connectivity,
+        supervisor=supervisor,
+        clock_ms=_clock_ms,
+    )
+    app.state.log_service = LogService(monitoring_logs)
     app.state.cookie_secure = not config.debug
     app.state.aria2_rpc_service = aria2_rpc_service
     ws_allowed_origins = config.rpc_allowed_origins  # 与 RPC 同源配置复用

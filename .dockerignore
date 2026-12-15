@@ -25,6 +25,8 @@ frontend/v2/dist
 
 # Data (mounted as volumes)
 /data/
+/.tmp/
+/.trellis/
 backend/data
 backend/downloads
 backend/v2/aria2/runtime

@@ -26,7 +26,9 @@ from ..application.settings.trackers import TrackerService
 from ..application.shares.access import PublicShareService
 from ..application.shares.manage import ShareManageService
 from ..application.system.connectivity import BackendConnectivity
+from ..application.system.logs import LogService
 from ..application.system.machine import MachineStatsService
+from ..application.system.monitoring import MonitoringService
 from ..domain.accounts import Permission, authorize_admin_session
 from ..domain.errors import DomainError, ErrorCode
 
@@ -131,6 +133,14 @@ def connectivity(request: Request) -> BackendConnectivity:
 
 def machine_stats(request: Request) -> MachineStatsService:
     return cast(MachineStatsService, request.app.state.machine_stats)
+
+
+def monitoring(request: Request) -> MonitoringService:
+    return cast(MonitoringService, request.app.state.monitoring)
+
+
+def log_service(request: Request) -> LogService:
+    return cast(LogService, request.app.state.log_service)
 
 
 async def optional_principal(

@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import runpy
+import stat
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from aria2deck.bootstrap import create_app
+from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+from aria2deck.infrastructure.config import Settings
+from aria2deck.infrastructure.deployment_check import check_deployment
+
+SCRIPT = Path(__file__).resolve().parents[4] / "deploy/nginx/compose.py"
+spec = importlib.util.spec_from_file_location("deploy_compose", SCRIPT)
+assert spec and spec.loader
+compose = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(compose)
+
+
+@pytest.fixture(autouse=True)
+def deployment_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+
+def test_automatic_credentials_survive_concurrent_up_and_restart(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attempts = []
+    passwords = []
+
+    def run(command: list[str], *, env: dict[str, str], **kwargs: object) -> Mock:
+        if "up" in command:
+            attempts.append([env[name] for name in compose.KEYS])
+            if not compose.DATABASE.exists():
+                password = compose.PENDING.read_text()
+                passwords.append(password)
+                assert stat.S_IMODE(compose.PENDING.stat().st_mode) == 0o600
+                assert password not in str(env) and password not in str(command)
+                compose.DATABASE.touch()
+            return Mock()
+        assert "exec" in command
+        return Mock(stdout="verified ok" if compose.PENDING.exists() else "existing ok")
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(compose, "configured_values", lambda args: {})
+    monkeypatch.setattr(subprocess, "run", run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: compose.main("up", []), range(2)))
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert len(set(attempts[0])) == 3
+    assert all(len(value) == 64 for value in attempts[0])
+    assert len(passwords) == 1 and len(passwords[0]) >= 24
+    assert stat.S_IMODE(compose.SAVED.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(compose.SAVED.stat().st_mode) == 0o600
+    assert passwords[0] not in compose.SAVED.read_text()
+    assert not compose.PENDING.exists()
+    output = capsys.readouterr().out
+    assert output.count(passwords[0]) == 1
+    assert all(value not in output for value in attempts[0])
+
+
+def test_interruption_before_delivery_preserves_password_and_keys(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(compose, "configured_values", lambda args: {})
+    run = Mock(
+        side_effect=[
+            subprocess.CalledProcessError(1, "compose"),
+            None, Mock(stdout="existing ok"),
+            None, Mock(stdout="verified ok"),
+        ]
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        compose.main("up", [])
+    password = compose.PENDING.read_text()
+    keys = compose.SAVED.read_bytes()
+    compose.DATABASE.touch()
+    with pytest.raises(SystemExit, match="不匹配"):
+        compose.main("up", [])
+    assert password not in capsys.readouterr().out
+    assert compose.PENDING.read_text() == password
+    with pytest.raises(SystemExit, match="尚未交付"):
+        compose.prepare("up", {compose.PASSWORD: "manual" * 4})
+    compose.main("up", [])
+    assert capsys.readouterr().out.count(password) == 1
+    assert not compose.PENDING.exists()
+    assert compose.SAVED.read_bytes() == keys
+
+
+@pytest.mark.parametrize("path", [compose.DATABASE, compose.ENGINE / "aria2.conf"])
+@pytest.mark.parametrize("name", compose.KEYS)
+def test_missing_legacy_key_preserves_existing_files(
+    path: Path, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"old deployment")
+    provided = {key: key * 2 for key in compose.KEYS if key != name}
+    monkeypatch.setattr(compose, "configured_values", lambda args: provided)
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit, match=name):
+        compose.main("up", [])
+    run.assert_not_called()
+    assert path.read_bytes() == b"old deployment"
+    assert not compose.SAVED.exists()
+    assert not compose.PENDING.exists()
+
+
+@pytest.mark.parametrize("operation", ["restart", "down", "logs"])
+def test_non_starting_commands_only_reuse_saved_keys(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit, match="缺少"):
+        compose.prepare(operation, {})
+    assert not compose.SAVED.exists()
+    assert not compose.PENDING.exists()
+    env = compose.prepare("up", {compose.PASSWORD: "initial" * 3})
+    monkeypatch.setattr(compose, "configured_values", lambda args: {})
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    execute = Mock(side_effect=SystemExit(0))
+    monkeypatch.setattr(compose.os, "execvpe", execute)
+    if operation == "logs":
+        with pytest.raises(SystemExit, match="0"):
+            compose.main(operation, [])
+        assert execute.call_args.args[1][-2:] == ["logs", "-f"]
+        assert env.items() <= execute.call_args.args[2].items()
+        return
+    compose.main(operation, ["-f", "docker-compose.yml"])
+    commands = [call.args[0][4:] for call in run.call_args_list]
+    assert all(env.items() <= call.kwargs["env"].items() for call in run.call_args_list)
+    if operation == "down":
+        assert commands == [["down"]]
+        return
+    assert commands == [
+        ["restart", "gateway"], ["restart", "app"], ["up", "-d", "--wait", "gateway", "app"],
+        ["exec", "-T", "gateway", "nginx", "-t"],
+    ]
+
+
+def test_compose_env_files_and_manual_override_are_not_persisted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    password = "manual" * 4
+    rpc = "external" * 5
+    manual = {
+        compose.RPC: rpc,
+        compose.PASSWORD: password,
+        compose.SHARE: None,
+        "ARIA2DECK_TLS_ENABLED": "true",
+        "ARIA2DECK_HTTPS_PORT": "8443",
+    }
+    config = json.dumps({"services": {"variables": {"environment": manual}}})
+    run = Mock(side_effect=[Mock(stdout=config), None, Mock(stdout="existing ok")])
+    monkeypatch.setattr(subprocess, "run", run)
+    args = ["--env-file", "first", "--env-file=second", "-f", "docker-compose.yml"]
+    compose.main("up", args)
+    config_call, up_call, _ = run.call_args_list
+    assert config_call.args[0][2:6] == ["--env-file", "first", "--env-file", "second"]
+    assert up_call.args[0] == ["docker", "compose", *args, "up", "--build", "-d", "--wait"]
+    env = up_call.kwargs["env"]
+    assert env["ARIA2DECK_GATEWAY_PORT"] == "8443"
+    assert env[compose.RPC] == rpc
+    saved = compose.SAVED.read_text()
+    assert rpc not in saved and password not in saved
+    assert not compose.PENDING.exists()
+    output = capsys.readouterr().out
+    assert password not in output and rpc not in output
+    override = {compose.RPC: rpc, compose.SHARE: "explicit" * 5}
+    assert compose.prepare("down", override)[compose.SHARE] == override[compose.SHARE]
+    assert compose.SAVED.read_text() == saved
+    with pytest.raises(SystemExit, match=compose.RPC):
+        compose.prepare("up", {})
+
+
+@pytest.mark.parametrize(
+    "environment, reason",
+    [
+        ({}, "交互终端"),
+        ({compose.PASSWORD: "short"}, "16 位"),
+        ({compose.SHARE: "short"}, "32 位"),
+        ({compose.SHARE: "x" * 32, compose.PEPPER: "x" * 32}, "互不相同"),
+        ({compose.RPC: "x" * 4097}, "长度无效"),
+    ],
+)
+def test_invalid_initialization_writes_nothing(
+    environment: dict[str, str], reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    with pytest.raises(SystemExit, match=reason):
+        compose.prepare("up", environment)
+    assert not Path("data").exists()
+
+
+def test_private_files_must_be_safe_and_well_formed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    compose.prepare("up", {})
+    compose.PENDING.write_text("invalid")
+    with pytest.raises(SystemExit, match="密码文件无效"):
+        compose.prepare("up", {})
+    compose.SAVED.write_text("invalid")
+    with pytest.raises(SystemExit, match="自动配置无效"):
+        compose.prepare("up", {})
+    compose.SAVED.unlink()
+    compose.SAVED.symlink_to(compose.PENDING.absolute())
+    with pytest.raises(SystemExit, match="0600"):
+        compose.prepare("up", {})
+    compose.SAVED.parent.chmod(0o750)
+    with pytest.raises(SystemExit, match="0700"):
+        compose.prepare("up", {})
+
+
+def test_empty_env_reuses_previously_generated_keys() -> None:
+    configured = {name: "" for name in compose.KEYS}
+    configured[compose.PASSWORD] = "initial" * 4
+    original = compose.prepare("up", configured)
+    assert compose.prepare("up", configured) == original
+    assert all(original[name] for name in compose.KEYS)
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        (subprocess.CalledProcessError(7, "private-command"), "退出码 7"),
+        (OSError("private-path"), "数据目录"),
+    ],
+)
+def test_cli_hides_private_process_errors(
+    failure: Exception, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "up"])
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=failure))
+    with pytest.raises(SystemExit, match=expected) as caught:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize("status, message", [("rejected", "拒绝认证"), ("offline", "暂时不可用")])
+def test_failed_probe_reports_only_the_category(
+    status: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compose.DATABASE.parent.mkdir(parents=True)
+    compose.DATABASE.touch()
+    configured = {key: key * 2 for key in compose.KEYS}
+    monkeypatch.setattr(compose, "configured_values", lambda args: configured)
+    run = Mock(side_effect=[None, Mock(stdout=f"existing {status}")])
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit, match=message) as error:
+        compose.main("up", [])
+    assert all(value not in str(error.value) for value in configured.values())
+
+
+def test_missing_or_invalid_password_file_and_manual_precedence(tmp_path: Path) -> None:
+    path = tmp_path / "initial"
+    env = {"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE": str(path)}
+    assert Settings.from_env(env).initial_admin_password is None
+    path.symlink_to(tmp_path / "elsewhere")
+    assert Settings.from_env(env).initial_admin_password is None
+    path.unlink()
+    path.write_bytes(b"\xff")
+    with pytest.raises(DomainError, match="密码文件读取失败"):
+        Settings.from_env(env)
+    manual = "manual" * 4
+    assert Settings.from_env({**env, compose.PASSWORD: manual}).initial_admin_password == manual
+
+
+async def test_probe_verifies_actual_account_and_persisted_remote_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    remote_url = "http://remote.example:1234/jsonrpc"
+    env = compose.prepare("up", {})
+    config = Settings.from_env({
+        **env,
+        "ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE": str(compose.PENDING),
+        "ARIA2DECK_DATABASE_PATH": str(compose.DATABASE),
+        "ARIA2DECK_DOWNLOAD_DIR": "data/downloads",
+        "ARIA2DECK_ARIA2_RPC_URL": remote_url,
+    })
+    with TestClient(create_app(settings=config)):
+        pass
+    restarted = replace(config, aria2_rpc_url="http://aria2:6800/jsonrpc")
+    failure = ""
+
+    async def version(client: Aria2SubmissionClient) -> tuple[str, list[str]]:
+        assert client.settings().aria2_rpc_url == remote_url
+        assert client.settings().aria2_rpc_secret == env[compose.RPC]
+        if failure:
+            raise DomainError(ErrorCode.SUBMISSION_UNCERTAIN, failure)
+        return "1.37.0", []
+
+    monkeypatch.setattr(Aria2SubmissionClient, "version", version)
+    assert await check_deployment(restarted) == "verified ok"
+    wrong = replace(restarted, initial_admin_password="wrong" * 4)
+    assert await check_deployment(wrong) == "existing ok"
+    failure = "aria2 连接测试请求被拒绝"
+    assert await check_deployment(restarted) == "verified rejected"
+    failure = "aria2 连接失败"
+    assert await check_deployment(replace(restarted, initial_admin_password=None)) == "existing offline"
+
+
+def test_probe_cli_ignores_pending_password_after_account_rename(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = Settings(
+        database_path=compose.DATABASE,
+        download_directory=Path("downloads"),
+        static_directory=Path("static"),
+        debug=True,
+        initial_admin_password="initial" * 4,
+    )
+    with TestClient(create_app(settings=config)):
+        pass
+
+    async def version(client: Aria2SubmissionClient) -> tuple[str, list[str]]:
+        return "1.37.0", []
+
+    async def no_admin(repository: object, username: str) -> None:
+        assert username == "admin"
+
+    module = "aria2deck.infrastructure.deployment_check"
+    monkeypatch.delitem(sys.modules, module)
+    monkeypatch.setattr(Settings, "from_env", lambda: config)
+    monkeypatch.setattr(Aria2SubmissionClient, "version", version)
+    monkeypatch.setattr(
+        "aria2deck.infrastructure.sqlite.repositories.accounts.AccountRepository.find_user_by_username",
+        no_admin,
+    )
+    runpy.run_module(module, run_name="__main__")
+    assert capsys.readouterr().out.strip() == "existing ok"

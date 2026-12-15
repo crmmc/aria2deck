@@ -726,6 +726,62 @@
         }
       }
     },
+    "/api/v2/system/logs": {
+      "get": {
+        "parameters": [
+          "before",
+          "cursor",
+          "end",
+          "keyword",
+          "level",
+          "source",
+          "start"
+        ],
+        "responses": {
+          "200": "LogPageResponse",
+          "401": "ErrorResponse",
+          "403": "ErrorResponse",
+          "409": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
+    "/api/v2/system/logs/download": {
+      "get": {
+        "parameters": [
+          "end",
+          "keyword",
+          "level",
+          "snapshot",
+          "source",
+          "start"
+        ],
+        "responses": {
+          "200": "none",
+          "401": "ErrorResponse",
+          "403": "ErrorResponse",
+          "404": "ErrorResponse",
+          "409": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
+    "/api/v2/system/metrics": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": "MetricsResponse",
+          "401": "ErrorResponse",
+          "403": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
     "/api/v2/system/status": {
       "get": {
         "parameters": [],
@@ -1295,6 +1351,36 @@
       ],
       "required": []
     },
+    "LogPageResponse": {
+      "fields": [
+        "available",
+        "before",
+        "cursor",
+        "dropped",
+        "records",
+        "snapshot"
+      ],
+      "required": [
+        "available",
+        "before",
+        "cursor",
+        "dropped",
+        "records",
+        "snapshot"
+      ]
+    },
+    "LogRecordResponse": {
+      "fields": [
+        "level",
+        "message",
+        "timestamp"
+      ],
+      "required": [
+        "level",
+        "message",
+        "timestamp"
+      ]
+    },
     "LoginRequest": {
       "fields": [
         "password",
@@ -1319,6 +1405,28 @@
         "system_used_bytes",
         "total_bytes",
         "used_bytes"
+      ]
+    },
+    "MetricsResponse": {
+      "fields": [
+        "cpu_percent",
+        "disk_free_bytes",
+        "disk_total_bytes",
+        "download_backend",
+        "rss_bytes",
+        "sampled_at_ms",
+        "uptime_seconds",
+        "workers"
+      ],
+      "required": [
+        "cpu_percent",
+        "disk_free_bytes",
+        "disk_total_bytes",
+        "download_backend",
+        "rss_bytes",
+        "sampled_at_ms",
+        "uptime_seconds",
+        "workers"
       ]
     },
     "OkResponse": {
@@ -2363,6 +2471,20 @@
         "username"
       ],
       "required": []
+    },
+    "WorkerStatusResponse": {
+      "fields": [
+        "error_type",
+        "name",
+        "required",
+        "state"
+      ],
+      "required": [
+        "error_type",
+        "name",
+        "required",
+        "state"
+      ]
     }
   }
 }

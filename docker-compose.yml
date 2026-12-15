@@ -2,11 +2,15 @@ services:
   aria2-init:
     image: p3terx/aria2-pro@sha256:086d1a37c586edb07ec0fb956bf9edd89d1d38d138ad5309ff96d510c8c9a011
     user: "0:0"
-    entrypoint: ["/bin/sh", "-c"]
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - "chown 1000:1000 /app/backend/downloads && chmod 0755 /app/backend/downloads"
+      - |
+        chown 1000:1000 /app/backend/downloads /var/log/monitoring/aria2
+        chmod 0755 /app/backend/downloads
+        chmod 0700 /var/log/monitoring/aria2
     volumes:
       - ./data/downloads:/app/backend/downloads
+      - ./data/logs/aria2:/var/log/monitoring/aria2
     tmpfs:
       - /config
       - /downloads
@@ -29,6 +33,9 @@ services:
       - ./data/aria2-config:/config
       - ./data/downloads:/app/backend/downloads
       - ./data/downloads:/downloads
+      - ./data/logs/aria2:/var/log/monitoring/aria2
+      - ./deploy/aria2/run:/etc/services.d/aria2/run:ro
+      - ./deploy/aria2/log:/etc/services.d/aria2/log:ro
     ports:
       - "6888:6888"
       - "6888:6888/udp"
@@ -60,6 +67,7 @@ services:
       - ./deploy/nginx/templates:/etc/nginx/templates:ro
       - ./deploy/nginx/40-aria2deck-gateway.sh:/docker-entrypoint.d/40-aria2deck-gateway.sh:ro
       - ./data/downloads:/app/backend/downloads:ro
+      - ./data/logs/nginx:/var/log/monitoring/nginx
       - gateway-config:/etc/nginx/aria2deck
       - type: bind
         source: ${ARIA2DECK_TLS_CERT_FILE:-./deploy/nginx/tls/disabled.pem}
@@ -113,6 +121,7 @@ services:
       - ARIA2DECK_NGINX_LOCATIONS_FILE=/etc/nginx/aria2deck/download-locations.conf
       - ARIA2DECK_HOST=0.0.0.0
       - "ARIA2DECK_INITIAL_ADMIN_PASSWORD=${ARIA2DECK_INITIAL_ADMIN_PASSWORD:-}"
+      - ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE=/app/backend/data/.initial-admin-password
       - ARIA2DECK_DOWNLOAD_DIR=/app/backend/downloads
       - ARIA2DECK_DATABASE_PATH=/app/backend/data/v2.db
       - ARIA2DECK_DEBUG=false
@@ -120,6 +129,8 @@ services:
       - "ARIA2C_RPC_ALLOW_ALL_ORIGINS=${ARIA2DECK_RPC_ALLOW_ALL_ORIGINS:-false}"
     volumes:
       - ./data/app:/app/backend/data
+      - ./data/logs/aria2:/var/log/monitoring/aria2:ro
+      - ./data/logs/nginx:/var/log/monitoring/nginx:ro
       - ./data/downloads:/app/backend/downloads
       - gateway-config:/etc/nginx/aria2deck
     logging:

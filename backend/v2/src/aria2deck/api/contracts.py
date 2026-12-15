@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..application.library.models import StorageReclaimStatus
 from ..domain.accounts import AccountStatus
@@ -198,6 +198,65 @@ class BackendStatusResponse(BaseModel):
 
 class SystemStatusResponse(BaseModel):
     download_backend: BackendStatusResponse
+
+
+class WorkerStatusResponse(BaseModel):
+    name: str
+    state: str
+    required: bool
+    error_type: str | None
+
+
+class MetricsResponse(SystemStatusResponse):
+    sampled_at_ms: int
+    cpu_percent: float | None
+    rss_bytes: int | None
+    disk_total_bytes: int | None
+    disk_free_bytes: int | None
+    uptime_seconds: int
+    workers: list[WorkerStatusResponse]
+
+
+class LogFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["app", "aria2", "nginx"]
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=0)
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None
+    keyword: str = Field(default="", max_length=128)
+
+    @model_validator(mode="after")
+    def validate_time_range(self) -> Self:
+        if self.start is not None and self.end is not None and self.start > self.end:
+            raise ValueError("开始时间不能晚于结束时间")
+        return self
+
+
+LogPosition = Annotated[str, Field(min_length=1, max_length=512)]
+
+
+class LogQuery(LogFilters):
+    cursor: LogPosition | None = None
+    before: LogPosition | None = None
+
+
+class LogDownloadQuery(LogFilters):
+    snapshot: LogPosition | None = None
+
+
+class LogRecordResponse(BaseModel):
+    timestamp: int | None
+    level: str
+    message: str
+
+
+class LogPageResponse(BaseModel):
+    available: bool
+    records: list[LogRecordResponse]
+    cursor: str | None
+    before: str | None
+    snapshot: str | None
+    dropped: int
 
 
 class TaskFileResponse(BaseModel):

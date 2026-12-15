@@ -251,6 +251,23 @@ def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     assert "      - ./data/downloads:/downloads" in compose
 
 
+def test_monitoring_log_mounts_isolate_writers_and_limit_gateway_fields() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    engine, services = compose.split("\n  gateway:\n")
+    gateway, app = services.split("\n  app:\n")
+    assert 'entrypoint: ["/bin/sh", "-ec"]' in engine
+    for source, writer in (("aria2", engine), ("nginx", gateway)):
+        mount = f"./data/logs/{source}:/var/log/monitoring/{source}"
+        assert f"{mount}\n" in writer
+        assert f"{mount}:ro\n" in app
+    assert "docker.sock" not in compose
+    nginx = (REPO_ROOT / "deploy/nginx/nginx.conf").read_text(encoding="utf-8")
+    assert "monitor if=$monitor_error;" in nginx
+    assert nginx.split("log_format monitor ", 1)[1].split(";", 1)[0] == (
+        "'$time_iso8601 status=$status duration=$request_time method=$request_method'"
+    )
+
+
 def test_package_discovery_and_test_collection_are_scoped_to_v2() -> None:
     config = tomllib.loads((BACKEND_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert config["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == [
