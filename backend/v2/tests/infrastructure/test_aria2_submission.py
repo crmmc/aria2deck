@@ -924,11 +924,13 @@ async def test_rpc_transport_protocol_and_rejection_fail_closed(
 
 # --- 回归：aria2 对方法级错误返回非 200（error.code=1），必须按协议解析为 ---
 # --- _RpcRejected 而非传输故障，否则 missing_ok（GID 缺失）语义永不生效。 ---
-def _non_200_error_body(request: dict[str, object], code: int) -> tuple[int, bytes]:
+def _non_200_error_body(
+    request: dict[str, object], code: int, message: str = "GID not found"
+) -> tuple[int, bytes]:
     payload = {
         "jsonrpc": "2.0",
         "id": request["id"],
-        "error": {"code": code, "message": "GID not found"},
+        "error": {"code": code, "message": message},
     }
     return 400, json_codec.dumps(payload).encode()
 
@@ -952,6 +954,32 @@ async def test_rpc_non_200_method_error_non_one_code_is_unavailable(
     with pytest.raises(DomainError) as caught:
         await client.remove_result(gid="gid")
     assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+# --- 回归：aria2 重启丢会话后，uncertain 停止的 GID 已不存在；stop 必须视为已停止， ---
+# --- 否则 recover_pending 永远重试、终态目录永不清理。secret 错误同样是 code=1，必须保留 uncertain。 ---
+async def test_stop_treats_missing_gid_as_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession(
+        lambda request: _non_200_error_body(request, code=1, message="GID abc is not found")
+    )
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+    await client.stop(gid="abc")
+    assert [request["method"] for request in session.requests] == ["aria2.forceRemove"]
+
+
+async def test_stop_keeps_unauthorized_rejection_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+    with pytest.raises(DomainError) as caught:
+        await client.stop(gid="abc")
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert [request["method"] for request in session.requests] == ["aria2.forceRemove", "aria2.tellStatus"]
 
 
 async def test_rpc_non_200_non_json_body_is_unavailable(
@@ -1153,6 +1181,21 @@ async def test_stop_rejects_wrong_gid_or_unconfirmed_state(
     monkeypatch.setattr(client, "_call", active)
     with pytest.raises(DomainError):
         await client.stop(gid="abc")
+
+
+async def test_stop_accepts_missing_gid_reported_by_tell_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+    from aria2deck.infrastructure.aria2_submission import _RpcRejected
+
+    async def missing_after_rejection(settings: object, method: str, params: list[object], **kwargs: object) -> object:
+        if method == "aria2.forceRemove":
+            raise _RpcRejected(2)
+        raise _RpcRejected(1, "GID abc is not found")
+
+    monkeypatch.setattr(client, "_call", missing_after_rejection)
+    await client.stop(gid="abc")
 
 
 def test_nested_submission_uses_engine_rpc_secret(tmp_path: Path) -> None:

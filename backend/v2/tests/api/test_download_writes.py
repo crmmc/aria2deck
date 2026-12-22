@@ -284,7 +284,13 @@ def test_completed_content_attaches_to_another_user_and_same_user_is_idempotent(
                 content_id = await ContentRepository(uow.connection).create_object(
                     kind="file", digest="ab" * 32, size=10, storage_path="objects/file", now_ms=now_ms
                 )
-                await downloads.complete_attempt(record.attempt_id, content_id=content_id, now_ms=now_ms)
+                # 走真实入库路径：finalize 同一事务内完成订阅、挂引用、结算配额。
+                await downloads.begin_completion(
+                    record.attempt_id, expected_gid=record.gid, content_id=content_id, now_ms=now_ms
+                )
+                await downloads.finalize_completion(
+                    record.attempt_id, expected_gid=record.gid, now_ms=now_ms
+                )
         finally:
             await database.close()
 

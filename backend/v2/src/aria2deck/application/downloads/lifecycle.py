@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Protocol
 
 from ...domain.content import ContentDeletionState, ContentKind, content_identity
@@ -276,6 +276,7 @@ class DownloadLifecycleService:
         self.broadcast = broadcast
         self.queries = queries
         self._locks: dict[int, asyncio.Lock] = {}
+        self._lock_refs: dict[int, int] = {}
         self._missing_since: dict[int, int] = {}
         self._last_probe_ms: int | None = None
         # 终态帧幂等：粒度 (attempt_id, task_id)，按插入顺序有界淘汰；淘汰后由前端与 REST 重读兜底。
@@ -292,13 +293,27 @@ class DownloadLifecycleService:
                 raise DomainError(ErrorCode.STALE_EVENT, "下载事件属于旧 GID")
             return attempt, await repository.get_source_for_attempt(attempt_id)
 
+    @asynccontextmanager
+    async def _attempt_lock(self, attempt_id: int) -> AsyncIterator[None]:
+        """attempt 级互斥；最后一个使用者离开时移除条目，历史任务不在内存里常驻。"""
+        lock = self._locks.setdefault(attempt_id, asyncio.Lock())
+        self._lock_refs[attempt_id] = self._lock_refs.get(attempt_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            refs = self._lock_refs[attempt_id] - 1
+            self._lock_refs[attempt_id] = refs
+            if not refs:
+                del self._lock_refs[attempt_id]
+                self._locks.pop(attempt_id, None)
+
     async def reconcile(self, snapshot: DownloadObservation) -> None:
         async with self.uow_factory() as uow:
             attempt = await self.repository_factory(uow).find_attempt_by_gid(snapshot.gid)
         if attempt is None:
             return
-        lock = self._locks.setdefault(attempt.id, asyncio.Lock())
-        async with lock:
+        async with self._attempt_lock(attempt.id):
             self._missing_since.pop(attempt.id, None)
             try:
                 await self._reconcile(snapshot, attempt.id)
@@ -313,8 +328,7 @@ class DownloadLifecycleService:
 
     async def broadcast_attempt(self, attempt_id: int) -> None:
         """公开广播入口：已持有该 attempt 锁的调用方不得再调用（asyncio.Lock 不可重入）。"""
-        lock = self._locks.setdefault(attempt_id, asyncio.Lock())
-        async with lock:
+        async with self._attempt_lock(attempt_id):
             await self._broadcast_attempt(attempt_id)
 
     async def _broadcast_attempt(self, attempt_id: int) -> None:
@@ -379,7 +393,6 @@ class DownloadLifecycleService:
                     snapshot.error_message,
                 )
             await self._fail(attempt, error_code, cleanup=True)
-            self.observations.put(snapshot)
             return
         if snapshot.status == "complete":
             if source.kind == "magnet" and attempt.error_code == METADATA_ADMISSION_PAUSED:
@@ -697,6 +710,7 @@ class DownloadLifecycleService:
 
     async def _fail(self, attempt: AttemptRecord, error_code: str, *, cleanup: bool) -> None:
         self._missing_since.pop(attempt.id, None)
+        self.observations.discard(attempt.gid)
         async with self.uow_factory() as uow:
             await self.repository_factory(uow).fail_attempt(
                 attempt.id,
@@ -735,6 +749,8 @@ class DownloadLifecycleService:
             AttemptStatus.CANCELLED,
         }:
             return  # pragma: no cover -- 第二道复核：list_terminal_cleanup 查询只返回终态，锁内竞争单实例下不可达
+        # 观测是活跃下载的内存快照，attempt 终态即失效；不清会让历史任务随任务数线性常驻。
+        self.observations.discard(attempt.gid)
         if attempt.result_consumed_at_ms is not None:
             return  # pragma: no cover -- 第二道复核：list_terminal_cleanup 查询已过滤 consumed，锁内竞争单实例下不可达
         if attempt.submission_state == "uncertain":
@@ -749,8 +765,7 @@ class DownloadLifecycleService:
             )
 
     async def _confirm_missing(self, attempt: AttemptRecord) -> None:
-        lock = self._locks.setdefault(attempt.id, asyncio.Lock())
-        async with lock:
+        async with self._attempt_lock(attempt.id):
             try:
                 async with self.uow_factory() as uow:
                     current = await self.repository_factory(uow).get_attempt(attempt.id)
@@ -815,9 +830,8 @@ class DownloadLifecycleService:
             attempts = await self.repository_factory(uow).list_completion_intents()
         complete = True
         for candidate in attempts:
-            lock = self._locks.setdefault(candidate.id, asyncio.Lock())
             try:
-                async with lock:
+                async with self._attempt_lock(candidate.id):
                     async with self.uow_factory() as uow:
                         attempt = await self.repository_factory(uow).get_attempt(candidate.id)
                     if attempt.status not in {
@@ -878,9 +892,8 @@ class DownloadLifecycleService:
         for candidate in attempts:
             # 与 reconcile/recover_ingestions 共用同一 attempt 锁：
             # install 阻塞期间并发清理只能等待，不能提前认领或删目录。
-            lock = self._locks.setdefault(candidate.id, asyncio.Lock())
             try:
-                async with lock:
+                async with self._attempt_lock(candidate.id):
                     await self._cleanup_terminal(candidate.id)
             except Exception as error:  # noqa: BLE001  # 清理失败保留记录供下轮重试
                 complete = False
@@ -975,5 +988,7 @@ class DownloadLifecycleService:
                 self.connectivity.record_failure()
             else:
                 self.connectivity.record_failure()
+                # 对端主动关闭说明它曾经可用：退避归零，否则稳定运行很久后一次断开仍沿用旧退避。
+                delay = 1.0
             await self.sleep(delay + self.jitter())
             delay = min(delay * 2, self.reconnect_max_seconds)

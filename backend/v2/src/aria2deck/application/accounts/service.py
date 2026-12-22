@@ -470,10 +470,13 @@ class AccountService:
             ciphertext = user.rpc_secret_ciphertext
             if ciphertext is None:
                 continue
-            if hmac.compare_digest(
-                self.credentials.decrypt(ciphertext).encode("utf-8"),
-                raw_secret.encode("utf-8"),
-            ):
+            try:
+                secret = self.credentials.decrypt(ciphertext)
+            except DomainError:
+                # 密文不可解（pepper 轮换或数据损坏）：该用户不可能匹配，不能阻断其他用户。
+                logger.warning("RPC 密文无法解密，跳过该用户 user_id=%s", user.id)
+                continue
+            if hmac.compare_digest(secret.encode("utf-8"), raw_secret.encode("utf-8")):
                 return Principal(user, CredentialKind.RPC_SECRET)
         raise _authentication_failed()
 

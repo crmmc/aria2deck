@@ -309,8 +309,13 @@ def decide_registration(
     attempt_status: AttemptStatus | None,
     subscription_status: SubscriptionStatus | None,
     content_available: bool,
+    owns_content: bool,
 ) -> RegistrationDecision:
-    if subscription_status in LIVE_SUBSCRIPTION_STATUSES | {SubscriptionStatus.COMPLETED}:
+    if subscription_status in LIVE_SUBSCRIPTION_STATUSES:
+        return RegistrationDecision(RegistrationOutcome.DUPLICATE, False)
+    # 「拥有内容」的事实源是 user_files，不是订阅状态：删文件只解绑引用、不改写历史，
+    # completed 订阅但已无文件时必须放行到重新挂载或重新下载。
+    if subscription_status is SubscriptionStatus.COMPLETED and owns_content:
         return RegistrationDecision(RegistrationOutcome.DUPLICATE, False)
     if content_available:
         return RegistrationDecision(RegistrationOutcome.ATTACHED_COMPLETED, False)
