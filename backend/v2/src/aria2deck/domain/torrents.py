@@ -94,7 +94,11 @@ class _Parser:
         raw_length = self.data[position:colon]
         if not raw_length.isdigit() or (len(raw_length) > 1 and raw_length.startswith(b"0")):
             raise _invalid()
-        length = int(raw_length)
+        try:
+            length = int(raw_length)
+        except ValueError:
+            # Python 3.11+ 对超过 4300 位的十进制串抛 ValueError，与整数分支同样按非法输入处理。
+            raise _invalid() from None
         start = colon + 1
         end = start + length
         if end > len(self.data):

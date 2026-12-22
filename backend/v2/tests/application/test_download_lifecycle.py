@@ -419,6 +419,34 @@ async def test_completion_installs_content_and_atomically_completes_quota_and_su
             assert await ContentRepository(uow.connection).find_user_file(
                 user_id=state.user_id, content_id=content.id
             ) is not None
+        # 终态后观测与 attempt 锁都不得常驻；并发 reconcile 的引用计数必须归零。
+        assert state.observations.get(GID) is None
+        assert state.lifecycle._locks == {}
+        assert state.lifecycle._lock_refs == {}
+
+
+async def test_attempt_lock_outlives_waiters_and_is_removed_after_the_last_user(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as state:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold() -> None:
+            async with state.lifecycle._attempt_lock(state.attempt_id):
+                entered.set()
+                await release.wait()
+
+        first = asyncio.create_task(hold())
+        await entered.wait()
+        second = asyncio.create_task(state.lifecycle.broadcast_attempt(state.attempt_id))
+        await asyncio.sleep(0.01)
+        # 第二个使用者已登记等待：第一个退出后条目必须还在，否则互斥失效。
+        assert state.attempt_id in state.lifecycle._locks
+        release.set()
+        await asyncio.gather(first, second)
+        assert state.lifecycle._locks == {}
+        assert state.lifecycle._lock_refs == {}
 
 
 async def test_completion_persists_manifest_in_the_same_transaction_as_the_intent(
@@ -533,6 +561,7 @@ async def test_completion_without_usable_manifest_settles_as_manifest_unavailabl
         async with SQLiteUnitOfWork(state.database) as uow:
             assert (await uow.connection.execute(select(content_objects))).all() == []
         assert (directory / "file.bin").read_bytes() == b"abc", "无法核对的文件留在盘上"
+        assert state.observations.get(GID) is None
 
 
 async def test_missing_manifest_is_restored_from_a_fresh_snapshot(tmp_path: Path) -> None:
@@ -1139,6 +1168,7 @@ async def test_failure_releases_once_and_admission_stop_failure_remains_recovera
         assert quota.reserved_bytes == 0
         assert not source.exists()
         assert state.backend.remove_calls == [GID]
+        assert state.observations.get(GID) is None
 
     async with runtime(tmp_path / "stop", total=None, quota=2) as state:
         state.backend.stop_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
@@ -2105,6 +2135,31 @@ async def test_listener_clean_disconnect_also_reconnects(tmp_path: Path) -> None
         state.lifecycle.sleep = stop
         with pytest.raises(asyncio.CancelledError):
             await state.lifecycle.run_listener()
+
+
+async def test_listener_resets_backoff_once_peer_closes_a_connected_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 失败、失败、对端关闭、失败：前两轮退避 1→2→4，对端关闭后归零，第四轮回 1。
+    async with runtime(tmp_path) as state:
+        delays: list[float] = []
+        outcomes = iter([False, False, True, False])
+
+        async def flaky_listen(on_gid: object) -> None:
+            if next(outcomes):
+                return
+            raise DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+
+        async def stop_after_four(delay: float) -> None:
+            delays.append(delay)
+            if len(delays) == 4:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(state.backend, "listen", flaky_listen)
+        state.lifecycle.sleep = stop_after_four
+        with pytest.raises(asyncio.CancelledError):
+            await state.lifecycle.run_listener()
+        assert delays == [1.5, 2.5, 1.5, 2.5]
 
 
 async def test_stale_lock_read_and_unapplied_snapshot_never_update_observations(

@@ -170,25 +170,30 @@ def test_retry_only_creates_a_new_attempt_for_failed_or_cancelled_history(
 
 
 @pytest.mark.parametrize(
-    "attempt,subscription,content,expected,submit",
+    "attempt,subscription,content,owns,expected,submit",
     [
-        (None, None, False, RegistrationOutcome.CREATED, True),
-        (AttemptStatus.ACTIVE, None, False, RegistrationOutcome.JOINED_LIVE, False),
-        (None, None, True, RegistrationOutcome.ATTACHED_COMPLETED, False),
-        (AttemptStatus.ACTIVE, SubscriptionStatus.QUEUED, False, RegistrationOutcome.DUPLICATE, False),
-        (AttemptStatus.COMPLETED, SubscriptionStatus.COMPLETED, False, RegistrationOutcome.DUPLICATE, False),
-        (AttemptStatus.FAILED, SubscriptionStatus.FAILED, False, RegistrationOutcome.CREATED, True),
-        (AttemptStatus.ACTIVE, SubscriptionStatus.CANCELLED, False, RegistrationOutcome.JOINED_LIVE, False),
-        (AttemptStatus.COMPLETED, None, False, RegistrationOutcome.CREATED, True),
-        (AttemptStatus.FAILED, None, False, RegistrationOutcome.CREATED, True),
-        (AttemptStatus.CANCELLED, None, False, RegistrationOutcome.CREATED, True),
-        (AttemptStatus.COMPLETED, None, True, RegistrationOutcome.ATTACHED_COMPLETED, False),
+        (None, None, False, False, RegistrationOutcome.CREATED, True),
+        (AttemptStatus.ACTIVE, None, False, False, RegistrationOutcome.JOINED_LIVE, False),
+        (None, None, True, False, RegistrationOutcome.ATTACHED_COMPLETED, False),
+        (AttemptStatus.ACTIVE, SubscriptionStatus.QUEUED, False, False, RegistrationOutcome.DUPLICATE, False),
+        (AttemptStatus.COMPLETED, SubscriptionStatus.COMPLETED, False, True, RegistrationOutcome.DUPLICATE, False),
+        # 删文件只解绑 user_files：completed 订阅仍在，但不再算拥有内容，必须放行。
+        (AttemptStatus.COMPLETED, SubscriptionStatus.COMPLETED, True, False, RegistrationOutcome.ATTACHED_COMPLETED, False),
+        (AttemptStatus.COMPLETED, SubscriptionStatus.COMPLETED, False, False, RegistrationOutcome.CREATED, True),
+        (AttemptStatus.ACTIVE, SubscriptionStatus.COMPLETED, False, False, RegistrationOutcome.JOINED_LIVE, False),
+        (AttemptStatus.FAILED, SubscriptionStatus.FAILED, False, False, RegistrationOutcome.CREATED, True),
+        (AttemptStatus.ACTIVE, SubscriptionStatus.CANCELLED, False, False, RegistrationOutcome.JOINED_LIVE, False),
+        (AttemptStatus.COMPLETED, None, False, False, RegistrationOutcome.CREATED, True),
+        (AttemptStatus.FAILED, None, False, False, RegistrationOutcome.CREATED, True),
+        (AttemptStatus.CANCELLED, None, False, False, RegistrationOutcome.CREATED, True),
+        (AttemptStatus.COMPLETED, None, True, False, RegistrationOutcome.ATTACHED_COMPLETED, False),
     ],
 )
 def test_registration_owns_dedup_and_idempotency_decision(
     attempt: AttemptStatus | None,
     subscription: SubscriptionStatus | None,
     content: bool,
+    owns: bool,
     expected: RegistrationOutcome,
     submit: bool,
 ) -> None:
@@ -196,6 +201,7 @@ def test_registration_owns_dedup_and_idempotency_decision(
         attempt_status=attempt,
         subscription_status=subscription,
         content_available=content,
+        owns_content=owns,
     )
     assert decision.outcome is expected
     assert decision.should_submit is submit

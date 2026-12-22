@@ -154,18 +154,18 @@ class DownloadRecoveryService:
                     if self.clock_ms() - submission.created_at_ms >= self.submission_timeout_ms:
                         if await self._fail_submission(submission, "submission_timeout"):
                             failed += 1
-            for gid in stops:
-                try:
-                    await self.backend.stop(gid=gid)
-                except DomainError:
-                    uncertain += 1
-                    continue
-                async with self.uow_factory() as uow:
-                    repository = self.repository_factory(uow)
-                    # 已取消或失败的 GID 都不是 live 资源，按稳定值确认停止。
-                    await repository.confirm_stopped_gid(gid)
-                stopped += 1
-            return RecoveryReport(recovered, uncertain, stopped, failed)
+        # stops 候选是终态 attempt，不参与提交状态机；网络停止放锁外，aria2 不可达时不阻塞提交。
+        for gid in stops:
+            try:
+                await self.backend.stop(gid=gid)
+            except DomainError:
+                uncertain += 1
+                continue
+            async with self.uow_factory() as uow:
+                # 已取消或失败的 GID 都不是 live 资源，按稳定值确认停止。
+                await self.repository_factory(uow).confirm_stopped_gid(gid)
+            stopped += 1
+        return RecoveryReport(recovered, uncertain, stopped, failed)
 
     async def recover(self) -> RecoveryReport:
         report = await self.recover_pending()

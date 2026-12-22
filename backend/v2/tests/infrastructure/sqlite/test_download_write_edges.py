@@ -167,6 +167,19 @@ async def test_uncertain_stop_can_be_listed_and_confirmed(database: SQLiteDataba
         assert await repository.list_uncertain_stops() == []
 
 
+async def test_confirm_stopped_gid_is_idempotent_once_already_submitted(database: SQLiteDatabase) -> None:
+    # cancel 与 recover 可能并发确认同一 GID：后到者不得抛，否则裸 while True 的恢复 worker 会死。
+    attempt_id = await make_attempt(database, status=AttemptStatus.CANCELLED)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        await uow.connection.execute(
+            text("UPDATE download_attempts SET submission_state = 'submitted' WHERE id = :id"),
+            {"id": attempt_id},
+        )
+        await repository.confirm_stopped_gid(GID)
+        assert await repository.list_uncertain_stops() == []
+
+
 async def test_real_history_repository_rejects_live_and_deletes_terminal(database: SQLiteDatabase) -> None:
     user_id = await create_user(database)
     attempt_id = await make_attempt(database, user_id=user_id)

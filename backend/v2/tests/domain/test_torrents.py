@@ -129,6 +129,7 @@ def test_single_file_cannot_also_have_a_file_list() -> None:
         b"d4:infod6:lengthi1e4:name1:xe1:xl",
         b"d4:infod6:lengthi1e4:name1:x",
         b"d1:x0:4:infod6:lengthi1e4:name1:xee",
+        b"d" + b"1" * 5000 + b":xe",  # 超长长度前缀：int() 的 4300 位上限不得变成 500
     ],
 )
 def test_malformed_bencode_structure_is_rejected(raw: bytes) -> None:

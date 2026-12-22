@@ -858,6 +858,7 @@ class DownloadRepository:
         )
 
     async def confirm_stopped_gid(self, gid: str) -> None:
+        """停止确认是幂等的：cancel 在锁外可能先于 recover 确认同一 GID，后到者不得抛。"""
         result = await self.connection.execute(
             update(download_attempts)
             .where(download_attempts.c.gid == gid)
@@ -866,7 +867,7 @@ class DownloadRepository:
                     (AttemptStatus.CANCELLED, AttemptStatus.FAILED)
                 )
             )
-            .where(download_attempts.c.submission_state == "uncertain")
+            .where(download_attempts.c.submission_state.in_(("uncertain", "submitted")))
             .values(submission_state="submitted")
         )
         if result.rowcount != 1:

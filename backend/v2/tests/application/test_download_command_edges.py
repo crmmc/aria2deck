@@ -340,6 +340,141 @@ async def _completed_attachment_with_existing_file_does_not_charge_twice(tmp_pat
             assert (await QuotaRepository(uow.connection).get(other_id)).used_bytes == 10
 
 
+# --- 回归：删文件只解绑 user_files，订阅仍是 completed；再提交不得判成 DUPLICATE 返回旧任务。 ---
+async def _deleted_file_reattaches_or_recreates_instead_of_duplicate(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from sqlalchemy import update
+
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+        from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+        from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+        from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+        from aria2deck.infrastructure.sqlite.schema import content_objects
+
+        item = UriDownloadInput("https://example.com/file")
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        created = await service.create_uris(user_id=user_id, items=[item])
+        async with service.uow_factory() as uow:
+            downloads = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file", digest="ab" * 32, size=10, storage_path="objects/file", now_ms=2,
+            )
+            # 走真实入库路径：finalize 同一事务内完成订阅、挂引用、结算配额。
+            attempt = await downloads.get_attempt(created[0].attempt_id)
+            await downloads.begin_completion(
+                attempt.id, expected_gid=attempt.gid, content_id=content_id, now_ms=2
+            )
+            await downloads.finalize_completion(attempt.id, expected_gid=attempt.gid, now_ms=2)
+        # 他人也挂载同一内容：user 删文件后内容仍留在库里。
+        assert (await service.create_uris(user_id=other_id, items=[item]))[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+
+        # 仍持有文件：重复添加是幂等成功，返回原任务。
+        assert (await service.create_uris(user_id=user_id, items=[item]))[0].outcome is RegistrationOutcome.DUPLICATE
+
+        # 用户删文件：解绑引用并重算配额，内容仍在库（他人引用）。
+        async with service.uow_factory() as uow:
+            content = ContentRepository(uow.connection)
+            file_id = await content.find_user_file(user_id=user_id, content_id=content_id)
+            assert file_id is not None
+            await content.remove_user_file(user_id=user_id, file_id=file_id)
+            await QuotaRepository(uow.connection).rebuild(user_id)
+        assert len(backend.submit_calls) == 1
+
+        # 内容库有：直接重新挂载，不重新下载，配额重新计入。
+        reattached = await service.create_uris(user_id=user_id, items=[item])
+        assert reattached[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert reattached[0].task_id != created[0].task_id
+        assert len(backend.submit_calls) == 1
+        async with service.uow_factory() as uow:
+            content = ContentRepository(uow.connection)
+            assert await content.find_user_file(user_id=user_id, content_id=content_id) is not None
+            assert (await QuotaRepository(uow.connection).get(user_id)).used_bytes == 10
+
+        # 内容进删除链后库里不再有：重新下载。
+        async with service.uow_factory() as uow:
+            content = ContentRepository(uow.connection)
+            file_id = await content.find_user_file(user_id=user_id, content_id=content_id)
+            assert file_id is not None
+            await content.remove_user_file(user_id=user_id, file_id=file_id)
+            await QuotaRepository(uow.connection).rebuild(user_id)
+            await uow.connection.execute(
+                update(content_objects).where(content_objects.c.id == content_id).values(deletion_state="pending_delete")
+            )
+        recreated = await service.create_uris(user_id=user_id, items=[item])
+        assert recreated[0].outcome is RegistrationOutcome.CREATED
+        assert recreated[0].task_id != created[0].task_id
+        assert len(backend.submit_calls) == 2
+
+
+# --- 回归：cancel 的网络停止不得持有 submission_lock，否则 aria2 不可达时 create / retry 全部挂起。 ---
+async def _cancel_stop_runs_outside_submission_lock(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        class BlockingStopBackend(FakeSubmissionBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.stop_started = asyncio.Event()
+                self.release_stop = asyncio.Event()
+
+            async def stop(self, *, gid: str) -> None:
+                self.stop_started.set()
+                await self.release_stop.wait()
+
+        backend = BlockingStopBackend()
+        service.backend = backend
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/lock-a")]
+        )
+        cancelling = asyncio.create_task(
+            service.cancel(user_id=user_id, task_ids=[created[0].task_id])
+        )
+        await backend.stop_started.wait()
+        # cancel 已释放锁、正在锁外等 stop：另一任务的创建与提交必须能立即完成。
+        creating = asyncio.create_task(
+            service.create_uris(
+                user_id=user_id, items=[UriDownloadInput("https://example.com/lock-b")]
+            )
+        )
+        try:
+            created_more = await asyncio.wait_for(creating, timeout=1)
+        finally:
+            backend.release_stop.set()
+            cancelled = await cancelling
+        assert created_more[0].outcome is RegistrationOutcome.CREATED
+        assert cancelled[0].accepted is True
+        assert cancelled[0].stop_confirmed is True
+
+
+def test_cancel_stop_runs_outside_submission_lock(tmp_path: Path) -> None:
+    asyncio.run(_cancel_stop_runs_outside_submission_lock(tmp_path))
+
+
+async def _cancel_reports_stop_confirmation_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/confirm-write")]
+        )
+
+        async def fail_mark(self: DownloadRepository, attempt_id: int) -> None:
+            raise DomainError(ErrorCode.INVALID_STATE, "确认状态写入失败")
+
+        monkeypatch.setattr(DownloadRepository, "mark_stop_confirmed", fail_mark)
+        results = await service.cancel(user_id=user_id, task_ids=[created[0].task_id])
+        assert results[0].accepted is False
+        assert results[0].error_code == "invalid_state"
+
+
+def test_cancel_reports_stop_confirmation_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asyncio.run(_cancel_reports_stop_confirmation_write_failure(tmp_path, monkeypatch))
+
+
 async def test_unknown_size_live_join_has_zero_initial_reservation(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
         from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
@@ -383,6 +518,10 @@ def test_create_batch_charges_once_for_duplicate_and_reports_rate_limit(tmp_path
 
 def test_completed_attachment_with_existing_file_does_not_charge_twice(tmp_path: Path) -> None:
     asyncio.run(_completed_attachment_with_existing_file_does_not_charge_twice(tmp_path))
+
+
+def test_deleted_file_reattaches_or_recreates_instead_of_duplicate(tmp_path: Path) -> None:
+    asyncio.run(_deleted_file_reattaches_or_recreates_instead_of_duplicate(tmp_path))
 
 
 async def test_torrent_recreate_rebuilds_detached_selection(tmp_path: Path) -> None:
@@ -556,14 +695,18 @@ async def test_cancel_before_recovery_prevents_stale_candidate_submission(
 
         assert report.recovered == 0
         assert backend.submit_calls == []
-        assert backend.stop_calls == (
-            [] if submission_state == "planned" else [candidate.gid]
+        # 停止确认幂等：cancel 锁外 stop 与 recover 的 stops 循环可能各调一次，结果必须收敛。
+        assert set(backend.stop_calls) == (
+            set() if submission_state == "planned" else {candidate.gid}
         )
         async with commands.uow_factory() as uow:
             attempt = await DownloadRepository(uow.connection).get_attempt(
                 candidate.attempt_id
             )
             assert attempt.status is AttemptStatus.CANCELLED
+            assert attempt.submission_state == (
+                "planned" if submission_state == "planned" else "submitted"
+            )
 
 
 async def test_download_registration_counts_active_pack_physical_commitment(

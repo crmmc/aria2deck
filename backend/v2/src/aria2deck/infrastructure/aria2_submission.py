@@ -47,9 +47,15 @@ _METADATA_FILE_PREFIX = "[METADATA]"
 
 
 class _RpcRejected(Exception):
-    def __init__(self, code: int) -> None:
+    def __init__(self, code: object, message: object = None) -> None:
         super().__init__(code)
-        self.code = code
+        self.code = code if isinstance(code, int) else -32603
+        self.message = message if isinstance(message, str) else None
+
+    @property
+    def missing_gid(self) -> bool:
+        # aria2 对「GID 不存在」和「secret 错误」都返回 code=1，只能靠 message 区分。
+        return self.code == 1 and "not found" in (self.message or "").lower()
 
 
 async def _require_public_host(host: str, port: int, resolver: PublicResolver) -> None:
@@ -286,7 +292,7 @@ class Aria2SubmissionClient:
                         and error_payload.get("id") == request_id
                     ):
                         code = error.get("code")
-                        raise _RpcRejected(code if isinstance(code, int) else -32603)
+                        raise _RpcRejected(code, error.get("message"))
                     logger.warning(
                         "aria2 非 200 响应缺少协议字段 method=%s status=%s raw=%r",
                         method,
@@ -314,8 +320,7 @@ class Aria2SubmissionClient:
             raise _uncertain("aria2 响应身份不匹配")
         error = payload.get("error")
         if isinstance(error, dict):
-            code = error.get("code")
-            raise _RpcRejected(code if isinstance(code, int) else -32603)
+            raise _RpcRejected(error.get("code"), error.get("message"))
         if "result" not in payload:
             raise _uncertain("aria2 响应缺少结果")
         return payload["result"]
@@ -488,11 +493,16 @@ class Aria2SubmissionClient:
             if result != gid:
                 raise DomainError(ErrorCode.INVALID_STATE, "aria2 下载停止结果尚未确认")
             return
-        except _RpcRejected:
-            pass
+        except _RpcRejected as error:
+            # GID 已不在 aria2（如重启丢会话）：没有东西可停，视为已停止。
+            if error.missing_gid:
+                return
         try:
             observed = await self._call(settings, "aria2.tellStatus", [gid])
-        except _RpcRejected:
+        # 变量名刻意不同于上一处：mypy --warn-unreachable 对同名 except 变量误报不可达。
+        except _RpcRejected as rejection:
+            if rejection.missing_gid:
+                return
             raise DomainError(ErrorCode.INVALID_STATE, "aria2 下载停止结果尚未确认") from None
         if not isinstance(observed, dict) or observed.get("status") not in {
             "removed",

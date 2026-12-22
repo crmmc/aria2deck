@@ -395,6 +395,136 @@ MUTANTS: tuple[Mutant, ...] = (
             "待确认时会被当成空闲直接返回，backend.stop 永不确认；只有停止候选的恢复用例会变红。"
         ),
     ),
+    Mutant(
+        name="stop把所有code1当GID缺失",
+        path="src/aria2deck/infrastructure/aria2_submission.py",
+        old='        return self.code == 1 and "not found" in (self.message or "").lower()',
+        new="        return self.code == 1",
+        tests=("tests/infrastructure/test_aria2_submission.py",),
+        rationale=(
+            "aria2 对「GID 不存在」和「secret 错误」都返回 code=1；去掉 message 判断后 "
+            "Unauthorized 也会被当成已停止，secret 配错时 uncertain 停止会被误确认并清理目录。"
+        ),
+    ),
+    Mutant(
+        name="stop的GID缺失判断恒假",
+        path="src/aria2deck/infrastructure/aria2_submission.py",
+        old='        return self.code == 1 and "not found" in (self.message or "").lower()',
+        new="        return False",
+        tests=("tests/infrastructure/test_aria2_submission.py",),
+        rationale=(
+            "判断恒假等于回到修复前：aria2 重启丢会话后 stop 永远抛 INVALID_STATE，"
+            "uncertain 停止永不收敛、终态目录永不清理。"
+        ),
+    ),
+    Mutant(
+        name="注册判据忽略文件归属",
+        path="src/aria2deck/domain/downloads.py",
+        old="    if subscription_status is SubscriptionStatus.COMPLETED and owns_content:",
+        new="    if subscription_status is SubscriptionStatus.COMPLETED:",
+        tests=("tests/application/test_download_command_edges.py", "tests/domain/test_downloads.py"),
+        rationale=(
+            "「用户拥有内容」的事实源是 user_files 而不是订阅状态；去掉 owns_content 后，"
+            "删文件再提交会被判成 DUPLICATE 并返回一条文件已不存在的旧任务，用户无法重新下载。"
+        ),
+    ),
+    Mutant(
+        name="RPC密文不可解时中断认证",
+        path="src/aria2deck/application/accounts/service.py",
+        old=(
+            '                logger.warning("RPC 密文无法解密，跳过该用户 user_id=%s", user.id)\n'
+            "                continue"
+        ),
+        new="                raise",
+        tests=("tests/application/test_account_service.py",),
+        rationale=(
+            "密文不可解只说明该用户不可能匹配；中断遍历会让排在后面的所有用户都无法用 RPC secret 认证，"
+            "调用方只能看到「令牌无效」，掩盖了数据问题。"
+        ),
+    ),
+    Mutant(
+        name="停止确认不再幂等",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old='            .where(download_attempts.c.submission_state.in_(("uncertain", "submitted")))',
+        new='            .where(download_attempts.c.submission_state == "uncertain")',
+        tests=("tests/infrastructure/sqlite/test_download_write_edges.py",),
+        rationale=(
+            "cancel 在锁外与 recover 的 stops 循环可能并发确认同一 GID；去掉幂等后后到者抛 INVALID_STATE，"
+            "而 run_worker 是裸 while True，恢复 worker 会直接死掉。"
+        ),
+    ),
+    Mutant(
+        name="attempt锁最后一个使用者离开后不删除",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old=(
+            "            if not refs:\n"
+            "                del self._lock_refs[attempt_id]\n"
+            "                self._locks.pop(attempt_id, None)"
+        ),
+        new="            pass",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "锁条目只增不删会让每个历史任务常驻一个 asyncio.Lock；"
+            "测试断言终态收敛后 _locks 与 _lock_refs 都为空。"
+        ),
+    ),
+    Mutant(
+        name="终态清理不丢弃观测",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old=(
+            "        # 观测是活跃下载的内存快照，attempt 终态即失效；不清会让历史任务随任务数线性常驻。\n"
+            "        self.observations.discard(attempt.gid)\n"
+            "        if attempt.result_consumed_at_ms is not None:"
+        ),
+        new="        if attempt.result_consumed_at_ms is not None:",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale="含文件列表的观测随历史任务数线性常驻内存；测试断言完成/失败收敛后观测为空。",
+    ),
+    Mutant(
+        name="失败收尾不丢弃观测",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old=(
+            "        self._missing_since.pop(attempt.id, None)\n"
+            "        self.observations.discard(attempt.gid)\n"
+        ),
+        new="        self._missing_since.pop(attempt.id, None)\n",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "cleanup=False 的失败（清单不可用、文件留在盘上）不走 _cleanup_terminal，"
+            "只能靠 _fail 自己丢弃观测；测试断言该路径收敛后观测为空。"
+        ),
+    ),
+    Mutant(
+        name="种子长度前缀int不捕获ValueError",
+        path="src/aria2deck/domain/torrents.py",
+        old=(
+            "        try:\n"
+            "            length = int(raw_length)\n"
+            "        except ValueError:\n"
+            "            # Python 3.11+ 对超过 4300 位的十进制串抛 ValueError，与整数分支同样按非法输入处理。\n"
+            "            raise _invalid() from None"
+        ),
+        new="        length = int(raw_length)",
+        tests=("tests/domain/test_torrents.py",),
+        rationale=(
+            "超过 4300 位的长度前缀会让 int() 抛 ValueError 穿透领域层，接口返回 500 而不是 422；"
+            "参数化用例断言它必须是 DomainError。"
+        ),
+    ),
+    Mutant(
+        name="监听重连退避不重置",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old=(
+            "                # 对端主动关闭说明它曾经可用：退避归零，否则稳定运行很久后一次断开仍沿用旧退避。\n"
+            "                delay = 1.0\n"
+        ),
+        new="",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "对端关闭后不归零退避，稳定运行很久后一次断开仍要等上次累积的几十秒才重连；"
+            "测试断言「失败、失败、对端关闭、失败」序列的退避为 1.5, 2.5, 1.5, 2.5。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。

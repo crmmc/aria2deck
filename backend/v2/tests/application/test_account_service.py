@@ -394,6 +394,40 @@ async def test_freeze_revokes_sessions_publishes_and_blocks_session_api_token_an
     assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == user.user.id
 
 
+# --- 回归：某个用户的 RPC 密文不可解时，只跳过该用户，不能阻断其后所有用户认证。 ---
+async def test_undecryptable_rpc_secret_skips_only_that_user(tmp_path: Path) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    broken = await service.create_user(
+        admin,
+        username="broken",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=None,
+    )
+    await service.create_user(
+        admin,
+        username="healthy",
+        password_hash=THIRD_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=None,
+    )
+    async with service.uow_factory() as uow:
+        await AccountRepository(uow.connection).set_rpc_secret(
+            user_id=broken.user.id, ciphertext="not-a-fernet-token", prefix="broken", now_ms=1
+        )
+    healthy = await login_principal(service, "healthy", THIRD_PASSWORD)
+    rpc = await service.set_rpc_access(healthy, enabled=True)
+    assert rpc.secret is not None
+
+    assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == healthy.user.id
+    with pytest.raises(DomainError) as caught:
+        await service.authenticate_rpc_secret("anything")
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+
 async def test_status_writes_enforce_self_admin_and_locked_rules(tmp_path: Path) -> None:
     _app, service = await make_service(tmp_path)
     admin = await create_admin(service)

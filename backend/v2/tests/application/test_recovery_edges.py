@@ -192,6 +192,31 @@ async def test_recovery_stop_success_and_failure_are_counted() -> None:
     assert result.uncertain == 1
 
 
+async def test_recovery_stops_run_outside_submission_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = FakeSubmissionBackend()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_stop(*, gid: str) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(backend, "stop", blocking_stop)
+    repository = Repository([], ["abc"])
+    recovery = service(repository, backend)
+    recovering = asyncio.create_task(recovery.recover_pending())
+    await started.wait()
+    try:
+        # stops 的网络停止期间锁必须空闲：create / retry 的提交路径不能被阻塞。
+        await asyncio.wait_for(recovery.submission_lock.acquire(), timeout=1)
+        recovery.submission_lock.release()
+    finally:
+        release.set()
+        report = await recovering
+    assert report.stopped == 1
+    assert repository.confirmed_stops == ["abc"]
+
+
 async def test_candidates_are_frozen_before_external_side_effects() -> None:
     first = submission()
     repository = Repository([first])

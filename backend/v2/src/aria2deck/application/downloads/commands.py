@@ -318,10 +318,19 @@ class DownloadCommandService:
                 if latest is None
                 else effective_task_status(latest.subscription_status, latest.attempt_status)
             )
+            owns_content = (
+                latest is not None
+                and latest.completed_content_id is not None
+                and await self.content_repository_factory(uow).find_user_file(
+                    user_id=user_id, content_id=latest.completed_content_id
+                )
+                is not None
+            )
             decision = decide_registration(
                 attempt_status=None if live is None else live.status,
                 subscription_status=subscription_status,
                 content_available=completed is not None,
+                owns_content=owns_content,
             )
             if decision.outcome is RegistrationOutcome.DUPLICATE:
                 existing_task = cast(DownloadRecord, latest)
@@ -641,39 +650,58 @@ class DownloadCommandService:
     ) -> list[DownloadWriteResult]:
         if not 1 <= len(task_ids) <= 1000:
             raise DomainError(ErrorCode.INVALID_INPUT, "每批必须包含 1 到 1000 个任务")
+        # 锁内只做状态变更：recover 的提交候选查询必须看到取消后的 CANCELLED，才不会把
+        # 已取消的 attempt 再提交给 aria2。网络停止与确认放锁外并发，aria2 不可达时不阻塞提交。
+        results: list[DownloadWriteResult | None] = [None] * len(task_ids)
+        pending_stops: list[tuple[int, CancellationResult]] = []
         async with self.submission_lock:
-            results: list[DownloadWriteResult] = []
-            for task_id in task_ids:
+            for index, task_id in enumerate(task_ids):
                 try:
-                    now_ms = self.clock_ms()
                     async with self.uow_factory() as uow:
                         cancellation = await self.repository_factory(uow).cancel_subscription(
-                            user_id=user_id, task_id=task_id, now_ms=now_ms
+                            user_id=user_id, task_id=task_id, now_ms=self.clock_ms()
                         )
-                    stop_confirmed = True
-                    if cancellation.stop_attempt:
-                        try:
-                            await self.backend.stop(gid=cancellation.gid)
-                        except DomainError:
-                            stop_confirmed = False
-                        async with self.uow_factory() as uow:
-                            repository = self.repository_factory(uow)
-                            if stop_confirmed:
-                                await repository.mark_stop_confirmed(cancellation.attempt_id)
-                            else:
-                                await repository.mark_stop_uncertain(cancellation.attempt_id)
-                    results.append(
-                        DownloadWriteResult(
-                            accepted=True, task_id=task_id, stop_confirmed=stop_confirmed
-                        )
-                    )
                 except DomainError as error:
-                    results.append(
-                        DownloadWriteResult(
-                            accepted=False,
-                            task_id=task_id,
-                            error_code=error.code.value,
-                            message=str(error),
-                        )
+                    results[index] = DownloadWriteResult(
+                        accepted=False,
+                        task_id=task_id,
+                        error_code=error.code.value,
+                        message=str(error),
                     )
-            return results
+                    continue
+                if cancellation.stop_attempt:
+                    pending_stops.append((index, cancellation))
+                else:
+                    results[index] = DownloadWriteResult(
+                        accepted=True, task_id=task_id, stop_confirmed=True
+                    )
+        finished = await asyncio.gather(
+            *(self._finish_cancellation(cancellation) for _, cancellation in pending_stops)
+        )
+        for (index, _cancellation), result in zip(pending_stops, finished, strict=True):
+            results[index] = result
+        return cast(list[DownloadWriteResult], results)
+
+    async def _finish_cancellation(self, cancellation: CancellationResult) -> DownloadWriteResult:
+        stop_confirmed = True
+        try:
+            try:
+                await self.backend.stop(gid=cancellation.gid)
+            except DomainError:
+                stop_confirmed = False
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                if stop_confirmed:
+                    await repository.mark_stop_confirmed(cancellation.attempt_id)
+                else:
+                    await repository.mark_stop_uncertain(cancellation.attempt_id)
+            return DownloadWriteResult(
+                accepted=True, task_id=cancellation.task_id, stop_confirmed=stop_confirmed
+            )
+        except DomainError as error:
+            return DownloadWriteResult(
+                accepted=False,
+                task_id=cancellation.task_id,
+                error_code=error.code.value,
+                message=str(error),
+            )
