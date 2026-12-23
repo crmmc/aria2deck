@@ -31,7 +31,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const userRef = useRef<UserResponse | null>(null);
   userRef.current = user;
-  const initSeq = useRef(0);
+  // 认证代数：initialize / login / logout 递增，refresh 用它丢弃慢到的旧会话响应。
+  const authSeq = useRef(0);
   const mountedRef = useRef(false);
 
   useEffect(() => {
@@ -44,7 +45,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   // 归档参考语义（§5.1）：初始化并行拉站点信息与 me；401 交给路由守卫跳登录，
   // 网络/服务器错误进入 error + 重试界面。
   const initialize = useCallback(async () => {
-    const seq = ++initSeq.current;
+    const seq = ++authSeq.current;
     setLoading(true);
     setError(null);
     // 站点信息不阻塞登录就绪（归档参考语义：标题后至，认证就绪独立判定）。
@@ -65,7 +66,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
         (caught: unknown) => ({ ok: false as const, caught }),
       );
     const userResult = await userPromise;
-    if (seq !== initSeq.current || !mountedRef.current) return;
+    if (seq !== authSeq.current || !mountedRef.current) return;
     if (userResult.ok) {
       setUser(userResult.me);
       setError(null);
@@ -106,11 +107,14 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
   /** 供已登录期间的会话刷新（如横幅重试）：网络瞬断不清用户。 */
   const refresh = useCallback(async () => {
+    const seq = authSeq.current;
     try {
-      const me = await api.get<UserResponse>("/api/v2/auth/me");
+      const me = await api.get<UserResponse>("/api/v2/auth/me", { skipUnauthorized: true });
+      if (seq !== authSeq.current || !mountedRef.current) return;
       setUser(me);
       setError(null);
     } catch (caught) {
+      if (seq !== authSeq.current || !mountedRef.current) return;
       if (caught instanceof ApiRequestError && caught.status === 0) return;
       if (caught instanceof ApiRequestError && caught.status === 401) {
         setUser(null);
@@ -121,6 +125,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
+    authSeq.current += 1;
     setUser(null);
     try {
       await api.post("/api/v2/auth/logout");
@@ -130,6 +135,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   }, []);
 
   const login = useCallback(async (username: string, password: string) => {
+    // 发请求前就换代：登录在途期间旧 refresh 的响应到达即丢弃，不闪现旧账号。
+    authSeq.current += 1;
     const me = await api.post<UserResponse>("/api/v2/auth/login", {
       username,
       password,
