@@ -16,6 +16,7 @@ from aria2deck.domain.quota import (
     release_reservation,
     reserve,
     visible_available_bytes,
+    visible_space,
 )
 
 
@@ -43,11 +44,31 @@ def test_zero_quota_and_exact_fit_are_explicit() -> None:
 
 @pytest.mark.parametrize(
     "values",
-    [(-1, 0, 0), (100, -1, 0), (100, 0, -1), (10, 8, 3)],
+    [(-1, 0, 0), (100, -1, 0), (100, 0, -1)],
 )
 def test_quota_account_rejects_invalid_or_drifted_values(values: tuple[int, int, int]) -> None:
     with pytest.raises(DomainError):
         Quota(*values)
+
+
+def test_overdraft_account_constructs_and_reports_zero_available() -> None:
+    account = Quota(10, 8, 3)
+    assert available_user_bytes(account) == 0
+    assert visible_available_bytes(account, machine_available_bytes=100) == 0
+
+
+def test_overdraft_account_rejects_growth_but_allows_shrink_and_owned_completion() -> None:
+    account = Quota(10, 8, 3)
+    with pytest.raises(DomainError) as caught:
+        reserve(account, 1, machine_available_bytes=100)
+    assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
+    with pytest.raises(DomainError) as caught:
+        complete_download(account, 3, content_size=3, already_owned=False)
+    assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
+    # 释放后仍超额：已拥有的内容不计费，预留照常缩减。
+    deep = Quota(10, 12, 3)
+    assert complete_download(deep, 1, content_size=99, already_owned=True) == Quota(10, 12, 2)
+    assert release_reservation(deep, 3) == Quota(10, 12, 0)
 
 
 def test_release_and_completion_move_the_same_reservation_exactly_once() -> None:
@@ -74,8 +95,7 @@ def test_completion_rejects_negative_content_size() -> None:
 
 def test_rebuild_uses_authoritative_files_and_active_reservations() -> None:
     assert rebuild_quota(100, [10, 20], [3, 4], [5]) == Quota(100, 30, 12)
-    with pytest.raises(DomainError):
-        rebuild_quota(10, [8], [3], [])
+    assert rebuild_quota(10, [8], [3], []) == Quota(10, 8, 3)
     with pytest.raises(DomainError):
         rebuild_quota(100, [-1], [], [])
 
@@ -157,5 +177,8 @@ def test_quota_inputs_reject_negative_reservation_and_machine_space() -> None:
         reserve(account, -1, machine_available_bytes=100)
     with pytest.raises(DomainError):
         visible_available_bytes(account, machine_available_bytes=-1)
+    with pytest.raises(DomainError) as caught:
+        visible_space(account, machine_available_bytes=-1)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
     with pytest.raises(DomainError):
         reserve(account, 0, machine_available_bytes=-1)

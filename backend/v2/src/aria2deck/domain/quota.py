@@ -17,12 +17,10 @@ class Quota:
     def __post_init__(self) -> None:
         if min(self.quota_bytes, self.used_bytes, self.reserved_bytes) < 0:
             raise DomainError(ErrorCode.INVALID_INPUT, "配额账目不能为负数")
-        if self.used_bytes + self.reserved_bytes > self.quota_bytes:
-            raise DomainError(ErrorCode.QUOTA_EXCEEDED, "配额账目已超过用户上限")
 
 
 def available_user_bytes(account: Quota) -> int:
-    return account.quota_bytes - account.used_bytes - account.reserved_bytes
+    return max(account.quota_bytes - account.used_bytes - account.reserved_bytes, 0)
 
 
 def visible_available_bytes(account: Quota, *, machine_available_bytes: int) -> int:
@@ -89,6 +87,11 @@ def complete_download(
     if content_size < 0:
         raise DomainError(ErrorCode.INVALID_INPUT, "内容大小不能为负数")
     without_reservation = release_reservation(account, reserved_bytes)
+    if not already_owned and (
+        without_reservation.used_bytes + content_size + without_reservation.reserved_bytes
+        > without_reservation.quota_bytes
+    ):
+        raise DomainError(ErrorCode.QUOTA_EXCEEDED, "用户配额不足")
     used = without_reservation.used_bytes + (0 if already_owned else content_size)
     return Quota(without_reservation.quota_bytes, used, without_reservation.reserved_bytes)
 

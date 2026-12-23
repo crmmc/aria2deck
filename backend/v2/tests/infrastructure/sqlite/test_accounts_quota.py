@@ -208,3 +208,24 @@ async def test_rebuild_recreates_a_missing_account_and_get_reads_it(
         quota = QuotaRepository(uow.connection)
         assert await quota.rebuild(user_id) == Quota(1000, 100, 40)
         assert await quota.get(user_id) == Quota(1000, 100, 40)
+
+
+async def test_get_and_rebuild_return_overdraft_account(database: SQLiteDatabase) -> None:
+    """used_bytes > quota_bytes 的账目可读、可按真实文件量重建，不再让读路径抛 409。"""
+    user_id = await create_user(database, quota=10)
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        content_id = await content.create_object(
+            kind="file", digest=HASH, size=15, storage_path="objects/a", now_ms=1
+        )
+        await content.add_user_file(
+            user_id=user_id, content_id=content_id, display_name="a", now_ms=1
+        )
+        await uow.connection.execute(
+            text("UPDATE quota_accounts SET used_bytes = 15 WHERE user_id = :id"),
+            {"id": user_id},
+        )
+        quota = QuotaRepository(uow.connection)
+        assert await quota.get(user_id) == Quota(10, 15, 0)
+        assert await AccountRepository(uow.connection).get_quota(user_id) == Quota(10, 15, 0)
+        assert await quota.rebuild(user_id) == Quota(10, 15, 0)

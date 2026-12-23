@@ -969,6 +969,30 @@ async def test_delete_user_file_tolerates_unclaimable_content(tmp_path: Path) ->
     assert record.deletion_state is ContentDeletionState.PENDING_DELETE
 
 
+async def test_delete_user_file_succeeds_while_account_still_overdraft(tmp_path: Path) -> None:
+    """删一个文件后仍超额：删除照常生效，账目按剩余文件量更新，事务不回滚。"""
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    await _seed_file(database, user_id, 1, payload=b"x" * 20)
+    _, small_file = await _seed_file(database, user_id, 2, payload=b"y" * 5)
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE users SET quota_bytes = 10 WHERE id = :id"), {"id": user_id}
+        )
+        await uow.connection.execute(
+            text("UPDATE quota_accounts SET used_bytes = 25 WHERE user_id = :id"), {"id": user_id}
+        )
+    _, commands, _ = _make_services(database, clock, FakeStore(tmp_path))
+
+    await commands.delete_user_file(user_id=user_id, file_id=small_file)
+
+    async with SQLiteUnitOfWork(database) as uow:
+        with pytest.raises(DomainError) as caught:
+            await ContentRepository(uow.connection).get_user_file(user_id=user_id, file_id=small_file)
+        assert caught.value.code is ErrorCode.NOT_FOUND
+        assert await QuotaRepository(uow.connection).get(user_id) == Quota(10, 20, 0)
+
+
 async def test_deletion_worker_skips_when_reference_reappears_between_steps(
     tmp_path: Path,
 ) -> None:
