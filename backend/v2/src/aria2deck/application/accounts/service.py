@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 2.0
 
+# 与 hash_password 同格式的固定假哈希：verify_password 对它会跑满 120000 次后返回 False。
+_DUMMY_PASSWORD_HASH = "pbkdf2_sha256" + "$120000$" + "0" * 32 + "$" + "0" * 64
+
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 RepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
 Sleep = Callable[[float], Awaitable[object]]
@@ -129,31 +132,51 @@ class AccountService:
 
     async def login(self, *, username: str, password_hash: str) -> LoginResult:
         validate_password_hash(password_hash)
+        async with self.read_factory() as read:
+            user = await self.repository_factory(read).find_user_by_username(username.strip())
+        verified = await asyncio.to_thread(self._verify_login, user, password_hash)
+        if verified is None:
+            raise _authentication_failed()
+        require_login_allowed(verified.status)
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
-            user = await repository.find_user_by_username(username.strip())
-            if user is None or user.pending_delete:
+            try:
+                current = await repository.get_user(verified.id)
+            except DomainError as error:
+                if error.code is not ErrorCode.NOT_FOUND:
+                    raise
+                raise _authentication_failed() from None
+            # 只读会话之后被标记删除或改过密码时，上面的校验结果已经失效。
+            generation_changed = current.credential_generation != verified.credential_generation
+            if current.pending_delete or generation_changed:
                 raise _authentication_failed()
-            # 冻结/锁定在密码校验之前给出专属 403；普通密码错误仍是通用 401。
-            require_login_allowed(user.status)
-            if not self.credentials.verify_password(password_hash, user.password_hash):
-                raise _authentication_failed()
-            await repository.revoke_user_sessions(user_id=user.id, now_ms=now_ms)
+            require_login_allowed(current.status)
+            await repository.revoke_user_sessions(user_id=current.id, now_ms=now_ms)
             self._publish_revocation(
-                SessionRevocation(user_id=user.id, reason=RevocationReason.LOGIN)
+                SessionRevocation(user_id=current.id, reason=RevocationReason.LOGIN)
             )
             raw_session_id = self.credentials.new_session_id()
             await repository.create_session(
                 session_id=self.credentials.digest_session(raw_session_id),
-                user_id=user.id,
-                credential_generation=user.credential_generation,
+                user_id=current.id,
+                credential_generation=current.credential_generation,
                 now_ms=now_ms,
                 expires_at_ms=now_ms + self.session_ttl_seconds * 1000,
             )
-            view = await self._view(repository, user)
-        self._publish_revocation(SessionRevocation(user_id=user.id, reason=RevocationReason.LOGIN))
+            view = await self._view(repository, current)
+        self._publish_revocation(SessionRevocation(user_id=current.id, reason=RevocationReason.LOGIN))
         return LoginResult(view, raw_session_id)
+
+    def _verify_login(self, user: User | None, password_hash: str) -> User | None:
+        """同步 PBKDF2，只交给线程池调用；密码正确返回该用户，否则返回 None。"""
+        if user is None or user.pending_delete:
+            # 不存在的用户名也对固定假哈希跑满一次，避免用耗时区分账户是否存在。
+            self.credentials.verify_password(password_hash, _DUMMY_PASSWORD_HASH)
+            return None
+        if not self.credentials.verify_password(password_hash, user.password_hash):
+            return None
+        return user
 
     async def logout(self, principal: Principal) -> None:
         require_session(principal.kind)
@@ -185,24 +208,29 @@ class AccountService:
         new_password_hash: str,
     ) -> str:
         require_session(principal.kind)
+        async with self.read_factory() as read:
+            user = await self.repository_factory(read).get_user(principal.user.id)
+        # 旧密码校验与新密码哈希都是 PBKDF2：先校验旧密码，通过后在线程池里生成新哈希，全程不持写锁。
+        old_matches = old_password_hash is not None and await asyncio.to_thread(
+            self.credentials.verify_password, old_password_hash, user.password_hash
+        )
+        validate_password_change(
+            is_initial=user.is_initial_password,
+            old_password_matches=old_matches,
+            new_password_hash=new_password_hash,
+        )
+        new_hash = await asyncio.to_thread(self.credentials.hash_password, new_password_hash)
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
-            user = await repository.get_user(principal.user.id)
-            old_matches = old_password_hash is not None and self.credentials.verify_password(
-                old_password_hash, user.password_hash
-            )
-            validate_password_change(
-                is_initial=user.is_initial_password,
-                old_password_matches=old_matches,
-                new_password_hash=new_password_hash,
-            )
+            current = await repository.get_user(user.id)
+            # 写事务内重读拿最新状态；只读会话之后若密码已被改，expected_generation 条件更新会落空。
             changed = await repository.change_password(
                 user_id=user.id,
                 expected_generation=user.credential_generation,
-                password_hash=self.credentials.hash_password(new_password_hash),
+                password_hash=new_hash,
                 is_initial_password=False,
-                status=user.status,
+                status=current.status,
                 now_ms=now_ms,
             )
             if not changed:
@@ -222,6 +250,13 @@ class AccountService:
         return raw_session_id
 
     async def ensure_initial_admin(self, *, password: str | None, required: bool) -> bool:
+        # 派生与哈希都是 PBKDF2，在开写事务前算好；password 为 None 时下面的事务不会走到建用户。
+        stored_hash = ""
+        if password is not None:
+            derived = await asyncio.to_thread(
+                self.credentials.derive_password_hash, username="admin", password=password
+            )
+            stored_hash = await asyncio.to_thread(self.credentials.hash_password, derived)
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
             if await repository.count_users():
@@ -239,9 +274,7 @@ class AccountService:
                 )
             await repository.create_user(
                 username="admin",
-                password_hash=self.credentials.hash_password(
-                    self.credentials.derive_password_hash(username="admin", password=password)
-                ),
+                password_hash=stored_hash,
                 is_admin=True,
                 is_initial_password=True,
                 quota_bytes=None,
@@ -260,6 +293,7 @@ class AccountService:
         quota_bytes: int | None,
     ) -> UserView:
         validate_password_hash(password_hash)
+        stored_hash = await asyncio.to_thread(self.credentials.hash_password, password_hash)
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
@@ -270,7 +304,7 @@ class AccountService:
                 self._require_admin(actor, Permission.MANAGE_USERS)
             user_id = await repository.create_user(
                 username=username,
-                password_hash=self.credentials.hash_password(password_hash),
+                password_hash=stored_hash,
                 is_admin=is_admin,
                 is_initial_password=is_initial_password,
                 quota_bytes=quota_bytes,
@@ -304,6 +338,13 @@ class AccountService:
     ) -> UserView:
         self._require_admin(principal, Permission.MANAGE_USERS)
         reason: RevocationReason | None = None
+        raw_password = changes.get("password_hash")
+        new_hash: str | None = None
+        if raw_password is not None:
+            validate_password_hash(str(raw_password))
+            new_hash = await asyncio.to_thread(
+                self.credentials.hash_password, str(raw_password)
+            )
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
             user = await repository.get_user(user_id)
@@ -315,15 +356,12 @@ class AccountService:
                 if raw_username is not None
                 else (user.username, user.username_key)
             )
-            raw_password = changes.get("password_hash")
             if raw_password is None and "is_initial_password" in changes:
                 raise DomainError(ErrorCode.INVALID_INPUT, "初始密码状态必须随新密码一起修改")
             ensure_username_change(
                 username_changed=username_key != user.username_key,
                 password_hash_supplied=raw_password is not None,
             )
-            if raw_password is not None:
-                validate_password_hash(str(raw_password))
             new_is_admin = bool(changes.get("is_admin", user.is_admin))
             ensure_user_role_change(
                 actor_id=principal.user.id,
@@ -363,7 +401,7 @@ class AccountService:
                 changed = await repository.change_password(
                     user_id=user.id,
                     expected_generation=user.credential_generation,
-                    password_hash=self.credentials.hash_password(str(raw_password)),
+                    password_hash=cast(str, new_hash),
                     is_initial_password=bool(changes.get("is_initial_password", True)),
                     status=status,
                     now_ms=now_ms,
@@ -415,21 +453,29 @@ class AccountService:
         """管理员随机重置：生成一次性密码，写入哈希并按状态表恢复账号，随后撤销旧会话。"""
         self._require_admin(principal, Permission.MANAGE_USERS)
         temporary_password = self.credentials.new_temporary_password()
+        async with self.read_factory() as read:
+            user = await self.repository_factory(read).get_user(user_id)
+            if user.pending_delete:
+                raise DomainError(ErrorCode.INVALID_STATE, "待删除用户不能重置密码")
+        derived = await asyncio.to_thread(
+            self.credentials.derive_password_hash,
+            username=user.username,
+            password=temporary_password,
+        )
+        new_hash = await asyncio.to_thread(self.credentials.hash_password, derived)
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
-            user = await repository.get_user(user_id)
-            if user.pending_delete:
+            # 写事务内复核：只读会话之后被标记删除的不能再重置，代数变化由条件更新拦下。
+            current = await repository.get_user(user_id)
+            if current.pending_delete:
                 raise DomainError(ErrorCode.INVALID_STATE, "待删除用户不能重置密码")
-            derived = self.credentials.derive_password_hash(
-                username=user.username, password=temporary_password
-            )
             changed = await repository.change_password(
                 user_id=user.id,
                 expected_generation=user.credential_generation,
-                password_hash=self.credentials.hash_password(derived),
+                password_hash=new_hash,
                 is_initial_password=True,
-                status=status_after_password_reset(user.status),
+                status=status_after_password_reset(current.status),
                 now_ms=now_ms,
             )
             if not changed:
