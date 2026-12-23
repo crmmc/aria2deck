@@ -11,7 +11,11 @@ from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
-from aria2deck.infrastructure.sqlite.schema import download_sources, task_subscriptions
+from aria2deck.infrastructure.sqlite.schema import (
+    download_attempts,
+    download_sources,
+    task_subscriptions,
+)
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
 from tests.api.test_download_writes import install_backend
@@ -222,6 +226,66 @@ def test_recreating_empty_source_rebuilds_payload_and_supports_new_retry(
                 ).one()
                 assert old_subscription.status == SubscriptionStatus.EXPIRED
                 assert old_subscription.display_name == "file"
+        finally:
+            await database.close()
+
+    asyncio.run(check())
+
+
+def test_history_delete_scrubs_source_credentials(
+    client: TestClient, settings: Settings
+) -> None:
+    # V22：删除历史后，不再被引用的来源 options 必须清空，明文 http-passwd 不得随库长期留存。
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    _, secret = seed_task(
+        settings, user_id=user_id, name="secret", subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED, created_at_ms=base,
+    )
+    _, kept = seed_task(
+        settings, user_id=user_id, name="kept", subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED, created_at_ms=base + 1,
+    )
+    options = '{"http-user":"alice","http-passwd":"hunter2"}'
+
+    async def plant() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as connection:
+                await connection.execute(update(download_sources).values(options_json=options))
+                await connection.commit()
+        finally:
+            await database.close()
+
+    asyncio.run(plant())
+    assert client.get("/api/v2/history").json()["total"] == 2
+    deleted = client.request("DELETE", "/api/v2/history", json={"task_ids": [secret]})
+    assert deleted.status_code == 200
+    assert [item["accepted"] for item in deleted.json()["items"]] == [True]
+    history = client.get("/api/v2/history").json()
+    assert history["total"] == 1
+    assert [(item["id"], item["name"]) for item in history["items"]] == [(kept, "kept")]
+
+    async def check() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as connection:
+                scrubbed, untouched = (
+                    await connection.execute(
+                        select(download_sources.c.options_json, download_sources.c.detached_at_ms)
+                        .join(
+                            download_attempts,
+                            download_attempts.c.source_id == download_sources.c.id,
+                        )
+                        .order_by(download_attempts.c.id)
+                    )
+                ).all()
+                assert scrubbed.options_json == "{}"
+                assert scrubbed.detached_at_ms is not None
+                assert untouched.options_json == options
+                assert untouched.detached_at_ms is None
         finally:
             await database.close()
 

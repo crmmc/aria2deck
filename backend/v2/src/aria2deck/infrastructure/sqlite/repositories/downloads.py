@@ -678,6 +678,7 @@ class DownloadRepository:
         await self.connection.execute(
             delete(task_subscriptions).where(task_subscriptions.c.user_id == user_id)
         )
+        await self.detach_unused_sources(now_ms=now_ms)
 
 
     @staticmethod
@@ -1033,7 +1034,6 @@ class DownloadRepository:
         )
         result = await self.connection.execute(
             update(download_sources)
-            .where(attempts_for_source.exists())
             .where(~live_history.exists())
             .where(download_sources.c.detached_at_ms.is_(None))
             .values(

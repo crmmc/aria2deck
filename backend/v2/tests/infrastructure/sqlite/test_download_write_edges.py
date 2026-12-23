@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from sqlalchemy import text, update
 
@@ -434,3 +436,125 @@ async def test_admission_max_task_size_zero_disables_the_limit(
             now_ms=2,
         )
         assert failure is None
+
+
+# --- 回归（V22）：删掉最后一条历史后，来源的载荷与含凭据的 options 必须清空 ---
+# --- 修复前 detach_unused_sources 要求来源至少剩一行带订阅的尝试，订阅删光后条件恒假。 ---
+CREDENTIALS = {"http-user": "alice", "http-passwd": "hunter2"}
+
+
+async def failed_history_with_credentials(
+    database: SQLiteDatabase,
+    *,
+    kind: str = "http",
+    payload_json: str = '{"uri":"https://example.com/private"}',
+) -> tuple[int, int]:
+    """V22 夹具：一条 FAILED 历史，来源 options 带明文 http-passwd。返回 (user_id, attempt_id)。"""
+    user_id = await create_user(database)
+    attempt_id = await make_attempt(database, user_id=user_id, status=AttemptStatus.FAILED)
+    async with SQLiteUnitOfWork(database) as uow:
+        source_id = (await DownloadRepository(uow.connection).get_source_for_attempt(attempt_id)).id
+        await uow.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == source_id)
+            .values(
+                kind=kind,
+                payload_json=payload_json,
+                options_json=json.dumps(CREDENTIALS),
+                selected_file_indexes_json="[1]" if kind == "torrent" else None,
+            )
+        )
+    return user_id, attempt_id
+
+
+async def assert_detached(database: SQLiteDatabase, attempt_id: int, now_ms: int) -> None:
+    async with SQLiteUnitOfWork(database) as uow:
+        source = await DownloadRepository(uow.connection).get_source_for_attempt(attempt_id)
+    assert source.options == {}
+    assert source.payload == {}
+    assert source.selected_file_indexes is None
+    assert source.detached_at_ms == now_ms
+
+
+@pytest.mark.parametrize(
+    "kind, payload_json",
+    [("http", '{"uri":"https://example.com/private"}'), ("torrent", '{"torrent":"YWQ="}')],
+)
+async def test_delete_history_detaches_source_when_last_subscription_goes(
+    database: SQLiteDatabase, kind: str, payload_json: str
+) -> None:
+    user_id, attempt_id = await failed_history_with_credentials(
+        database, kind=kind, payload_json=payload_json
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        deleted = await DownloadRepository(uow.connection).delete_history(
+            user_id=user_id, task_id=1, now_ms=7
+        )
+    assert deleted is True
+    await assert_detached(database, attempt_id, 7)
+
+
+async def test_clear_history_detaches_source(database: SQLiteDatabase) -> None:
+    user_id, attempt_id = await failed_history_with_credentials(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        cleared = await DownloadRepository(uow.connection).clear_history(
+            user_id=user_id, now_ms=7
+        )
+    assert cleared == 1
+    await assert_detached(database, attempt_id, 7)
+
+
+async def test_cleanup_user_detaches_orphan_sources(database: SQLiteDatabase) -> None:
+    user_id, attempt_id = await failed_history_with_credentials(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        await DownloadRepository(uow.connection).cleanup_user(user_id=user_id, now_ms=7)
+    await assert_detached(database, attempt_id, 7)
+
+
+async def test_delete_history_keeps_source_while_other_user_history_exists(
+    database: SQLiteDatabase,
+) -> None:
+    alice, attempt_id = await failed_history_with_credentials(database)
+    bob = await create_user(database, username="bob", admin=False)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        bob_task = await repository.create_subscription(
+            attempt_id=attempt_id,
+            user_id=bob,
+            reserved_bytes=0,
+            display_name="file",
+            display_uri=None,
+            status=SubscriptionStatus.FAILED,
+            now_ms=2,
+        )
+        deleted = await repository.delete_history(user_id=alice, task_id=1, now_ms=7)
+        kept = await repository.get_source_for_attempt(attempt_id)
+    assert deleted is True
+    assert kept.options == CREDENTIALS
+    assert kept.detached_at_ms is None
+    async with SQLiteUnitOfWork(database) as uow:
+        deleted = await DownloadRepository(uow.connection).delete_history(
+            user_id=bob, task_id=bob_task, now_ms=8
+        )
+    assert deleted is True
+    await assert_detached(database, attempt_id, 8)
+
+
+async def test_delete_history_keeps_source_while_live_attempt_exists(
+    database: SQLiteDatabase,
+) -> None:
+    user_id, attempt_id = await failed_history_with_credentials(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        source_id = (await repository.get_source_for_attempt(attempt_id)).id
+        retry_id = await repository.create_attempt(
+            source_id=source_id, resource_key="http:key", gid="fedcba9876543210", now_ms=2
+        )
+        await repository.create_subscription(
+            attempt_id=retry_id, user_id=user_id, reserved_bytes=0, display_name="file", display_uri=None, now_ms=2
+        )
+        deleted = await repository.delete_history(user_id=user_id, task_id=1, now_ms=7)
+        kept = await repository.get_source(source_id)
+    assert deleted is True
+    assert kept.options == CREDENTIALS
+    assert kept.detached_at_ms is None
