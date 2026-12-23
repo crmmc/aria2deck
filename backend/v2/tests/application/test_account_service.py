@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import TracebackType
 
@@ -13,7 +15,7 @@ from aria2deck.api.settings import public_site_info, update_settings
 from aria2deck.application.accounts.models import Principal
 from aria2deck.application.accounts.service import AccountService
 from aria2deck.application.ports import RevocationReason, SessionRevocation
-from aria2deck.domain.accounts import AccountStatus, CredentialKind
+from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
@@ -312,7 +314,7 @@ async def set_status(service: AccountService, user_id: int, status: AccountStatu
         )
 
 
-async def test_login_gates_frozen_and_locked_before_the_password_check(tmp_path: Path) -> None:
+async def test_login_gates_frozen_and_locked_after_the_password_check(tmp_path: Path) -> None:
     _app, service = await make_service(tmp_path)
     admin = await create_admin(service)
     user = await service.create_user(
@@ -325,21 +327,181 @@ async def test_login_gates_frozen_and_locked_before_the_password_check(tmp_path:
     )
 
     await set_status(service, user.user.id, AccountStatus.FROZEN)
-    for candidate in (OTHER_PASSWORD, THIRD_PASSWORD):
-        with pytest.raises(DomainError) as caught:
-            await service.login(username="user", password_hash=candidate)
-        assert caught.value.code is ErrorCode.ACCOUNT_FROZEN
-        assert str(caught.value) == "该用户已冻结，详情请联系管理员"
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.ACCOUNT_FROZEN
+    assert str(caught.value) == "该用户已冻结，详情请联系管理员"
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=THIRD_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
     await set_status(service, user.user.id, AccountStatus.LOCKED)
     with pytest.raises(DomainError) as caught:
         await service.login(username="user", password_hash=OTHER_PASSWORD)
     assert caught.value.code is ErrorCode.ACCOUNT_LOCKED
     assert str(caught.value) == "该用户已锁定，请联系管理员轮换新的密码"
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=THIRD_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
     with pytest.raises(DomainError) as caught:
         await service.login(username="missing", password_hash=OTHER_PASSWORD)
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+
+def _inject_after_read_phase(
+    monkeypatch: pytest.MonkeyPatch,
+    service: AccountService,
+    mutate: Callable[[], Awaitable[object]],
+) -> list[bool]:
+    """在只读会话归还连接之后、进入密码校验与写事务之前注入一次并发写入。"""
+    fired: list[bool] = []
+    real_read_factory = service.read_factory
+
+    @asynccontextmanager
+    async def hooked_read() -> AsyncIterator[object]:
+        async with real_read_factory() as read:
+            yield read
+        await mutate()
+        fired.append(True)
+
+    monkeypatch.setattr(service, "read_factory", hooked_read)
+    return fired
+
+
+def _another_service(service: AccountService) -> AccountService:
+    return AccountService(
+        uow_factory=service.uow_factory,
+        read_factory=service.read_factory,
+        repository_factory=service.repository_factory,
+        credentials=service.credentials,
+        clock_ms=service.clock_ms,
+        session_ttl_seconds=service.session_ttl_seconds,
+        cleanup_ports=service.cleanup_ports,
+        revocation_bus=service.revocation_bus,
+        sleep=service.sleep,
+        poll_interval_seconds=service.poll_interval_seconds,
+    )
+
+
+async def test_login_rejects_password_changed_after_the_read_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    # 在挂钩子前构造另一服务实例，避免它的只读阶段再次触发注入。
+    other = _another_service(service)
+    user_principal = await current_principal(service, view.user.id)
+
+    async def concurrent_change() -> None:
+        await other.change_password(
+            user_principal, old_password_hash=OTHER_PASSWORD, new_password_hash=THIRD_PASSWORD
+        )
+
+    fired = _inject_after_read_phase(monkeypatch, service, concurrent_change)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert fired == [True]
+
+
+async def test_login_rejects_frozen_after_the_read_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    other = _another_service(service)
+
+    async def concurrent_freeze() -> None:
+        await other.update_user(admin, user_id=view.user.id, changes={"status": "frozen"})
+
+    fired = _inject_after_read_phase(monkeypatch, service, concurrent_freeze)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.ACCOUNT_FROZEN
+    assert str(caught.value) == "该用户已冻结，详情请联系管理员"
+    assert fired == [True]
+
+
+async def test_login_rejects_pending_delete_user_even_with_the_correct_password(
+    tmp_path: Path,
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    await service.delete_user(admin, user_id=view.user.id)
+
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+
+@pytest.mark.parametrize("scenario", ["marked_pending_delete", "hard_deleted"])
+async def test_login_rejects_user_removed_after_the_read_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    other = _another_service(service)
+
+    async def concurrent_remove() -> None:
+        await other.delete_user(admin, user_id=view.user.id)
+        if scenario == "hard_deleted":
+            async with other.uow_factory() as uow:
+                assert await other.repository_factory(uow).hard_delete_user(view.user.id)
+
+    fired = _inject_after_read_phase(monkeypatch, service, concurrent_remove)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert fired == [True]
+
+
+async def test_login_propagates_unexpected_repository_errors_during_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """写事务内复核只把「用户已不存在」转成 401，其它仓储错误原样冒出。"""
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+
+    async def broken_get_user(self: AccountRepository, user_id: int) -> User:
+        raise DomainError(ErrorCode.INVALID_STATE, "模拟仓储读取失败")
+
+    monkeypatch.setattr(AccountRepository, "get_user", broken_get_user)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="admin", password_hash=PASSWORD)
+    assert caught.value.code is ErrorCode.INVALID_STATE
 
 
 async def test_freeze_revokes_sessions_publishes_and_blocks_session_api_token_and_rpc(
@@ -602,6 +764,31 @@ async def test_reset_password_rejects_non_admin_missing_and_pending_targets(tmp_
     with pytest.raises(DomainError) as caught:
         await service.reset_password(admin, user_id=view.user.id)
     assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+async def test_reset_password_rejects_pending_delete_marked_after_the_read_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    other = _another_service(service)
+
+    async def concurrent_delete() -> None:
+        await other.delete_user(admin, user_id=view.user.id)
+
+    fired = _inject_after_read_phase(monkeypatch, service, concurrent_delete)
+    with pytest.raises(DomainError) as caught:
+        await service.reset_password(admin, user_id=view.user.id)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert fired == [True]
 
 
 async def test_stale_generation_blocks_reset_and_manual_password_write(
