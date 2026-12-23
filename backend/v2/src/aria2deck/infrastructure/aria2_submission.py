@@ -392,6 +392,10 @@ class Aria2SubmissionClient:
                 for index in range(len(raw_uris))
             ]
             options["out"] = source.display_name
+            if isinstance(source.options.get("max-connection-per-server"), int):
+                options["max-connection-per-server"] = str(
+                    source.options["max-connection-per-server"]
+                )
             capability = self.credentials.sign_download_fetch(
                 attempt_id=submission.attempt_id, source_index=0
             )

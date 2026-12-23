@@ -810,3 +810,52 @@ def test_prepare_uri_download_carries_allow_rename_without_persisting_it() -> No
     with pytest.raises(DomainError) as caught:
         prepare_uri_download("https://example.com/policy.bin", {"allow_rename": "yes"})
     assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+async def test_case_variant_attaches_completed_attempt(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+        from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+        from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other",
+                password_hash="cd" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=None,
+                now_ms=1,
+            )
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("http://Example.com/a.zip")]
+        )
+        async with service.uow_factory() as uow:
+            downloads = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file",
+                digest="ab" * 32,
+                size=10,
+                storage_path="objects/a.zip",
+                now_ms=2,
+            )
+            attempt = await downloads.get_attempt(created[0].attempt_id)
+            await downloads.begin_completion(
+                attempt.id, expected_gid=attempt.gid, content_id=content_id, now_ms=2
+            )
+            await downloads.finalize_completion(
+                attempt.id, expected_gid=attempt.gid, now_ms=2
+            )
+
+        attached = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("http://example.com/a.zip")]
+        )
+        assert attached[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert attached[0].attempt_id == created[0].attempt_id
+        assert len(backend.submit_calls) == 1
+        async with service.uow_factory() as uow:
+            assert (
+                await ContentRepository(uow.connection).find_user_file(
+                    user_id=other_id, content_id=content_id
+                )
+            ) is not None
