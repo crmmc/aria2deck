@@ -22,6 +22,10 @@ export type RateLimitKey =
 export const RATE_LIMIT_MIN = 1;
 export const RATE_LIMIT_MAX = 1_000_000;
 
+/** 与后端 domain/settings.py:10 的 SECRET_MASK 对应，只有精确相等才表示掩码。 */
+// shortcut: 真实 Secret 恰为 ******** 时会被当作掩码而不提交（后端同样剔除），后端支持清空 Secret 或调整掩码语义时再处理。
+export const ARIA2_SECRET_MASK = "********";
+
 export interface RateLimitField {
   id: string;
   key: RateLimitKey;
@@ -311,7 +315,7 @@ export function buildUpdatePayload(form: SettingsForm): PayloadResult {
   payload.aria2_rpc_url = form.aria2RpcUrl.trim();
   // 掩码/留空都不提交，避免覆盖真实 Secret；V2 无清空语义（C06）。
   const secret = form.aria2RpcSecret.trim();
-  if (secret !== "" && !secret.startsWith("*")) payload.aria2_rpc_secret = secret;
+  if (secret !== "" && secret !== ARIA2_SECRET_MASK) payload.aria2_rpc_secret = secret;
 
   const btStop = parseIntInRange(form.aria2BtStopTimeoutSeconds, "BT 停止超时", 1, 604800);
   if (btStop.error !== null) return { ok: false, error: btStop.error };
