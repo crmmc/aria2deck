@@ -144,9 +144,13 @@ class DiskAdmissionQueue:
             outcomes.append(EnqueueOutcome(entry.storage_path, True, QueueState.QUEUED))
         return outcomes
 
-    def claim_next(self, *, now_ms: int) -> QueueEntry | None:
+    def claim_next(
+        self, *, now_ms: int, skip: Callable[[str], bool] | None = None
+    ) -> QueueEntry | None:
         for entry in self._items.values():
             if entry.state is not QueueState.QUEUED:
+                continue
+            if skip is not None and skip(entry.storage_path):
                 continue
             entry.state = QueueState.RUNNING
             entry.started_at_ms = now_ms
@@ -218,6 +222,12 @@ class DiskOrphanStore(Protocol):
     async def stat_canonical(self, storage_path: str) -> CanonicalEntry: ...
 
     async def physical_delete(self, storage_path: str) -> None: ...
+
+    def mark_deleting(self, storage_path: str) -> None: ...
+
+    def unmark_deleting(self, storage_path: str) -> None: ...
+
+    def is_deleting(self, storage_path: str) -> bool: ...
 
 
 class VerifiedDiskStore(DiskOrphanStore, Protocol):
@@ -371,17 +381,20 @@ class DiskOrphanService:
                 storage_path, False, error_code=error.code.value, message=str(error)
             )
         try:
-            # 事务内复核「仍无登记行」，防止判定与删字节之间被并发登记插队。
+            # 复核与打标记在同一写事务提交前完成，提交后锁外删字节，finally 必解除标记。
             async with self.uow_factory() as uow:
                 repository = self.repository_factory(uow)
                 if await repository.find_by_storage_path(storage_path) is not None:
                     raise DomainError(
                         ErrorCode.CONTENT_BUSY, "该路径已登记入库，请在存储管理页删除"
                     )
-                await self.store.physical_delete(storage_path)
+                self.store.mark_deleting(storage_path)
+            await self.store.physical_delete(storage_path)
         except DomainError as error:
             return DeleteOutcome(
                 storage_path, False, error_code=error.code.value, message=str(error)
             )
+        finally:
+            self.store.unmark_deleting(storage_path)
         self.queue.remove(storage_path)
         return DeleteOutcome(storage_path, True, mode="immediate", freed_bytes=measured.size)

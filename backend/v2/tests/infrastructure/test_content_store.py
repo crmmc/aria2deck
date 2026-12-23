@@ -1011,6 +1011,77 @@ async def test_verify_canonical_rejects_unsafe_directory_contents(
     assert caught.value.code is expected_code
 
 
+async def test_install_refuses_to_reuse_a_path_being_deleted(tmp_path: Path) -> None:
+    store = DownloadContentStore(tmp_path)
+    entries = manifest(("file.bin", 3))
+
+    def write_source() -> Path:
+        source = tmp_path / "1"
+        source.mkdir(exist_ok=True)
+        target = source / "file.bin"
+        target.write_bytes(b"abc")
+        return target
+
+    write_source()
+    preparation = await store.collect(1, entries)
+    await store.install(1, preparation, entries)
+    canonical = tmp_path / preparation.storage_path
+    assert canonical.read_bytes() == b"abc"
+
+    source_file = write_source()
+    store.mark_deleting(preparation.storage_path)
+    assert store.is_deleting(preparation.storage_path) is True
+
+    with pytest.raises(DomainError) as caught:
+        await store.install(1, preparation, entries)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert str(caught.value) == "目标正在删除，稍后重试"
+    assert canonical.read_bytes() == b"abc", "命中删除标记时目标字节不能被改动"
+    assert source_file.read_bytes() == b"abc", "拒绝复用时不得搬走源文件"
+
+    store.unmark_deleting(preparation.storage_path)
+    assert store.is_deleting(preparation.storage_path) is False
+    canonical.unlink()
+    await store.install(1, preparation, entries)
+    assert canonical.read_bytes() == b"abc", "解除标记并清除残留后应从暂存目录重新安装"
+    assert not source_file.exists()
+
+
+async def test_install_prepared_refuses_to_reuse_a_canonical_being_deleted(
+    tmp_path: Path,
+) -> None:
+    store = DownloadContentStore(tmp_path)
+    digest = hashlib.sha256(b"abc").hexdigest()
+    canonical_path = f"objects/file-{digest}"
+
+    def write_prepared() -> Path:
+        source_dir = tmp_path / "packs"
+        source_dir.mkdir(exist_ok=True)
+        source = source_dir / "out.bin"
+        source.write_bytes(b"abc")
+        return source
+
+    write_prepared()
+    first = await store.install_prepared("packs/out.bin", digest)
+    assert first.created_by_this_attempt is True
+    canonical = tmp_path / canonical_path
+
+    source = write_prepared()
+    store.mark_deleting(canonical_path)
+    with pytest.raises(DomainError) as caught:
+        await store.install_prepared("packs/out.bin", digest)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert str(caught.value) == "目标正在删除，稍后重试"
+    assert canonical.read_bytes() == b"abc"
+    assert source.exists(), "规范位删除中不得清理打包源文件"
+
+    store.unmark_deleting(canonical_path)
+    reused = await store.install_prepared("packs/out.bin", digest)
+    assert reused.created_by_this_attempt is False
+    assert canonical.read_bytes() == b"abc"
+    assert not source.exists()
+
+
 def test_ingestion_has_a_single_manifest_driven_entry_point() -> None:
     """单一路径锚定：入库只能“读清单 → collect/install”，没有扫磁盘发现内容的退路。"""
     from aria2deck.application.downloads.lifecycle import ContentStore

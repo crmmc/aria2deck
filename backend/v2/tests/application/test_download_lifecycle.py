@@ -17,6 +17,7 @@ from sqlalchemy import select, text
 from aria2deck.application.downloads.broadcast import TaskBroadcast
 from aria2deck.application.downloads.lifecycle import DownloadLifecycleService
 from aria2deck.application.downloads.models import (
+    ContentPreparation,
     DownloadObservation,
     ManifestEntry,
     ObservedFile,
@@ -584,6 +585,53 @@ async def test_missing_manifest_is_restored_from_a_fresh_snapshot(tmp_path: Path
         assert quota.used_bytes == 3
         assert quota.reserved_bytes == 0
         assert await read_manifest(state) == (ManifestEntry("file.bin", 3),)
+
+
+async def test_ingestion_retries_after_install_hits_deleting_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        state.backend.snapshots[GID] = observation(
+            status="complete", completed=3, files=manifest_files(("file.bin", 3))
+        )
+        async with SQLiteUnitOfWork(state.database) as uow:
+            await DownloadRepository(uow.connection).start_ingestion(
+                state.attempt_id, expected_gid=GID, now_ms=100
+            )
+
+        real_install = state.store.install
+        install_calls = 0
+
+        async def flaky_install(
+            attempt_id: int,
+            expected: ContentPreparation,
+            manifest: tuple[ManifestEntry, ...],
+        ) -> None:
+            nonlocal install_calls
+            install_calls += 1
+            if install_calls == 1:
+                raise DomainError(ErrorCode.INVALID_STATE, "目标正在删除，稍后重试")
+            await real_install(attempt_id, expected, manifest)
+
+        monkeypatch.setattr(state.store, "install", flaky_install)
+
+        assert await state.lifecycle.recover_ingestions() is False
+        attempt, task, _ = await read(state)
+        assert attempt.status is not AttemptStatus.COMPLETED, "首次命中删除标记不得完成入库"
+        assert attempt.status is not AttemptStatus.FAILED, "未到入库超时不得判死"
+        assert task.subscription_status is not SubscriptionStatus.COMPLETED
+        claimed_content_id = attempt.completed_content_id
+        assert claimed_content_id is not None
+
+        assert await state.lifecycle.recover_ingestions() is True
+        attempt, task, _ = await read(state)
+        assert install_calls == 2
+        assert attempt.completed_content_id == claimed_content_id
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        canonical = state.root / f"objects/file-{hashlib.sha256(b'abc').hexdigest()}"
+        assert canonical.read_bytes() == b"abc"
 
 
 async def test_manifest_unavailable_keeps_files_releases_quota_and_broadcasts(
