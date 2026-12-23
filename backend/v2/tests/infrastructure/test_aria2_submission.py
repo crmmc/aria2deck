@@ -910,7 +910,8 @@ async def test_empty_submission_does_not_call_network(tmp_path: Path) -> None:
     [
         [],
         [["other"]],
-        [{"faultCode": "bad"}],
+        [{"code": "bad"}],
+        [{"faultCode": 1}],
         ["bad"],
     ],
 )
@@ -930,12 +931,33 @@ async def test_malformed_multicall_results_are_uncertain(
 async def test_definite_multicall_fault_is_item_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = make_client(tmp_path)
     async def fake_call(*args: object, **kwargs: object) -> object:
-        return [{"faultCode": 1}]
+        return [{"code": 1, "message": "x"}]
 
     monkeypatch.setattr(client, "_call", fake_call)
     replies = await client.submit_many([submission("magnet", "0000000000000001")], trackers=())
     assert replies[0].accepted is False
     assert replies[0].error_code == "aria2_1"
+
+
+async def test_jsonrpc_item_fault_maps_to_per_item_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = make_client(tmp_path)
+    items = [submission("http", "0000000000000001"), submission("http", "0000000000000002")]
+
+    async def fake_call(*args: object, **kwargs: object) -> object:
+        return [{"code": 1, "message": "GID is already used"}, ["0000000000000002"]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
+        replies = await client.submit_many(items, trackers=())
+
+    assert [(reply.accepted, reply.error_code, reply.gid) for reply in replies] == [
+        (False, "aria2_1", None),
+        (True, None, "0000000000000002"),
+    ]
+    assert "0000000000000001" in caplog.text
+    assert "GID is already used" in caplog.text
 
 
 @pytest.mark.parametrize(

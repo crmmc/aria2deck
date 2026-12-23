@@ -839,6 +839,7 @@ class DownloadRepository:
             update(download_attempts)
             .where(download_attempts.c.id == attempt_id)
             .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+            .where(download_attempts.c.submission_state != "submitted")
             .values(submission_state="uncertain")
         )
 
