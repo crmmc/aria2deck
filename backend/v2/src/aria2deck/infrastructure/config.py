@@ -64,6 +64,12 @@ class Settings:
         database_value = env.get("ARIA2DECK_DATABASE_PATH")
         if database_value is not None and not database_value.strip():
             raise DomainError(ErrorCode.CONFIGURATION_INVALID, "V2 数据库路径不能为空")
+        download_value = env.get("ARIA2DECK_DOWNLOAD_DIR")
+        if download_value is not None and not download_value.strip():
+            raise DomainError(ErrorCode.CONFIGURATION_INVALID, "下载目录不能为空")
+        static_value = env.get("ARIA2DECK_STATIC_DIR")
+        if static_value is not None and not static_value.strip():
+            raise DomainError(ErrorCode.CONFIGURATION_INVALID, "静态站点目录不能为空")
         debug = env.get("ARIA2DECK_DEBUG", "false").lower() == "true"
         share_secret = env.get("ARIA2DECK_SHARE_JWT_SECRET")
         pepper = env.get("ARIA2DECK_CREDENTIAL_PEPPER")
@@ -111,9 +117,9 @@ class Settings:
                 else data_directory / "v2.db"
             ),
             download_directory=Path(
-                env.get("ARIA2DECK_DOWNLOAD_DIR", str(data_directory / "downloads"))
+                download_value if download_value is not None else data_directory / "downloads"
             ).expanduser(),
-            static_directory=Path(env.get("ARIA2DECK_STATIC_DIR", "static")),
+            static_directory=Path(static_value if static_value is not None else "static"),
             debug=debug,
             aria2_rpc_url=aria2_rpc_url,
             internal_base_url=internal_base_url,

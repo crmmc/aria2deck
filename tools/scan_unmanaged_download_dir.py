@@ -2,10 +2,10 @@
 """Scan files under Aria2Deck download_dir that are outside managed layout.
 
 Managed layout (not reported as unmanaged):
-  <download_dir>/store/**
-  <download_dir>/downloading/<digits>/
-  <download_dir>/downloading/pack_<digits>/
-  <download_dir>/.aria2deck-write-test
+  <download_dir>/objects/**
+  <download_dir>/.ingest/**
+  <download_dir>/packs/**
+  <download_dir>/<digits>/**
 
 Everything else under download_dir is treated as unmanaged and printed as a
 tree with human-readable sizes at every level.
@@ -21,9 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TASK_DIR_RE = re.compile(r"^\d+$")
-PACK_DIR_RE = re.compile(r"^pack_\d+$")
-MANAGED_ROOT_DIRS = frozenset({"store", "downloading"})
-KNOWN_ROOT_FILES = frozenset({".aria2deck-write-test"})
+MANAGED_ROOT_DIRS = frozenset({"objects", ".ingest", "packs"})
 
 
 @dataclass
@@ -68,16 +66,8 @@ def resolve_download_dir(cli_value: str | None) -> Path:
     return path
 
 
-def is_managed_downloading_entry(name: str) -> bool:
-    return bool(TASK_DIR_RE.fullmatch(name) or PACK_DIR_RE.fullmatch(name))
-
-
 def is_managed_root_entry(name: str, is_dir: bool) -> bool:
-    if is_dir and name in MANAGED_ROOT_DIRS:
-        return True
-    if not is_dir and name in KNOWN_ROOT_FILES:
-        return True
-    return False
+    return is_dir and (name in MANAGED_ROOT_DIRS or bool(TASK_DIR_RE.fullmatch(name)))
 
 
 def entry_size(path: Path) -> int:
@@ -90,7 +80,7 @@ def entry_size(path: Path) -> int:
 def build_unmanaged_tree(root: Path) -> Node:
     root_node = Node(name=str(root), path=root, is_dir=True)
 
-    def walk_unmanaged(directory: Path, parent: Node, *, under_downloading: bool) -> int:
+    def walk_unmanaged(directory: Path, parent: Node) -> int:
         total = 0
         try:
             entries = sorted(
@@ -109,30 +99,13 @@ def build_unmanaged_tree(root: Path) -> Node:
                 print(f"警告: 无法访问 {entry}: {exc}", file=sys.stderr)
                 continue
 
-            # Root-level managed zones.
+            # Root-level managed zones are fully skipped.
             if directory == root and is_managed_root_entry(entry.name, is_dir):
-                if entry.name == "downloading" and is_dir:
-                    # Enter downloading, but only keep unmanaged children.
-                    child = Node(name=entry.name, path=entry, is_dir=True)
-                    child_size = walk_unmanaged(
-                        entry, child, under_downloading=True
-                    )
-                    if child.children:
-                        child.size = child_size
-                        parent.children.append(child)
-                        total += child_size
-                # store/ and known probe file are fully skipped.
-                continue
-
-            # Inside downloading/: numeric task dirs and pack_* are managed.
-            if under_downloading and is_managed_downloading_entry(entry.name):
                 continue
 
             if is_dir:
                 child = Node(name=entry.name, path=entry, is_dir=True)
-                child_size = walk_unmanaged(
-                    entry, child, under_downloading=False
-                )
+                child_size = walk_unmanaged(entry, child)
                 child.size = child_size
                 parent.children.append(child)
                 total += child_size
@@ -152,7 +125,7 @@ def build_unmanaged_tree(root: Path) -> Node:
 
         return total
 
-    root_node.size = walk_unmanaged(root, root_node, under_downloading=False)
+    root_node.size = walk_unmanaged(root, root_node)
     return root_node
 
 
@@ -235,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         f"total_size={human_size(tree.size)} ({tree.size} bytes)"
     )
     print(
-        "说明: store/** 与 downloading/<id|pack_id>/ 视为系统管理布局，"
+        "说明: objects/**、.ingest/**、packs/** 与根层纯数字任务目录视为系统管理布局，"
         "不在本扫描结果中列出。"
     )
 

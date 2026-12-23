@@ -190,6 +190,32 @@ async def test_oversized_line_cannot_stall_tail(tmp_path: Path) -> None:
     assert tail.records[0].timestamp == STAMP + 1
 
 
+async def test_v48_backward_paging_crosses_oversized_line(tmp_path: Path) -> None:
+    path = _current(tmp_path)
+    # 前缀需大于 2 × READ_LIMIT − 超长行长，四次翻页才都落在文件内部。
+    prefix = b"".join(_line(index) for index in range(3200))
+
+    def fill(attempt: int, size: int) -> bytes:
+        head = f"{STAMP + attempt} INFO ".encode()
+        return head + b"p" * (size - len(head) - 1) + b"\n"
+
+    oversized = fill(10000, 300 * 1024)
+    block = fill(20000, 1454) + fill(20001, 1310) * 199
+    assert len(block) == READ_LIMIT
+    path.write_bytes(prefix + oversized + block)
+    service = LogService(MonitoringLogs(tmp_path))
+    page = await service.query("app")
+    timestamps = set()
+    for _ in range(4):
+        before = page.before
+        assert before is not None
+        page = await service.query("app", before=before)
+        assert page.before != before
+        timestamps.update(record.timestamp for record in page.records)
+    assert page.before is not None
+    assert {STAMP + 20000, STAMP + 3199} <= timestamps
+
+
 async def test_navigation_limited_reads_and_partial_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

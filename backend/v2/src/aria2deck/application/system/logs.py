@@ -158,7 +158,8 @@ class LogService:
             data = _read(files, start, end)
             if start and not forward:
                 skip = data.find(b"\n") + 1
-                start += skip
+                if skip < len(data):
+                    start += skip
                 data = data[skip:]
             complete = data.rfind(b"\n") + 1
             if complete or len(data) < READ_LIMIT:
