@@ -27,6 +27,8 @@ from .test_pack_dispatcher import (
     GatedContentStore,
     RecordingControl,
     RecordingWriter,
+    _drive_until_terminal,
+    _pack_then_claim_output_for_deletion,
     create_pack,
     get_job,
     make_dispatcher,
@@ -487,3 +489,30 @@ async def test_cancel_during_recovery_install_reclaims_the_new_canonical(tmp_pat
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.PACKING, "取消不完成结算"
     assert job.output_content_id is None
+
+
+async def test_v44_tombstoned_output_fails_without_leaving_an_orphan_file(tmp_path: Path) -> None:
+    """V44：产物记录已 tombstoned 且物理文件已删，再打包同来源以 content_pending_delete 失败且规范位无孤儿。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    _, content_id, digest = await _pack_then_claim_output_for_deletion(
+        database, clock, store, user_id, first
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        assert await ContentRepository(uow.connection).write_tombstone(
+            content_id, owner="content-deletion", now_ms=clock()
+        )
+    await store.physical_delete(f"objects/file-{digest}")  # 不 finalize：记录停留在 tombstoned。
+    second = await create_pack(database, clock, store, user_id, [first])
+    dispatcher = make_dispatcher(database, clock, store)
+
+    await dispatcher.step_once()
+    job = await _drive_until_terminal(dispatcher, database, clock, second)
+
+    assert job.status is PackStatus.FAILED
+    assert not (root / "objects" / f"file-{digest}").exists(), "本次新建的规范位必须回收，不留无记录引用的孤儿"
+    assert job.error_code == "content_pending_delete"
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert not (root / "packs" / f"prepared-{second}.part").exists()

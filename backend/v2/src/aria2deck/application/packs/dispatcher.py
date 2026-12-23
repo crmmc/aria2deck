@@ -678,9 +678,19 @@ class PackDispatcher:
                 return  # 行已被外部清理删除：不做任何旧收尾。
             if fresh.status is not PackStatus.PACKING:
                 return  # 现场已清，状态由对方结算。
-            await self.quota_repository_factory(uow).release(
-                fresh.owner_id, fresh.reserved_bytes
-            )
+            try:
+                await self.quota_repository_factory(uow).release(
+                    fresh.owner_id, fresh.reserved_bytes
+                )
+            except DomainError as quota_error:
+                if quota_error.code is not ErrorCode.INVALID_STATE:
+                    raise
+                # 账目已损坏（预留少于本任务预留）：不修补、不重复释放，只清该任务的预留并落终态。
+                logger.error(
+                    "打包失败结算跳过预留释放：配额账目已损坏 pack_id=%s user_id=%s",
+                    pack_id,
+                    fresh.owner_id,
+                )
             failed = await self.repository_factory(uow).fail_job(
                 pack_id, error_code=error_code, now_ms=self.clock_ms()
             )

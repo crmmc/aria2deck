@@ -132,9 +132,19 @@ class PackControlService:
                 terminal = True
             else:
                 if fresh.reserved_bytes:
-                    await self.quota_repository_factory(uow).release(
-                        user_id, fresh.reserved_bytes
-                    )
+                    try:
+                        await self.quota_repository_factory(uow).release(
+                            user_id, fresh.reserved_bytes
+                        )
+                    except DomainError as quota_error:
+                        if quota_error.code is not ErrorCode.INVALID_STATE:
+                            raise
+                        # 账目已损坏（预留少于本任务预留）：不修补、不重复释放，只清该任务的预留并落终态。
+                        logger.error(
+                            "打包取消跳过预留释放：配额账目已损坏 pack_id=%s user_id=%s",
+                            pack_id,
+                            user_id,
+                        )
                 await self.repository_factory(uow).mark_cancelled(
                     pack_id, now_ms=now_ms
                 )
