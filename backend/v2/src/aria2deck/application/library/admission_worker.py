@@ -121,6 +121,8 @@ class DiskAdmissionWorker:
             if await repository.find_by_storage_path(entry.storage_path) is not None:
                 raise DomainError(ErrorCode.CONTENT_BUSY, "该路径已登记入库")
             # 复核校验期间条目未被外部改动：大小与修改时间都要与读完时一致。
+            # shortcut: 复核只比总大小与根目录 mtime，目录型对象深层文件等长改写检不出；需文件系统写权限，
+            # 与直接改 objects/ 等价，不构成新攻击面；有合规要求时改为复核后重算摘要（入库读 I/O 翻倍）。
             current = await self.store.stat_canonical(entry.storage_path)
             if (
                 current.size != measured.size
