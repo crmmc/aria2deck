@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { AppRouter } from "@/app/router";
@@ -48,9 +48,14 @@ function json(status: number, body: unknown): unknown {
   return { status, ok: status >= 200 && status < 300, json: () => Promise.resolve(body) };
 }
 
+function RouteProbe() {
+  const location = useLocation();
+  return <span data-testid="route-path">{location.pathname}</span>;
+}
+
 function setup(
   handler: (url: string, init?: Init) => unknown,
-  options: { me?: unknown } = {},
+  options: { me?: unknown; routeProbe?: boolean } = {},
 ) {
   mockFetch.mockReset();
   window.localStorage.clear();
@@ -81,6 +86,7 @@ function setup(
     <MemoryRouter initialEntries={["/s/abc123"]}>
       <AppProviders>
         <AppRouter />
+        {options.routeProbe && <RouteProbe />}
       </AppProviders>
     </MemoryRouter>,
   );
@@ -401,7 +407,7 @@ describe("公开分享页 · V1 目录浏览", () => {
     expect(screen.queryByText("旧请求失败")).toBeNull(); // 过期错误不覆盖当前结果。
   });
 
-  it("Bearer 401 是页面内业务结果：目录内联报错、不跳登录页", async () => {
+  it("Bearer 401 是页面内业务结果：回到提取码表单、不跳登录页", async () => {
     setup(
       (url, init) => {
         if (init?.method === "POST" && url.includes("/verify")) {
@@ -428,11 +434,13 @@ describe("公开分享页 · V1 目录浏览", () => {
     );
     fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "pw" } });
     fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
-    // 401 只作为目录内联错误：仍留在内容视图，不跳登录页、不弹全局会话过期提示。
-    expect(await screen.findByText("访问令牌已失效")).toBeInTheDocument();
-    expect(screen.getByText("资料")).toBeInTheDocument();
+    // 401 只在页面内处理：回到提取码表单，不跳登录页、不弹全局会话过期提示。
+    expect(await screen.findByText("请重新输入提取码")).toBeInTheDocument();
+    expect(screen.getByLabelText("提取码")).toHaveValue("");
+    expect(screen.getByText("该分享需要提取码才能查看")).toBeInTheDocument();
+    expect(screen.queryByText("访问令牌已失效")).toBeNull();
     expect(screen.queryByText("会话已过期，请重新登录")).toBeNull();
-    expect(screen.queryByText("该分享需要提取码才能查看")).toBeNull();
+    expect(screen.queryByLabelText("用户名")).toBeNull();
   });
 
   it("丢弃过期目录响应，只保留最后一次导航结果", async () => {
@@ -469,6 +477,124 @@ describe("公开分享页 · V1 目录浏览", () => {
     await waitFor(() => expect(screen.queryByText("加载目录中...")).toBeNull());
     expect(screen.queryByText("stale.txt")).toBeNull(); // 过期响应被丢弃。
     expect(screen.getByText("fresh.txt")).toBeInTheDocument();
+  });
+});
+
+describe("公开分享页 · 目录浏览的令牌失效与分享失效", () => {
+  const ADMIN_ME = {
+    id: 1,
+    username: "admin",
+    is_admin: true,
+    quota_bytes: 1,
+    is_initial_password: false,
+    pending_delete: false,
+    used_bytes: 0,
+    reserved_bytes: 0,
+    available_bytes: 1,
+  };
+
+  // 根目录返回子目录 sub，进入 sub 返回 a.txt；从第 failFrom 次浏览起返回 failure()。
+  function v88Handler(failFrom: number, failure: () => unknown, hasPassword = true) {
+    let browseCount = 0;
+    return (url: string, init?: Init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(200, { access_token: "tok-1", expires_in: 1800 });
+      }
+      if (url.includes("/entries")) {
+        browseCount += 1;
+        if (browseCount >= failFrom) return failure();
+        if (url.includes("path=sub&")) {
+          return json(200, entries([{ name: "a.txt", path: "sub/a.txt", kind: "file", size: 1 }], 1));
+        }
+        return json(200, entries([{ name: "sub", path: "sub", kind: "directory", size: 0 }], 1));
+      }
+      return json(200, info({ file_kind: "directory", file_name: "资料", has_password: hasPassword }));
+    };
+  }
+
+  async function verifyAndBrowseRoot(failFrom: number, failure: () => unknown) {
+    setup(v88Handler(failFrom, failure), { me: json(200, ADMIN_ME), routeProbe: true });
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    await screen.findByText("sub");
+  }
+
+  it("V88 验密后点子目录，第二次浏览 401 回到提取码表单且不跳登录页", async () => {
+    await verifyAndBrowseRoot(
+      2,
+      () => json(401, { error: { code: "unauthenticated", message: "访问令牌已失效" } }),
+    );
+    fireEvent.click(screen.getByText("sub"));
+    expect(await screen.findByText("请重新输入提取码")).toBeInTheDocument();
+    expect(screen.getByLabelText("提取码")).toBeInTheDocument();
+    expect(screen.getByText("该分享需要提取码才能查看")).toBeInTheDocument();
+    expect(screen.queryByText("sub")).toBeNull();
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+    expect(screen.queryByText("会话已过期，请重新登录")).toBeNull();
+    expect(screen.queryByLabelText("用户名")).toBeNull();
+  });
+
+  it("V88 验密后点「返回上级」触发 401，同样回到提取码表单且不跳登录页", async () => {
+    await verifyAndBrowseRoot(
+      3,
+      () => json(401, { error: { code: "unauthenticated", message: "访问令牌已失效" } }),
+    );
+    fireEvent.click(screen.getByText("sub"));
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getByRole("button", { name: "↵ 返回上级" }));
+    expect(await screen.findByText("请重新输入提取码")).toBeInTheDocument();
+    expect(screen.getByLabelText("提取码")).toBeInTheDocument();
+    expect(screen.queryByText("a.txt")).toBeNull();
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+    expect(screen.queryByText("会话已过期，请重新登录")).toBeNull();
+    expect(screen.queryByLabelText("用户名")).toBeNull();
+  });
+
+  it("V88 验密后点子目录，第二次浏览 410 share_revoked 显示失效卡且不跳登录页", async () => {
+    await verifyAndBrowseRoot(
+      2,
+      () => json(410, { error: { code: "share_revoked", message: "分享已撤销" } }),
+    );
+    fireEvent.click(screen.getByText("sub"));
+    expect(await screen.findByText("该分享已失效")).toBeInTheDocument();
+    expect(screen.getByText("分享已撤销")).toBeInTheDocument();
+    expect(screen.queryByText("sub")).toBeNull();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+    expect(screen.queryByText("会话已过期，请重新登录")).toBeNull();
+    expect(screen.queryByLabelText("用户名")).toBeNull();
+  });
+
+  it("V88 第二次浏览 410 share_exhausted，失效卡标题为「下载次数已用完」", async () => {
+    await verifyAndBrowseRoot(
+      2,
+      () => json(410, { error: { code: "share_exhausted", message: "下载次数已达上限" } }),
+    );
+    fireEvent.click(screen.getByText("sub"));
+    expect(await screen.findByText("下载次数已用完")).toBeInTheDocument();
+    expect(screen.getByText("该分享的下载次数已达上限")).toBeInTheDocument();
+    expect(screen.queryByText("sub")).toBeNull();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+    expect(screen.queryByText("会话已过期，请重新登录")).toBeNull();
+    expect(screen.queryByLabelText("用户名")).toBeNull();
+  });
+
+  it("V88 无密码目录点子目录返回 410，显示失效卡且不跳登录页", async () => {
+    setup(
+      v88Handler(2, () => json(410, { error: { code: "share_revoked", message: "分享已撤销" } }), false),
+      { me: json(200, ADMIN_ME), routeProbe: true },
+    );
+    await screen.findByText("sub");
+    const first = mockFetch.mock.calls.find(([url]) => String(url).includes("/entries"))!;
+    expect((first[1] as Init).headers?.Authorization).toBeUndefined(); // 直连不带 Bearer。
+    fireEvent.click(screen.getByText("sub"));
+    expect(await screen.findByText("该分享已失效")).toBeInTheDocument();
+    expect(screen.queryByText("sub")).toBeNull();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+    expect(screen.queryByText("会话已过期，请重新登录")).toBeNull();
+    expect(screen.queryByLabelText("用户名")).toBeNull();
   });
 });
 
