@@ -503,6 +503,7 @@ describe("Aria2SettingsSection", () => {
 
   it("toggles Secret visibility with the Demo eye control", () => {
     renderSection();
+    expect(screen.getByText("留空表示不修改。显示为 ******** 表示已配置，保持不变则不修改。")).toBeInTheDocument();
     const input = screen.getByLabelText("aria2 RPC Secret");
     expect(input).toHaveAttribute("type", "password");
     fireEvent.click(screen.getByRole("button", { name: "显示密钥" }));

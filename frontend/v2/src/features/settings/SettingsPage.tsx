@@ -29,6 +29,7 @@ import {
   type Aria2TestResult,
 } from "./api";
 import {
+  ARIA2_SECRET_MASK,
   buildChangedUpdatePayload,
   formFromSettings,
   initialSettingsFormState,
@@ -200,7 +201,7 @@ export function SettingsPage() {
     setTestingConnection(true);
     setTestResult(null);
     try {
-      const secret = form.aria2RpcSecret.startsWith("*") ? undefined : form.aria2RpcSecret;
+      const secret = form.aria2RpcSecret === ARIA2_SECRET_MASK ? undefined : form.aria2RpcSecret;
       const result = await testAria2Connection({
         aria2_rpc_url: form.aria2RpcUrl,
         ...(secret === undefined || secret === "" ? {} : { aria2_rpc_secret: secret }),

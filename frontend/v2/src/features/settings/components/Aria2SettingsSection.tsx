@@ -85,7 +85,7 @@ export function Aria2SettingsSection({
         </div>
         <div className="field">
           <label className="field-label" htmlFor="settings-rpc-secret">RPC Secret</label>
-          <p className="field-hint">留空表示不修改已保存的密钥。</p>
+          <p className="field-hint">留空表示不修改。显示为 ******** 表示已配置，保持不变则不修改。</p>
           <div className="input-wrap">
             <Icon name="key" />
             <input
