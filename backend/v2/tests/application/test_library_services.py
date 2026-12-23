@@ -58,6 +58,16 @@ class FakeStore:
     root: Path
     deleted: list[str] = field(default_factory=list)
     fail_deletes: bool = False
+    deleting: set[str] = field(default_factory=set)
+
+    def mark_deleting(self, storage_path: str) -> None:
+        self.deleting.add(storage_path)
+
+    def unmark_deleting(self, storage_path: str) -> None:
+        self.deleting.discard(storage_path)
+
+    def is_deleting(self, storage_path: str) -> bool:
+        return storage_path in self.deleting
 
     def physical_path(self, storage_path: str, entry_relative_path: str | None = None) -> Path:
         target = self.root.joinpath(*storage_path.split("/"))
