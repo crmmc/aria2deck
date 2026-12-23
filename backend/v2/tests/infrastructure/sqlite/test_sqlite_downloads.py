@@ -518,6 +518,35 @@ async def test_has_pending_polling_work_matches_the_three_candidate_lists(
     assert not [line for line in plan if line.startswith("SCAN download_attempts")], plan
 
 
+async def test_mark_uncertain_never_downgrades_submitted(
+    database: SQLiteDatabase,
+) -> None:
+    source_a = await source(database, key="http:confirmed")
+    source_b = await source(database, key="http:planned")
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        confirmed_id = await repository.create_attempt(
+            source_id=source_a, resource_key="http:confirmed", gid=GID, now_ms=1
+        )
+        planned_id = await repository.create_attempt(
+            source_id=source_b,
+            resource_key="http:planned",
+            gid="fedcba0987654321",
+            now_ms=2,
+        )
+        await repository.mark_submitted(confirmed_id)
+        await repository.mark_uncertain(confirmed_id)
+        await repository.mark_uncertain(planned_id)
+
+        confirmed = await repository.get_attempt(confirmed_id)
+        planned = await repository.get_attempt(planned_id)
+
+    assert (confirmed.submission_state, confirmed.status) == ("submitted", AttemptStatus.QUEUED), (
+        f"confirmed submission_state={confirmed.submission_state}"
+    )
+    assert (planned.submission_state, planned.status) == ("uncertain", AttemptStatus.QUEUED)
+
+
 async def test_manifest_round_trips_and_the_first_write_wins(
     database: SQLiteDatabase,
 ) -> None:

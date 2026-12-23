@@ -292,6 +292,45 @@ async def test_rejection_does_not_stop_confirmation_of_later_batch_items(tmp_pat
         assert len(backend.confirm_calls) == 1
 
 
+@pytest.mark.parametrize("mode", ["false", "raise"])
+async def test_confirmation_failure_keeps_confirmed_items_submitted(
+    tmp_path: Path, mode: str
+) -> None:
+    class SecondConfirmFailsBackend(FakeSubmissionBackend):
+        async def submit_many(self, submissions, *, trackers):
+            self.confirm_results[submissions[1].gid] = False
+            return await super().submit_many(submissions, trackers=trackers)
+
+        async def confirm(self, *, gid: str) -> bool:
+            if mode == "raise" and len(self.confirm_calls) == 1:
+                self.confirm_calls.append(gid)
+                raise DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "下载提交后无法确认")
+            return await super().confirm(gid=gid)
+
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        backend = SecondConfirmFailsBackend()
+        service.backend = backend
+        with pytest.raises(DomainError) as caught:
+            await service.create_uris(
+                user_id=user_id,
+                items=[UriDownloadInput("https://example.com/a"), UriDownloadInput("https://example.com/b")],
+            )
+        assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+        assert len(backend.confirm_calls) == 2
+
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            first = await repository.get_attempt(backend.submit_calls[0][0].attempt_id)
+            second = await repository.get_attempt(backend.submit_calls[0][1].attempt_id)
+
+        assert (first.status, first.submission_state) == (AttemptStatus.QUEUED, "submitted"), (
+            f"first attempt submission_state={first.submission_state}"
+        )
+        assert (second.status, second.submission_state) == (AttemptStatus.QUEUED, "uncertain"), (
+            f"second attempt submission_state={second.submission_state}"
+        )
+
+
 async def test_stop_failure_and_confirmation_state_are_visible(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
         created = await service.create_uris(

@@ -468,11 +468,18 @@ class Aria2SubmissionClient:
         replies: list[BackendSubmissionResult] = []
         for submission, item in zip(submissions, result, strict=True):
             if isinstance(item, dict):
-                fault = item.get("faultCode")
-                if not isinstance(fault, int):
+                code = item.get("code")
+                if not isinstance(code, int):
                     raise _uncertain("aria2 批量错误响应无效")
+                message = item.get("message")
+                logger.warning(
+                    "aria2 批量提交子项被拒绝 gid=%s code=%s message=%s",
+                    submission.gid,
+                    code,
+                    message[:_OBSERVED_ERROR_MESSAGE_LIMIT] if isinstance(message, str) else "",
+                )
                 replies.append(
-                    BackendSubmissionResult(False, error_code=f"aria2_{fault}")
+                    BackendSubmissionResult(False, error_code=f"aria2_{code}")
                 )
             elif (
                 isinstance(item, list)
