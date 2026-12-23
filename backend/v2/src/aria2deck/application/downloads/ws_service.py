@@ -146,11 +146,12 @@ class WebSocketTaskService:
         broadcast: TaskBroadcast,
         registry: ConnectionRegistry | None = None,
         allowed_origins: frozenset[str] = frozenset(),
-        limiter: RateLimiter | None = None,
+        limiter: RateLimiter,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         idle_timeout_seconds: float = IDLE_TIMEOUT_SECONDS,
         revalidate_interval_seconds: float = REVALIDATE_INTERVAL_SECONDS,
     ) -> None:
+        # 限流器必填：握手限流是安全边界，忘传不能静默退化成无限流。
         self.authenticator = authenticator
         self.broadcast = broadcast
         self.registry = registry or ConnectionRegistry()
@@ -183,13 +184,12 @@ class WebSocketTaskService:
         host: str | None = None,
         forwarded_proto: str | None = None,
     ) -> None:
-        if self.limiter is not None:
-            try:
-                self.limiter.check_public(ip)
-            except DomainError:
-                # check_public 只抛 RATE_LIMITED；握手在查库之前就按 IP 挡住。
-                await socket.close(WS_TOO_MANY_CONNECTIONS)
-                return
+        try:
+            self.limiter.check_public(ip)
+        except DomainError:
+            # check_public 只抛 RATE_LIMITED；握手在查库之前就按 IP 挡住。
+            await socket.close(WS_TOO_MANY_CONNECTIONS)
+            return
         principal = await self._authenticate(session_id)
         if principal is None:
             await socket.close(WS_UNAUTHENTICATED)

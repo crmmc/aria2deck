@@ -455,17 +455,17 @@ async def test_resolver_unicode_error_is_skipped_at_require_public_host(
     assert await _filter_trackers(("udp://tracker.example:6969/announce",), PublicResolver()) == ()
 
 
-async def test_unexpected_resolver_error_is_skipped_with_warning(
+async def test_domain_error_from_peer_validation_is_skipped_with_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """解析层抛出非 DomainError 的程序错误时只剔除该条目，并记一条含主机名的 warning。"""
+    """逐条校验抛 DomainError 时只剔除该条目，并记一条含主机名的 warning。"""
 
-    async def resolve(self: object, host: str, port: int = 0, family: int = 0) -> list[object]:
-        if host == "dead.example":
-            raise RuntimeError("boom")
-        return []
+    async def validate(tracker: str, resolver: PublicResolver) -> bool:
+        if "dead.example" in tracker:
+            raise DomainError(ErrorCode.UPSTREAM_FAILURE, "解析失败")
+        return True
 
-    monkeypatch.setattr(PublicResolver, "resolve", resolve)
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._valid_tracker", validate)
     with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
         kept = await _filter_trackers(
             ("udp://dead.example:6969/announce?key=pass", "udp://tracker.example:6969/announce"),
@@ -474,7 +474,7 @@ async def test_unexpected_resolver_error_is_skipped_with_warning(
 
     assert kept == ("udp://tracker.example:6969/announce",)
     assert "dead.example" in caplog.text
-    assert "RuntimeError" in caplog.text
+    assert "DomainError" in caplog.text
     # 完整 URI 及其查询参数不得进日志。
     assert "announce" not in caplog.text
     assert "pass" not in caplog.text
@@ -503,6 +503,30 @@ async def test_torrent_peer_filter_crash_fails_closed(tmp_path: Path, monkeypatc
         await client.submit_many([item], trackers=())
 
     assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert calls == []
+
+
+async def test_tracker_filter_program_error_fails_whole_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """filter 内部抛程序错误（非 DomainError）：整批提交失败，不静默少 tracker 提交。"""
+
+    async def crash(tracker: str, resolver: PublicResolver) -> bool:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._valid_tracker", crash)
+    item = submission("magnet", "0000000000000001")
+    client = make_client(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    async def fake_call(*args: object, **kwargs: object) -> object:
+        calls.append({"args": args})
+        return [[item.gid]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(RuntimeError):
+        await client.submit_many([item], trackers=("https://tracker.example/announce",))
+
     assert calls == []
 
 

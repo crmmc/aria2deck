@@ -658,7 +658,9 @@ class DownloadRepository:
                 remaining_subscriptions=await self.count_live_subscriptions(row.attempt_id) - 1,
                 reserved_bytes=int(row.reserved_bytes),
             )
-            await QuotaRepository(self.connection).release(user_id, decision.release_reserved)
+            await QuotaRepository(self.connection).release_best_effort(
+                user_id, decision.release_reserved
+            )
             if decision.stop_attempt:
                 attempt_status = AttemptStatus(row.attempt_status)
                 transition_attempt(attempt_status, AttemptStatus.CANCELLED)
@@ -903,7 +905,9 @@ class DownloadRepository:
             transition_subscription(status, SubscriptionStatus.FAILED)
             reserved = int(row.reserved_bytes)
             if reserved:
-                await QuotaRepository(self.connection).release(int(row.user_id), reserved)
+                await QuotaRepository(self.connection).release_best_effort(
+                    int(row.user_id), reserved
+                )
             await self.connection.execute(
                 update(task_subscriptions)
                 .where(task_subscriptions.c.id == row.id)
@@ -953,7 +957,9 @@ class DownloadRepository:
         if updated.rowcount != 1:
             raise DomainError(ErrorCode.INVALID_STATE, "任务已变化，请重试取消")
         if decision.release_reserved:
-            await QuotaRepository(self.connection).release(user_id, decision.release_reserved)
+            await QuotaRepository(self.connection).release_best_effort(
+                user_id, decision.release_reserved
+            )
         attempt = await self.get_attempt(record.attempt_id)
         stop_attempt = decision.stop_attempt and attempt.submission_state != "planned"
         if decision.stop_attempt:
@@ -1573,7 +1579,7 @@ class DownloadRepository:
                 }:
                     raise
                 if reserved:
-                    await QuotaRepository(self.connection).release(user_id, reserved)
+                    await QuotaRepository(self.connection).release_best_effort(user_id, reserved)
                 status = SubscriptionStatus(row.status)
                 transition_subscription(status, SubscriptionStatus.FAILED)
                 await self.connection.execute(

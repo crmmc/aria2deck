@@ -292,23 +292,50 @@ async def test_probe_verifies_actual_account_and_persisted_remote_engine(
     with TestClient(create_app(settings=config)):
         pass
     restarted = replace(config, aria2_rpc_url="http://aria2:6800/jsonrpc")
-    failure = ""
+    failure: DomainError | None = None
 
     async def version(client: Aria2SubmissionClient) -> tuple[str, list[str]]:
         assert client.settings().aria2_rpc_url == remote_url
         assert client.settings().aria2_rpc_secret == env[compose.RPC]
         if failure:
-            raise DomainError(ErrorCode.SUBMISSION_UNCERTAIN, failure)
+            raise failure
         return "1.37.0", []
 
     monkeypatch.setattr(Aria2SubmissionClient, "version", version)
     assert await check_deployment(restarted) == "verified ok"
     wrong = replace(restarted, initial_admin_password="wrong" * 4)
     assert await check_deployment(wrong) == "existing ok"
-    failure = "aria2 连接测试请求被拒绝"
+    failure = DomainError(ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret（连接测试请求被拒绝）")
     assert await check_deployment(restarted) == "verified rejected"
-    failure = "aria2 连接失败"
+    failure = DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败")
     assert await check_deployment(replace(restarted, initial_admin_password=None)) == "existing offline"
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        pytest.param(DomainError(ErrorCode.INVALID_CREDENTIALS, "RPC Secret 不正确"), "rejected", id="invalid-credentials"),
+        pytest.param(DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "连接测试请求被拒绝"), "offline", id="uncertain-with-rejected-wording"),
+    ],
+)
+async def test_probe_category_follows_error_code(
+    error: DomainError, status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """归类只看错误码：文案不含「请求被拒绝」的 INVALID_CREDENTIALS 仍是 rejected，含该子串的其它错误码是 offline。"""
+    config = Settings(
+        database_path=compose.DATABASE,
+        download_directory=Path("downloads"),
+        static_directory=Path("static"),
+        debug=True,
+    )
+    with TestClient(create_app(settings=config)):
+        pass
+
+    async def version(client: Aria2SubmissionClient) -> tuple[str, list[str]]:
+        raise error
+
+    monkeypatch.setattr(Aria2SubmissionClient, "version", version)
+    assert await check_deployment(config) == f"existing {status}"
 
 
 def test_probe_cli_ignores_pending_password_after_account_rename(

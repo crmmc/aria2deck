@@ -42,6 +42,9 @@ METADATA_ADMISSION_PAUSED = "metadata_admission_paused"
 EXTERNAL_PAUSED = "external_paused"
 SYSTEM_PAUSE_CODES = frozenset({ADMISSION_PAUSED, METADATA_ADMISSION_PAUSED})
 
+# 内部下载网关的能力头：aria2 回源时携带，用户请求头里禁止同名。
+FETCH_CAPABILITY_HEADER = "X-Mjiz-Fetch-Capability"
+
 
 LIVE_ATTEMPT_STATUSES = frozenset(
     {
@@ -513,7 +516,13 @@ def normalize_download_options(
     if len(raw_headers) > 50 or len(raw_mirrors) > 10:
         raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头或镜像数量过多")
     headers: dict[str, str] = {}
-    forbidden = {"host", "content-length", "connection", "transfer-encoding", "x-mjiz-fetch-capability"}
+    forbidden = {
+        "host",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        FETCH_CAPABILITY_HEADER.lower(),
+    }
     for raw_name, raw_value in raw_headers.items():
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头格式无效")

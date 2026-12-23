@@ -13,6 +13,7 @@ from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import (
     download_attempts,
     download_sources,
+    quota_accounts,
     task_subscriptions,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
@@ -78,6 +79,22 @@ async def test_planned_gid_requires_a_planned_attempt(database: SQLiteDatabase) 
 
 async def test_failed_attempt_confirmation_is_idempotent(database: SQLiteDatabase) -> None:
     attempt_id = await make_attempt(database, status=AttemptStatus.FAILED)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        await repository.fail_attempt(attempt_id, error_code="failed", now_ms=2)
+        assert (await repository.get_attempt(attempt_id)).status is AttemptStatus.FAILED
+
+
+async def test_fail_attempt_survives_corrupted_quota_account(database: SQLiteDatabase) -> None:
+    """账目 reserved_bytes 低于订阅预留：fail_attempt 仍把订阅与尝试落 FAILED，不穿出 INVALID_STATE。"""
+    user_id = await create_user(database)
+    attempt_id = await make_attempt(database, user_id=user_id, reserved=100)
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            update(quota_accounts)
+            .where(quota_accounts.c.user_id == user_id)
+            .values(reserved_bytes=50)
+        )
     async with SQLiteUnitOfWork(database) as uow:
         repository = DownloadRepository(uow.connection)
         await repository.fail_attempt(attempt_id, error_code="failed", now_ms=2)

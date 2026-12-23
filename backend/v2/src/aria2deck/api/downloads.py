@@ -17,7 +17,11 @@ from ..application.downloads.models import (
     UriDownloadInput,
 )
 from ..application.downloads.queries import DownloadQueryService
-from ..domain.downloads import SubscriptionStatus, public_error_code
+from ..domain.downloads import (
+    FETCH_CAPABILITY_HEADER,
+    SubscriptionStatus,
+    public_error_code,
+)
 from ..domain.errors import public_error_message
 from ..domain.quota import available_user_bytes
 from .contracts import (
@@ -331,7 +335,7 @@ async def delete_history(
 async def internal_fetch(
     attempt_id: int = Path(ge=1),
     source_index: int = Path(ge=0),
-    capability: str | None = Header(default=None, alias="X-Mjiz-Fetch-Capability"),
+    capability: str | None = Header(default=None, alias=FETCH_CAPABILITY_HEADER),
     range_header: str | None = Header(default=None, alias="Range"),
     service: DownloadGatewayService = Depends(download_gateway),
 ) -> StreamingResponse:

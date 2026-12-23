@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -16,6 +18,8 @@ from ..schema import (
     user_files,
     users,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class QuotaRepository:
@@ -70,6 +74,22 @@ class QuotaRepository:
         if result.rowcount != 1:
             raise DomainError(ErrorCode.INVALID_STATE, "配额账目已变化，请重试")
         return target
+
+    async def release_best_effort(self, user_id: int, amount: int) -> bool:
+        """结算路径释放预留：账目损坏（预留不足或为负）只记 warning 返回 False，其余错误照抛。"""
+        try:
+            await self.release(user_id, amount)
+        except DomainError as error:
+            if error.code not in {ErrorCode.INVALID_STATE, ErrorCode.INVALID_INPUT}:
+                raise
+            logger.warning(
+                "释放预留跳过：配额账目已损坏 user_id=%s amount=%s error_code=%s",
+                user_id,
+                amount,
+                error.code.value,
+            )
+            return False
+        return True
 
     async def complete_download(
         self,
