@@ -6,7 +6,6 @@ import { ToolbarSearchInput, ToolbarShell } from "@/shared/components/Toolbar";
 
 type TaskToolbarProps = {
   selectedCount: number;
-  filteredCount: number;
   currentCount: number;
   activeCount: number;
   filterStatus: string;
@@ -14,6 +13,7 @@ type TaskToolbarProps = {
   searchKeyword: string;
   hasActiveTasks: boolean;
   isBatchOperating: boolean;
+  allSelected: boolean;
   onToggleSelectAll: () => void;
   onBatchCancel: () => void;
   onFilterStatusChange: (status: string) => void;
@@ -23,7 +23,6 @@ type TaskToolbarProps = {
 
 export function TaskToolbar({
   selectedCount,
-  filteredCount,
   currentCount,
   activeCount,
   filterStatus,
@@ -31,6 +30,7 @@ export function TaskToolbar({
   searchKeyword,
   hasActiveTasks,
   isBatchOperating,
+  allSelected,
   onToggleSelectAll,
   onBatchCancel,
   onFilterStatusChange,
@@ -89,7 +89,7 @@ export function TaskToolbar({
             className="button secondary btn-sm"
             onClick={onToggleSelectAll}
           >
-            {selectedCount === filteredCount && filteredCount > 0 ? "取消全选" : "全选"}
+            {allSelected ? "取消全选" : "全选"}
           </button>
           {hasActiveTasks && (
             <button

@@ -204,7 +204,7 @@ describe("TaskCard", () => {
 describe("TaskToolbar", () => {
   const base = {
     selectedCount: 0,
-    filteredCount: 3,
+    allSelected: false,
     currentCount: 3,
     activeCount: 1,
     filterStatus: "all",
@@ -231,7 +231,7 @@ describe("TaskToolbar", () => {
   });
 
   it("全选状态显示取消全选，选中后显示批量取消", () => {
-    render(<TaskToolbar {...base} selectedCount={3} hasActiveTasks />);
+    render(<TaskToolbar {...base} selectedCount={3} allSelected hasActiveTasks />);
     expect(screen.getByRole("button", { name: "取消全选" })).toBeInTheDocument();
     expect(document.querySelector(".bulk-count")?.textContent).toBe("已选 3 个任务");
     expect(screen.getByRole("button", { name: "取消下载" })).toBeInTheDocument();
@@ -276,6 +276,7 @@ describe("AddTaskForm", () => {
 describe("TaskList", () => {
   const base = {
     selectedTasks: new Set<number>(),
+    allSelected: false,
     operatingTaskIds: new Set<number>(),
     onToggleSelection: jest.fn(),
     onToggleSelectAll: jest.fn(),

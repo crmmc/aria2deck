@@ -24,6 +24,7 @@ export function SharesPage() {
   const [state, dispatch] = useReducer(sharesReducer, initialSharesState);
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const selectAllRef = useRef<HTMLInputElement>(null);
 
   const loadShares = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -151,13 +152,23 @@ export function SharesPage() {
     [state.records, state.searchKeyword, state.filterStatus],
   );
 
+  const allVisibleSelected =
+    filteredRecords.length > 0 && filteredRecords.every((r) => state.selectedIds.has(r.id));
+  const someVisibleSelected = filteredRecords.some((r) => state.selectedIds.has(r.id));
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected && !allVisibleSelected;
+    }
+  }, [someVisibleSelected, allVisibleSelected]);
+
   const toggleSelectAll = useCallback(() => {
-    if (state.selectedIds.size === filteredRecords.length) {
+    if (allVisibleSelected) {
       dispatch({ type: "clear_selected" });
     } else {
       dispatch({ type: "set_selected", ids: filteredRecords.map((r) => r.id) });
     }
-  }, [state.selectedIds.size, filteredRecords]);
+  }, [allVisibleSelected, filteredRecords]);
 
   const batchDeleteShares = useCallback(async () => {
     const selectedList = state.records.filter((r) => state.selectedIds.has(r.id));
@@ -203,7 +214,7 @@ export function SharesPage() {
       <section className="panel list-panel" aria-label="分享列表">
         <SharesToolbar
           selectedCount={state.selectedIds.size}
-          filteredCount={filteredRecords.length}
+          allSelected={allVisibleSelected}
           filterCounts={filterCounts}
           filterStatus={state.filterStatus}
           searchKeyword={state.searchKeyword}
@@ -217,9 +228,10 @@ export function SharesPage() {
         />
         <div className="record-head">
           <input
+            ref={selectAllRef}
             type="checkbox"
             aria-label="选择全部分享"
-            checked={filteredRecords.length > 0 && state.selectedIds.size === filteredRecords.length}
+            checked={allVisibleSelected}
             onChange={toggleSelectAll}
           />
           <span>文件与提取码</span><span>状态</span><span>有效期</span><span className="text-right">操作</span>

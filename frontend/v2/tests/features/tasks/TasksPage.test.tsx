@@ -145,7 +145,7 @@ describe("TasksPage（V1 任务页）", () => {
   it("加载当前视图任务并渲染卡片（初始加载只取管线任务）", async () => {
     await renderWithTasks();
     expect(screen.getByText("task-1.bin")).toBeInTheDocument();
-    // 初始加载不取终态；失败任务只会在会话内经 WS 保留。
+    // 初始加载只取管线状态，终态任务不在任务页显示。
     expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument();
     // 统计：disk 口径（C26）。
     expect(screen.getByText("存储空间").parentElement?.textContent).toContain("850.0 B");
@@ -180,6 +180,7 @@ describe("TasksPage（V1 任务页）", () => {
   it("全选后批量取消（确认框→成功提示）", async () => {
     await renderWithTasks([task(1), task(2)]);
     mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
       if (url === "/api/v2/tasks/cancel") {
         const body = JSON.parse(init?.body ?? "{}");
         return json(200, {
@@ -205,6 +206,7 @@ describe("TasksPage（V1 任务页）", () => {
   it("单条创建成功清空输入并提示", async () => {
     await renderWithTasks();
     mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
       if (url === "/api/v2/tasks" && init?.method === "POST") {
         return json(200, { items: [{ accepted: true, task: task(9), outcome: null, error: null, stop_confirmed: null }], accepted_count: 1, rejected_count: 0 });
       }
@@ -220,6 +222,7 @@ describe("TasksPage（V1 任务页）", () => {
   it("创建遇 502 显示『提交结果暂无法确认』", async () => {
     await renderWithTasks();
     mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
       if (url === "/api/v2/tasks" && init?.method === "POST") {
         return json(502, { error: { code: "upstream", message: "上游失败" } });
       }
@@ -258,25 +261,25 @@ describe("TasksPage（V1 任务页）", () => {
     const socket = pageSockets[pageSockets.length - 1];
     act(() => {
       socket.onmessage?.({
-        data: JSON.stringify({ type: "task_update", task: task(2, "failed") }),
+        data: JSON.stringify({ type: "task_update", task: task(2, "paused") }),
       });
     });
 
     expect(await screen.findByRole("tab", { name: "当前任务 2" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "进行中 1" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "进行中 2" })).toBeInTheDocument();
     const header = document.querySelector(".page-header");
     const stats = document.querySelector(".transmission-card");
     const section = document.querySelector("section[aria-label='任务列表']");
 
     fireEvent.change(screen.getByLabelText("任务排序"), { target: { value: "progress" } });
-    fireEvent.click(screen.getByRole("tab", { name: "进行中 1" }));
+    fireEvent.click(screen.getByRole("tab", { name: "进行中 2" }));
     expect(screen.getByText("task-1.bin")).toBeInTheDocument();
-    expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument();
+    expect(screen.getByText("task-2.bin")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "无命中" } });
     await screen.findByText("暂无活动任务");
 
     expect(screen.getByRole("tab", { name: "当前任务 2" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "进行中 1" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "进行中 2" })).toBeInTheDocument();
     expect(document.querySelector(".page-header")).toBe(header);
     expect(document.querySelector(".transmission-card")).toBe(stats);
     expect(document.querySelector("section[aria-label='任务列表']")).toBe(section);
