@@ -336,10 +336,10 @@ async def _verify_link(
     limiter: RateLimiter,
     client: str,
 ) -> LinkGrant:
-    """先查缓存/数据库，再只对「数据库确认无效」的请求记账。"""
-    check: LinkCheck = await links.verify(token)
-    if check.database_miss:
+    """缓存未命中先按来源 IP 记账再查库；缓存命中的合法链接不计数、不被越限桶挡住。"""
+    if not links.cached(token):
         limiter.check_public(client)
+    check: LinkCheck = await links.verify(token)
     if check.grant is None:
         raise _link_expired(token)
     return check.grant

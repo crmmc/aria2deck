@@ -95,8 +95,9 @@ class AccountService:
 
     async def authenticate_session(self, raw_session_id: str) -> Principal:
         session_id = self.credentials.digest_session(raw_session_id)
-        async with self.uow_factory() as uow:
-            result = await self.repository_factory(uow).get_session_user(session_id)
+        # 认证只读一条 SELECT：走读连接，不为伪造或合法凭证申请写锁。
+        async with self.read_factory() as read:
+            result = await self.repository_factory(read).get_session_user(session_id)
         if result is None:
             raise _authentication_failed()
         session, user = result
@@ -111,21 +112,19 @@ class AccountService:
         return Principal(user, CredentialKind.SESSION, session_id)
 
     async def authenticate_api_token(self, raw_token: str) -> Principal:
-        async with self.uow_factory() as uow:
-            repository = self.repository_factory(uow)
-            result = await repository.get_api_token_user(
+        async with self.read_factory() as read:
+            result = await self.repository_factory(read).get_api_token_user(
                 self.credentials.digest_api_token(raw_token)
             )
-            if result is None:
-                raise _authentication_failed()
-            token, user = result
-            if not api_token_allowed(
-                is_admin=user.is_admin,
-                pending_delete=user.pending_delete,
-                status=user.status,
-            ):
-                raise _authentication_failed()
-            await repository.touch_api_token(token_id=token.id, now_ms=self.clock_ms())
+        if result is None:
+            raise _authentication_failed()
+        _token, user = result
+        if not api_token_allowed(
+            is_admin=user.is_admin,
+            pending_delete=user.pending_delete,
+            status=user.status,
+        ):
+            raise _authentication_failed()
         return Principal(user, CredentialKind.API_TOKEN)
 
     async def login(self, *, username: str, password_hash: str) -> LoginResult:
@@ -173,8 +172,8 @@ class AccountService:
         )
 
     async def current_user(self, principal: Principal) -> UserView:
-        async with self.uow_factory() as uow:
-            repository = self.repository_factory(uow)
+        async with self.read_factory() as read:
+            repository = self.repository_factory(read)
             return await self._view(repository, await repository.get_user(principal.user.id))
 
 

@@ -25,6 +25,7 @@ from aria2deck.application.library.models import LINK_IDLE_MS, LINK_MAX_MS, Link
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.download_links import DownloadLinkRepository
@@ -68,6 +69,7 @@ class Harness:
         self.store = _store(self.clock)
         return DownloadLinkService(
             uow_factory=lambda: SQLiteUnitOfWork(self.database),
+            read_factory=lambda: SQLiteReadSession(self.database),
             repository_factory=lambda uow: ContentRepository(uow.connection),
             token_repository_factory=lambda uow: DownloadLinkRepository(uow.connection),
             store=self.store,
@@ -82,6 +84,7 @@ async def _setup(tmp_path: Path) -> Harness:
     store = _store(clock)
     service = DownloadLinkService(
         uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         token_repository_factory=lambda uow: DownloadLinkRepository(uow.connection),
         store=store,

@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import secrets
 from contextlib import ExitStack, contextmanager
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from starlette.websockets import WebSocketDisconnect
 
 from aria2deck.application.downloads.broadcast import BroadcastMessage
-from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
+from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login, portal_client
 
 
 @contextmanager
@@ -232,6 +234,37 @@ def test_ws_connection_limit_per_user(client: TestClient) -> None:
             with _connect(client):
                 pass
     assert caught.value.code == 4429
+
+
+def test_invalid_cookie_handshake_is_rate_limited_before_database(
+    client: TestClient, app: FastAPI
+) -> None:
+    """R4：同一 IP 连续 4 次带随机 Cookie 握手，前 3 次 4401、第 4 次 4429，且零 BEGIN IMMEDIATE。"""
+    # 握手固定来自 testclient；管理员用独立 IP 登录并收紧限额，不占握手的桶。
+    admin = portal_client(client, client=("ws-admin", 50002))
+    create_admin(client)
+    login(admin)
+    assert admin.request(
+        "PATCH", "/api/v2/settings", json={"public_api_rate_limit": 3}
+    ).status_code == 200
+    engine = app.state.account_service.uow_factory().database.engine.sync_engine
+    statements: list[str] = []
+
+    def listener(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    codes: list[int] = []
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        for _ in range(4):
+            with pytest.raises(WebSocketDisconnect) as caught:
+                with _connect(client, headers=_session_headers(secrets.token_urlsafe(32))):
+                    pass
+            codes.append(caught.value.code)
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    begin_immediate = [sql for sql in statements if sql.strip().upper() == "BEGIN IMMEDIATE"]
+    assert (codes, len(begin_immediate)) == ([4401, 4401, 4401, 4429], 0)
 
 
 def test_ws_rest_ws_field_by_field_consistency(client: TestClient, app: FastAPI, settings) -> None:

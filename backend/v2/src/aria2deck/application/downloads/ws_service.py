@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from ...domain.errors import DomainError, ErrorCode
 from ..accounts.models import Principal
 from ..ports import SessionRevocation
+from ..settings.rate_limit import RateLimiter
 from .broadcast import BroadcastMessage, BroadcastSink, TaskBroadcast
 
 logger = logging.getLogger(__name__)
@@ -145,6 +146,7 @@ class WebSocketTaskService:
         broadcast: TaskBroadcast,
         registry: ConnectionRegistry | None = None,
         allowed_origins: frozenset[str] = frozenset(),
+        limiter: RateLimiter | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         idle_timeout_seconds: float = IDLE_TIMEOUT_SECONDS,
         revalidate_interval_seconds: float = REVALIDATE_INTERVAL_SECONDS,
@@ -153,6 +155,7 @@ class WebSocketTaskService:
         self.broadcast = broadcast
         self.registry = registry or ConnectionRegistry()
         self.allowed_origins = allowed_origins
+        self.limiter = limiter
         self.sleep = sleep
         self.idle_timeout_seconds = idle_timeout_seconds
         self.revalidate_interval_seconds = revalidate_interval_seconds
@@ -180,6 +183,13 @@ class WebSocketTaskService:
         host: str | None = None,
         forwarded_proto: str | None = None,
     ) -> None:
+        if self.limiter is not None:
+            try:
+                self.limiter.check_public(ip)
+            except DomainError:
+                # check_public 只抛 RATE_LIMITED；握手在查库之前就按 IP 挡住。
+                await socket.close(WS_TOO_MANY_CONNECTIONS)
+                return
         principal = await self._authenticate(session_id)
         if principal is None:
             await socket.close(WS_UNAUTHENTICATED)
