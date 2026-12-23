@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import runpy
 import sqlite3
 import warnings
@@ -25,6 +26,7 @@ from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError
+from aria2deck.domain.shares import hash_share_password
 from aria2deck.infrastructure.instance_lock import InstanceLock
 from aria2deck.infrastructure.sqlite import bootstrap as bootstrap_module
 from aria2deck.infrastructure.sqlite import upgrade as upgrade_module
@@ -239,15 +241,16 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (8, 1)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (8, 2)
     assert MINIMUM_VERSION == (5, 0)
-    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0), (8, 0), (8, 1)]
+    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2)]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
         "新增删除候选与待删除用户的部分索引",
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
     ]
 
 
@@ -317,6 +320,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -470,6 +474,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -555,6 +560,7 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
@@ -599,7 +605,7 @@ async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> N
 
     message = str(caught.value)
     assert "(9,9)" in message
-    assert "(8,1)" in message
+    assert "(8,2)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -636,7 +642,7 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
     assert "(9,9)" in message
-    assert "(8,1)" in message
+    assert "(8,2)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -676,6 +682,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -683,7 +690,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    # 程序已是 (8,1)：把 minor 退回 0 才能制造版本漂移。
+    # 程序已是 (8,2)：把 minor 退回 0 才能制造版本漂移。
     execute(path, "UPDATE schema_meta SET schema_minor = 0")
     database = SQLiteDatabase(path)
     try:
@@ -693,7 +700,7 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
         await database.close()
 
     message = str(caught.value)
-    assert "(8,1)" in message
+    assert "(8,2)" in message
     assert "(8,0)" in message
 
 
@@ -961,7 +968,7 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1010,6 +1017,7 @@ async def test_repaired_database_continues_from_the_failed_step(
         "新增打包压缩线程数设置列并钳制 zip 压缩等级",
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1116,7 +1124,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "8.1" in output
+    assert "8.2" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1227,7 +1235,8 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
         "本次已提交的步骤：(6,0) 新增 schema_minor 列、"
         "(6,1) 新增删除候选与待删除用户的部分索引、"
         "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级、(8,0) 支持多文件分享成员、"
-        "(8,1) BT 停止超时旧默认值改为两天。" in error
+        "(8,1) BT 停止超时旧默认值改为两天、"
+        "(8,2) 撤销旧格式分享密码的分享。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1317,7 +1326,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (8,1) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert message.startswith("升级到 (8,2) 后结构校验失败：索引 ix_content_objects_tombstoned")
     assert "定义不同" in message
 
 
@@ -1516,17 +1525,57 @@ async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path:
                                  password_hash, expires_at_ms, max_downloads, download_count,
                                  revoked_at_ms, created_at_ms, last_accessed_at_ms)
         VALUES (4, 'regular', 1, 'a.bin', 12, 'file', 'key-a', NULL, 20, 5, 3, 17, 1, 10),
-               (9, 'folder', 1, 'docs', 48, 'directory', 'key-b', 'hash', NULL, NULL, 0, NULL, 2, NULL)
+               (9, 'folder', 1, 'docs', 48, 'directory', 'key-b', 'pbkdf2_sha256$120000$00000000000000000000000000000000$1111111111111111111111111111111111111111111111111111111111111111', NULL, NULL, 0, NULL, 2, NULL)
     """)
     rows = query(path, "SELECT * FROM share_links ORDER BY id")
     report = await upgrade_to_current(path, now=FIXED_TIME)
-    assert report.steps == ("支持多文件分享成员", "BT 停止超时旧默认值改为两天")
+    assert report.steps == (
+        "支持多文件分享成员",
+        "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
+    )
     assert query(path, "SELECT * FROM share_links ORDER BY id") == rows
     assert query(path, "PRAGMA foreign_key_check") == []
     assert report.backup_path is not None
     assert query(report.backup_path, "SELECT * FROM share_links ORDER BY id") == rows
     with pytest.raises(sqlite3.IntegrityError, match="share download count invariant"):
         execute(path, "UPDATE share_links SET download_count = 2 WHERE id = 4")
+
+
+async def test_upgrade_to_8_2_revokes_legacy_password_shares(tmp_path: Path) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    legacy_hash = hashlib.sha256(b"legacy-code\0legacy-pw").hexdigest()
+    new_hash = hash_share_password("new-code", "new-pw")
+    execute(
+        path,
+        "INSERT INTO users (id, username, username_key, password_hash, is_admin, quota_bytes, "
+        "is_initial_password, credential_generation, pending_delete, delete_retry_count, "
+        "created_at_ms, updated_at_ms) "
+        "VALUES (1, 'owner', 'owner', 'user-hash', 0, 0, 0, 1, 0, 0, 0, 0)",
+    )
+    insert_share = (
+        "INSERT INTO share_links (code, owner_id, file_name, file_size, file_kind, content_key, "
+        "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
+        "created_at_ms, last_accessed_at_ms) "
+        "VALUES (?, 1, ?, 12, 'file', ?, ?, NULL, NULL, 0, NULL, 1, NULL)"
+    )
+    execute(path, insert_share, parameters=("legacy-code", "a.bin", "key-a", legacy_hash))
+    execute(path, insert_share, parameters=("new-code", "b.bin", "key-b", new_hash))
+    execute(path, insert_share, parameters=("open-code", "c.bin", "key-c", None))
+    execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 1")
+
+    await upgrade_to_current(path, now=FIXED_TIME)
+
+    by_code = dict(query(path, "SELECT code, revoked_at_ms FROM share_links"))
+    assert by_code["legacy-code"] is not None
+    assert by_code["new-code"] is None
+    assert by_code["open-code"] is None
+    assert version_of(path) == (8, 2)
+
+    first_rows = query(path, "SELECT code, revoked_at_ms FROM share_links ORDER BY code")
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+    assert again.changed is False
+    assert query(path, "SELECT code, revoked_at_ms FROM share_links ORDER BY code") == first_rows
 
 
 async def test_fresh_database_uses_two_day_bt_stop_timeout(tmp_path: Path) -> None:
@@ -1541,8 +1590,8 @@ async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Pa
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("BT 停止超时旧默认值改为两天",)
-    assert version_of(path) == (8, 1)
+    assert report.steps == ("BT 停止超时旧默认值改为两天", "撤销旧格式分享密码的分享")
+    assert version_of(path) == (8, 2)
     assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
 
     again = await upgrade_to_current(path, now=FIXED_TIME)
@@ -1579,4 +1628,4 @@ async def test_share_table_rebuild_rolls_back_on_migration_error(tmp_path: Path,
     assert query(path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'share_links' ORDER BY name") == original
     assert query(path, "SELECT name FROM sqlite_master WHERE name IN ('share_members', 'share_links_v7')") == []
     monkeypatch.setattr(upgrade_module, "_execute", run_sql)
-    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == (8, 1)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == (8, 2)

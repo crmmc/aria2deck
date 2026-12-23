@@ -73,12 +73,14 @@ async def test_full_and_partial_downloads_use_atomic_counting(database: SQLiteDa
         shares = ShareRepository(uow.connection)
         share_id = await shares.create_share(user_id=owner, user_file_id=owned_file, code="code", password_hash=None, expires_at_ms=None, max_downloads=2, now_ms=1)
         first = await shares.get_share(share_id)
-        partial = plan_share_download(first.as_domain(), now_ms=1, size=100, range_header="bytes=0-49")
-        assert not partial.count_download
-        full = plan_share_download(first.as_domain(), now_ms=1, size=100, range_header="bytes=0-99")
-        assert full.count_download
-        await shares.increment_download_count(share_id, expected_count=0, now_ms=1)
-        await shares.increment_download_count(share_id, expected_count=1, now_ms=1)
+        for expected_count, range_header in ((0, "bytes=0-49"), (1, "bytes=0-99")):
+            decision = plan_share_download(
+                first.as_domain(), now_ms=1, size=100, range_header=range_header
+            )
+            if decision.status_code in (200, 206):
+                await shares.increment_download_count(
+                    share_id, expected_count=expected_count, now_ms=1
+                )
         exhausted = await shares.get_share(share_id)
         with pytest.raises(DomainError) as caught:
             plan_share_download(exhausted.as_domain(), now_ms=1, size=100, range_header=None)
@@ -155,7 +157,7 @@ async def test_concurrent_full_downloads_never_cross_the_limit(database: SQLiteD
                 shares = ShareRepository(uow.connection)
                 share = await shares.get_share(share_id)
                 decision = plan_share_download(share.as_domain(), now_ms=1, size=100, range_header=None)
-                if decision.count_download:
+                if decision.status_code == 200:
                     await shares.increment_download_count(
                         share_id, expected_count=share.download_count, now_ms=1
                     )

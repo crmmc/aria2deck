@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import replace
 from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from aria2deck.bootstrap import create_app
+from aria2deck.domain.shares import hash_share_password
+from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from aria2deck.infrastructure.sqlite.upgrade import upgrade_to_current
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login, portal_client
 from tests.api.test_files import seed_file
 
@@ -178,6 +187,12 @@ def test_download_matrix_authorization_and_token_semantics(client: TestClient, s
     dir_code = _make_share(client, dir_file)
     anon = portal_client(client)
 
+    invalid = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=99-"})
+    assert invalid.status_code == 416
+    assert invalid.json()["error"]["code"] == "range_not_satisfiable"
+    assert _download_count(settings, code) == 0
+
+    # 每次授权请求各计一次：四段任意 Range 后恰好用尽 max_downloads=4。
     for range_header in (None, "bytes=2-4", "bytes=-3", "items=0-1"):
         response = anon.get(
             f"/api/s/{code}/download",
@@ -189,10 +204,7 @@ def test_download_matrix_authorization_and_token_semantics(client: TestClient, s
         assert "content-length" not in response.headers
         assert "content-range" not in response.headers
         assert response.headers["content-disposition"].startswith("attachment;")
-
-    invalid = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=99-"})
-    assert invalid.status_code == 416
-    assert invalid.json()["error"]["code"] == "range_not_satisfiable"
+    assert _download_count(settings, code) == 4
 
     guarded_id = seed_file(settings, user_id=user_id, index=4, payload=b"g")[1]
     guarded = _make_share(client, guarded_id, password=PASSWORD, max_downloads=3)
@@ -217,9 +229,8 @@ def test_download_matrix_authorization_and_token_semantics(client: TestClient, s
     assert anon.get(f"/api/s/{dir_code}/download").status_code == 422
 
     whole = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=0-"})
-    assert whole.status_code == 200
-    third = anon.get(f"/api/s/{code}/download")
-    assert third.status_code == 200
+    assert whole.status_code == 410
+    assert whole.json()["error"]["code"] == "share_exhausted"
     exhausted = anon.get(f"/api/s/{code}/download")
     assert exhausted.status_code == 410
     assert exhausted.json()["error"]["code"] == "share_exhausted"
@@ -312,6 +323,183 @@ def test_form_download_takes_first_token_and_passes_path(
         entry.headers["x-accel-redirect"]
         == "/_aria2deck_content/objects/directory-13/docs/child.bin"
     )
+
+
+def _download_count(settings, code: str) -> int:
+    async def read() -> int:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as conn:
+                return int(
+                    (
+                        await conn.execute(
+                            text("SELECT download_count FROM share_links WHERE code = :code"),
+                            {"code": code},
+                        )
+                    ).scalar_one()
+                )
+        finally:
+            await database.close()
+
+    return asyncio.run(read())
+
+
+def test_range_segments_each_consume_a_download(client: TestClient, settings) -> None:
+    user_id = _setup(client)
+    payload = b"0123456789"
+    file_id = seed_file(settings, user_id=user_id, index=30, payload=payload)[1]
+    code = _make_share(client, file_id, max_downloads=1)
+    anon = portal_client(client)
+    size = len(payload)
+
+    first = anon.get(f"/api/s/{code}/download", headers={"Range": f"bytes=0-{size - 2}"})
+    second = anon.get(f"/api/s/{code}/download", headers={"Range": f"bytes={size - 1}-"})
+
+    assert first.status_code == 200
+    assert second.status_code == 410
+    assert second.json()["error"]["code"] == "share_exhausted"
+    assert _download_count(settings, code) == 1
+
+
+def test_head_and_rejections_do_not_count(client: TestClient, settings) -> None:
+    user_id = _setup(client)
+    payload = b"0123456789"
+    file_id = seed_file(settings, user_id=user_id, index=31, payload=payload)[1]
+    dir_file = _seed_directory(settings, user_id, 32)
+    code = _make_share(client, file_id, max_downloads=1)
+    dir_code = _make_share(client, dir_file, max_downloads=1)
+    anon = portal_client(client)
+
+    head = anon.head(
+        f"/api/s/{code}/download", headers={"Range": f"bytes=0-{len(payload) - 2}"}
+    )
+    assert head.status_code == 200
+    assert _download_count(settings, code) == 0
+
+    out_of_range = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=99-"})
+    assert out_of_range.status_code == 416
+    assert _download_count(settings, code) == 0
+
+    directory_whole = anon.get(f"/api/s/{dir_code}/download")
+    assert directory_whole.status_code == 422
+    assert _download_count(settings, dir_code) == 0
+
+    bad_form = anon.post(
+        f"/api/s/{code}/download",
+        content=b"token=x",
+        headers={"Content-Type": "text/plain"},
+    )
+    assert bad_form.status_code == 422
+    assert _download_count(settings, code) == 0
+
+    full = anon.get(f"/api/s/{code}/download")
+    assert full.status_code == 200
+    assert _download_count(settings, code) == 1
+
+    partial_entry = anon.get(
+        f"/api/s/{dir_code}/download",
+        params={"path": "docs/child.bin"},
+        headers={"Range": "bytes=0-1"},
+    )
+    assert partial_entry.status_code == 200
+    assert _download_count(settings, dir_code) == 1
+
+
+def test_same_password_on_ten_shares_stores_ten_distinct_hashes(
+    client: TestClient, settings
+) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=33, payload=b"same")[1]
+    codes = [_make_share(client, file_id, password=PASSWORD) for _ in range(10)]
+
+    async def read_hashes() -> dict[str, str]:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as conn:
+                rows = (
+                    await conn.execute(text("SELECT code, password_hash FROM share_links"))
+                ).all()
+                return {str(code): str(stored) for code, stored in rows}
+        finally:
+            await database.close()
+
+    hashes = asyncio.run(read_hashes())
+    assert set(hashes) == set(codes)
+    assert all(
+        stored.startswith("pbkdf2_sha256$120000$") and PASSWORD not in stored
+        for stored in hashes.values()
+    )
+    assert all(
+        hashes[code] != hashlib.sha256(f"{code}\0{PASSWORD}".encode()).hexdigest()
+        for code in codes
+    )
+    assert len(set(hashes.values())) == 10
+
+
+def test_upgrade_revokes_legacy_password_shares_public_routes(settings, tmp_path) -> None:
+    db_path = tmp_path / "legacy-v2.db"
+    legacy_code = "legacy01"
+    new_code = "fresh001"
+
+    async def seed_and_upgrade() -> None:
+        database = SQLiteDatabase(db_path)
+        try:
+            await initialize_database(database)
+            async with SQLiteUnitOfWork(database) as uow:
+                user_id = await AccountRepository(uow.connection).create_user(
+                    username="owner",
+                    password_hash="ab" * 32,
+                    is_admin=True,
+                    quota_bytes=1_000_000,
+                    now_ms=1,
+                )
+                content = ContentRepository(uow.connection)
+                content_id = await content.create_object(
+                    kind="file",
+                    digest="cd" * 32,
+                    size=10,
+                    storage_path="objects/legacy-test",
+                    now_ms=1,
+                )
+                file_id = await content.add_user_file(
+                    user_id=user_id,
+                    content_id=content_id,
+                    display_name="a.bin",
+                    now_ms=1,
+                )
+                shares = ShareRepository(uow.connection)
+                legacy_sha = hashlib.sha256(f"{legacy_code}\0{PASSWORD}".encode()).hexdigest()
+                await shares.create_share(
+                    user_id=user_id, user_file_id=file_id, code=legacy_code,
+                    password_hash=legacy_sha, expires_at_ms=None, max_downloads=None, now_ms=1,
+                )
+                await shares.create_share(
+                    user_id=user_id, user_file_id=file_id, code=new_code,
+                    password_hash=hash_share_password(new_code, PASSWORD),
+                    expires_at_ms=None, max_downloads=None, now_ms=1,
+                )
+                await uow.connection.execute(
+                    text("UPDATE schema_meta SET schema_minor = 1 WHERE id = 1")
+                )
+        finally:
+            await database.close()
+        await upgrade_to_current(db_path)
+
+    asyncio.run(seed_and_upgrade())
+
+    app = create_app(settings=replace(settings, database_path=db_path))
+    with TestClient(app) as anon:
+        for response in (
+            anon.get(f"/api/s/{legacy_code}/info"),
+            anon.post(f"/api/s/{legacy_code}/verify", json={"password": PASSWORD}),
+            anon.get(f"/api/s/{legacy_code}/download"),
+        ):
+            assert response.status_code == 410, response.text
+            assert response.json()["error"]["code"] == "share_revoked"
+
+        fresh_verify = anon.post(f"/api/s/{new_code}/verify", json={"password": PASSWORD})
+        assert fresh_verify.status_code == 200
+        assert fresh_verify.json()["access_token"]
 
 
 def test_public_head_has_the_same_authorization_without_counting_download(

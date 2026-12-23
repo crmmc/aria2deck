@@ -24,7 +24,7 @@ from sqlalchemy.sql import text
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
 SCHEMA_VERSION = 8
-SCHEMA_MINOR_VERSION = 1
+SCHEMA_MINOR_VERSION = 2
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
