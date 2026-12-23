@@ -1007,6 +1007,7 @@
       "fields": [
         "connected",
         "features",
+        "reason",
         "version"
       ],
       "required": [

@@ -22,18 +22,16 @@ export const CURRENT_LOAD_STATUSES: readonly TaskStatus[] = [
 ];
 
 /**
- * 会话内的可见性判定：在管线状态 + 失败。
+ * 任务页（当前任务视图）的可见状态集合：只含在下载管线的任务。
  *
- * 归档参考前端 `isCurrentVisibleStatus` 含 `error`，用于 WebSocket 单帧增删：
- * 任务在会话内失败时卡片**保留**在当前视图（可重试/删除），刷新后才消失。
- * 归档参考用 `keeps error task in list after websocket update` 回归测试锁定该行为。
+ * 单段式口径：初始加载、WebSocket 单帧与重连快照一致；任务进入任何终态
+ * （completed / failed / cancelled / expired）立即移出任务页，只在历史页显示。
  */
 export const CURRENT_VISIBLE_STATUSES: readonly TaskStatus[] = [
   "queued",
   "active",
   "waiting",
   "paused",
-  "failed",
 ];
 
 /** 「进行中」筛选：active/queued/waiting/paused（不含失败）。 */
@@ -98,6 +96,28 @@ export function sortTasks(
     return delta !== 0 ? delta : a.index - b.index;
   });
   return indexed.map((entry) => entry.task);
+}
+
+/**
+ * 重连/刷新快照与本地列表合并：按快照顺序输出，跳过本次会话已取消（deletedIds）的任务。
+ * 本地 `updated_at_ms` 严格更大的任务保留本地值，避免慢到的旧快照回退 WS 推送的进度与速度；
+ * 本地有而快照没有的任务一律移除（快照是管线状态的权威，终态任务也不在快照里）。
+ */
+export function mergeTaskSnapshot(
+  local: readonly TaskResponse[],
+  snapshot: readonly TaskResponse[],
+  deletedIds: ReadonlySet<number>,
+): TaskResponse[] {
+  const localById = new Map(local.map((task) => [task.id, task]));
+  const merged: TaskResponse[] = [];
+  for (const item of snapshot) {
+    if (deletedIds.has(item.id)) continue;
+    const localItem = localById.get(item.id);
+    merged.push(
+      localItem !== undefined && localItem.updated_at_ms > item.updated_at_ms ? localItem : item,
+    );
+  }
+  return merged;
 }
 
 /* ============ 种子树（T1：V2 preview 只给平铺 files，树在客户端按插入顺序构建） ============ */

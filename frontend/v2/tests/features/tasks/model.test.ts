@@ -2,6 +2,7 @@ import {
   filterInFlightTasks,
   isCurrentVisibleStatus,
   isInFlightStatus,
+  mergeTaskSnapshot,
   progressOf,
   searchTasks,
   sortTasks,
@@ -33,13 +34,13 @@ function task(overrides: Partial<TaskResponse> & { id: number }): TaskResponse {
   };
 }
 
-describe("isCurrentVisibleStatus（会话内可见性：管线 + 失败）", () => {
+describe("isCurrentVisibleStatus（任务页可见性：仅管线状态，终态一律移除）", () => {
   it.each<[TaskStatus, boolean]>([
     ["queued", true],
     ["active", true],
     ["waiting", true],
     ["paused", true],
-    ["failed", true],
+    ["failed", false],
     ["completed", false],
     ["cancelled", false],
     ["expired", false],
@@ -116,5 +117,71 @@ describe("sortTasks（V1 本地排序）", () => {
   it("同值保持原顺序（稳定排序）", () => {
     const tasks = [task({ id: 1, download_speed: 5 }), task({ id: 2, download_speed: 5 })];
     expect(sortTasks(tasks, "speed").map((t) => t.id)).toEqual([1, 2]);
+  });
+});
+
+describe("mergeTaskSnapshot", () => {
+  const table: Array<{
+    name: string;
+    local: TaskResponse[];
+    snapshot: TaskResponse[];
+    deleted: number[];
+    expectedIds: number[];
+    expectedSpeeds: number[];
+  }> = [
+    {
+      name: "mergeTaskSnapshot 空本地取快照并过滤 deletedIds",
+      local: [],
+      snapshot: [task({ id: 1, download_speed: 10 }), task({ id: 2 }), task({ id: 3 })],
+      deleted: [2],
+      expectedIds: [1, 3],
+      expectedSpeeds: [10, 0],
+    },
+    {
+      name: "mergeTaskSnapshot 本地 updated_at_ms 严格更大时保留本地（旧快照不回退速度）",
+      local: [task({ id: 1, download_speed: 10, updated_at_ms: 500 })],
+      snapshot: [task({ id: 1, download_speed: 0, updated_at_ms: 300 })],
+      deleted: [],
+      expectedIds: [1],
+      expectedSpeeds: [10],
+    },
+    {
+      name: "mergeTaskSnapshot 快照 updated_at_ms 更新时覆盖本地",
+      local: [task({ id: 1, download_speed: 10, updated_at_ms: 500 })],
+      snapshot: [task({ id: 1, download_speed: 30, updated_at_ms: 600 })],
+      deleted: [],
+      expectedIds: [1],
+      expectedSpeeds: [30],
+    },
+    {
+      name: "mergeTaskSnapshot updated_at_ms 相等时取快照",
+      local: [task({ id: 1, download_speed: 10, updated_at_ms: 500 })],
+      snapshot: [task({ id: 1, download_speed: 30, updated_at_ms: 500 })],
+      deleted: [],
+      expectedIds: [1],
+      expectedSpeeds: [30],
+    },
+    {
+      name: "mergeTaskSnapshot 快照缺少的 failed 本地任务移出",
+      local: [task({ id: 1, download_speed: 10 }), task({ id: 2, status: "failed" })],
+      snapshot: [task({ id: 1, download_speed: 10 })],
+      deleted: [],
+      expectedIds: [1],
+      expectedSpeeds: [10],
+    },
+    {
+      name: "mergeTaskSnapshot 快照缺少的 active 本地任务移出",
+      local: [task({ id: 1, download_speed: 10 }), task({ id: 2, status: "active" })],
+      snapshot: [task({ id: 2, download_speed: 10 })],
+      deleted: [],
+      expectedIds: [2],
+      expectedSpeeds: [10],
+    },
+  ];
+
+  it.each(table)("$name", ({ local, snapshot, deleted, expectedIds, expectedSpeeds }) => {
+    const merged = mergeTaskSnapshot(local, snapshot, new Set(deleted));
+    expect(merged.map((item) => item.id)).toEqual(expectedIds);
+    expect(merged.map((item) => item.download_speed)).toEqual(expectedSpeeds);
   });
 });

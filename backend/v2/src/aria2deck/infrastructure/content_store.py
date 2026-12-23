@@ -132,6 +132,16 @@ class DownloadContentStore:
 
     def __init__(self, download_directory: Path) -> None:
         self.download_directory = download_directory
+        self._deleting: set[str] = set()
+
+    def mark_deleting(self, storage_path: str) -> None:
+        self._deleting.add(storage_path)
+
+    def unmark_deleting(self, storage_path: str) -> None:
+        self._deleting.discard(storage_path)
+
+    def is_deleting(self, storage_path: str) -> bool:
+        return storage_path in self._deleting
 
     def _attempt_path(self, attempt_id: int) -> Path:
         if attempt_id <= 0:
@@ -278,6 +288,9 @@ class DownloadContentStore:
         source = self._attempt_path(attempt_id)
         destination = self._destination(expected.storage_path)
         if destination.exists() or destination.is_symlink():
+            # 正在物理删除的目标可能只剩半截字节，不能核验复用，留给入库恢复下轮重装。
+            if self.is_deleting(expected.storage_path):
+                raise DomainError(ErrorCode.INVALID_STATE, "目标正在删除，稍后重试")
             # 内容已在位（同内容去重或上一轮已装好）：只核验，不动源目录。
             self._verify_installed(destination, expected)
             return
@@ -399,6 +412,8 @@ class DownloadContentStore:
         except FileNotFoundError:
             canonical_info = None
         if canonical_info is not None:
+            if self.is_deleting(canonical):
+                raise DomainError(ErrorCode.INVALID_STATE, "目标正在删除，稍后重试")
             # 规范位必须是普通文件：符号链接（含失效链接）不能复用、覆盖或跟随。
             if not stat.S_ISREG(canonical_info.st_mode):
                 raise DomainError(ErrorCode.INVALID_STATE, "规范位不是普通文件")

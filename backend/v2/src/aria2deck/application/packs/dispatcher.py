@@ -683,9 +683,9 @@ class PackDispatcher:
                     fresh.owner_id, fresh.reserved_bytes
                 )
             except DomainError as quota_error:
-                if quota_error.code is not ErrorCode.QUOTA_EXCEEDED:
+                if quota_error.code is not ErrorCode.INVALID_STATE:
                     raise
-                # 账目已损坏：不修补、不重复释放，只清该任务的预留并落终态。
+                # 账目已损坏（预留少于本任务预留）：不修补、不重复释放，只清该任务的预留并落终态。
                 logger.error(
                     "打包失败结算跳过预留释放：配额账目已损坏 pack_id=%s user_id=%s",
                     pack_id,

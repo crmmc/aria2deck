@@ -376,25 +376,39 @@ async def test_browse_requires_token_and_directory(tmp_path: Path) -> None:
     assert await world.public.browse(guarded_dir.code, dir_token, "", 1, 10) is not None
 
 
-async def test_download_decision_matrix_and_handoff(tmp_path: Path) -> None:
+async def test_download_decision_matrix_and_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     world, user_id = await _world(tmp_path)
     payload = b"0123456789"
     content_id, file_id = await _seed_file(world.database, world.root, user_id, 1, payload)
-    shared = await world.manage.create(user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=3, password=None)
+    shared = await world.manage.create(user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=4, password=None)
     token, _ = world.tokens.issue(shared.code)
 
+    count_calls: list[int] = []
+    original_count = world.public._count_download
+
+    async def tracking_count(record: ShareRecord, content_id: int) -> None:
+        count_calls.append(record.id)
+        await original_count(record, content_id)
+
+    monkeypatch.setattr(world.public, "_count_download", tracking_count)
+
     full = await world.public.download(shared.code, token, None, None)
-    assert (full.decision.status_code, full.decision.count_download) == (200, True)
+    assert full.decision.status_code == 200
     assert full.target.internal_uri == "/_aria2deck_content/objects/file-1"
 
     whole = await world.public.download(shared.code, token, None, "bytes=0-")
-    assert (whole.decision.status_code, whole.decision.count_download) == (206, True)
+    assert whole.decision.status_code == 206
     partial = await world.public.download(shared.code, token, None, "bytes=2-4")
-    assert (partial.decision.status_code, partial.decision.count_download) == (206, False)
+    assert partial.decision.status_code == 206
+    assert count_calls == [shared.view.id] * 3
+
     head = await world.public.download(
         shared.code, token, None, "bytes=2-4", count_request=False
     )
-    assert head.decision.count_download is False
+    assert head.decision.status_code == 206
+    assert count_calls == [shared.view.id] * 3
     assert head.target.internal_uri == "/_aria2deck_content/objects/file-1"
 
     with pytest.raises(DomainError) as caught:
@@ -412,9 +426,10 @@ async def test_download_decision_matrix_and_handoff(tmp_path: Path) -> None:
                 {"code": shared.code, "content_id": content_id},
             )
         ).one()
-    assert tuple(row) == (2, world.clock() + 60_000)
+    assert tuple(row) == (3, world.clock() + 60_000)
 
     await world.public.download(shared.code, token, None, None)
+    assert count_calls == [shared.view.id] * 4
     with pytest.raises(DomainError) as caught:
         await world.public.download(shared.code, token, None, None)
     assert caught.value.code is ErrorCode.SHARE_EXHAUSTED
@@ -698,9 +713,9 @@ async def test_count_failure_propagates_storage_errors(tmp_path: Path) -> None:
 
 
 
-@pytest.mark.parametrize("range_header", [None, "bytes=0-0"])
+@pytest.mark.parametrize("count_request", [True, False])
 async def test_download_cancellation_propagates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, range_header: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count_request: bool
 ) -> None:
     world, user_id = await _world(tmp_path)
     _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
@@ -710,7 +725,7 @@ async def test_download_cancellation_propagates(
     token, _ = world.tokens.issue(shared.code)
     cancelled = asyncio.CancelledError("下载准入取消")
 
-    if range_header is None:
+    if count_request:
 
         async def cancel_count(record: ShareRecord, content_id: int) -> None:
             raise cancelled
@@ -724,7 +739,9 @@ async def test_download_cancellation_propagates(
         monkeypatch.setattr(world.public, "_register_uncounted_download", cancel_register)
 
     with pytest.raises(asyncio.CancelledError) as caught:
-        await world.public.download(shared.code, token, None, range_header)
+        await world.public.download(
+            shared.code, token, None, None, count_request=count_request
+        )
     assert caught.value is cancelled
 
 

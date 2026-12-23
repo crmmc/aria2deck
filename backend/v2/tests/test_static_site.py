@@ -24,6 +24,18 @@ def test_spa_routes_serve_the_built_index(tmp_path: Path, path: str) -> None:
     assert response.text == "<main>V2 home</main>"
 
 
+def test_s2_index_page_is_revalidated_on_every_load(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<main>V2 home</main>", encoding="utf-8")
+    client = TestClient(create_app(static_dir=tmp_path))
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    etag = response.headers["etag"]
+    assert client.get("/", headers={"If-None-Match": etag}).status_code == 304
+
+
 def test_vite_assets_are_served_from_the_v2_build(tmp_path: Path) -> None:
     assets = tmp_path / "assets"
     assets.mkdir()

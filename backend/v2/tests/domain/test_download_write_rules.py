@@ -11,7 +11,7 @@ from aria2deck.domain.downloads import (
     resource_display_name,
     submission_pause_options,
 )
-from aria2deck.domain.errors import DomainError
+from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import merge_trackers, parse_tracker_text
 
 
@@ -188,3 +188,24 @@ def test_magnet_accepts_out_and_connections_but_rejects_credentials() -> None:
         normalize_download_options(magnet, {"http-user": "alice"})
     with pytest.raises(DomainError):
         normalize_download_options(magnet, {"http-passwd": "secret"})
+
+
+@pytest.mark.parametrize(
+    "header_name",
+    ["X-Mjiz-Fetch-Capability", "x-mjiz-fetch-capability", "X-MJIZ-FETCH-CAPABILITY"],
+)
+def test_fetch_capability_header_is_forbidden_in_any_case(header_name: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        normalize_download_options(
+            normalize_resource("https://example.com/a.zip"),
+            {"headers": {header_name: "forged"}},
+        )
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+def test_authorization_header_remains_allowed() -> None:
+    normalized, _ = normalize_download_options(
+        normalize_resource("https://example.com/a.zip"),
+        {"headers": {"Authorization": "Bearer token"}},
+    )
+    assert normalized["headers"] == {"authorization": "Bearer token"}

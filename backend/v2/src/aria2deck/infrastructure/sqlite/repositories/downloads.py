@@ -678,6 +678,7 @@ class DownloadRepository:
         await self.connection.execute(
             delete(task_subscriptions).where(task_subscriptions.c.user_id == user_id)
         )
+        await self.detach_unused_sources(now_ms=now_ms)
 
 
     @staticmethod
@@ -838,6 +839,7 @@ class DownloadRepository:
             update(download_attempts)
             .where(download_attempts.c.id == attempt_id)
             .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+            .where(download_attempts.c.submission_state != "submitted")
             .values(submission_state="uncertain")
         )
 
@@ -1033,7 +1035,6 @@ class DownloadRepository:
         )
         result = await self.connection.execute(
             update(download_sources)
-            .where(attempts_for_source.exists())
             .where(~live_history.exists())
             .where(download_sources.c.detached_at_ms.is_(None))
             .values(
@@ -1369,9 +1370,9 @@ class DownloadRepository:
         ).all()
         quota = QuotaRepository(self.connection)
         # 完成结算按入库实测大小对账（不是下载开始时声明的 total_length）。
-        # 实测大小超出任一用户的剩余配额时，账目写入会撞 Quota 的 used+reserved<=quota
-        # 不变量，使整个事务回滚、attempt 永远停在 queued。所以在迁移终态之前先判超额，
-        # 让超额成为一次可预期的失败（调用方 _fail(cleanup=True) 删半成品），而不是卡死。
+        # 超额用户不得新增占用：实测大小超出任一用户的剩余配额时，下方 complete_download
+        # 会抛 QUOTA_EXCEEDED 使整个事务回滚、attempt 永远停在 queued。所以在迁移终态之前
+        # 先判超额，让它成为一次可预期的失败（调用方 _fail(cleanup=True) 删半成品），而不是卡死。
         for row in rows:
             user_id = int(row.user_id)
             existing = await content_repository.find_user_file(

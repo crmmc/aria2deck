@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -17,7 +18,7 @@ from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, login, portal_client
+from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, create_admin, login, portal_client
 from tests.api.test_files import remove_reference, seed_directory, seed_file, setup_users
 
 EXPIRED_BODY = {"error": {"code": "unauthenticated", "message": "链接已失效"}}
@@ -423,13 +424,14 @@ def test_registered_janitor_cleans_expired_rows(app: FastAPI) -> None:
 
 
 def test_invalid_links_consume_public_rate_limit_but_valid_links_do_not(
-    client: TestClient, app: FastAPI, settings: Settings
+    client: TestClient, settings: Settings
 ) -> None:
     _, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"payload")
     valid_url = _link(client, file_id)
     forged_url = "/api/v2/dl/" + "y" * 43 + "/a.bin"
-    anon = portal_client(client)
+    # 管理员收紧限额本身也计 public-api 桶，匿名请求用独立 IP 隔离额度。
+    anon = portal_client(client, client=("link-anon", 50003))
 
     login(client)  # 管理员登录后收紧匿名公开限流。
     assert client.patch(
@@ -441,9 +443,39 @@ def test_invalid_links_consume_public_rate_limit_but_valid_links_do_not(
     limited = anon.get("/api/v2/dl/" + "w" * 43 + "/b.bin")
     assert limited.status_code == 429
     assert limited.json()["error"]["code"] == "rate_limited"
-    # 合法链接（缓存或数据库恢复）不消耗匿名额度，也不被越限的桶挡住。
-    app.state.download_link_store.revoke_user(user_id)
+    # 缓存命中的合法链接不消耗匿名额度，也不被越限的桶挡住（缓存未命中按 R5 先计数）。
     assert anon.get(valid_url).status_code == 200
+
+
+def test_forged_links_are_limited_before_database(
+    client: TestClient, app: FastAPI
+) -> None:
+    """R5：缓存未命中的请求先按 IP 记账再查库，3 个随机 token 得 [401, 401, 429]，零 BEGIN IMMEDIATE。"""
+    create_admin(client)
+    admin = portal_client(client, client=("link-admin", 50004))
+    login(admin)
+    assert admin.request(
+        "PATCH", "/api/v2/settings", json={"public_api_rate_limit": 2}
+    ).status_code == 200
+    anon = portal_client(client)
+    engine = app.state.account_service.uow_factory().database.engine.sync_engine
+    statements: list[str] = []
+
+    def listener(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        responses = [
+            anon.get(f"/api/v2/dl/{secrets.token_urlsafe(32)}/x.bin") for _ in range(3)
+        ]
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    begin_immediate = [sql for sql in statements if sql.strip().upper() == "BEGIN IMMEDIATE"]
+    assert ([response.status_code for response in responses], len(begin_immediate)) == (
+        [401, 401, 429],
+        0,
+    )
 
 
 def test_download_slides_idle_window_and_caps_at_max_lifetime(

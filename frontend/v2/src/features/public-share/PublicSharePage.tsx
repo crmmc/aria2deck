@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 
-import { errorMessage } from "@/shared/api/client";
+import { ApiRequestError, errorMessage } from "@/shared/api/client";
 import { publicShareDownloadUrl } from "@/shared/api/urls";
 import { PaginationControls } from "@/shared/components/PaginationControls";
 import { triggerFormDownload } from "@/shared/lib/download";
@@ -53,6 +53,12 @@ function ShareContent({ code }: { code: string }) {
   const mountedRef = useRef(true);
   const downloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const requirePassword = useCallback(() => {
+    setAccessToken("");
+    setPassword("");
+    setPasswordError("请重新输入提取码");
+  }, []);
+
   // requestId 守卫丢弃过期响应：并发导航/翻页时旧响应不得覆盖新数据
   const loadDirectory = useCallback(
     async (shareCode: string, token: string, path: string, page: number) => {
@@ -68,6 +74,15 @@ function ShareContent({ code }: { code: string }) {
         setCurrentPath(path);
       } catch (err: unknown) {
         if (!mountedRef.current || requestId !== browseRequestIdRef.current) return;
+        const card = goneCardFor(err);
+        if (card !== null) {
+          setGoneCard(card);
+          return;
+        }
+        if (err instanceof ApiRequestError && err.status === 401) {
+          requirePassword();
+          return;
+        }
         setDirError(errorMessage(err, "加载目录失败"));
       } finally {
         if (mountedRef.current && requestId === browseRequestIdRef.current) {
@@ -75,7 +90,7 @@ function ShareContent({ code }: { code: string }) {
         }
       }
     },
-    [],
+    [requirePassword],
   );
 
   useEffect(() => {
@@ -126,12 +141,6 @@ function ShareContent({ code }: { code: string }) {
       if (downloadTimerRef.current) clearTimeout(downloadTimerRef.current);
     };
   }, [code, loadDirectory]);
-
-  const requirePassword = useCallback(() => {
-    setAccessToken("");
-    setPassword("");
-    setPasswordError("请重新输入提取码");
-  }, []);
 
   // 标签页标题「文件名 - 站点标题」：站点标题晚到时随 store 更新重算。
   useEffect(() => {

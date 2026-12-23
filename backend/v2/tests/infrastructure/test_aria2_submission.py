@@ -6,6 +6,7 @@ import json as json_codec
 import logging
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +17,13 @@ from aria2deck.application.downloads.models import SourceRecord, Submission
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import _Parser, parse_torrent
-from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+from aria2deck.infrastructure.aria2_submission import (
+    Aria2SubmissionClient,
+    _filter_nodes,
+    _filter_trackers,
+    _filter_webseeds,
+)
+from aria2deck.infrastructure.http import PublicResolver
 from aria2deck.infrastructure.security import CredentialManager
 from tests.download_fakes import bencode, make_torrent
 
@@ -390,6 +397,115 @@ async def test_unresolvable_peer_hosts_are_skipped_not_fatal(
         assert root[b"nodes"] == [[b"dht.example", 6881]]
 
 
+# IDNA 单段标签上限 63 字符；超长标签让 socket.getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
+_LONG_IDNA_LABEL = "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("filter_peers", "bad", "good", "expected"),
+    [
+        (
+            _filter_trackers,
+            f"udp://{_LONG_IDNA_LABEL}.com:6969/announce",
+            "udp://tracker.example:6969/announce",
+            ("udp://tracker.example:6969/announce",),
+        ),
+        (
+            _filter_webseeds,
+            f"https://{_LONG_IDNA_LABEL}.com/file.iso",
+            "https://good.example/file.iso",
+            ("https://good.example/file.iso",),
+        ),
+        (
+            _filter_nodes,
+            (_LONG_IDNA_LABEL + ".com", 6881),
+            ("dht.example", 6881),
+            (("dht.example", 6881),),
+        ),
+    ],
+    ids=["trackers", "webseeds", "nodes"],
+)
+async def test_idna_label_too_long_peer_is_skipped_not_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+    filter_peers: Callable[..., Awaitable[tuple[object, ...]]],
+    bad: object,
+    good: object,
+    expected: tuple[object, ...],
+) -> None:
+    """超长 IDNA 标签的解析失败与 gaierror 同口径：只剔除该条目，不向上抛错。"""
+
+    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
+        if host.startswith(_LONG_IDNA_LABEL):
+            raise UnicodeError("label empty or too long")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    assert await filter_peers((bad, good), PublicResolver()) == expected
+
+
+async def test_resolver_unicode_error_is_skipped_at_require_public_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolver 实例被替换时，_require_public_host 自身也把 UnicodeError 归入「目标域名无法解析」。"""
+
+    async def raise_unicode_error(self: object, host: str, port: int = 0, family: int = 0) -> list[object]:
+        raise UnicodeError("label empty or too long")
+
+    monkeypatch.setattr(PublicResolver, "resolve", raise_unicode_error)
+    assert await _filter_trackers(("udp://tracker.example:6969/announce",), PublicResolver()) == ()
+
+
+async def test_unexpected_resolver_error_is_skipped_with_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """解析层抛出非 DomainError 的程序错误时只剔除该条目，并记一条含主机名的 warning。"""
+
+    async def resolve(self: object, host: str, port: int = 0, family: int = 0) -> list[object]:
+        if host == "dead.example":
+            raise RuntimeError("boom")
+        return []
+
+    monkeypatch.setattr(PublicResolver, "resolve", resolve)
+    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
+        kept = await _filter_trackers(
+            ("udp://dead.example:6969/announce?key=pass", "udp://tracker.example:6969/announce"),
+            PublicResolver(),
+        )
+
+    assert kept == ("udp://tracker.example:6969/announce",)
+    assert "dead.example" in caplog.text
+    assert "RuntimeError" in caplog.text
+    # 完整 URI 及其查询参数不得进日志。
+    assert "announce" not in caplog.text
+    assert "pass" not in caplog.text
+
+
+async def test_torrent_peer_filter_crash_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """三路 filter 任一整体抛出时整条提交按 upstream_failure 失败，不伪装成空 tracker 种子提交。"""
+
+    async def crash(webseeds: tuple[str, ...], resolver: PublicResolver) -> tuple[str, ...]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._filter_webseeds", crash)
+    item = torrent_submission({
+        "info": {"length": 3, "name": "file"},
+        "announce": "https://tracker.example/announce",
+    })
+    client = make_client(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    async def fake_call(*args: object, **kwargs: object) -> object:
+        calls.append({"args": args})
+        return [[item.gid]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(DomainError) as caught:
+        await client.submit_many([item], trackers=())
+
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert calls == []
+
+
 async def test_unresolvable_tracker_hosts_are_logged_without_uri_parameters(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -708,6 +824,14 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
         return [[item.gid] for item in submissions]
 
     submissions = [submission("http", "0000000000000001"), submission("magnet", "0000000000000002"), submission("torrent", "0000000000000003")]
+    http_submission = submissions[0]
+    submissions[0] = replace(
+        http_submission,
+        source=replace(
+            http_submission.source,
+            options={**http_submission.source.options, "max-connection-per-server": 16},
+        ),
+    )
     monkeypatch.setattr(client, "_call", fake_call)
     replies = await client.submit_many(submissions, trackers=("udp://tracker.example:80",))
 
@@ -718,6 +842,7 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
     http = nested[0]["params"][1]
     assert http["pause"] == "true"
     assert http["pause-metadata"] == "true"
+    assert http["max-connection-per-server"] == "16"
     assert "bt-tracker" not in http
     assert http["header"][0].startswith("X-Mjiz-Fetch-Capability:")
     assert nested[0]["params"][0] == [
@@ -776,6 +901,7 @@ async def test_bt_stop_timeout_is_a_string_for_bt_submissions_only(
     torrent_options = calls[2]["params"][2]
     assert "bt-stop-timeout" not in http_options
     assert "seed-time" not in http_options
+    assert "max-connection-per-server" not in http_options
     assert magnet_options["bt-stop-timeout"] == "17"
     assert torrent_options["bt-stop-timeout"] == "17"
     assert magnet_options["seed-time"] == "0"
@@ -794,7 +920,8 @@ async def test_empty_submission_does_not_call_network(tmp_path: Path) -> None:
     [
         [],
         [["other"]],
-        [{"faultCode": "bad"}],
+        [{"code": "bad"}],
+        [{"faultCode": 1}],
         ["bad"],
     ],
 )
@@ -814,12 +941,33 @@ async def test_malformed_multicall_results_are_uncertain(
 async def test_definite_multicall_fault_is_item_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = make_client(tmp_path)
     async def fake_call(*args: object, **kwargs: object) -> object:
-        return [{"faultCode": 1}]
+        return [{"code": 1, "message": "x"}]
 
     monkeypatch.setattr(client, "_call", fake_call)
     replies = await client.submit_many([submission("magnet", "0000000000000001")], trackers=())
     assert replies[0].accepted is False
     assert replies[0].error_code == "aria2_1"
+
+
+async def test_jsonrpc_item_fault_maps_to_per_item_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = make_client(tmp_path)
+    items = [submission("http", "0000000000000001"), submission("http", "0000000000000002")]
+
+    async def fake_call(*args: object, **kwargs: object) -> object:
+        return [{"code": 1, "message": "GID is already used"}, ["0000000000000002"]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
+        replies = await client.submit_many(items, trackers=())
+
+    assert [(reply.accepted, reply.error_code, reply.gid) for reply in replies] == [
+        (False, "aria2_1", None),
+        (True, None, "0000000000000002"),
+    ]
+    assert "0000000000000001" in caplog.text
+    assert "GID is already used" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -935,7 +1083,7 @@ def _non_200_error_body(
     return 400, json_codec.dumps(payload).encode()
 
 
-async def test_rpc_non_200_method_error_code_one_is_missing_not_uncertain(
+async def test_rpc_non_200_not_found_message_is_missing_not_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = FakeSession(lambda request: _non_200_error_body(request, code=1))
@@ -953,6 +1101,30 @@ async def test_rpc_non_200_method_error_non_one_code_is_unavailable(
     client = make_client(tmp_path)
     with pytest.raises(DomainError) as caught:
         await client.remove_result(gid="gid")
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+# --- 回归 V21：RPC secret 配错时 aria2 对 tellStatus / removeDownloadResult 同样回 code=1， ---
+# --- 只有 message 是 Unauthorized；必须按不可用处理，不得翻译成「GID 缺失」。 ---
+async def test_snapshot_treats_unauthorized_as_unavailable_not_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+    with pytest.raises(DomainError) as caught:
+        await client.snapshot(gid="abc", attempt_id=1)
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+async def test_remove_result_treats_unauthorized_as_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+    with pytest.raises(DomainError) as caught:
+        await client.remove_result(gid="abc")
     assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
 
 
@@ -1056,6 +1228,27 @@ async def test_lifecycle_call_hides_original_error_and_logs_it(
     assert "127.0.0.1" not in str(caught.value)
     assert "127.0.0.1" in caplog.text
     assert "method=aria2.removeDownloadResult" in caplog.text
+
+
+async def test_lifecycle_call_logs_rejection_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """横幅只说「连接失败」，管理员要靠这条日志看到 code=1 message=Unauthorized 才能定位到 secret。"""
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+
+    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
+        with pytest.raises(DomainError) as caught:
+            await client.remove_result(gid="gid")
+
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+    assert str(caught.value) == "aria2 暂时不可用"
+    assert "aria2 拒绝请求" in caplog.text
+    assert "method=aria2.removeDownloadResult" in caplog.text
+    assert "code=1" in caplog.text
+    assert "message=Unauthorized" in caplog.text
+
 
 
 async def test_stop_validates_result_and_accepts_terminal_after_rejection(
@@ -1209,6 +1402,35 @@ def test_nested_submission_uses_engine_rpc_secret(tmp_path: Path) -> None:
     assert spec["params"][0] == f"token:{RPC_VALUE}"
 
 
+def test_magnet_call_spec_passes_user_out_and_max_connections(tmp_path: Path) -> None:
+    item = submission("magnet", "0000000000000001")
+    item = replace(
+        item,
+        source=replace(item.source, options={"out": "movie.mkv", "max-connection-per-server": 8}),
+    )
+    params = make_client(tmp_path)._call_spec(item, ())["params"]
+    assert params[1]["out"] == "movie.mkv"
+    assert params[1]["max-connection-per-server"] == "8"
+
+
+@pytest.mark.parametrize(
+    "url,secret",
+    [("http://other.example:6800/jsonrpc", None), (None, "form-secret")],
+)
+async def test_version_with_form_values_replaces_settings_without_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str | None, secret: str | None
+) -> None:
+    def reply(request: dict[str, object]) -> dict[str, object]:
+        return {"jsonrpc": "2.0", "id": request["id"], "result": {"version": "1.37.0", "enabledFeatures": []}}
+
+    session = FakeSession(reply)
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+
+    assert await client.version(url=url, secret=secret) == ("1.37.0", [])
+    assert client.settings().aria2_rpc_secret == SystemSettings().aria2_rpc_secret
+
+
 async def test_top_level_multicall_rejection_is_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1248,22 +1470,48 @@ async def test_version_returns_version_and_filters_features(
 
 
 @pytest.mark.parametrize(
-    "reply",
+    "reply,expected_code,expected_message",
     [
-        # 错误 Secret：JSON-RPC error 响应
-        {"jsonrpc": "2.0", "id": "dynamic", "error": {"code": 1, "message": "Unauthorized"}},
+        # 错误 Secret：R6 起 version() 抛 INVALID_CREDENTIALS；文案保留「请求被拒绝」供 check_deployment 归类
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "error": {"code": 1, "message": "Unauthorized"}},
+            ErrorCode.INVALID_CREDENTIALS,
+            "aria2 拒绝了 RPC Secret（连接测试请求被拒绝）",
+        ),
+        # 其它 code=1 message（如 GID 不存在）不是 Secret 问题，仍按不可达处理
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "error": {"code": 1, "message": "GID abc is not found"}},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 连接测试请求被拒绝",
+        ),
         # 空 URL / 不可达：传输层失败
-        aiohttp.ClientError("connection refused"),
+        (aiohttp.ClientError("connection refused"), ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败"),
         # 超时
-        TimeoutError("timed out"),
+        (TimeoutError("timed out"), ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败"),
         # 响应形态无效
-        {"jsonrpc": "2.0", "id": "dynamic", "result": "1.37.0"},
-        {"jsonrpc": "2.0", "id": "dynamic", "result": {"enabledFeatures": ["HTTPS"]}},
-        {"jsonrpc": "2.0", "id": "dynamic", "result": {"version": 1}},
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "result": "1.37.0"},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 版本响应无效",
+        ),
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "result": {"enabledFeatures": ["HTTPS"]}},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 版本响应无效",
+        ),
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "result": {"version": 1}},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 版本响应无效",
+        ),
     ],
 )
 async def test_version_failures_raise_domain_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: object
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: object,
+    expected_code: ErrorCode,
+    expected_message: str,
 ) -> None:
     def respond(request: dict[str, object]) -> object:
         if isinstance(reply, dict) and reply.get("id") == "dynamic":
@@ -1276,7 +1524,8 @@ async def test_version_failures_raise_domain_error(
 
     with pytest.raises(DomainError) as caught:
         await client.version()
-    assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+    assert caught.value.code is expected_code
+    assert str(caught.value) == expected_message
 
 
 async def test_duplicate_webseeds_are_deduplicated(

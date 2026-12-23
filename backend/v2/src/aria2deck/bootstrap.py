@@ -447,6 +447,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     download_links = DownloadLinkService(
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=content_repository,
         token_repository_factory=link_repository,
         store=download_link_store,
@@ -573,6 +574,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         authenticator=account_service,
         broadcast=task_broadcast,
         allowed_origins=ws_allowed_origins,
+        limiter=rate_limiter,
     )
     session_revocations.subscribe(ws_service.on_revocation)
     session_revocations.subscribe(revoke_download_links)

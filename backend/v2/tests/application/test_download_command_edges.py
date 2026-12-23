@@ -292,6 +292,45 @@ async def test_rejection_does_not_stop_confirmation_of_later_batch_items(tmp_pat
         assert len(backend.confirm_calls) == 1
 
 
+@pytest.mark.parametrize("mode", ["false", "raise"])
+async def test_confirmation_failure_keeps_confirmed_items_submitted(
+    tmp_path: Path, mode: str
+) -> None:
+    class SecondConfirmFailsBackend(FakeSubmissionBackend):
+        async def submit_many(self, submissions, *, trackers):
+            self.confirm_results[submissions[1].gid] = False
+            return await super().submit_many(submissions, trackers=trackers)
+
+        async def confirm(self, *, gid: str) -> bool:
+            if mode == "raise" and len(self.confirm_calls) == 1:
+                self.confirm_calls.append(gid)
+                raise DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "下载提交后无法确认")
+            return await super().confirm(gid=gid)
+
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        backend = SecondConfirmFailsBackend()
+        service.backend = backend
+        with pytest.raises(DomainError) as caught:
+            await service.create_uris(
+                user_id=user_id,
+                items=[UriDownloadInput("https://example.com/a"), UriDownloadInput("https://example.com/b")],
+            )
+        assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+        assert len(backend.confirm_calls) == 2
+
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            first = await repository.get_attempt(backend.submit_calls[0][0].attempt_id)
+            second = await repository.get_attempt(backend.submit_calls[0][1].attempt_id)
+
+        assert (first.status, first.submission_state) == (AttemptStatus.QUEUED, "submitted"), (
+            f"first attempt submission_state={first.submission_state}"
+        )
+        assert (second.status, second.submission_state) == (AttemptStatus.QUEUED, "uncertain"), (
+            f"second attempt submission_state={second.submission_state}"
+        )
+
+
 async def test_stop_failure_and_confirmation_state_are_visible(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
         created = await service.create_uris(
@@ -810,3 +849,99 @@ def test_prepare_uri_download_carries_allow_rename_without_persisting_it() -> No
     with pytest.raises(DomainError) as caught:
         prepare_uri_download("https://example.com/policy.bin", {"allow_rename": "yes"})
     assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+async def test_attach_completed_rejects_overdraft_user_without_changing_usage(
+    tmp_path: Path,
+) -> None:
+    """超额用户挂接他人已完成内容被拒，事务回滚不留 user_files，已用量不变。"""
+    from sqlalchemy import text
+
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+    from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+    from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+    from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=5, now_ms=1,
+            )
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/file")]
+        )
+        async with service.uow_factory() as uow:
+            downloads = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file", digest="ab" * 32, size=10, storage_path="objects/file", now_ms=2,
+            )
+            await downloads.complete_attempt(created[0].attempt_id, content_id=content_id, now_ms=2)
+            await uow.connection.execute(
+                text("UPDATE quota_accounts SET used_bytes = 8 WHERE user_id = :id"),
+                {"id": other_id},
+            )
+
+        results = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("https://example.com/file")]
+        )
+
+        assert results[0].accepted is False
+        assert results[0].error_code == "quota_exceeded"
+        async with service.uow_factory() as uow:
+            assert (await QuotaRepository(uow.connection).get(other_id)).used_bytes == 8
+            assert (
+                await ContentRepository(uow.connection).find_user_file(
+                    user_id=other_id, content_id=content_id
+                )
+                is None
+            )
+
+
+async def test_case_variant_attaches_completed_attempt(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+        from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+        from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other",
+                password_hash="cd" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=None,
+                now_ms=1,
+            )
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("http://Example.com/a.zip")]
+        )
+        async with service.uow_factory() as uow:
+            downloads = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file",
+                digest="ab" * 32,
+                size=10,
+                storage_path="objects/a.zip",
+                now_ms=2,
+            )
+            attempt = await downloads.get_attempt(created[0].attempt_id)
+            await downloads.begin_completion(
+                attempt.id, expected_gid=attempt.gid, content_id=content_id, now_ms=2
+            )
+            await downloads.finalize_completion(
+                attempt.id, expected_gid=attempt.gid, now_ms=2
+            )
+
+        attached = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("http://example.com/a.zip")]
+        )
+        assert attached[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert attached[0].attempt_id == created[0].attempt_id
+        assert len(backend.submit_calls) == 1
+        async with service.uow_factory() as uow:
+            assert (
+                await ContentRepository(uow.connection).find_user_file(
+                    user_id=other_id, content_id=content_id
+                )
+            ) is not None

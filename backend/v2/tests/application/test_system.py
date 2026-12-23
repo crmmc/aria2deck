@@ -9,6 +9,10 @@ from aria2deck.application.system.supervisor import WorkerSupervisor
 from aria2deck.domain.errors import DomainError, ErrorCode
 
 
+async def no_sleep(_delay: float) -> None:
+    """退避等待立即返回，用例在几个事件循环节拍内就能观察到重启。"""
+
+
 async def wait_for_worker_state(
     supervisor: WorkerSupervisor, name: str, expected: str
 ) -> None:
@@ -69,7 +73,7 @@ async def test_supervisor_registers_starts_stops_and_restarts_without_duplicates
 
 
 async def test_required_worker_failure_is_visible_to_readiness() -> None:
-    supervisor = WorkerSupervisor()
+    supervisor = WorkerSupervisor(sleep=no_sleep)
 
     async def fail() -> None:
         raise RuntimeError("worker failure")
@@ -93,8 +97,140 @@ async def test_required_worker_failure_is_visible_to_readiness() -> None:
     assert supervisor.readiness_errors() == ["后台任务 history 未正常运行"]
 
 
+async def test_worker_restarts_after_one_failure_and_recovers() -> None:
+    supervisor = WorkerSupervisor(sleep=no_sleep)
+    started = 0
+    release = asyncio.Event()
+
+    async def runner() -> None:
+        nonlocal started
+        started += 1
+        if started == 1:
+            raise RuntimeError("transient lock timeout")
+        await release.wait()
+
+    supervisor.register("download-recovery-pending", runner)
+    await supervisor.start()
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    assert started == 2
+    assert supervisor.snapshot()[0].state == "running"
+    assert supervisor.readiness_errors() == []
+    release.set()
+    await supervisor.stop()
+
+
+async def test_restart_backoff_doubles_and_caps_at_sixty_seconds() -> None:
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    async def fail() -> None:
+        raise RuntimeError("persistent failure")
+
+    supervisor = WorkerSupervisor(sleep=record_sleep)
+    supervisor.register("sync", fail)
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "sync", "failed")
+
+    assert delays == [1.0, 2.0, 4.0, 8.0]
+    assert len(delays) == 4
+    assert supervisor.snapshot()[0].state == "failed"
+    assert supervisor.snapshot()[0].error_type == "RuntimeError"
+    await supervisor.stop()
+
+
+async def test_failures_reset_after_stable_run() -> None:
+    now = 1000.0
+    delays: list[float] = []
+    release = asyncio.Event()
+    calls = 0
+
+    def clock() -> float:
+        return now
+
+    async def runner() -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            await release.wait()
+        raise RuntimeError("worker failure")
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    supervisor = WorkerSupervisor(clock=clock, sleep=record_sleep)
+    supervisor.register("sync", runner)
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "sync", "restarting")
+    await wait_for_worker_state(supervisor, "sync", "running")
+
+    now += 600.0
+    release.set()
+    await wait_for_worker_state(supervisor, "sync", "failed")
+
+    assert delays == [1.0, 1.0, 2.0, 4.0, 8.0]
+    await supervisor.stop()
+
+
+async def test_stop_cancels_pending_restart_without_relaunching() -> None:
+    calls = 0
+    gate = asyncio.Event()
+
+    async def runner() -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("worker failure")
+
+    async def gated_sleep(_delay: float) -> None:
+        await gate.wait()
+
+    supervisor = WorkerSupervisor(sleep=gated_sleep)
+    supervisor.register("sync", runner)
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "sync", "restarting")
+    assert calls == 1
+
+    await supervisor.stop()
+    assert supervisor.snapshot()[0].state == "stopped"
+    assert supervisor.snapshot()[0].error_type is None
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert calls == 1
+
+
+async def test_optional_worker_restarts_but_never_affects_readiness() -> None:
+    restarted = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def runner() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("optional failure")
+        restarted.set()
+        await release.wait()
+
+    supervisor = WorkerSupervisor(sleep=no_sleep)
+    supervisor.register("optional-history", runner, required=False)
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "optional-history", "restarting")
+    assert supervisor.snapshot()[0].error_type == "RuntimeError"
+    assert supervisor.readiness_errors() == []
+
+    await restarted.wait()
+    assert supervisor.snapshot()[0].state == "running"
+    assert calls == 2
+    assert supervisor.readiness_errors() == []
+    release.set()
+    await supervisor.stop()
+
+
 async def test_normal_exit_and_optional_failure_have_distinct_readiness_semantics() -> None:
-    supervisor = WorkerSupervisor()
+    supervisor = WorkerSupervisor(sleep=no_sleep)
 
     async def return_immediately() -> None:
         return None

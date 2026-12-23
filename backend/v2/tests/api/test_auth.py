@@ -2,6 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,8 +17,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response as FastAPIResponse
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.engine import Engine
 
+from aria2deck.application.accounts.service import AccountService
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.config import Settings
@@ -424,45 +432,340 @@ def test_authenticated_api_rate_limit_shares_one_bucket_across_endpoints(
     assert client.get("/api/v2/public/site-info").status_code == 200
 
 
-def test_frozen_and_locked_logins_return_dedicated_403_before_password_check(
-    client: TestClient, settings
+@pytest.mark.parametrize("credential", ["cookie", "bearer"])
+def test_invalid_credentials_are_rate_limited_before_database(
+    client: TestClient, app: FastAPI, credential: str
+) -> None:
+    """无效 Cookie / Bearer 在查库之前按来源 IP 限流：前 3 次 401、第 4 次 429，零 BEGIN IMMEDIATE。"""
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"public_api_rate_limit": 3}
+    ).status_code == 200
+    # 匿名来源用独立 IP：管理员 PATCH /settings 本身也消耗同 IP 的公开额度。
+    anon = portal_client(client, client=("anon-invalid-credential", 50001))
+    engine = app.state.account_service.uow_factory().database.engine.sync_engine
+    statements: list[str] = []
+
+    def listener(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        responses: list[Response] = []
+        for _ in range(4):
+            forged = secrets.token_urlsafe(32)
+            header = (
+                {"Cookie": f"{COOKIE}={forged}"}
+                if credential == "cookie"
+                else {"Authorization": f"Bearer {forged}"}
+            )
+            responses.append(anon.get("/api/v2/auth/me", headers=header))
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+
+    begin_immediate = [sql for sql in statements if sql.strip().upper() == "BEGIN IMMEDIATE"]
+    assert (
+        [response.status_code for response in responses],
+        [response.headers.get("Retry-After") for response in responses],
+        len(begin_immediate),
+    ) == ([401, 401, 401, 429], [None, None, None, "60"], 0)
+
+
+def test_valid_session_reads_without_write_lock(
+    client: TestClient, settings: Settings
+) -> None:
+    """R2：另一连接持住写锁不放，带有效 Cookie 的只读请求仍在 1 秒内返回 200。"""
+    create_admin(client)
+    login(client)
+    hold = threading.Event()
+    release = threading.Event()
+
+    def hold_write_lock() -> None:
+        connection = sqlite3.connect(settings.database_path, timeout=30, isolation_level=None)
+        connection.execute("BEGIN IMMEDIATE")
+        hold.set()
+        release.wait(10)
+        connection.execute("ROLLBACK")
+        connection.close()
+
+    thread = threading.Thread(target=hold_write_lock, daemon=True)
+    thread.start()
+    try:
+        assert hold.wait(10), "未能取得写锁"
+        started = time.perf_counter()
+        response = client.get("/api/v2/auth/me")
+        elapsed_ms = (time.perf_counter() - started) * 1000
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert response.status_code == 200, response.text
+    assert elapsed_ms < 1000, f"持写锁期间 /auth/me 耗时 {elapsed_ms:.0f} ms"
+
+
+def test_logout_immediately_invalidates_cookie(client: TestClient) -> None:
+    """R3：退出登录是已提交的 revoke_session UPDATE，读连接立即看到，旧 Cookie 马上 401。"""
+    create_admin(client)
+    old_session = login(client)
+    assert client.post("/api/v2/auth/logout").status_code == 200
+    client.cookies.clear()
+    client.cookies.set(COOKIE, old_session)
+    assert client.get("/api/v2/auth/me").status_code == 401
+
+
+def test_frozen_user_api_token_is_rejected_after_read_session_change(
+    client: TestClient, app: FastAPI, settings: Settings
+) -> None:
+    """API Token 改走读连接后仍按用户状态拒绝：冻结前 200、冻结后 401。"""
+    from tests.api.test_download_links import _api_token
+
+    create_admin(client)
+    login(client)
+    user = create_user(client, "token-user")
+    user_id = int(user["id"])
+    raw_token = _api_token(app, settings, user_id)
+    assert client.get(
+        "/api/v2/auth/me", headers={"Authorization": f"Bearer {raw_token}"}
+    ).status_code == 200
+    assert client.patch(f"/api/v2/users/{user_id}", json={"status": "frozen"}).status_code == 200
+
+    client.cookies.clear()
+    response = client.get("/api/v2/auth/me", headers={"Authorization": f"Bearer {raw_token}"})
+    assert response.status_code == 401
+
+
+def test_frozen_and_locked_logins_return_403_only_with_the_correct_password(
+    client: TestClient, settings: Settings
 ) -> None:
     create_admin(client)
     login(client)
     user = create_user(client)
     user_id = int(user["id"])
 
-    client.patch(f"/api/v2/users/{user_id}", json={"status": "frozen"})
-    for candidate in (OTHER_PASSWORD, THIRD_PASSWORD):
+    missing = client.post(
+        "/api/v2/auth/login",
+        json={"username": "no_such_user_zz", "password": THIRD_PASSWORD},
+    )
+    assert missing.status_code == 401
+
+    assert client.patch(
+        f"/api/v2/users/{user_id}", json={"status": "frozen"}
+    ).status_code == 200
+    for candidate in (THIRD_PASSWORD, "11" * 32):
         frozen = client.post(
             "/api/v2/auth/login", json={"username": "user", "password": candidate}
         )
-        assert frozen.status_code == 403
-        assert frozen.json() == {
-            "error": {
-                "code": "account_frozen",
-                "message": "该用户已冻结，详情请联系管理员",
-            }
+        assert frozen.status_code == 401
+        assert frozen.text == missing.text
+    frozen_right = client.post(
+        "/api/v2/auth/login", json={"username": "user", "password": OTHER_PASSWORD}
+    )
+    assert frozen_right.status_code == 403
+    assert frozen_right.json() == {
+        "error": {
+            "code": "account_frozen",
+            "message": "该用户已冻结，详情请联系管理员",
         }
+    }
 
     set_user_status(settings, user_id, "locked")
-    for candidate in (OTHER_PASSWORD, "00" * 32):
+    for candidate in (THIRD_PASSWORD, "00" * 32):
         locked = client.post(
             "/api/v2/auth/login", json={"username": "user", "password": candidate}
         )
-        assert locked.status_code == 403
-        assert locked.json() == {
-            "error": {
-                "code": "account_locked",
-                "message": "该用户已锁定，请联系管理员轮换新的密码",
-            }
-        }
-
-    wrong = client.post(
-        "/api/v2/auth/login", json={"username": "admin", "password": OTHER_PASSWORD}
+        assert locked.status_code == 401
+        assert locked.text == missing.text
+    locked_right = client.post(
+        "/api/v2/auth/login", json={"username": "user", "password": OTHER_PASSWORD}
     )
-    assert wrong.status_code == 401
-    assert wrong.json()["error"]["code"] == "unauthenticated"
+    assert locked_right.status_code == 403
+    assert locked_right.json() == {
+        "error": {
+            "code": "account_locked",
+            "message": "该用户已锁定，请联系管理员轮换新的密码",
+        }
+    }
+
+
+def test_login_password_hash_runs_outside_the_write_transaction(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1：verify_password 不在 BEGIN IMMEDIATE 写事务窗口内，写事务自身 ≤ 10 ms。"""
+    create_admin(client)
+    service = app.state.account_service
+    verify_calls = _record_password_hashing(monkeypatch, service)
+    with _write_transaction_windows(
+        service.uow_factory().database.engine.sync_engine
+    ) as (begin_times, windows):
+        response = client.post(
+            "/api/v2/auth/login", json={"username": "admin", "password": PASSWORD}
+        )
+
+    assert response.status_code == 200, response.text
+    assert begin_times and len(windows) == len(begin_times), (begin_times, windows)
+    _assert_outside_write_transactions(verify_calls, windows)
+    max_window_ms = max((end - start) * 1000 for start, end in windows)
+    assert max_window_ms <= 10.0, f"写事务窗口 {max_window_ms:.2f} ms 超过 10 ms"
+
+
+def test_missing_username_consumes_one_password_hash(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4（已决定 1 = A）：不存在的用户名也完整走一次 verify_password 后返回通用 401。"""
+    create_admin(client)
+    service = app.state.account_service
+    calls: list[str] = []
+    original_verify = service.credentials.verify_password
+
+    def recording_verify(password_hash: str, stored: str) -> bool:
+        calls.append(stored)
+        return original_verify(password_hash, stored)
+
+    monkeypatch.setattr(service.credentials, "verify_password", recording_verify)
+    response = client.post(
+        "/api/v2/auth/login",
+        json={"username": f"missing-{secrets.token_hex(4)}", "password": OTHER_PASSWORD},
+    )
+
+    assert response.status_code == 401
+    assert response.json() == {
+        "error": {"code": "unauthenticated", "message": "用户名或密码错误"}
+    }
+    assert len(calls) == 1, f"verify_password 调用次数为 {len(calls)}，期望 1"
+
+
+@contextmanager
+def _write_transaction_windows(
+    engine: Engine,
+) -> Iterator[tuple[list[float], list[tuple[float, float]]]]:
+    """记录监听期间每个 BEGIN IMMEDIATE 的时刻，以及写事务从 BEGIN 到提交后连接归还的窗口。"""
+    begin_times: list[float] = []
+    pending_begins: list[float] = []
+    windows: list[tuple[float, float]] = []
+    # lifespan 结束时 engine.dispose() 会换掉 engine.pool，监听与移除必须引用同一个池对象。
+    pool = engine.pool
+
+    def on_sql(*args: object) -> None:
+        if str(args[2]).strip().upper() == "BEGIN IMMEDIATE":
+            now = time.perf_counter()
+            begin_times.append(now)
+            pending_begins.append(now)
+
+    def on_checkin(*args: object) -> None:
+        if pending_begins:
+            windows.append((pending_begins.pop(0), time.perf_counter()))
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    event.listen(pool, "checkin", on_checkin)
+    try:
+        yield begin_times, windows
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+        event.remove(pool, "checkin", on_checkin)
+
+
+def _record_password_hashing(
+    monkeypatch: pytest.MonkeyPatch, service: AccountService
+) -> list[float]:
+    """记录 hash_password、derive_password_hash、verify_password 三者的调用时刻。"""
+    calls: list[float] = []
+
+    def wrap(name: str) -> Callable[..., object]:
+        original = getattr(service.credentials, name)
+
+        def recording(*args: object, **kwargs: object) -> object:
+            calls.append(time.perf_counter())
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service.credentials, name, recording)
+        return recording
+
+    for name in ("hash_password", "derive_password_hash", "verify_password"):
+        wrap(name)
+    return calls
+
+
+def _assert_outside_write_transactions(
+    calls: list[float], windows: list[tuple[float, float]]
+) -> None:
+    assert calls, "未调用密码哈希函数"
+    for called_at in calls:
+        assert all(
+            not (start <= called_at <= end) for start, end in windows
+        ), f"密码哈希调用落在写事务窗口内: {called_at} vs {windows}"
+
+
+def test_change_password_hash_runs_outside_the_write_transaction(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1：自助改密的 verify_password 与 hash_password 都不在写事务窗口内。"""
+    create_admin(client)
+    login(client)
+    service = app.state.account_service
+    hash_calls = _record_password_hashing(monkeypatch, service)
+    with _write_transaction_windows(
+        service.uow_factory().database.engine.sync_engine
+    ) as (begin_times, windows):
+        response = client.post(
+            "/api/v2/auth/password",
+            json={"old_password": PASSWORD, "new_password": OTHER_PASSWORD},
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(windows) == len(begin_times) == 1, (begin_times, windows)
+    _assert_outside_write_transactions(hash_calls, windows)
+    assert len(hash_calls) == 2, hash_calls
+
+
+@pytest.mark.parametrize("path", ["create_user", "update_user", "reset_password"])
+def test_admin_password_hashes_run_outside_the_write_transaction(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """R1（已决定 2 = C）：建用户、改用户密码、随机重置的哈希都不在写事务窗口内。"""
+    create_admin(client)
+    login(client)
+    user_id = int(create_user(client)["id"])
+    requests = {
+        "create_user": ("POST", "/api/v2/users", {"username": "fresh", "password": THIRD_PASSWORD}, 201),
+        "update_user": ("PATCH", f"/api/v2/users/{user_id}", {"password": THIRD_PASSWORD}, 200),
+        "reset_password": ("POST", f"/api/v2/users/{user_id}/password-reset", None, 200),
+    }
+    method, url, payload, expected_status = requests[path]
+    service = app.state.account_service
+    hash_calls = _record_password_hashing(monkeypatch, service)
+    with _write_transaction_windows(
+        service.uow_factory().database.engine.sync_engine
+    ) as (begin_times, windows):
+        response = client.request(method, url, json=payload)
+
+    assert response.status_code == expected_status, response.text
+    assert len(windows) == len(begin_times) == 1, (begin_times, windows)
+    _assert_outside_write_transactions(hash_calls, windows)
+
+
+def test_initial_admin_password_hash_runs_outside_the_write_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1（已决定 2 = C）：首次启动建管理员时，派生与哈希都不在启动期的任何写事务窗口内。"""
+    settings = production_settings(tmp_path / "initial-admin", INITIAL_ADMIN_PASSWORD)
+    app = create_app(settings=settings)
+    service = app.state.account_service
+    hash_calls = _record_password_hashing(monkeypatch, service)
+    with (
+        _write_transaction_windows(service.uow_factory().database.engine.sync_engine) as (
+            begin_times,
+            windows,
+        ),
+        TestClient(app) as client,
+    ):
+        response = client.post(
+            "/api/v2/auth/login",
+            json={"username": "admin", "password": initial_admin_hash(INITIAL_ADMIN_PASSWORD)},
+        )
+
+    assert response.status_code == 200, response.text
+    assert begin_times and len(windows) == len(begin_times), (begin_times, windows)
+    _assert_outside_write_transactions(hash_calls, windows)
 
 
 def _rpc_version(client: TestClient, secret: str) -> object:

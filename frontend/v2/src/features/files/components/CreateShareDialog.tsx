@@ -45,7 +45,7 @@ export function CreateShareDialog({
       const share = await createShare(userFileIds === undefined ? userFileId : userFileIds, {
         password: password || null,
         expires_in_seconds: expiresIn || null,
-        max_downloads: maxDownloads ? parseInt(maxDownloads, 10) : null,
+        max_downloads: maxDownloads ? Number(maxDownloads) : null,
       });
       setCreatedShare(share);
       onCreated?.(share);

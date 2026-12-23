@@ -17,6 +17,7 @@ from sqlalchemy import select, text
 from aria2deck.application.downloads.broadcast import TaskBroadcast
 from aria2deck.application.downloads.lifecycle import DownloadLifecycleService
 from aria2deck.application.downloads.models import (
+    ContentPreparation,
     DownloadObservation,
     ManifestEntry,
     ObservedFile,
@@ -584,6 +585,53 @@ async def test_missing_manifest_is_restored_from_a_fresh_snapshot(tmp_path: Path
         assert quota.used_bytes == 3
         assert quota.reserved_bytes == 0
         assert await read_manifest(state) == (ManifestEntry("file.bin", 3),)
+
+
+async def test_ingestion_retries_after_install_hits_deleting_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        state.backend.snapshots[GID] = observation(
+            status="complete", completed=3, files=manifest_files(("file.bin", 3))
+        )
+        async with SQLiteUnitOfWork(state.database) as uow:
+            await DownloadRepository(uow.connection).start_ingestion(
+                state.attempt_id, expected_gid=GID, now_ms=100
+            )
+
+        real_install = state.store.install
+        install_calls = 0
+
+        async def flaky_install(
+            attempt_id: int,
+            expected: ContentPreparation,
+            manifest: tuple[ManifestEntry, ...],
+        ) -> None:
+            nonlocal install_calls
+            install_calls += 1
+            if install_calls == 1:
+                raise DomainError(ErrorCode.INVALID_STATE, "目标正在删除，稍后重试")
+            await real_install(attempt_id, expected, manifest)
+
+        monkeypatch.setattr(state.store, "install", flaky_install)
+
+        assert await state.lifecycle.recover_ingestions() is False
+        attempt, task, _ = await read(state)
+        assert attempt.status is not AttemptStatus.COMPLETED, "首次命中删除标记不得完成入库"
+        assert attempt.status is not AttemptStatus.FAILED, "未到入库超时不得判死"
+        assert task.subscription_status is not SubscriptionStatus.COMPLETED
+        claimed_content_id = attempt.completed_content_id
+        assert claimed_content_id is not None
+
+        assert await state.lifecycle.recover_ingestions() is True
+        attempt, task, _ = await read(state)
+        assert install_calls == 2
+        assert attempt.completed_content_id == claimed_content_id
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        canonical = state.root / f"objects/file-{hashlib.sha256(b'abc').hexdigest()}"
+        assert canonical.read_bytes() == b"abc"
 
 
 async def test_manifest_unavailable_keeps_files_releases_quota_and_broadcasts(
@@ -1795,6 +1843,75 @@ async def test_missing_gid_query_errors_do_not_start_or_confirm_failure(
         assert await state.lifecycle.reconcile_live() is False
         attempt, _, _ = await read(state)
         assert attempt.status is AttemptStatus.QUEUED
+
+
+# --- 回归 V21（R1/R2）：secret 配错期间 snapshot 抛 RPC_UNAVAILABLE，宽限不得启动也不得确认缺失， ---
+# --- attempt 的状态与暂停码不动、目录不删；secret 修正后下一轮正常推进。 ---
+async def test_unauthorized_snapshot_error_keeps_attempt_live_and_resumes_after_fix(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as state:
+        now = [100]
+        state.lifecycle.clock_ms = lambda: now[0]
+        task_dir = put_download(state)
+        state.backend.snapshot_errors[GID] = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+
+        assert await state.lifecycle.reconcile_live() is False
+        now[0] += 60_000  # 远超 missing_grace_ms
+        assert await state.lifecycle.reconcile_live() is False
+        attempt, task, quota = await read(state)
+        assert attempt.status is AttemptStatus.QUEUED
+        assert attempt.error_code == ADMISSION_PAUSED
+        assert task.subscription_status is SubscriptionStatus.QUEUED
+        assert quota.reserved_bytes == 3
+        assert state.lifecycle._missing_since == {}
+        assert task_dir.exists()
+
+        state.backend.snapshot_errors.clear()
+        state.backend.snapshots[GID] = observation(status="active")
+        assert await state.lifecycle.reconcile_live() is True
+        attempt, _, _ = await read(state)
+        assert attempt.status is AttemptStatus.ACTIVE
+        assert state.lifecycle._missing_since == {}
+        assert task_dir.exists()
+
+
+# --- 回归 V21（R5）：secret 配错期间 remove_result 抛 RPC_UNAVAILABLE，终态清理不得记 consumed， ---
+# --- 下一轮重试；secret 修正后才完成收尾。 ---
+async def test_terminal_cleanup_retries_remove_result_after_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    consumed: list[int] = []
+    original = DownloadRepository.finish_terminal_cleanup
+
+    async def record(self: DownloadRepository, attempt_id: int, **kwargs: object) -> None:
+        consumed.append(attempt_id)
+        await original(self, attempt_id, **kwargs)
+
+    monkeypatch.setattr(DownloadRepository, "finish_terminal_cleanup", record)
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        state.backend.remove_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await state.lifecycle.reconcile(observation(status="error"))
+        attempt, _, _ = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.result_consumed_at_ms is None
+        assert consumed == []
+        assert not (state.root / str(state.attempt_id)).exists()  # 目录第一轮已删，aria2 侧结果未被当成已删除
+
+        assert await state.lifecycle.cleanup_terminal() is False
+        attempt, _, _ = await read(state)
+        assert attempt.result_consumed_at_ms is None
+        assert consumed == []
+        assert state.backend.remove_calls == [GID, GID]
+
+        state.backend.remove_error = None
+        assert await state.lifecycle.cleanup_terminal() is True
+        assert consumed == [state.attempt_id]
+        attempt, _, _ = await read(state)
+        assert attempt.result_consumed_at_ms == 100
+        assert state.backend.remove_calls == [GID, GID, GID]
 
 
 async def test_ingestion_started_before_collect_and_missing_gid_recovers_after_restart(

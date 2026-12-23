@@ -378,9 +378,26 @@ async def test_clear_records_removes_only_terminal_with_finished_cleanup(
     assert "done.zip" in names
 
 
-async def test_cancel_with_corrupted_quota_still_marks_cancelled(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_cancel_with_zero_reserved_bytes_skips_release(tmp_path: Path) -> None:
+    """零预留任务取消时不调 release，仍然落 CANCELLED 终态。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET reserved_bytes = 0 WHERE id = :id"), {"id": pack_id}
+        )
+
+    await make_control(database, clock, store).cancel(user_id, pack_id)
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert job.reserved_bytes == 0
+
+
+async def test_cancel_with_overdraft_quota_still_marks_cancelled(tmp_path: Path) -> None:
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
@@ -389,7 +406,6 @@ async def test_cancel_with_corrupted_quota_still_marks_cancelled(
     control = PackWriterControl(stop_timeout_seconds=1.0)
     await control.stop_and_wait(pack_id)  # 早到取消：记录黏住到 clear。
     await corrupt_quota(database, user_id)
-    caplog.set_level(logging.WARNING)
 
     await make_control(database, clock, store, control).cancel(user_id, pack_id)  # 不得抛错
 
@@ -397,9 +413,32 @@ async def test_cancel_with_corrupted_quota_still_marks_cancelled(
     assert job.status is PackStatus.CANCELLED
     assert job.reserved_bytes == 0
     assert job.physical_reserved_bytes == 0
-    assert "配额账目已损坏" in caplog.text
     assert control.allows_resume(pack_id) is True
     assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
+
+
+async def test_v42_cancel_settles_when_the_quota_reservation_is_under_recorded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """V42：取消时账目 reserved_bytes 低于任务预留，release 抛 INVALID_STATE 仍须落 CANCELLED。"""
+    caplog.set_level(logging.WARNING)
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE quota_accounts SET reserved_bytes = 0 WHERE user_id = :id"),
+            {"id": user_id},
+        )
+
+    await make_control(database, clock, store).cancel(user_id, pack_id)  # 不得抛错
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert "配额账目已损坏" in caplog.text
 
 
 async def test_cancel_after_completion_clears_stale_writer_state(tmp_path: Path) -> None:
@@ -429,10 +468,10 @@ async def test_cancel_after_completion_clears_stale_writer_state(tmp_path: Path)
 
 
 class ExplodingQuotaRepository(QuotaRepository):
-    """非配额不足的账目异常必须如实上抛，不能被取消流程吞掉。"""
+    """放行码之外的账目异常必须如实上抛，不能被取消流程吞掉。"""
 
     async def release(self, user_id: int, amount: int) -> Quota:
-        raise DomainError(ErrorCode.INVALID_STATE, "配额账目已变化")
+        raise DomainError(ErrorCode.NOT_FOUND, "用户配额账目不存在")
 
 
 async def test_cancel_does_not_swallow_unexpected_quota_errors(tmp_path: Path) -> None:
@@ -460,7 +499,7 @@ async def test_cancel_does_not_swallow_unexpected_quota_errors(tmp_path: Path) -
     with pytest.raises(DomainError) as caught:
         await service.cancel(user_id, pack_id)
 
-    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert caught.value.code is ErrorCode.NOT_FOUND
     assert (await get_job(database, pack_id)).status is PackStatus.PENDING, "事务必须回滚"
     assert control.allows_resume(pack_id) is False, "失败后保留停止记录等待重试"
 

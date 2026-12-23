@@ -491,6 +491,28 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
     expect(reads).toHaveLength(2);
   });
 
+  it("V74 以 * 开头的 Secret 保存进 PATCH", async () => {
+    const bodies: unknown[] = [];
+    setupAt("/settings/aria2", (url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        return json(200, settings());
+      }
+      return null;
+    });
+    const secret = await screen.findByLabelText("aria2 RPC Secret");
+    fireEvent.change(secret, { target: { value: "*myRealSecret" } });
+
+    expect(saveBar()).not.toHaveClass("clean");
+    expect(within(saveBar()).getByText("有未保存的配置更改")).toBeInTheDocument();
+    const saveButton = screen.getByRole("button", { name: "保存配置" });
+    expect(saveButton).toBeEnabled();
+
+    fireEvent.click(saveButton);
+    await screen.findByText("配置已保存");
+    expect(bodies).toEqual([{ aria2_rpc_secret: "*myRealSecret" }]);
+  });
+
   it("submits the complete current connection map when one child changes", async () => {
     const bodies: Record<string, unknown>[] = [];
     const saved = settings({
@@ -689,6 +711,44 @@ describe("SettingsPage aria2 连接测试", () => {
     });
   });
 
+  it("V74 测试连接上送以 * 开头的 Secret", async () => {
+    const bodies: unknown[] = [];
+    setupAt("/settings/aria2", (url, init) => {
+      if (url === "/api/v2/settings/aria2/test" && init?.method === "POST") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        return json(200, { connected: true, version: "1.38.0", features: [], reason: null });
+      }
+      return null;
+    });
+    fireEvent.change(await screen.findByLabelText("aria2 RPC Secret"), {
+      target: { value: "*myRealSecret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+
+    await screen.findByText("测试结果：连接成功");
+    expect(bodies).toEqual([{
+      aria2_rpc_url: "http://127.0.0.1:6800/rpc",
+      aria2_rpc_secret: "*myRealSecret",
+    }]);
+  });
+
+  it("V74 掩码未改动时测试连接请求体不含 Secret", async () => {
+    const bodies: unknown[] = [];
+    setupAt("/settings/aria2", (url, init) => {
+      if (url === "/api/v2/settings/aria2/test" && init?.method === "POST") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        return json(200, { connected: true, version: "1.38.0", features: [], reason: null });
+      }
+      return null;
+    });
+    expect(await screen.findByLabelText("aria2 RPC Secret")).toHaveValue("********");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+
+    await screen.findByText("测试结果：连接成功");
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toHaveProperty("aria2_rpc_secret");
+  });
+
   it("requires an RPC URL before testing", async () => {
     setupAt("/settings/aria2", (url) =>
       url === "/api/v2/settings" ? json(200, settings({ aria2_rpc_url: "" })) : null,
@@ -711,6 +771,32 @@ describe("SettingsPage aria2 连接测试", () => {
     expect(await screen.findByText("连接测试请求失败")).toBeInTheDocument();
     expect(screen.getAllByText("请求过于频繁，请稍后重试")).toHaveLength(2);
     expect(screen.queryByText("测试结果：连接失败")).not.toBeInTheDocument();
+  });
+
+  it("RPC Secret 被拒绝时提示 Secret 问题而不是连接失败", async () => {
+    setupAt("/settings/aria2", (url, init) =>
+      url === "/api/v2/settings/aria2/test" && init?.method === "POST"
+        ? json(200, { connected: false, version: null, features: [], reason: "unauthorized" })
+        : null,
+    );
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByText("测试结果：RPC Secret 被拒绝")).toBeInTheDocument();
+    expect(screen.getByText("RPC Secret 被拒绝，请检查系统设置中的密钥。")).toBeInTheDocument();
+    expect(screen.queryByText(/连接失败/)).not.toBeInTheDocument();
+  });
+
+  it("backend unreachable 时仍提示连接失败", async () => {
+    setupAt("/settings/aria2", (url, init) =>
+      url === "/api/v2/settings/aria2/test" && init?.method === "POST"
+        ? json(200, { connected: false, version: null, features: [], reason: "unreachable" })
+        : null,
+    );
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByText("测试结果：连接失败")).toBeInTheDocument();
+    expect(screen.getByText(/连接失败/)).toBeInTheDocument();
+    expect(screen.queryByText(/RPC Secret 被拒绝/)).not.toBeInTheDocument();
   });
 });
 

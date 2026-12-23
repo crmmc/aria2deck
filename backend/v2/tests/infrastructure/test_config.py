@@ -79,6 +79,20 @@ def test_production_configuration_fails_closed(tmp_path: Path, mode: str) -> Non
     assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
 
 
+@pytest.mark.parametrize("value", ["", "   "])
+@pytest.mark.parametrize(
+    ("name", "label"),
+    [("ARIA2DECK_DOWNLOAD_DIR", "下载目录"), ("ARIA2DECK_STATIC_DIR", "静态站点目录")],
+)
+def test_v49_blank_directory_variables_are_rejected(
+    tmp_path: Path, name: str, label: str, value: str
+) -> None:
+    with pytest.raises(DomainError) as caught:
+        Settings.from_env(environment(tmp_path) | {name: value})
+    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    assert label in str(caught.value)
+
+
 def test_empty_database_path_is_rejected(tmp_path: Path) -> None:
     env = environment(tmp_path) | {"ARIA2DECK_DATABASE_PATH": " "}
     with pytest.raises(DomainError):

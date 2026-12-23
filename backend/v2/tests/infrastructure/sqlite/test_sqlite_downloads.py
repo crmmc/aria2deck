@@ -13,7 +13,7 @@ from aria2deck.domain.downloads import (
     SubscriptionStatus,
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.domain.quota import PhysicalDownload
+from aria2deck.domain.quota import PhysicalDownload, Quota
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
@@ -516,6 +516,35 @@ async def test_has_pending_polling_work_matches_the_three_candidate_lists(
     # 三个 EXISTS 子查询都走 status 索引；外层是常量行，没有尝试表的整表扫描。
     assert sum("USING INDEX ix_download_attempts_status" in line for line in plan) == 3, plan
     assert not [line for line in plan if line.startswith("SCAN download_attempts")], plan
+
+
+async def test_mark_uncertain_never_downgrades_submitted(
+    database: SQLiteDatabase,
+) -> None:
+    source_a = await source(database, key="http:confirmed")
+    source_b = await source(database, key="http:planned")
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        confirmed_id = await repository.create_attempt(
+            source_id=source_a, resource_key="http:confirmed", gid=GID, now_ms=1
+        )
+        planned_id = await repository.create_attempt(
+            source_id=source_b,
+            resource_key="http:planned",
+            gid="fedcba0987654321",
+            now_ms=2,
+        )
+        await repository.mark_submitted(confirmed_id)
+        await repository.mark_uncertain(confirmed_id)
+        await repository.mark_uncertain(planned_id)
+
+        confirmed = await repository.get_attempt(confirmed_id)
+        planned = await repository.get_attempt(planned_id)
+
+    assert (confirmed.submission_state, confirmed.status) == ("submitted", AttemptStatus.QUEUED), (
+        f"confirmed submission_state={confirmed.submission_state}"
+    )
+    assert (planned.submission_state, planned.status) == ("uncertain", AttemptStatus.QUEUED)
 
 
 async def test_manifest_round_trips_and_the_first_write_wins(
@@ -1127,3 +1156,85 @@ async def test_finalize_completion_rejects_over_quota_without_partial_writes(
     assert quota.used_bytes == 10
     assert quota.reserved_bytes == 10
     assert owned is None
+
+
+async def test_fail_attempt_releases_reservation_for_overdraft_user(
+    database: SQLiteDatabase,
+) -> None:
+    """超额用户的 live 订阅失败时照常释放预留，attempt 落终态而不是每轮回滚。"""
+    user_id = await create_user(database, quota=10)
+    source_id = await source(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        attempt_id = await repo.create_attempt(
+            source_id=source_id, resource_key="http:key", gid=GID, now_ms=1
+        )
+        await repo.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=6,
+            display_name="file", display_uri=None, now_ms=1,
+        )
+        # 账目与订阅一致：used 8 + reserved 6 = 14 > quota 10
+        await uow.connection.execute(
+            text(
+                "UPDATE quota_accounts SET used_bytes = 8, reserved_bytes = 6 WHERE user_id = :id"
+            ),
+            {"id": user_id},
+        )
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        await repo.fail_attempt(attempt_id, error_code="x", now_ms=2)
+        attempt = await repo.get_attempt(attempt_id)
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        subscription = (
+            await uow.connection.execute(
+                select(task_subscriptions).where(task_subscriptions.c.attempt_id == attempt_id)
+            )
+        ).mappings().one()
+    assert attempt.status is AttemptStatus.FAILED
+    assert quota == Quota(10, 8, 0)
+    assert subscription["status"] == SubscriptionStatus.FAILED.value
+    assert subscription["reserved_bytes"] == 0
+
+
+async def test_reservation_growth_fails_subscription_for_overdraft_user(
+    database: SQLiteDatabase,
+) -> None:
+    """超额用户的未知大小任务拿到大小后：增量预留被拒，已有预留照常释放，订阅与 attempt 落终态。"""
+    user_id = await create_user(database, quota=10)
+    source_id = await source(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        attempt_id = await repo.create_attempt(
+            source_id=source_id, resource_key="http:key", gid=GID, now_ms=1
+        )
+        await repo.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=3,
+            display_name="file", display_uri=None, now_ms=1,
+        )
+        # 账目与订阅一致且超额：used 12 + reserved 3 = 15 > quota 10
+        await uow.connection.execute(
+            text(
+                "UPDATE quota_accounts SET used_bytes = 12, reserved_bytes = 3 WHERE user_id = :id"
+            ),
+            {"id": user_id},
+        )
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        failure = await repo.admit_size(
+            attempt_id=attempt_id, observed_bytes=5, known_total=True,
+            disk_free_bytes=1_000_000, min_free_bytes=0, max_task_bytes=0, now_ms=2,
+        )
+        attempt = await repo.get_attempt(attempt_id)
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        subscription = (
+            await uow.connection.execute(
+                select(task_subscriptions).where(task_subscriptions.c.attempt_id == attempt_id)
+            )
+        ).mappings().one()
+    assert failure is not None and failure.code is ErrorCode.QUOTA_EXCEEDED
+    assert attempt.status is AttemptStatus.FAILED
+    assert attempt.error_code == "quota_exceeded"
+    assert quota == Quota(10, 12, 0)
+    assert subscription["status"] == SubscriptionStatus.FAILED.value
+    assert subscription["reserved_bytes"] == 0
+    assert subscription["error_code"] == "quota_exceeded"

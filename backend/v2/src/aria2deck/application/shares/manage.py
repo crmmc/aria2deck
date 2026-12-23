@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -117,6 +118,12 @@ class ShareManageService:
             if max_downloads is not None:
                 raise DomainError(ErrorCode.INVALID_INPUT, "多文件分享不支持下载次数限制")
         validate_share_options(expires_in_seconds, max_downloads, password)
+        code = self._new_code()
+        password_hash = (
+            None
+            if password is None
+            else await asyncio.to_thread(hash_share_password, code, password)
+        )
         now_ms = self.clock_ms()
         expires_at_ms = (
             None if expires_in_seconds is None else now_ms + expires_in_seconds * 1000
@@ -124,10 +131,6 @@ class ShareManageService:
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
             # 归属校验由 create_share 的联查完成：他人/不存在都返回 404。
-            code = self._new_code()
-            password_hash = (
-                None if password is None else hash_share_password(code, password)
-            )
             if user_file_id is not None:
                 share_id = await repository.create_share(
                     user_id=user_id, user_file_id=user_file_id, code=code, password_hash=password_hash,

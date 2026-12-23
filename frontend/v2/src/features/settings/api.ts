@@ -38,6 +38,8 @@ export interface Aria2TestResult {
   connected: boolean;
   version: string | null;
   features: string[];
+  /** connected=false 时区分失败原因：unauthorized 为 Secret 被拒，unreachable 为后端不可达。 */
+  reason: "unauthorized" | "unreachable" | null;
 }
 
 /** 可选表单值：提供时测试未保存的 URL/Secret，不落库；掩码 Secret 由后端复用已存值。 */

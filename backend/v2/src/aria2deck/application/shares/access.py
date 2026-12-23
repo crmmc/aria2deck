@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
 from typing import Protocol
 
 from ...domain.content import ContentKind
@@ -101,7 +101,7 @@ class PublicShareService:
 
     async def verify(self, code: str, password: str | None) -> tuple[str, int]:
         record = await self._active_share(code)
-        require_password(record.password_hash, code, password)
+        await asyncio.to_thread(require_password, record.password_hash, code, password)
         return self.tokens.issue(code)
 
     async def members(self, code: str, token: str) -> list[ShareMemberView]:
@@ -187,9 +187,7 @@ class PublicShareService:
         decision = plan_share_download(
             record.as_domain(), now_ms=now_ms, size=total_size, range_header=range_header
         )
-        if not count_request:
-            decision = replace(decision, count_download=False)
-        if decision.count_download:
+        if count_request:
             await self._count_download(record, content_id)
         else:
             await self._register_uncounted_download(record.code, content_id)
@@ -227,7 +225,7 @@ class PublicShareService:
             decision = plan_share_download(record.as_domain(), now_ms=now_ms, size=file.size, range_header=range_header)
             await content.register_download_handoff(file.content_id, now_ms=now_ms, grace_ms=self.handoff_grace_ms)
         return PublicShareDownload(
-            decision=replace(decision, count_download=False),
+            decision=decision,
             content_id=file.content_id,
             target=DownloadTarget(
                 content_id=file.content_id, storage_path=file.storage_path, entry_relative_path=None,

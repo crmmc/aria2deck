@@ -123,6 +123,7 @@ def test_aria2_connection_test_success_returns_version_and_features(
         "connected": True,
         "version": "1.37.0",
         "features": ["HTTPS", "BitTorrent"],
+        "reason": None,
     }
 
 
@@ -147,6 +148,7 @@ def test_aria2_connection_test_failure_returns_200_without_leaking_details(
         "connected": False,
         "version": None,
         "features": [],
+        "reason": "unreachable",
     }
     assert "6800" not in response.text
     assert "raw-secret" not in response.text
@@ -618,7 +620,7 @@ def test_aria2_version_endpoint_is_read_only_probe(
     login(client)
     response = client.get("/api/v2/settings/aria2/version")
     assert response.status_code == 200
-    assert response.json() == {"connected": True, "version": "1.37.0", "features": ["HTTPS"]}
+    assert response.json() == {"connected": True, "version": "1.37.0", "features": ["HTTPS"], "reason": None}
     assert port.calls == [{"url": None, "secret": None}]
 
     failure = client.get("/api/v2/settings/aria2/version")  # 限流前的成功探测已消耗 1 次
@@ -690,3 +692,88 @@ def test_aria2_test_without_body_still_probes_saved_config(
     response = client.post("/api/v2/settings/aria2/test")
     assert response.status_code == 200
     assert port.calls == [{"url": None, "secret": None}]
+
+
+def test_aria2_test_with_unchanged_form_url_reuses_saved_config(
+    app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """表单值与已存配置一致时不构造新的 SystemSettings，直接用已存值探测。"""
+    create_admin(client)
+    login(client)
+    saved_url = client.get("/api/v2/settings").json()["aria2_rpc_url"]
+    port = _RecordingVersionPort(("1.37.0", []))
+    monkeypatch.setattr(app.state.settings_service, "aria2_version", port)
+
+    response = client.post("/api/v2/settings/aria2/test", json={"aria2_rpc_url": saved_url})
+
+    assert response.status_code == 200
+    assert response.json()["reason"] is None
+    assert port.calls[-1]["url"] == saved_url
+
+
+@pytest.mark.parametrize(
+    "outcome,expected_connected,expected_reason",
+    [
+        (DomainError(ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret"), False, "unauthorized"),
+        (DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败"), False, "unreachable"),
+        (TimeoutError("timed out"), False, "unreachable"),
+        (OSError("network unreachable"), False, "unreachable"),
+        (("1.37.0", ["HTTPS"]), True, None),
+    ],
+)
+def test_aria2_endpoints_report_reason_for_rejected_secret_unreachable_and_success(
+    app: FastAPI,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: tuple[str, list[str]] | Exception,
+    expected_connected: bool,
+    expected_reason: str | None,
+) -> None:
+    """R6：/settings/aria2/test 与 /settings/aria2/version 的 reason 同步三态。"""
+    create_admin(client)
+    login(client)
+    monkeypatch.setattr(app.state.settings_service, "aria2_version", _FakeVersionPort(outcome))
+
+    posted = client.post("/api/v2/settings/aria2/test")
+    fetched = client.get("/api/v2/settings/aria2/version")
+
+    for response in (posted, fetched):
+        assert response.status_code == 200
+        body = response.json()
+        assert body["connected"] is expected_connected
+        assert body["reason"] == expected_reason
+        assert body["version"] == ("1.37.0" if expected_connected else None)
+
+
+@pytest.mark.parametrize(
+    "outcome,expected_reason",
+    [
+        (DomainError(ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret"), "unauthorized"),
+        (TimeoutError("timed out"), "unreachable"),
+        (OSError("network unreachable"), "unreachable"),
+    ],
+)
+def test_aria2_test_with_form_values_maps_reason_from_port_failure(
+    app: FastAPI,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: tuple[str, list[str]] | Exception,
+    expected_reason: str | None,
+) -> None:
+    """R6：表单值路径（第二处 except）同样按 error.code 分流 reason。"""
+    create_admin(client)
+    login(client)
+    monkeypatch.setattr(app.state.settings_service, "aria2_version", _RecordingVersionPort(outcome))
+
+    response = client.post(
+        "/api/v2/settings/aria2/test",
+        json={"aria2_rpc_url": "http://candidate:6800/jsonrpc", "aria2_rpc_secret": "form-secret"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "connected": False,
+        "version": None,
+        "features": [],
+        "reason": expected_reason,
+    }

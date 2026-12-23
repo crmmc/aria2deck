@@ -70,7 +70,7 @@ class DiskAdmissionWorker:
     async def step_once(self) -> bool:
         if not self.queue.running:
             return False
-        entry = self.queue.claim_next(now_ms=self.clock_ms())
+        entry = self.queue.claim_next(now_ms=self.clock_ms(), skip=self.store.is_deleting)
         if entry is None:
             return False
         try:

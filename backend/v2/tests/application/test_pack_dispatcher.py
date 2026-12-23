@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
+from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.packs.control import PackControlService
 from aria2deck.application.packs.dispatcher import (
     IDLE_SLICE_SECONDS,
@@ -376,7 +377,7 @@ def make_pack_control_service(
 
 
 async def corrupt_quota(database: SQLiteDatabase, user_id: int) -> None:
-    """受控损坏：把用户上限压到 used+reserved 以下，让账目读取抛 QUOTA_EXCEEDED。"""
+    """构造超额：把用户上限压到 used+reserved 以下，账目仍可读、可缩减。"""
     async with SQLiteUnitOfWork(database) as uow:
         await uow.connection.execute(
             text("UPDATE users SET quota_bytes = 0 WHERE id = :id"), {"id": user_id}
@@ -1337,8 +1338,8 @@ async def test_failure_releases_once_and_the_worker_keeps_working(tmp_path: Path
     assert (await get_job(database, later)).status is PackStatus.DONE, "worker 必须继续工作"
 
 
-async def test_failure_with_corrupted_quota_skips_release_and_zeroes_the_job(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+async def test_failure_with_overdraft_quota_releases_and_zeroes_the_job(
+    tmp_path: Path,
 ) -> None:
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
@@ -1350,16 +1351,17 @@ async def test_failure_with_corrupted_quota_skips_release_and_zeroes_the_job(
             user_id=user_id, file_id=first, new_name="renamed.bin"
         )
     await corrupt_quota(database, user_id)
-    caplog.set_level(logging.WARNING)
 
-    await make_dispatcher(database, clock, store).step_once()  # 账目损坏不得击穿 worker
+    await make_dispatcher(database, clock, store).step_once()  # 超额账目不得击穿 worker
 
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.FAILED
     assert job.error_code == "invalid_state"
     assert job.reserved_bytes == 0
     assert job.physical_reserved_bytes == 0
-    assert "配额账目已损坏" in caplog.text
+    async with SQLiteUnitOfWork(database) as uow:
+        account = await QuotaRepository(uow.connection).get(user_id)
+    assert account.reserved_bytes == 0
 
 
 class LateFrozenStepRepository(PackRepository):
@@ -2360,10 +2362,10 @@ class UnclaimedFailJobRepository(PackRepository):
 
 
 class UnexpectedReleaseErrorQuota(QuotaRepository):
-    """结算时配额仓储抛非 QUOTA_EXCEEDED 的错误：必须原样上抛而不是吞成终态。"""
+    """结算时配额仓储抛放行码之外的意外错误：必须原样上抛而不是吞成终态。"""
 
     async def release(self, user_id: int, amount: int) -> Quota:
-        raise DomainError(ErrorCode.INVALID_STATE, "配额账目已变化")
+        raise DomainError(ErrorCode.NOT_FOUND, "用户配额账目不存在")
 
 
 async def _packing_job(database, clock, store, user_id: int, file_id: int) -> int:
@@ -2581,7 +2583,7 @@ async def test_handle_failure_publishes_only_when_the_terminal_update_lands(
 
 
 async def test_handle_failure_lets_an_unexpected_release_error_escape(tmp_path: Path) -> None:
-    """配额释放抛非 QUOTA_EXCEEDED 错误：原样上抛，事务回滚后任务仍是 packing。"""
+    """配额释放抛非 INVALID_STATE 的意外错误：原样上抛，事务回滚后任务仍是 packing。"""
 
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
@@ -2595,7 +2597,7 @@ async def test_handle_failure_lets_an_unexpected_release_error_escape(tmp_path: 
     with pytest.raises(DomainError) as caught:
         await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
 
-    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert caught.value.code is ErrorCode.NOT_FOUND
     assert events.frames == []
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.PACKING
@@ -2683,3 +2685,150 @@ async def test_handle_failure_lets_an_unexpected_error_inside_the_final_read_esc
 
     assert caught.value.code is ErrorCode.INVALID_STATE
     assert events.frames == []
+
+
+async def test_v42_handle_failure_settles_when_the_quota_reservation_is_under_recorded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """V42：账目 reserved_bytes 低于任务预留时 release 抛 INVALID_STATE，仍须落终态且不穿出 worker。"""
+    caplog.set_level(logging.WARNING)
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job(database, clock, store, user_id, first)
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE quota_accounts SET reserved_bytes = 0 WHERE user_id = :id"),
+            {"id": user_id},
+        )
+    dispatcher = make_dispatcher(database, clock, store)
+
+    await dispatcher._handle_failure(
+        pack_id, DomainError(ErrorCode.INVALID_STATE, "来源快照与当前状态不一致")
+    )
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "invalid_state", "保留原始失败码"
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert "配额账目已损坏" in caplog.text
+
+
+async def _pack_then_claim_output_for_deletion(
+    database: SQLiteDatabase,
+    clock: FakeClock,
+    store: DownloadContentStore,
+    user_id: int,
+    file_id: int,
+) -> tuple[int, int, str]:
+    """打包到 done 后删除产物引用并认领删除：产物停在 pending_delete，返回 (pack_id, content_id, digest)。"""
+    pack_id = await create_pack(database, clock, store, user_id, [file_id])
+    await make_dispatcher(database, clock, store).step_once()
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.DONE and job.output_content_id is not None
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        output_file = await content.find_user_file(user_id=user_id, content_id=job.output_content_id)
+        assert output_file is not None
+        await content.remove_user_file(user_id=user_id, file_id=output_file)
+        assert await content.claim_orphan_delete(
+            job.output_content_id,
+            now_ms=clock(),
+            lease_owner="content-deletion",
+            lease_ttl_ms=300_000,
+        )
+    return pack_id, job.output_content_id, job.output_content_key.split(":", 1)[1]
+
+
+async def _drive_until_terminal(
+    dispatcher: PackDispatcher, database: SQLiteDatabase, clock: FakeClock, pack_id: int
+):
+    """推进时钟并驱动 dispatcher 直到任务离开 pending，返回终态记录。"""
+    job = await get_job(database, pack_id)
+    while job.status is PackStatus.PENDING:
+        clock.advance(15_000)
+        await dispatcher.step_once()
+        job = await get_job(database, pack_id)
+    return job
+
+
+async def test_v44_pending_delete_output_fails_once_the_transient_budget_is_spent(
+    tmp_path: Path,
+) -> None:
+    """V44：产物处于 pending_delete 且交接期限未到，重试预算耗尽后以 content_pending_delete 失败。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    _, content_id, digest = await _pack_then_claim_output_for_deletion(
+        database, clock, store, user_id, first
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        # 下载交接期限内删除 worker 不推进物理删除。
+        await uow.connection.execute(
+            text(
+                "UPDATE content_objects SET next_delete_attempt_at_ms = :deadline WHERE id = :id"
+            ),
+            {"deadline": clock() + 3_600_000, "id": content_id},
+        )
+    second = await create_pack(database, clock, store, user_id, [first])
+    dispatcher = make_dispatcher(database, clock, store)
+
+    await dispatcher.step_once()
+    job = await _drive_until_terminal(dispatcher, database, clock, second)
+
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "content_pending_delete"
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert not (root / "packs" / f"prepared-{second}.part").exists()
+    async with SQLiteUnitOfWork(database) as uow:
+        registered = {
+            row.storage_path
+            for row in (
+                await uow.connection.execute(text("SELECT storage_path FROM content_objects"))
+            ).all()
+        }
+    # 规范位文件属于待删对象（pending_delete 记录仍引用它），由删除 worker 处理；不留无记录引用的孤儿。
+    assert registered == {
+        path.relative_to(root).as_posix() for path in (root / "objects").iterdir()
+    }
+    assert f"objects/file-{digest}" in registered
+
+
+async def test_v44_pending_delete_output_converges_to_done_once_the_deletion_finishes(
+    tmp_path: Path,
+) -> None:
+    """V44：产物处于 pending_delete 且删除 worker 正常推进，再次打包同来源自动收敛为 done。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    _, _, digest = await _pack_then_claim_output_for_deletion(database, clock, store, user_id, first)
+    second = await create_pack(database, clock, store, user_id, [first])
+    dispatcher = make_dispatcher(database, clock, store)
+    deletion = ContentDeletionWorker(
+        uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
+        repository_factory=lambda uow: ContentRepository(uow.connection),
+        content_store=store,
+        clock_ms=clock,
+    )
+
+    await dispatcher.step_once()  # 撞上 pending_delete 产物：暂态重排，让出全局单活跃槽位。
+    assert (await get_job(database, second)).status is PackStatus.PENDING
+    await deletion.step_once()
+    job = await _drive_until_terminal(dispatcher, database, clock, second)
+
+    assert job.status is PackStatus.DONE
+    assert (root / "objects" / f"file-{digest}").is_file()
+    assert not (root / "packs" / f"prepared-{second}.part").exists()
+    async with SQLiteUnitOfWork(database) as uow:
+        states = (
+            await uow.connection.execute(
+                text("SELECT deletion_state FROM content_objects WHERE digest = :digest"),
+                {"digest": digest},
+            )
+        ).scalars().all()
+    assert states == ["active"], "该摘要只有一行且为 active"

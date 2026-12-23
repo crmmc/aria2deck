@@ -160,6 +160,8 @@ def test_parse_range_header_falls_back_to_full_response(header: str) -> None:
         ("bytes=1-x", 10),
         ("bytes=-x", 10),
         ("bytes=abc", 10),
+        ("bytes=" + "9" * 4301 + "-", 10),
+        ("bytes=-" + "9" * 4301, 10),
     ],
 )
 def test_parse_range_header_rejects_unsatisfiable_ranges(header: str, total_size: int) -> None:

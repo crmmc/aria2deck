@@ -57,6 +57,7 @@ _PACK_FAILURE_MESSAGES: dict[str, str] = {
     "quota_exceeded": "存储配额不足",
     "duplicate_resource": "已有相同的打包任务",
     "retry_exhausted": "多次重试后仍然失败",
+    "content_pending_delete": "产物内容正在删除，请稍后重新打包",
     PACK_OUTPUT_DELETED_ERROR_CODE: "打包产物已删除",
 }
 

@@ -139,7 +139,7 @@ describe("FilesPage（V1 文件页）", () => {
   it("搜索：弹窗展示结果，根命中定位到目标页", async () => {
     setup((url) => {
       if (url.includes("search=")) {
-        return { hits: [{ user_file_id: 7, display_name: "目标文件.txt", path: "目标文件.txt", kind: "file", size: 10 }], truncated: false };
+        return { hits: [{ user_file_id: 7, display_name: "目标文件.txt", path: "", kind: "file", size: 10 }], truncated: false };
       }
       if (url.startsWith("/api/v2/files?")) {
         return url.includes("locate_id=7")

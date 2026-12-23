@@ -28,6 +28,7 @@ import {
   filterInFlightTasks,
   isCurrentVisibleStatus,
   isInFlightStatus,
+  mergeTaskSnapshot,
   searchTasks,
   sortTasks,
   type LegacySortKey,
@@ -67,13 +68,28 @@ export function TasksPage() {
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
   const [uri, setUri] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const { selected: selectedTasks, toggle: toggleTaskSelection, setItemSelected, clear: clearSelection, toggleAll } = useSelection<number>();
   const copyUri = useClipboard();
   // C33：归档参考 老键名不回读，直接用 V2 白名单键（JSON 编码）。
-  const filterState = useLocalState<string>("tasks.filter", "all");
-  const filterStatus = filterState.value;
+  const { value: filterStatus, setValue: setFilterStatus } = useLocalState<string>("tasks.filter", "all");
   const [searchKeyword, setSearchKeyword] = useState("");
   const [sortBy, setSortBy] = useState<LegacySortKey>("speed");
+  const filteredTasks = useMemo(() => {
+    let filtered = searchTasks(tasks, searchKeyword);
+    if (filterStatus === "active") {
+      filtered = filterInFlightTasks(filtered);
+    }
+    // 「当前任务」不再二次按状态过滤：进入 tasks 的已只有管线状态，终态在 WS 帧与快照中直接移除。
+    return sortTasks(filtered, sortBy);
+  }, [tasks, searchKeyword, filterStatus, sortBy]);
+  const visibleIds = useMemo(() => filteredTasks.map((t) => t.id), [filteredTasks]);
+  const {
+    selected: selectedTasks,
+    toggle: toggleTaskSelection,
+    setItemSelected,
+    clear: clearSelection,
+    toggleAll,
+    isAllSelected,
+  } = useSelection<number>(visibleIds);
   const [showBatchAddModal, setShowBatchAddModal] = useState(false);
   const [isBatchAdding, setIsBatchAdding] = useState(false);
   const [cancelFailures, setCancelFailures] = useState<BatchFailure[]>([]);
@@ -129,12 +145,12 @@ export function TasksPage() {
   useEffect(() => {
     fetchTasksAll()
       .then((currentTasks) => {
-        setTasks(currentTasks);
+        setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
       })
       .catch((err) => {
         showToast("加载任务失败: " + (err as Error).message, "error");
       });
-  }, [showToast]);
+  }, [showToast, deletedTaskIds]);
 
   const handleTaskUpdate = useCallback((newTask: TaskResponse) => {
     const taskId = newTask.id;
@@ -176,7 +192,7 @@ export function TasksPage() {
 
   const refreshTasks = useCallback(async () => {
     const currentTasks = await fetchTasksAll();
-    setTasks(() => currentTasks.filter((t) => !deletedTaskIds.has(t.id)));
+    setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
   }, [deletedTaskIds]);
 
   // C28：断线补偿轮询由 V2 hook 内置（5s/隐藏态同频）；页面只提供权威重读。
@@ -204,10 +220,7 @@ export function TasksPage() {
     // 连上即权威重读一次（对齐 归档参考 onConnected 语义）。
     fetchTasksAll()
       .then((currentTasks) => {
-        setTasks(() => {
-          const deletedIds = deletedTaskIds;
-          return currentTasks.filter((t) => !deletedIds.has(t.id));
-        });
+        setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
       })
       .catch((err: unknown) => {
         const message = err instanceof Error ? err.message : "未知错误";
@@ -516,18 +529,18 @@ export function TasksPage() {
     setBatchFeedback(null);
   }, []);
 
-  const filteredTasks = useMemo(() => {
-    let filtered = searchTasks(tasks, searchKeyword);
-    if (filterStatus === "active") {
-      filtered = filterInFlightTasks(filtered);
-    }
-    // 「当前任务」不再二次按状态过滤：失败任务由 WebSocket 单帧保留，刷新后才消失。
-    return sortTasks(filtered, sortBy);
-  }, [tasks, searchKeyword, filterStatus, sortBy]);
+  const toggleSelectAll = useCallback(() => toggleAll(), [toggleAll]);
 
-  const toggleSelectAll = useCallback(() => {
-    toggleAll(filteredTasks.map((t) => t.id));
-  }, [toggleAll, filteredTasks]);
+  // 切换筛选或修改搜索即清空选择：批量操作只作用于用户当前看到并勾选的条目。
+  const handleFilterStatusChange = useCallback((value: string) => {
+    clearSelection();
+    setFilterStatus(value);
+  }, [clearSelection, setFilterStatus]);
+
+  const handleSearchKeywordChange = useCallback((value: string) => {
+    clearSelection();
+    setSearchKeyword(value);
+  }, [clearSelection]);
 
   const hasActiveTasks = useMemo(
     () =>
@@ -563,7 +576,6 @@ export function TasksPage() {
         <section className="panel list-panel" aria-label="任务列表">
           <TaskToolbar
             selectedCount={selectedTasks.size}
-            filteredCount={filteredTasks.length}
             currentCount={tasks.length}
             activeCount={activeTaskCount}
             filterStatus={filterStatus}
@@ -571,15 +583,17 @@ export function TasksPage() {
             searchKeyword={searchKeyword}
             hasActiveTasks={hasActiveTasks}
             isBatchOperating={isBatchOperating}
+            allSelected={isAllSelected}
             onToggleSelectAll={toggleSelectAll}
             onBatchCancel={batchCancelTasks}
-            onFilterStatusChange={filterState.setValue}
+            onFilterStatusChange={handleFilterStatusChange}
             onSortByChange={(value) => setSortBy(value as LegacySortKey)}
-            onSearchKeywordChange={setSearchKeyword}
+            onSearchKeywordChange={handleSearchKeywordChange}
           />
           <TaskList
             filteredTasks={filteredTasks}
             selectedTasks={selectedTasks}
+            allSelected={isAllSelected}
             operatingTaskIds={operatingTaskIds}
             onToggleSelection={toggleTaskSelection}
             onToggleSelectAll={toggleSelectAll}

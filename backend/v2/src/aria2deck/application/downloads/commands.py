@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
@@ -42,6 +43,8 @@ from .models import (
     Submission,
     UriDownloadInput,
 )
+
+logger = logging.getLogger(__name__)
 
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
@@ -689,6 +692,11 @@ class DownloadCommandService:
                 await self.backend.stop(gid=cancellation.gid)
             except DomainError:
                 stop_confirmed = False
+                logger.warning(
+                    "取消已受理但引擎未确认停止 attempt_id=%s gid=%s",
+                    cancellation.attempt_id,
+                    cancellation.gid,
+                )
             async with self.uow_factory() as uow:
                 repository = self.repository_factory(uow)
                 if stop_confirmed:

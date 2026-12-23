@@ -119,6 +119,16 @@ def test_internal_gateway_streams_only_signed_sources_and_preserves_upstream_aut
     assert client.get(f"/api/v2/internal/fetch/{attempt_id}/1", headers={"X-Mjiz-Fetch-Capability": capability(attempt_id)}).status_code == 404
 
 
+def test_non_ascii_capability_is_rejected_like_a_forged_one(client: TestClient) -> None:
+    # httpx 不接受非 ASCII 的 str 头值，用 bytes 承载；到达应用时仍是含非 ASCII 字符的 str。
+    result = client.get(
+        "/api/v2/internal/fetch/1/0",
+        headers={b"X-Mjiz-Fetch-Capability": b"\xff"},
+    )
+    assert result.status_code == 403
+    assert result.json()["error"] == {"code": "permission_denied", "message": "内部下载凭证无效"}
+
+
 def test_terminal_and_non_http_sources_cannot_use_gateway(client: TestClient, settings: Settings) -> None:
     task_id, attempt_id = create_task(client, settings)
     client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]})

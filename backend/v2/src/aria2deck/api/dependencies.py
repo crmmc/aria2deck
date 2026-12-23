@@ -153,10 +153,13 @@ async def optional_principal(
         scheme, separator, value = authorization.partition(" ")
         if scheme.casefold() != "bearer" or not separator or not value.strip():
             raise DomainError(ErrorCode.UNAUTHENTICATED, "认证凭证无效")
+        # 无效凭证只能在查库之前按 IP 挡住：认证查询不该为伪造的凭证开写事务。
+        limiter.check_public(client_ip(request))
         principal = await service.authenticate_api_token(value.strip())
         return _limit_authenticated(principal, limiter)
     raw_session_id = request.cookies.get(SESSION_COOKIE)
     if raw_session_id is not None:
+        limiter.check_public(client_ip(request))
         principal = await service.authenticate_session(raw_session_id)
         return _limit_authenticated(principal, limiter)
     return None

@@ -101,9 +101,9 @@ export function sharesReducer(state: SharesState, action: SharesAction): SharesS
     case "load_finish":
       return { ...state, loading: false };
     case "set_filter_status":
-      return { ...state, filterStatus: action.status };
+      return { ...state, filterStatus: action.status, selectedIds: new Set() };
     case "set_search_keyword":
-      return { ...state, searchKeyword: action.keyword };
+      return { ...state, searchKeyword: action.keyword, selectedIds: new Set() };
     case "toggle_selected": {
       const next = new Set(state.selectedIds);
       if (next.has(action.id)) {

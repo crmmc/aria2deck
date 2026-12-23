@@ -150,10 +150,20 @@ describe("buildUpdatePayload", () => {
     if (result.ok) expect(result.payload.aria2_rpc_secret).toBe("new-secret");
   });
 
+  it("V74 以 * 开头的 Secret 进入 payload", () => {
+    const result = buildUpdatePayload(form({ aria2RpcSecret: "*myRealSecret" }));
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.payload.aria2_rpc_secret).toBe("*myRealSecret");
+  });
+
   it("never submits a secret the user left as the mask", () => {
-    const result = buildUpdatePayload(form({ aria2RpcSecret: "***" }));
+    const result = buildUpdatePayload(form({ aria2RpcSecret: "********" }));
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.payload.aria2_rpc_secret).toBeUndefined();
+
+    const threeStars = buildUpdatePayload(form({ aria2RpcSecret: "***" }));
+    expect(threeStars.ok).toBe(true);
+    if (threeStars.ok) expect(threeStars.payload.aria2_rpc_secret).toBe("***");
   });
 
   it("skips connection limits left blank instead of coercing them to zero", () => {
@@ -391,6 +401,17 @@ describe("settings form semantic diff", () => {
     expect(
       buildChangedUpdatePayload(form({ aria2RpcSecret: "new-secret" }), form()),
     ).toEqual({ ok: true, payload: { aria2_rpc_secret: "new-secret" } });
+  });
+
+  it("V74 掩码末尾追加后 buildChangedUpdatePayload 含该键", () => {
+    const MASK = "********";
+    const saved = form();
+    const edited = { ...saved, aria2RpcSecret: MASK + "x" };
+
+    expect(isSettingsFormDirty(edited, saved)).toBe(true);
+    const result = buildChangedUpdatePayload(edited, saved);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.payload.aria2_rpc_secret).toBe(MASK + "x");
   });
 
   it("always treats an invalid current form as dirty and preserves validation", () => {

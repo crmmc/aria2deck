@@ -132,6 +132,13 @@ def test_pack_failure_message_is_empty_without_error() -> None:
     assert pack_domain.pack_failure_message(None) == ""
 
 
+def test_v44_pack_failure_message_names_the_pending_delete_output() -> None:
+    assert (
+        pack_domain.pack_failure_message("content_pending_delete")
+        == "产物内容正在删除，请稍后重新打包"
+    )
+
+
 @pytest.mark.parametrize(
     "status",
     [PackStatus.PENDING, PackStatus.PACKING, PackStatus.FAILED, PackStatus.CANCELLED],

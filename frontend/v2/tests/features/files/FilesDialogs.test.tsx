@@ -68,10 +68,25 @@ describe("model", () => {
   });
 
   it("toSearchHitView 由 path 推导 entryPath", () => {
-    const root = toSearchHitView({ user_file_id: 1, display_name: "a.txt", path: "a.txt", kind: "file", size: 1 });
+    const root = toSearchHitView({ user_file_id: 1, display_name: "a.txt", path: "", kind: "file", size: 1 });
     expect(root.entryPath).toBeNull();
+    const directChild = toSearchHitView({ user_file_id: 2, display_name: "素材", path: "a.txt", kind: "file", size: 1 });
+    expect(directChild.entryPath).toBe("a.txt");
     const inside = toSearchHitView({ user_file_id: 2, display_name: "b.txt", path: "素材/b.txt", kind: "file", size: 1 });
     expect(inside.entryPath).toBe("素材/b.txt");
+  });
+
+  it("V82 文件夹根下直接子项（path 只有一段）的条目命中 entryPath 为该路径", () => {
+    // 后端 content_entries.path 相对文件夹根且不含文件夹名；根下直接子项 path="x.txt"。
+    const hit = toSearchHitView({ user_file_id: 7, display_name: "album", path: "x.txt", kind: "file", size: 10 });
+    expect(hit.entryPath).toBe("x.txt");
+  });
+
+  it("V82 同一文件夹的根命中与单段条目命中拼出的搜索结果 key 不同", () => {
+    const root = toSearchHitView({ user_file_id: 7, display_name: "album", path: "", kind: "directory", size: 10 });
+    const entry = toSearchHitView({ user_file_id: 7, display_name: "album", path: "x.txt", kind: "file", size: 10 });
+    const keyOf = (hit: SearchHitView) => `${hit.userFileId}-${hit.entryPath ?? ""}-${hit.name}`;
+    expect(keyOf(root)).not.toBe(keyOf(entry));
   });
 
   it("sortBrowseItems 按大小排序（created_at 以外的字段）", () => {
@@ -306,6 +321,17 @@ describe("CreateShareDialog", () => {
       expires_in_seconds: 604800,
       max_downloads: 7,
     });
+  });
+
+  it("V84 下载次数限制输入 1e3 通过校验后按数值 1000 提交", async () => {
+    createShareMock.mockResolvedValue({ id: 3, code: "Exp", has_password: false });
+    withProviders(<CreateShareDialog userFileId={3} fileName="f.txt" onClose={jest.fn()} />);
+    const maxInput = screen.getByLabelText("下载次数限制") as HTMLInputElement;
+    fireEvent.change(maxInput, { target: { value: "1e3" } });
+    expect(maxInput.value).toBe("1e3");
+    fireEvent.click(screen.getByRole("button", { name: "创建分享" }));
+    await screen.findByLabelText("分享链接");
+    expect(createShareMock.mock.calls[0][1].max_downloads).toBe(1000);
   });
 
   it("创建失败展示错误提示并留在表单", async () => {

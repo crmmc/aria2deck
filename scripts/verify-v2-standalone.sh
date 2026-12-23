@@ -65,6 +65,8 @@ done
 mkdir -p "${WORK_DIR}/scripts"
 cp "${SOURCE_ROOT}/scripts/verify-v2-standalone.sh" "${WORK_DIR}/scripts/"
 cp -R "${SOURCE_ROOT}/deploy" "${WORK_DIR}/deploy"
+# backend/v2/tests/tools/ 按仓库根相对路径加载 deploy/ 与 tools/ 下的脚本，两者都是 V2 自带的辅助工具
+cp -R "${SOURCE_ROOT}/tools" "${WORK_DIR}/tools"
 
 [[ ! -e "${WORK_DIR}/backend/v1" ]]
 [[ ! -e "${WORK_DIR}/frontend/v1" ]]

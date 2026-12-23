@@ -57,6 +57,11 @@ class _RpcRejected(Exception):
         # aria2 对「GID 不存在」和「secret 错误」都返回 code=1，只能靠 message 区分。
         return self.code == 1 and "not found" in (self.message or "").lower()
 
+    @property
+    def unauthorized(self) -> bool:
+        # aria2 1.37 对 secret 配错返回 code=1 且 message="Unauthorized"（RpcMethod.cc:86）。
+        return self.code == 1 and "unauthorized" in (self.message or "").lower()
+
 
 async def _require_public_host(host: str, port: int, resolver: PublicResolver) -> None:
     normalized = host.rstrip(".").lower()
@@ -84,7 +89,8 @@ async def _require_public_host(host: str, port: int, resolver: PublicResolver) -
             raise
         except TimeoutError:
             raise DomainError(ErrorCode.UPSTREAM_FAILURE, "目标域名解析超时") from None
-        except OSError:
+        except (OSError, UnicodeError):
+            # 超长 IDNA 标签让 getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
             raise DomainError(ErrorCode.UPSTREAM_FAILURE, "目标域名无法解析") from None
     else:
         require_public_address(host)
@@ -142,12 +148,25 @@ async def _valid_tracker(tracker: str, resolver: PublicResolver) -> bool:
             return False
         if not 1 <= port <= 65535:
             return False
+        return await _resolves_to_public_host(host, port, resolver)
     except ValueError:
         return False
     except DomainError:
         # validate_public_url 只抛 PERMISSION_DENIED（协议/userinfo/fragment/localhost）。
         return False
-    return await _resolves_to_public_host(host, port, resolver)
+
+
+def _peer_verdict(peer: str, verdict: bool | BaseException) -> bool:
+    """gather(return_exceptions=True) 的逐条判定：穿出的异常按剔除该条目处理。"""
+    if not isinstance(verdict, BaseException):
+        return verdict
+    # 只记主机名，不记完整 URI（可能含 passkey 等私有参数）。
+    logger.warning(
+        "剔除解析异常的下载对端主机 %s error_type=%s",
+        urlsplit(peer).hostname or peer,
+        type(verdict).__name__,
+    )
+    return False
 
 
 async def _filter_trackers(
@@ -156,9 +175,14 @@ async def _filter_trackers(
     """并发校验并按首次出现顺序去重：N 个死域名的总耗时 ≈ 单次解析超时，不是 N 倍。"""
     unique = tuple(dict.fromkeys(trackers))
     verdicts = await asyncio.gather(
-        *(_valid_tracker(tracker, resolver) for tracker in unique)
+        *(_valid_tracker(tracker, resolver) for tracker in unique),
+        return_exceptions=True,
     )
-    return tuple(tracker for tracker, keep in zip(unique, verdicts, strict=True) if keep)
+    return tuple(
+        tracker
+        for tracker, verdict in zip(unique, verdicts, strict=True)
+        if _peer_verdict(tracker, verdict)
+    )
 
 
 async def _filter_webseeds(
@@ -167,9 +191,14 @@ async def _filter_webseeds(
     """webseed 只允许 HTTP(S)，其余校验复用 _valid_tracker 的完整 SSRF 判定链。"""
     eligible = tuple(webseed for webseed in dict.fromkeys(webseeds) if _is_http_url(webseed))
     verdicts = await asyncio.gather(
-        *(_valid_tracker(webseed, resolver) for webseed in eligible)
+        *(_valid_tracker(webseed, resolver) for webseed in eligible),
+        return_exceptions=True,
     )
-    return tuple(webseed for webseed, keep in zip(eligible, verdicts, strict=True) if keep)
+    return tuple(
+        webseed
+        for webseed, verdict in zip(eligible, verdicts, strict=True)
+        if _peer_verdict(webseed, verdict)
+    )
 
 
 async def _valid_node(host: str, port: int, resolver: PublicResolver) -> bool:
@@ -183,9 +212,14 @@ async def _filter_nodes(
 ) -> tuple[tuple[str, int], ...]:
     unique = tuple(dict.fromkeys(nodes))
     verdicts = await asyncio.gather(
-        *(_valid_node(host, port, resolver) for host, port in unique)
+        *(_valid_node(host, port, resolver) for host, port in unique),
+        return_exceptions=True,
     )
-    return tuple(node for node, keep in zip(unique, verdicts, strict=True) if keep)
+    return tuple(
+        node
+        for node, verdict in zip(unique, verdicts, strict=True)
+        if _peer_verdict(node[0], verdict)
+    )
 
 
 async def _sanitize_torrent(payload: str, resolver: PublicResolver) -> str:
@@ -194,7 +228,15 @@ async def _sanitize_torrent(payload: str, resolver: PublicResolver) -> str:
         _filter_trackers(trackers, resolver),
         _filter_webseeds(webseeds, resolver),
         _filter_nodes(nodes, resolver),
+        return_exceptions=True,
     )
+    if (
+        isinstance(valid_trackers, BaseException)
+        or isinstance(valid_webseeds, BaseException)
+        or isinstance(valid_nodes, BaseException)
+    ):
+        # 三路 filter 都已逐条兜底，再穿出只能是程序错误：fail closed，不伪装成空列表提交。
+        raise DomainError(ErrorCode.UPSTREAM_FAILURE, "种子下载源校验失败")
     return rebuild_torrent_peer_payload(
         payload, trackers=valid_trackers, webseeds=valid_webseeds, nodes=valid_nodes
     )
@@ -355,6 +397,10 @@ class Aria2SubmissionClient:
                 for index in range(len(raw_uris))
             ]
             options["out"] = source.display_name
+            if isinstance(source.options.get("max-connection-per-server"), int):
+                options["max-connection-per-server"] = str(
+                    source.options["max-connection-per-server"]
+                )
             capability = self.credentials.sign_download_fetch(
                 attempt_id=submission.attempt_id, source_index=0
             )
@@ -431,11 +477,18 @@ class Aria2SubmissionClient:
         replies: list[BackendSubmissionResult] = []
         for submission, item in zip(submissions, result, strict=True):
             if isinstance(item, dict):
-                fault = item.get("faultCode")
-                if not isinstance(fault, int):
+                code = item.get("code")
+                if not isinstance(code, int):
                     raise _uncertain("aria2 批量错误响应无效")
+                message = item.get("message")
+                logger.warning(
+                    "aria2 批量提交子项被拒绝 gid=%s code=%s message=%s",
+                    submission.gid,
+                    code,
+                    message[:_OBSERVED_ERROR_MESSAGE_LIMIT] if isinstance(message, str) else "",
+                )
                 replies.append(
-                    BackendSubmissionResult(False, error_code=f"aria2_{fault}")
+                    BackendSubmissionResult(False, error_code=f"aria2_{code}")
                 )
             elif (
                 isinstance(item, list)
@@ -471,7 +524,13 @@ class Aria2SubmissionClient:
             )
         try:
             result = await self._call(settings, "aria2.getVersion", [])
-        except _RpcRejected:
+        except _RpcRejected as error:
+            if error.unauthorized:
+                # message 保留「请求被拒绝」子串：deployment_check.check_deployment 按它归类为 rejected。
+                # test_aria2 只看 code 分流 reason，不展示该文案。
+                raise DomainError(
+                    ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret（连接测试请求被拒绝）"
+                ) from None
             raise _uncertain("aria2 连接测试请求被拒绝") from None
         if not isinstance(result, dict):
             raise _uncertain("aria2 版本响应无效")
@@ -522,8 +581,17 @@ class Aria2SubmissionClient:
         try:
             return await self._call(self.settings(), method, params)
         except _RpcRejected as error:
-            if missing_ok and error.code == 1:
+            if missing_ok and error.missing_gid:
                 return _MISSING
+            # 与 stop() 同口径：只有「not found」才是 GID 缺失；Unauthorized 等 code=1 拒绝
+            # 按 RPC_UNAVAILABLE 上抛，否则 secret 配错会让全部活跃任务被判 aria2_gid_missing 并删目录。
+            # aria2 的拒绝 message 是协议文本（Unauthorized / <gid> is not found），不含 secret。
+            logger.warning(
+                "aria2 拒绝请求 method=%s code=%s message=%s",
+                method,
+                error.code,
+                (error.message or "")[:200],
+            )
             raise self._unavailable() from None
         except DomainError as error:
             # 用户级文案固定，原始异常细节只进日志。

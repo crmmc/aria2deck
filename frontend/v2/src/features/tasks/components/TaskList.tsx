@@ -1,3 +1,5 @@
+import { useEffect, useRef } from "react";
+
 import type { TaskResponse } from "@/shared/api/types";
 import { EmptyState } from "@/shared/components/EmptyState";
 import { TaskCard } from "./TaskCard";
@@ -5,6 +7,7 @@ import { TaskCard } from "./TaskCard";
 type TaskListProps = {
   filteredTasks: TaskResponse[];
   selectedTasks: Set<number>;
+  allSelected: boolean;
   operatingTaskIds: Set<number>;
   onToggleSelection: (id: number) => void;
   onToggleSelectAll: () => void;
@@ -16,6 +19,7 @@ type TaskListProps = {
 export function TaskList({
   filteredTasks,
   selectedTasks,
+  allSelected,
   operatingTaskIds,
   onToggleSelection,
   onToggleSelectAll,
@@ -23,13 +27,23 @@ export function TaskList({
   onCopyUri,
   onRetry,
 }: TaskListProps) {
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const someSelected = filteredTasks.some((task) => selectedTasks.has(task.id));
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected && !allSelected;
+    }
+  }, [someSelected, allSelected]);
+
   return (
     <>
       <div className="list-head">
         <input
+          ref={selectAllRef}
           type="checkbox"
           aria-label="选择全部可见任务"
-          checked={filteredTasks.length > 0 && selectedTasks.size === filteredTasks.length}
+          checked={allSelected}
           onChange={onToggleSelectAll}
         />
         <span>任务名称</span><span>进度</span><span>状态</span><span>速度</span><span className="text-right">操作</span>

@@ -890,27 +890,7 @@ describe("TasksPage 批量成功与筛选切换", () => {
   });
 });
 
-describe("会话内失败任务保留（对齐归档参考回归测试）", () => {
-  it("WS 单帧转为失败时卡片保留在当前视图并出现重试按钮", async () => {
-    await renderWithTasks([task(1, "active")]);
-    expect(screen.getByText("task-1.bin")).toBeInTheDocument();
-    const socket = pageSockets[pageSockets.length - 1];
-    act(() => {
-      socket.onmessage?.({
-        data: JSON.stringify({
-          type: "task_update",
-          task: task(1, "failed", { error_code: "download_error", retryable: true }),
-        }),
-      });
-    });
-    // 关键断言：失败后卡片仍在，且重试/删除按钮可达。
-    await waitFor(() => {
-      expect(screen.getByText("task-1.bin")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "删除" })).toBeInTheDocument();
-    });
-  });
-
+describe("TasksPage 终态帧移除与失败任务重试入口", () => {
   it("WS 单帧转为 completed 时卡片移出当前视图", async () => {
     await renderWithTasks([task(1, "active")]);
     const socket = pageSockets[pageSockets.length - 1];
@@ -999,5 +979,305 @@ describe("TasksPage 快捷操作", () => {
     const clickSpy = jest.spyOn(input, "click");
     act(() => taskCommands.request("torrent"));
     expect(clickSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("任务页：选择集、终态移除与取消状态回归", () => {
+  const header = () => screen.getByLabelText("选择全部可见任务") as HTMLInputElement;
+  const checkedRows = () => document.querySelectorAll(".task-card-inner input[type=checkbox]:checked");
+  const listCalls = () =>
+    mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/tasks?")).length;
+
+  it("V66 可见 3 条勾选 2 条时表头不勾选且半选，点表头全选再点清空", async () => {
+    await renderWithTasks([task(1), task(2), task(3)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    fireEvent.click(screen.getByLabelText("选择 task-2.bin"));
+    expect(header()).not.toBeChecked();
+    expect(header()).toBePartiallyChecked();
+    expect(screen.getByRole("button", { name: "全选" })).toBeInTheDocument();
+
+    fireEvent.click(header());
+    expect(header()).toBeChecked();
+    expect(header()).not.toBePartiallyChecked();
+    expect(checkedRows()).toHaveLength(3);
+    expect(document.querySelector(".bulk-count")).toHaveTextContent("已选 3 个任务");
+    expect(screen.getByRole("button", { name: "取消全选" })).toBeInTheDocument();
+
+    fireEvent.click(header());
+    expect(header()).not.toBeChecked();
+    expect(checkedRows()).toHaveLength(0);
+  });
+
+  it("V66 搜索后表头按可见集合判定", async () => {
+    await renderWithTasks([
+      task(1, "active", { name: "alpha-1.bin" }),
+      task(2, "active", { name: "alpha-2.bin" }),
+      task(3, "active", { name: "alpha-3.bin" }),
+      task(4, "active", { name: "beta-4.bin" }),
+      task(5, "active", { name: "beta-5.bin" }),
+    ]);
+    fireEvent.click(screen.getByLabelText("选择 beta-4.bin"));
+    fireEvent.click(screen.getByLabelText("选择 beta-5.bin"));
+    fireEvent.click(screen.getByLabelText("选择 alpha-1.bin"));
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "alpha" } });
+    await waitFor(() => expect(document.querySelectorAll(".task-card-inner")).toHaveLength(3));
+    expect(header()).not.toBeChecked();
+    expect(checkedRows()).toHaveLength(0);
+
+    fireEvent.click(header());
+    expect(header()).toBeChecked();
+    expect(checkedRows()).toHaveLength(3);
+    expect(document.querySelector(".bulk-count")).toHaveTextContent("已选 3 个任务");
+  });
+
+  it("V66 已选任务被 WS 移出后表头仍不勾选", async () => {
+    await renderWithTasks([task(1), task(2), task(3), task(4)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    fireEvent.click(screen.getByLabelText("选择 task-2.bin"));
+    fireEvent.click(screen.getByLabelText("选择 task-3.bin"));
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "task_update", task: task(1, "completed", { updated_at_ms: 500 }) }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(checkedRows()).toHaveLength(2);
+    expect(header()).not.toBeChecked();
+
+    fireEvent.click(header());
+    expect(header()).toBeChecked();
+    expect(checkedRows()).toHaveLength(3);
+  });
+
+  it("V66 切换筛选清空选择", async () => {
+    await renderWithTasks([task(1, "active"), task(2, "paused")]);
+    fireEvent.click(header());
+    expect(document.querySelector(".toolbar-bulk")).not.toHaveAttribute("hidden");
+
+    // 批量态下筛选栏带 hidden（07-tasks.css），用户无法在勾选状态下切筛选；此处驱动隐藏控件锁定 handler 语义。
+    fireEvent.click(screen.getByRole("tab", { name: /^进行中/, hidden: true }));
+    expect(checkedRows()).toHaveLength(0);
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+
+    fireEvent.click(screen.getByRole("tab", { name: /^当前任务/, hidden: true }));
+    expect(checkedRows()).toHaveLength(0);
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+  });
+
+  it("V66 修改搜索清空选择", async () => {
+    await renderWithTasks([task(1), task(2), task(3)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    fireEvent.click(screen.getByLabelText("选择 task-2.bin"));
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "t" } });
+    expect(checkedRows()).toHaveLength(0);
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+  });
+
+  it("V68 WS failed 帧后卡片移除", async () => {
+    await renderWithTasks([task(1, "active")]);
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "failed", { error_code: "download_error", updated_at_ms: 500 }),
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(screen.getByText("task-1.bin 下载失败")).toBeInTheDocument();
+  });
+
+  it("V68 旧快照不覆盖本地 WS 更新", async () => {
+    let snapshot: TaskResponse[] = [task(1, "active", { download_speed: 0 })];
+    await renderWithTasks([], (url) => {
+      if (url.startsWith("/api/v2/tasks?")) {
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+      }
+      return undefined;
+    });
+    const socket = pageSockets[pageSockets.length - 1];
+    const taskCard = (name: string) =>
+      screen.getByText(name).closest(".task-card-inner") as HTMLElement;
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "active", { download_speed: 10, updated_at_ms: 500 }),
+        }),
+      });
+    });
+    await waitFor(() => expect(taskCard("task-1.bin")).toHaveTextContent("10.0 B/s"));
+
+    // 断线即权威重读：快照里同一任务速度 0 且 updated_at_ms 更旧，另带一条新任务证明快照已落地。
+    const before = listCalls();
+    snapshot = [
+      task(1, "active", { download_speed: 0, updated_at_ms: 3 }),
+      task(2, "active", { download_speed: 5, updated_at_ms: 3 }),
+    ];
+    act(() => {
+      socket.onclose?.({ code: 1006 });
+    });
+    expect(await screen.findByText("task-2.bin")).toBeInTheDocument();
+    expect(taskCard("task-1.bin")).toHaveTextContent("10.0 B/s");
+    expect(listCalls()).toBeGreaterThan(before);
+  });
+
+  it("R5 首次加载含已取消任务不渲染", async () => {
+    let releaseList: (value: unknown) => void = () => undefined;
+    const pendingList = new Promise<unknown>((resolve) => {
+      releaseList = resolve;
+    });
+    mockFetch.mockReset();
+    window.localStorage.clear();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
+      if (url === "/api/v2/tasks/cancel" && init?.method === "POST") {
+        return json(200, {
+          items: [{ accepted: true, task: task(1), outcome: null, error: null, stop_confirmed: true }],
+          accepted_count: 1,
+          rejected_count: 0,
+        });
+      }
+      if (url.startsWith("/api/v2/tasks?")) return pendingList;
+      return json(404, { error: { code: "not_found", message: "未找到" } });
+    });
+    renderPage();
+    await waitFor(() => expect(pageSockets.length).toBeGreaterThan(0));
+    const socket = pageSockets[pageSockets.length - 1];
+    // 首屏 GET 仍在途时 WS 先送达该任务并渲染，用户随即取消；之后慢到的首屏快照仍带着它。
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "task_update", task: task(1, "active", { updated_at_ms: 500 }) }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText("task-1.bin")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消下载" }));
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+
+    await act(async () => {
+      releaseList(json(200, tasksEnvelope([task(1)])));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument();
+  });
+
+  it("V71 单个未确认按已取消移除且后续帧不重现", async () => {
+    await renderWithTasks([task(1)]);
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
+      if (url === "/api/v2/tasks/cancel" && init?.method === "POST") {
+        return json(200, {
+          items: [{ accepted: true, task: task(1), outcome: null, error: null, stop_confirmed: false }],
+          accepted_count: 1,
+          rejected_count: 0,
+        });
+      }
+      return json(200, tasksEnvelope([task(1)]));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消下载" }));
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(screen.queryByText(/未确认|引擎/)).not.toBeInTheDocument();
+    const call = mockFetch.mock.calls.find(
+      ([url, init]) => url === "/api/v2/tasks/cancel" && init?.method === "POST",
+    );
+    expect(JSON.parse(call![1].body as string)).toEqual({ task_ids: [1] });
+
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "task_update", task: task(1, "active", { updated_at_ms: 999 }) }),
+      });
+    });
+    expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument();
+  });
+
+  it("V71 批量未确认按已取消移除", async () => {
+    await renderWithTasks([task(1), task(2)]);
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
+      if (url === "/api/v2/tasks/cancel" && init?.method === "POST") {
+        return json(200, {
+          items: [
+            { accepted: true, task: task(1), outcome: null, error: null, stop_confirmed: false },
+            { accepted: true, task: task(2), outcome: null, error: null, stop_confirmed: false },
+          ],
+          accepted_count: 2,
+          rejected_count: 0,
+        });
+      }
+      return json(200, tasksEnvelope([task(1), task(2)]));
+    });
+    fireEvent.click(header());
+    fireEvent.click(screen.getByRole("button", { name: "取消下载" }));
+    const dialog = await screen.findByRole("dialog");
+    const buttons = within(dialog).getAllByRole("button", { name: "取消" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    expect(await screen.findByText("已取消 2 个任务")).toBeInTheDocument();
+    expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument();
+    expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument();
+  });
+
+  it("V68 重连快照缺少本地 active 任务时卡片移出", async () => {
+    let snapshot: TaskResponse[] = [
+      task(1, "active", { updated_at_ms: 10 }),
+      task(2, "active", { updated_at_ms: 10 }),
+    ];
+    await renderWithTasks([], (url) => {
+      if (url.startsWith("/api/v2/tasks?")) {
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+      }
+      return undefined;
+    });
+    expect(screen.getByText("task-1.bin")).toBeInTheDocument();
+    expect(screen.getByText("task-2.bin")).toBeInTheDocument();
+
+    // 重连快照只含 task-1：本地 task-2 无论状态如何都不保留。
+    snapshot = [task(1, "active", { updated_at_ms: 10 })];
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument());
+    expect(screen.getByText("task-1.bin")).toBeInTheDocument();
+  });
+
+  it("V68 快照 updated_at_ms 更新时覆盖本地", async () => {
+    let snapshot: TaskResponse[] = [task(1, "active", { download_speed: 0, updated_at_ms: 10 })];
+    await renderWithTasks([], (url) => {
+      if (url.startsWith("/api/v2/tasks?")) {
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+      }
+      return undefined;
+    });
+    const socket = pageSockets[pageSockets.length - 1];
+    const taskCard = () =>
+      screen.getByText("task-1.bin").closest(".task-card-inner") as HTMLElement;
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "active", { download_speed: 10, updated_at_ms: 500 }),
+        }),
+      });
+    });
+    await waitFor(() => expect(taskCard()).toHaveTextContent("10.0 B/s"));
+
+    snapshot = [task(1, "active", { download_speed: 30, updated_at_ms: 600 })];
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(taskCard()).toHaveTextContent("30.0 B/s"));
   });
 });

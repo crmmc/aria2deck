@@ -335,7 +335,7 @@ describe("FilesPage 搜索定位", () => {
       setup((url) => {
         if (url.includes("search=")) {
           return {
-            hits: [{ user_file_id: 7, display_name: "目标.txt", path: "目标.txt", kind: "file", size: 10 }],
+            hits: [{ user_file_id: 7, display_name: "目标.txt", path: "", kind: "file", size: 10 }],
             truncated: false,
           };
         }
@@ -367,7 +367,7 @@ describe("FilesPage 搜索定位", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 99, display_name: "幽灵.txt", path: "幽灵.txt", kind: "file", size: 10 }],
+          hits: [{ user_file_id: 99, display_name: "幽灵.txt", path: "", kind: "file", size: 10 }],
           truncated: false,
         };
       }
@@ -390,7 +390,7 @@ describe("FilesPage 搜索定位", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 7, display_name: "目标.txt", path: "目标.txt", kind: "file", size: 10 }],
+          hits: [{ user_file_id: 7, display_name: "目标.txt", path: "", kind: "file", size: 10 }],
           truncated: false,
         };
       }
@@ -410,10 +410,9 @@ describe("FilesPage 搜索定位", () => {
     await screen.findByText("搜索 “目标”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
 
-    // 退出目录视图，回到根列表并高亮。
-    await waitFor(() => expect(screen.getByText("目标.txt")).toBeInTheDocument());
+    // 退出目录视图，回到根列表并高亮（先等根行高亮，避免在定位完成前被弹窗内的同名文本满足等待）。
+    await waitFor(() => expect(document.querySelector("[data-file-id='7'].file-locate-highlight")).not.toBeNull());
     expect(screen.queryByText("a.png")).not.toBeInTheDocument();
-    await waitFor(() => expect(document.querySelector(".file-locate-highlight")).toBeTruthy());
   });
 
   it("目录内命中的深层文件会切到所在子目录并高亮", async () => {
@@ -423,7 +422,7 @@ describe("FilesPage 搜索定位", () => {
         return {
           hits: [{
             user_file_id: 2,
-            display_name: "深层.txt",
+            display_name: "素材",
             path: "子目录/深层.txt",
             kind: "file",
             size: 10,
@@ -467,7 +466,7 @@ describe("FilesPage 搜索定位", () => {
         return {
           hits: [{
             user_file_id: 2,
-            display_name: "不存在.txt",
+            display_name: "素材",
             path: "素材/不存在.txt",
             kind: "file",
             size: 10,
@@ -498,7 +497,7 @@ describe("FilesPage 搜索定位", () => {
         return {
           hits: [{
             user_file_id: 2,
-            display_name: "x.txt",
+            display_name: "素材",
             path: "素材/x.txt",
             kind: "file",
             size: 10,
@@ -521,6 +520,36 @@ describe("FilesPage 搜索定位", () => {
     await screen.findByText("搜索 “x”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
     expect(await screen.findByText("定位失败: 读取失败")).toBeInTheDocument();
+  });
+
+  it("V82 定位文件夹根下直接子项时进入该文件夹并高亮条目", async () => {
+    // 条目命中的 display_name 是文件夹名，path 相对文件夹根且不含文件夹名。
+    setup((url) => {
+      if (url.includes("search=")) {
+        return {
+          hits: [{ user_file_id: 3, display_name: "别的素材", path: "别处.txt", kind: "file", size: 10 }],
+          truncated: false,
+        };
+      }
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([fileItem(2, "素材", { kind: "directory" }), fileItem(3, "别的素材", { kind: "directory" })]);
+      }
+      if (url.includes("/entries")) {
+        return entriesEnvelope([{ name: "别处.txt", path: "别处.txt", kind: "file", size: 10 }]);
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "别处" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    await screen.findByText("搜索 “别处”");
+    fireEvent.click(await screen.findByRole("button", { name: "定位" }));
+
+    await waitFor(() => expect(document.querySelector(".file-locate-highlight")).toBeTruthy());
+    expect(document.querySelector(".path-breadcrumb")?.textContent).toContain("别的素材");
+    expect(document.querySelector(".file-locate-highlight")?.textContent).toContain("别处.txt");
   });
 });
 
@@ -1285,7 +1314,7 @@ describe("FilesPage 竞态与边界", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 7, display_name: "目标.txt", path: "目标.txt", kind: "file", size: 10 }],
+          hits: [{ user_file_id: 7, display_name: "目标.txt", path: "", kind: "file", size: 10 }],
           truncated: false,
         };
       }
@@ -1471,7 +1500,7 @@ describe("FilesPage 过期请求守卫", () => {
       if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
       if (url.includes("search=")) {
         return json(200, {
-          hits: [{ user_file_id: 2, display_name: "目标.txt", path: "深层/目标.txt", kind: "file", size: 10 }],
+          hits: [{ user_file_id: 2, display_name: "素材", path: "深层/目标.txt", kind: "file", size: 10 }],
           truncated: false,
         });
       }
@@ -1513,11 +1542,11 @@ describe("FilesPage 过期请求守卫", () => {
 });
 
 describe("FilesPage 定位路径边界", () => {
-  it("命中项 path 只有一段且不带前导目录时按自身名字作为文件夹名", async () => {
+  it("命中项 path 只有一段时以文件夹名（display_name）作为面包屑文件夹名", async () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 2, display_name: "单段.txt", path: "单段.txt", kind: "file", size: 10 }],
+          hits: [{ user_file_id: 2, display_name: "素材", path: "单段.txt", kind: "file", size: 10 }],
           truncated: false,
         };
       }
@@ -1538,8 +1567,9 @@ describe("FilesPage 定位路径边界", () => {
     fireEvent.click(screen.getByRole("button", { name: "查询" }));
     await screen.findByText("搜索 “单段”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
-    // entryPath 单段 => 无父目录，请求 path="" 且高亮命中项。
-    await waitFor(() => expect(document.querySelector(".file-locate-highlight")).toBeTruthy());
+    // entryPath 单段 => 无父目录，请求文件夹根并高亮命中项；面包屑文件夹名取 display_name。
+    await waitFor(() => expect(document.querySelector(".file-locate-highlight")?.textContent).toContain("单段.txt"));
+    expect(document.querySelector(".path-breadcrumb")?.textContent).toContain("素材");
   });
 
 });
@@ -1617,14 +1647,15 @@ describe("FilesPage 目录请求在途时退出", () => {
 });
 
 describe("FilesPage 跨文件夹定位", () => {
-  it("在 A 文件夹内全局搜索到 B 文件夹的文件：文件夹名取路径首段", async () => {
+  it("在 A 文件夹内全局搜索到 B 文件夹的文件：面包屑显示 B 文件夹名一次", async () => {
     setup((url) => {
       if (url.includes("search=")) {
+        // 条目命中的 display_name 是文件夹名，path 相对文件夹根且不含文件夹名。
         return {
           hits: [{
             user_file_id: 3,
-            display_name: "别处.txt",
-            path: "别的素材/别处.txt",
+            display_name: "别的素材",
+            path: "别处.txt",
             kind: "file",
             size: 10,
           }],
@@ -1660,15 +1691,56 @@ describe("FilesPage 跨文件夹定位", () => {
     await screen.findByText("搜索 “别处”");
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
 
-    // 切到文件 3 并高亮；面包屑显示路径首段「别的素材」。
+    // 切到文件 3 并高亮；面包屑以「根目录/别的素材」开头，文件夹名只出现一次。
     await waitFor(() => expect(screen.getByText("别处.txt")).toBeInTheDocument());
     await waitFor(() => expect(document.querySelector(".file-locate-highlight")).toBeTruthy());
-    // 文件夹名取 path 首段（别的素材），面包屑里再附带进入的目录段，共出现两次。
     const crumb = document.querySelector(".path-breadcrumb")?.textContent ?? "";
-    expect(crumb).toContain("根目录");
-    expect(crumb.split("别的素材")).toHaveLength(3);
-    // 面包屑第一段不再是原来进入的「素材」文件夹名。
     expect(crumb.startsWith("根目录/别的素材")).toBe(true);
+    expect(crumb.split("别的素材")).toHaveLength(2);
+  });
+
+  it("V83 跨文件夹定位深层条目时面包屑里文件夹名只出现一次", async () => {
+    setup((url) => {
+      if (url.includes("search=")) {
+        return {
+          hits: [{ user_file_id: 3, display_name: "别的素材", path: "sub/别处.txt", kind: "file", size: 10 }],
+          truncated: false,
+        };
+      }
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([
+          fileItem(2, "素材", { kind: "directory" }),
+          fileItem(3, "别的素材", { kind: "directory" }),
+        ]);
+      }
+      if (url.includes("/entries")) {
+        const fileId = String(url).split("/api/v2/files/")[1]?.split("/")[0];
+        if (fileId === "3") {
+          return entriesEnvelope([{ name: "别处.txt", path: "sub/别处.txt", kind: "file", size: 10 }]);
+        }
+        return entriesEnvelope([{ name: "本处.txt", path: "本处.txt", kind: "file", size: 5 }]);
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    const rows = Array.from(document.querySelectorAll(".table-row"));
+    const targetRow = rows.find((row) => row.textContent?.includes("素材") && !row.textContent?.includes("别的素材"));
+    fireEvent.click(within(targetRow as HTMLElement).getByRole("button", { name: "浏览" }));
+    await screen.findByText("本处.txt");
+
+    fireEvent.click(screen.getByLabelText("全局"));
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "别处" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    await screen.findByText("搜索 “别处”");
+    fireEvent.click(await screen.findByRole("button", { name: "定位" }));
+
+    await waitFor(() => expect(document.querySelector(".file-locate-highlight")?.textContent).toContain("别处.txt"));
+    const crumb = document.querySelector(".path-breadcrumb")?.textContent ?? "";
+    expect(crumb.startsWith("根目录/别的素材")).toBe(true);
+    expect(crumb.split("别的素材")).toHaveLength(2);
+    const segments = Array.from(document.querySelectorAll(".path-breadcrumb .path-segment")).map((el) => el.textContent);
+    expect(segments).toEqual(["根目录", "别的素材", "sub"]);
   });
 });
 
@@ -2131,7 +2203,7 @@ describe("FilesPage 多选快捷键", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 7, display_name: "内层.txt", path: "素材/内层.txt", kind: "file", size: 10 }],
+          hits: [{ user_file_id: 7, display_name: "目标文件夹", path: "素材/内层.txt", kind: "file", size: 10 }],
           truncated: false,
         };
       }
@@ -2153,7 +2225,7 @@ describe("FilesPage 多选快捷键", () => {
     fireEvent.keyDown(search, { key: "Enter" });
     await screen.findByRole("dialog", { name: "搜索结果" });
     fireEvent.click(await screen.findByRole("button", { name: "定位" }));
-    await waitFor(() => expect(document.querySelector(".path-breadcrumb")?.textContent).toContain("素材"));
+    await waitFor(() => expect(document.querySelector(".path-breadcrumb")?.textContent).toContain("目标文件夹"));
 
     // 进入目录时已清空根选择，目录视图没有批量条。
     expect(document.querySelector(".bulk-bar")).toBeNull();
