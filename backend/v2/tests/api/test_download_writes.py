@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import socket
 import time
 
 import pytest
@@ -12,6 +14,7 @@ from sqlalchemy import select
 from aria2deck.application.downloads.models import BackendSubmissionResult
 from aria2deck.domain.downloads import AttemptStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.torrents import _Parser
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
@@ -24,7 +27,7 @@ from aria2deck.infrastructure.sqlite.schema import (
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, fetch_task, login
-from tests.download_fakes import FakeSubmissionBackend, make_torrent
+from tests.download_fakes import FakeSubmissionBackend, bencode, make_torrent
 
 
 def install_backend(client: TestClient) -> FakeSubmissionBackend:
@@ -645,3 +648,54 @@ def test_full_quota_user_is_blocked_by_known_size_and_keeps_read_access(
                 assert stats.json()["quota"]["available_bytes"] == 0
 
     asyncio.run(exercise())
+
+
+def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超长 IDNA 标签的 tracker 只剔除自己一条：POST /tasks/torrent 返回 200，不出现 500。"""
+    create_admin(client)
+    login(client)
+    # 保留真实 Aria2SubmissionClient：只有它会解析 tracker，FakeSubmissionBackend 不走 PublicResolver。
+    backend = client.app.state.download_commands.backend
+    calls: list[dict[str, object]] = []
+
+    async def fake_call(
+        settings: object, method: str, params: list[object], *, authenticate: bool = True
+    ) -> object:
+        calls.append({"method": method, "params": params})
+        if method == "aria2.tellStatus":
+            return {"gid": params[0]}
+        return [[item["params"][-1]["gid"]] for item in params[0]]
+
+    monkeypatch.setattr(backend, "_call", fake_call)
+    long_label = "a" * 64
+
+    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
+        if host.startswith(long_label):
+            raise UnicodeError("label empty or too long")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    good = "udp://tracker.example:6969/announce"
+    bad = f"udp://{long_label}.com:80/announce"
+    payload = base64.b64encode(
+        bencode(
+            {
+                "announce": bad,
+                "announce-list": [[good, bad]],
+                "info": {"name": "idna.bin", "length": 3},
+            }
+        )
+    ).decode()
+
+    response = client.post("/api/v2/tasks/torrent", json={"torrent": payload})
+
+    assert response.status_code == 200
+    assert response.json()["accepted"] is True
+    # 提交给 aria2 的种子里只剩合法 tracker：不合法的 announce 整键删除，合法项留在 announce-list。
+    submitted = base64.b64decode(calls[0]["params"][0][0]["params"][0])
+    root = _Parser(submitted).parse()
+    assert b"announce" not in root
+    assert root[b"announce-list"] == [[good.encode()]]
+    assert long_label.encode() not in submitted

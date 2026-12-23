@@ -84,7 +84,8 @@ async def _require_public_host(host: str, port: int, resolver: PublicResolver) -
             raise
         except TimeoutError:
             raise DomainError(ErrorCode.UPSTREAM_FAILURE, "目标域名解析超时") from None
-        except OSError:
+        except (OSError, UnicodeError):
+            # 超长 IDNA 标签让 getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
             raise DomainError(ErrorCode.UPSTREAM_FAILURE, "目标域名无法解析") from None
     else:
         require_public_address(host)
@@ -142,12 +143,25 @@ async def _valid_tracker(tracker: str, resolver: PublicResolver) -> bool:
             return False
         if not 1 <= port <= 65535:
             return False
+        return await _resolves_to_public_host(host, port, resolver)
     except ValueError:
         return False
     except DomainError:
         # validate_public_url 只抛 PERMISSION_DENIED（协议/userinfo/fragment/localhost）。
         return False
-    return await _resolves_to_public_host(host, port, resolver)
+
+
+def _peer_verdict(peer: str, verdict: bool | BaseException) -> bool:
+    """gather(return_exceptions=True) 的逐条判定：穿出的异常按剔除该条目处理。"""
+    if not isinstance(verdict, BaseException):
+        return verdict
+    # 只记主机名，不记完整 URI（可能含 passkey 等私有参数）。
+    logger.warning(
+        "剔除解析异常的下载对端主机 %s error_type=%s",
+        urlsplit(peer).hostname or peer,
+        type(verdict).__name__,
+    )
+    return False
 
 
 async def _filter_trackers(
@@ -156,9 +170,14 @@ async def _filter_trackers(
     """并发校验并按首次出现顺序去重：N 个死域名的总耗时 ≈ 单次解析超时，不是 N 倍。"""
     unique = tuple(dict.fromkeys(trackers))
     verdicts = await asyncio.gather(
-        *(_valid_tracker(tracker, resolver) for tracker in unique)
+        *(_valid_tracker(tracker, resolver) for tracker in unique),
+        return_exceptions=True,
     )
-    return tuple(tracker for tracker, keep in zip(unique, verdicts, strict=True) if keep)
+    return tuple(
+        tracker
+        for tracker, verdict in zip(unique, verdicts, strict=True)
+        if _peer_verdict(tracker, verdict)
+    )
 
 
 async def _filter_webseeds(
@@ -167,9 +186,14 @@ async def _filter_webseeds(
     """webseed 只允许 HTTP(S)，其余校验复用 _valid_tracker 的完整 SSRF 判定链。"""
     eligible = tuple(webseed for webseed in dict.fromkeys(webseeds) if _is_http_url(webseed))
     verdicts = await asyncio.gather(
-        *(_valid_tracker(webseed, resolver) for webseed in eligible)
+        *(_valid_tracker(webseed, resolver) for webseed in eligible),
+        return_exceptions=True,
     )
-    return tuple(webseed for webseed, keep in zip(eligible, verdicts, strict=True) if keep)
+    return tuple(
+        webseed
+        for webseed, verdict in zip(eligible, verdicts, strict=True)
+        if _peer_verdict(webseed, verdict)
+    )
 
 
 async def _valid_node(host: str, port: int, resolver: PublicResolver) -> bool:
@@ -183,9 +207,14 @@ async def _filter_nodes(
 ) -> tuple[tuple[str, int], ...]:
     unique = tuple(dict.fromkeys(nodes))
     verdicts = await asyncio.gather(
-        *(_valid_node(host, port, resolver) for host, port in unique)
+        *(_valid_node(host, port, resolver) for host, port in unique),
+        return_exceptions=True,
     )
-    return tuple(node for node, keep in zip(unique, verdicts, strict=True) if keep)
+    return tuple(
+        node
+        for node, verdict in zip(unique, verdicts, strict=True)
+        if _peer_verdict(node[0], verdict)
+    )
 
 
 async def _sanitize_torrent(payload: str, resolver: PublicResolver) -> str:
@@ -194,7 +223,15 @@ async def _sanitize_torrent(payload: str, resolver: PublicResolver) -> str:
         _filter_trackers(trackers, resolver),
         _filter_webseeds(webseeds, resolver),
         _filter_nodes(nodes, resolver),
+        return_exceptions=True,
     )
+    if (
+        isinstance(valid_trackers, BaseException)
+        or isinstance(valid_webseeds, BaseException)
+        or isinstance(valid_nodes, BaseException)
+    ):
+        # 三路 filter 都已逐条兜底，再穿出只能是程序错误：fail closed，不伪装成空列表提交。
+        raise DomainError(ErrorCode.UPSTREAM_FAILURE, "种子下载源校验失败")
     return rebuild_torrent_peer_payload(
         payload, trackers=valid_trackers, webseeds=valid_webseeds, nodes=valid_nodes
     )
