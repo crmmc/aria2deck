@@ -343,9 +343,6 @@ export function FilesPage() {
     const segments = item.entryPath?.split("/").filter(Boolean) ?? [];
     const name = segments[segments.length - 1];
     const parentSegments = segments.slice(0, -1);
-    const keepName = browseContext?.fileId === item.userFileId
-      ? browseContext.fileName
-      : item.path.split("/").filter(Boolean)[0] || item.name;
     setBrowsePage(1);
     try {
       const result = await loadBrowsePage(
@@ -354,7 +351,8 @@ export function FilesPage() {
         1,
       );
       if (!result) return;
-      setBrowseContext({ fileId: item.userFileId, fileName: keepName, path: parentSegments });
+      // 条目命中的 display_name 就是文件夹名。
+      setBrowseContext({ fileId: item.userFileId, fileName: item.name, path: parentSegments });
       clearRootSelection();
       clearBrowseSelection();
       if (!name || !result.items.some((c) => c.name === name)) {
@@ -367,7 +365,7 @@ export function FilesPage() {
     } catch (err) {
       showToast(`定位失败: ${(err as Error).message}`, "error");
     }
-  }, [browseContext, showToast, loadBrowsePage, clearRootSelection, clearBrowseSelection]);
+  }, [showToast, loadBrowsePage, clearRootSelection, clearBrowseSelection]);
 
   const locateRootFile = useCallback(async (source: HistoryFileLocation | { fileId: number; trigger: Element }) => {
     const { fileId } = source;

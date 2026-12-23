@@ -254,7 +254,7 @@ describe("FilesPage 全库筛选", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 1, display_name: "small.zip", path: "small.zip", size: MB, kind: "file" }],
+          hits: [{ user_file_id: 1, display_name: "small.zip", path: "", size: MB, kind: "file" }],
           truncated: false,
         };
       }
@@ -294,7 +294,7 @@ describe("FilesPage 全库筛选", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 3, display_name: "movie.mp4", path: "movie.mp4", size: 300 * MB, kind: "file" }],
+          hits: [{ user_file_id: 3, display_name: "movie.mp4", path: "", size: 300 * MB, kind: "file" }],
           truncated: false,
         };
       }
@@ -354,7 +354,7 @@ describe("FilesPage 全库筛选", () => {
     setup((url) => {
       if (url.includes("search=")) {
         return {
-          hits: [{ user_file_id: 42, display_name: "target.zip", path: "target.zip", size: MB, kind: "file" }],
+          hits: [{ user_file_id: 42, display_name: "target.zip", path: "", size: MB, kind: "file" }],
           truncated: false,
         };
       }
