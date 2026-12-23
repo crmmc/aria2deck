@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from ..domain.errors import DomainError
+from ..domain.errors import DomainError, ErrorCode
 from .aria2_submission import Aria2SubmissionClient
 from .config import Settings
 from .security import CredentialManager
@@ -40,7 +40,7 @@ async def check_deployment(config: Settings) -> str:
         await client.version()
         return f"{delivery} ok"
     except DomainError as error:
-        status = "rejected" if "请求被拒绝" in str(error) else "offline"
+        status = "rejected" if error.code is ErrorCode.INVALID_CREDENTIALS else "offline"
         return f"{delivery} {status}"
     finally:
         await client.close()

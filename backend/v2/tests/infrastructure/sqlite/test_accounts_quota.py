@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 from sqlalchemy import text
@@ -167,6 +168,45 @@ async def test_conditional_quota_write_conflict_is_not_silent(database: SQLiteDa
                 await quota.complete_download(user_id, 5, content_size=5, already_owned=False)
         assert caught.value.code is ErrorCode.INVALID_STATE
 
+
+
+@pytest.mark.parametrize(
+    "stored_reserved, expected_code",
+    [(5, ErrorCode.INVALID_STATE), (-1, ErrorCode.INVALID_INPUT)],
+)
+async def test_release_best_effort_reports_corrupted_account_without_raising(
+    database: SQLiteDatabase,
+    stored_reserved: int,
+    expected_code: ErrorCode,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """账目低于待释放量或为负：release_best_effort 记 warning 返回 False，不抛。"""
+    user_id = await create_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = QuotaRepository(uow.connection)
+        await quota.reserve(user_id, 10)
+        # 负数要绕过触发器与 CHECK 约束才能模拟历史损坏数据。
+        await uow.connection.execute(text("DROP TRIGGER trg_quota_accounts_nonnegative"))
+        await uow.connection.execute(text("PRAGMA ignore_check_constraints = ON"))
+        await uow.connection.execute(
+            text("UPDATE quota_accounts SET reserved_bytes = :value WHERE user_id = :id"),
+            {"value": stored_reserved, "id": user_id},
+        )
+        await uow.connection.execute(text("PRAGMA ignore_check_constraints = OFF"))
+        with caplog.at_level(
+            logging.WARNING, logger="aria2deck.infrastructure.sqlite.repositories.quota"
+        ):
+            assert await quota.release_best_effort(user_id, 10) is False
+    assert f"error_code={expected_code.value}" in caplog.text
+
+
+async def test_release_best_effort_returns_true_when_release_lands(database: SQLiteDatabase) -> None:
+    user_id = await create_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = QuotaRepository(uow.connection)
+        await quota.reserve(user_id, 10)
+        assert await quota.release_best_effort(user_id, 4) is True
+        assert (await quota.get(user_id)).reserved_bytes == 6
 
 
 async def test_rebuild_recreates_a_missing_account_and_get_reads_it(

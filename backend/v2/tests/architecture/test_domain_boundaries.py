@@ -98,3 +98,29 @@ def test_application_imports_stay_inside_application_and_domain() -> None:
                 ):
                     violations.append(f"{path}:{node.lineno}:{module}")
     assert violations == []
+
+
+def test_fetch_capability_header_name_is_defined_once_in_domain() -> None:
+    """能力头名只在 domain/downloads.py 定义一次，api 与 infrastructure 只能引用该常量。"""
+    source_files = list((BACKEND_ROOT / "src").rglob("*.py"))
+    occurrences = [
+        f"{path.relative_to(BACKEND_ROOT).as_posix()}:{lineno}"
+        for path in source_files
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if "x-mjiz-fetch-capability" in line.lower()
+    ]
+    assert len(occurrences) == 1, occurrences
+    assert (
+        'FETCH_CAPABILITY_HEADER = "X-Mjiz-Fetch-Capability"'
+        in (DOMAIN_ROOT / "downloads.py").read_text(encoding="utf-8")
+    )
+    users = sorted(
+        path.relative_to(BACKEND_ROOT).as_posix()
+        for path in source_files
+        if "FETCH_CAPABILITY_HEADER" in path.read_text(encoding="utf-8")
+    )
+    assert users == [
+        "src/aria2deck/api/downloads.py",
+        "src/aria2deck/domain/downloads.py",
+        "src/aria2deck/infrastructure/aria2_submission.py",
+    ]

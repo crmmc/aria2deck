@@ -19,7 +19,7 @@ from ..application.downloads.models import (
     ObservedFile,
     Submission,
 )
-from ..domain.downloads import submission_pause_options
+from ..domain.downloads import FETCH_CAPABILITY_HEADER, submission_pause_options
 from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
 from ..domain.torrents import rebuild_torrent_peer_payload, torrent_peer_candidates
@@ -157,9 +157,11 @@ async def _valid_tracker(tracker: str, resolver: PublicResolver) -> bool:
 
 
 def _peer_verdict(peer: str, verdict: bool | BaseException) -> bool:
-    """gather(return_exceptions=True) 的逐条判定：穿出的异常按剔除该条目处理。"""
+    """gather(return_exceptions=True) 的逐条判定：DomainError 按剔除该条目处理，程序错误原样上抛。"""
     if not isinstance(verdict, BaseException):
         return verdict
+    if not isinstance(verdict, DomainError):
+        raise verdict
     # 只记主机名，不记完整 URI（可能含 passkey 等私有参数）。
     logger.warning(
         "剔除解析异常的下载对端主机 %s error_type=%s",
@@ -404,7 +406,7 @@ class Aria2SubmissionClient:
             capability = self.credentials.sign_download_fetch(
                 attempt_id=submission.attempt_id, source_index=0
             )
-            options["header"] = [f"X-Mjiz-Fetch-Capability: {capability}"]
+            options["header"] = [f"{FETCH_CAPABILITY_HEADER}: {capability}"]
             params = [uris, options]
             method = "aria2.addUri"
         elif source.kind == "magnet":
@@ -526,7 +528,6 @@ class Aria2SubmissionClient:
             result = await self._call(settings, "aria2.getVersion", [])
         except _RpcRejected as error:
             if error.unauthorized:
-                # message 保留「请求被拒绝」子串：deployment_check.check_deployment 按它归类为 rejected。
                 # test_aria2 只看 code 分流 reason，不展示该文案。
                 raise DomainError(
                     ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret（连接测试请求被拒绝）"

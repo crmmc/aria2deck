@@ -1,32 +1,58 @@
 from __future__ import annotations
 
+import os
+from os import PathLike
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
-from starlette.staticfiles import NotModifiedResponse
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Scope
+
+
+class _SpaStaticFiles(StaticFiles):
+    """SPA 站点：真实文件按文件返回，其余路径回 index.html；条件请求协商由 StaticFiles 完成。"""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as error:
+            if error.status_code != 404:
+                raise
+            response = await super().get_response("index.html", scope)
+        return response
+
+    def file_response(
+        self,
+        full_path: str | PathLike[str],
+        stat_result: os.stat_result,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        if str(full_path).endswith(".html"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    def is_not_modified(self, response_headers: Headers, request_headers: Headers) -> bool:
+        # StaticFiles 不认 If-None-Match: *（RFC 9110 13.1.2：资源存在即匹配），到这里的文件必然存在。
+        return request_headers.get("if-none-match") == "*" or super().is_not_modified(
+            response_headers, request_headers
+        )
 
 
 def register_static_site(app: FastAPI, *, static_dir: Path) -> None:
     assets_dir = static_dir / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+    site = _SpaStaticFiles(directory=static_dir, html=True, check_dir=False)
 
     @app.get("/{requested_path:path}", include_in_schema=False)
-    def serve_page(requested_path: str, request: Request) -> Response:
+    async def serve_page(requested_path: str, request: Request) -> Response:
         if requested_path == "api" or requested_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="接口不存在")
-
-        index_file = static_dir / "index.html"
-        if not index_file.is_file():
+        if not (static_dir / "index.html").is_file():
             raise HTTPException(status_code=503, detail="前端页面尚未构建")
-        # 入口页每次重新验证：stat_result 让 etag 在构造时就绪，才能对照 If-None-Match 回 304。
-        response = FileResponse(
-            index_file, stat_result=index_file.stat(), headers={"Cache-Control": "no-cache"}
-        )
-        if response.headers["etag"] in [
-            tag.strip(" W/") for tag in request.headers.get("if-none-match", "").split(",")
-        ]:
-            return NotModifiedResponse(response.headers)
-        return response
+        return await site.get_response(site.get_path(request.scope), request.scope)

@@ -2583,7 +2583,7 @@ async def test_handle_failure_publishes_only_when_the_terminal_update_lands(
 
 
 async def test_handle_failure_lets_an_unexpected_release_error_escape(tmp_path: Path) -> None:
-    """配额释放抛非 INVALID_STATE 的意外错误：原样上抛，事务回滚后任务仍是 packing。"""
+    """配额释放抛放行码（INVALID_STATE / INVALID_INPUT）之外的意外错误：原样上抛，事务回滚后任务仍是 packing。"""
 
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)

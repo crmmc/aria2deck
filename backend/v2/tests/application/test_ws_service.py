@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from aria2deck.application.downloads.broadcast import BroadcastMessage, TaskBroadcast
 from aria2deck.application.downloads.lifecycle import DownloadLifecycleService
 from aria2deck.application.downloads.projection import TaskProjector
@@ -11,6 +13,7 @@ from aria2deck.application.downloads.ws_service import (
     ConnectionRegistry,
     WebSocketTaskService,
 )
+from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
@@ -90,6 +93,7 @@ def _service(
     authenticator: FakeAuthenticator | None = None,
     allowed_origins: frozenset[str] = frozenset(),
     registry: ConnectionRegistry | None = None,
+    limiter: RateLimiter | None = None,
     sleep=None,
 ) -> tuple[WebSocketTaskService, TaskBroadcast, FakeAuthenticator]:
     bus = broadcast or TaskBroadcast()
@@ -99,6 +103,7 @@ def _service(
         broadcast=bus,
         registry=registry,
         allowed_origins=allowed_origins,
+        limiter=limiter or RateLimiter(settings=SystemSettings, clock_ms=lambda: 0),
         sleep=sleep or asyncio.sleep,
         idle_timeout_seconds=0.2,
         revalidate_interval_seconds=0.05,
@@ -454,3 +459,23 @@ async def test_pack_frame_serialized_with_pack_envelope() -> None:
 
     await socket.inbox.put("ping")
     await asyncio.wait_for(handle, timeout=1)
+
+
+def test_ws_service_cannot_be_built_without_limiter() -> None:
+    """limiter 必填：忘传在构造时就报错，不会静默变成无限流。"""
+    with pytest.raises(TypeError):
+        WebSocketTaskService(authenticator=FakeAuthenticator(), broadcast=TaskBroadcast())
+
+
+async def test_handshake_rate_limited_before_authentication() -> None:
+    """同一 IP 连续 4 次随机 Cookie 握手：前 3 次 4401、第 4 次 4429，且第 4 次在认证之前就被挡住。"""
+    limiter = RateLimiter(
+        settings=lambda: SystemSettings(public_api_rate_limit=3), clock_ms=lambda: 0
+    )
+    service, _, auth = _service(limiter=limiter)
+    sockets = [FakeSocket() for _ in range(4)]
+    for index, socket in enumerate(sockets):
+        await service.handle(socket, session_id=f"random-{index}", origin=None, ip="5.6.7.8")
+    assert [socket.closed for socket in sockets] == [4401, 4401, 4401, 4429]
+    assert not any(socket.accepted for socket in sockets)
+    assert auth.calls == 3
