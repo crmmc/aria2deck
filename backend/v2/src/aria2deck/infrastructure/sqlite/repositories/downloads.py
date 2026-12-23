@@ -1369,9 +1369,9 @@ class DownloadRepository:
         ).all()
         quota = QuotaRepository(self.connection)
         # 完成结算按入库实测大小对账（不是下载开始时声明的 total_length）。
-        # 实测大小超出任一用户的剩余配额时，账目写入会撞 Quota 的 used+reserved<=quota
-        # 不变量，使整个事务回滚、attempt 永远停在 queued。所以在迁移终态之前先判超额，
-        # 让超额成为一次可预期的失败（调用方 _fail(cleanup=True) 删半成品），而不是卡死。
+        # 超额用户不得新增占用：实测大小超出任一用户的剩余配额时，下方 complete_download
+        # 会抛 QUOTA_EXCEEDED 使整个事务回滚、attempt 永远停在 queued。所以在迁移终态之前
+        # 先判超额，让它成为一次可预期的失败（调用方 _fail(cleanup=True) 删半成品），而不是卡死。
         for row in rows:
             user_id = int(row.user_id)
             existing = await content_repository.find_user_file(

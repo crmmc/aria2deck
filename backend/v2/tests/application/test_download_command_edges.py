@@ -810,3 +810,50 @@ def test_prepare_uri_download_carries_allow_rename_without_persisting_it() -> No
     with pytest.raises(DomainError) as caught:
         prepare_uri_download("https://example.com/policy.bin", {"allow_rename": "yes"})
     assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+async def test_attach_completed_rejects_overdraft_user_without_changing_usage(
+    tmp_path: Path,
+) -> None:
+    """超额用户挂接他人已完成内容被拒，事务回滚不留 user_files，已用量不变。"""
+    from sqlalchemy import text
+
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+    from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+    from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+    from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=5, now_ms=1,
+            )
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/file")]
+        )
+        async with service.uow_factory() as uow:
+            downloads = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file", digest="ab" * 32, size=10, storage_path="objects/file", now_ms=2,
+            )
+            await downloads.complete_attempt(created[0].attempt_id, content_id=content_id, now_ms=2)
+            await uow.connection.execute(
+                text("UPDATE quota_accounts SET used_bytes = 8 WHERE user_id = :id"),
+                {"id": other_id},
+            )
+
+        results = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("https://example.com/file")]
+        )
+
+        assert results[0].accepted is False
+        assert results[0].error_code == "quota_exceeded"
+        async with service.uow_factory() as uow:
+            assert (await QuotaRepository(uow.connection).get(other_id)).used_bytes == 8
+            assert (
+                await ContentRepository(uow.connection).find_user_file(
+                    user_id=other_id, content_id=content_id
+                )
+                is None
+            )

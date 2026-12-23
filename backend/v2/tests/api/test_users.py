@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import (
     OTHER_PASSWORD,
     PASSWORD,
@@ -157,6 +158,45 @@ def test_user_update_enforces_quota_and_role_guards(
     assert client.patch(f"/api/v2/users/{user_id}", json={"quota_bytes": -1}).status_code == 422
 
 
+def test_admin_can_raise_quota_for_overdraft_user(client: TestClient, settings: Settings) -> None:
+    user_id = seed_overdraft_user(client, settings)
+
+    response = client.patch(f"/api/v2/users/{user_id}", json={"quota_bytes": 1000})
+
+    assert response.status_code == 200
+    assert response.json()["used_bytes"] <= response.json()["quota_bytes"]
+
+
+def test_admin_cannot_lower_quota_below_usage_for_overdraft_user(
+    client: TestClient, settings: Settings
+) -> None:
+    user_id = seed_overdraft_user(client, settings)
+
+    response = client.patch(f"/api/v2/users/{user_id}", json={"quota_bytes": 3})
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "quota_exceeded"
+
+
+def test_overdraft_user_sees_zero_available_bytes_everywhere(
+    client: TestClient, settings: Settings
+) -> None:
+    seed_overdraft_user(client, settings)
+    login(client, "user", OTHER_PASSWORD)
+
+    me = client.get("/api/v2/auth/me")
+    stats = client.get("/api/v2/tasks/stats")
+    files = client.get("/api/v2/files")
+
+    assert me.status_code == 200
+    assert me.json()["available_bytes"] == 0
+    assert stats.status_code == 200
+    assert stats.json()["quota"]["available_bytes"] == 0
+    assert stats.json()["disk"]["available_bytes"] == 0
+    assert files.status_code == 200
+    assert files.json()["space"]["available_bytes"] == 0
+
+
 def test_user_delete_is_accepted_and_revokes_session(client: TestClient) -> None:
     admin = create_admin(client)
     login(client)
@@ -198,6 +238,35 @@ def _submitted(username: str, password: str) -> str:
     return CredentialManager(pepper=None, debug=True).derive_password_hash(
         username=username, password=password
     )
+
+
+def set_user_quota(settings: Settings, user_id: int, quota_bytes: int) -> None:
+    """只压低配额上限、不动账目，与迁移工具原样写入 used_bytes 造成的超额同形。"""
+
+    async def write() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                await uow.connection.execute(
+                    text("UPDATE users SET quota_bytes = :quota WHERE id = :user_id"),
+                    {"quota": quota_bytes, "user_id": user_id},
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(write())
+
+
+def seed_overdraft_user(client: TestClient, settings: Settings) -> int:
+    """建一个有一个 4 字节文件、配额被压到 1 的普通用户，返回其 id；管理员会话保留在 client 上。"""
+    from tests.api.test_files import seed_file
+
+    create_admin(client)
+    login(client)
+    user_id = int(create_user(client)["id"])
+    seed_file(settings, user_id=user_id, index=1, payload=b"data")
+    set_user_quota(settings, user_id, 1)
+    return user_id
 
 
 def test_status_field_is_always_present_and_freezes_without_side_effects(

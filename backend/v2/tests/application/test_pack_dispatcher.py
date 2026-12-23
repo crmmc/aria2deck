@@ -376,7 +376,7 @@ def make_pack_control_service(
 
 
 async def corrupt_quota(database: SQLiteDatabase, user_id: int) -> None:
-    """受控损坏：把用户上限压到 used+reserved 以下，让账目读取抛 QUOTA_EXCEEDED。"""
+    """构造超额：把用户上限压到 used+reserved 以下，账目仍可读、可缩减。"""
     async with SQLiteUnitOfWork(database) as uow:
         await uow.connection.execute(
             text("UPDATE users SET quota_bytes = 0 WHERE id = :id"), {"id": user_id}
@@ -1337,8 +1337,8 @@ async def test_failure_releases_once_and_the_worker_keeps_working(tmp_path: Path
     assert (await get_job(database, later)).status is PackStatus.DONE, "worker 必须继续工作"
 
 
-async def test_failure_with_corrupted_quota_skips_release_and_zeroes_the_job(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+async def test_failure_with_overdraft_quota_releases_and_zeroes_the_job(
+    tmp_path: Path,
 ) -> None:
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
@@ -1350,16 +1350,17 @@ async def test_failure_with_corrupted_quota_skips_release_and_zeroes_the_job(
             user_id=user_id, file_id=first, new_name="renamed.bin"
         )
     await corrupt_quota(database, user_id)
-    caplog.set_level(logging.WARNING)
 
-    await make_dispatcher(database, clock, store).step_once()  # 账目损坏不得击穿 worker
+    await make_dispatcher(database, clock, store).step_once()  # 超额账目不得击穿 worker
 
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.FAILED
     assert job.error_code == "invalid_state"
     assert job.reserved_bytes == 0
     assert job.physical_reserved_bytes == 0
-    assert "配额账目已损坏" in caplog.text
+    async with SQLiteUnitOfWork(database) as uow:
+        account = await QuotaRepository(uow.connection).get(user_id)
+    assert account.reserved_bytes == 0
 
 
 class LateFrozenStepRepository(PackRepository):

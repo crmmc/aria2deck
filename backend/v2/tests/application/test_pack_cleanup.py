@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import logging
 from pathlib import Path
 
 import pytest
@@ -378,9 +377,26 @@ async def test_clear_records_removes_only_terminal_with_finished_cleanup(
     assert "done.zip" in names
 
 
-async def test_cancel_with_corrupted_quota_still_marks_cancelled(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_cancel_with_zero_reserved_bytes_skips_release(tmp_path: Path) -> None:
+    """零预留任务取消时不调 release，仍然落 CANCELLED 终态。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET reserved_bytes = 0 WHERE id = :id"), {"id": pack_id}
+        )
+
+    await make_control(database, clock, store).cancel(user_id, pack_id)
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert job.reserved_bytes == 0
+
+
+async def test_cancel_with_overdraft_quota_still_marks_cancelled(tmp_path: Path) -> None:
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
@@ -389,7 +405,6 @@ async def test_cancel_with_corrupted_quota_still_marks_cancelled(
     control = PackWriterControl(stop_timeout_seconds=1.0)
     await control.stop_and_wait(pack_id)  # 早到取消：记录黏住到 clear。
     await corrupt_quota(database, user_id)
-    caplog.set_level(logging.WARNING)
 
     await make_control(database, clock, store, control).cancel(user_id, pack_id)  # 不得抛错
 
@@ -397,7 +412,6 @@ async def test_cancel_with_corrupted_quota_still_marks_cancelled(
     assert job.status is PackStatus.CANCELLED
     assert job.reserved_bytes == 0
     assert job.physical_reserved_bytes == 0
-    assert "配额账目已损坏" in caplog.text
     assert control.allows_resume(pack_id) is True
     assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
 
