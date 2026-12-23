@@ -36,6 +36,7 @@ import asyncio
 import os
 import sqlite3
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
@@ -230,12 +231,25 @@ async def _update_bt_stop_timeout_default(connection: AsyncConnection) -> None:
     )
 
 
+async def _revoke_legacy_password_shares(connection: AsyncConnection) -> None:
+    # 旧格式是不含 $ 的单次 SHA-256；撤销后公开链在密码校验前统一返回 410 share_revoked。
+    await _execute(
+        connection,
+        "撤销旧格式分享密码的分享",
+        "UPDATE share_links SET revoked_at_ms = :now "
+        "WHERE password_hash IS NOT NULL AND revoked_at_ms IS NULL "
+        "AND instr(password_hash, '$') = 0",
+        {"now": int(time.time() * 1000)},
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
     Step((7, 0), "新增打包压缩线程数设置列并钳制 zip 压缩等级", _add_pack_compression_threads_column),
     Step((8, 0), "支持多文件分享成员", _add_share_members),
     Step((8, 1), "BT 停止超时旧默认值改为两天", _update_bt_stop_timeout_default),
+    Step((8, 2), "撤销旧格式分享密码的分享", _revoke_legacy_password_shares),
 )
 
 

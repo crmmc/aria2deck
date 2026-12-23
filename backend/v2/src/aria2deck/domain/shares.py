@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -12,6 +13,7 @@ MAX_SHARE_EXPIRY_SECONDS = 30 * 24 * 60 * 60
 MAX_SHARE_DOWNLOADS = 10000
 MAX_ACTIVE_SHARES_PER_FILE = 10
 MAX_SHARE_PASSWORD_LENGTH = 100
+SHARE_PASSWORD_ITERATIONS = 120000
 
 
 class ShareStatus(StrEnum):
@@ -64,11 +66,30 @@ def ensure_share_capacity(active_count: int) -> None:
 
 
 def hash_share_password(share_code: str, password: str) -> str:
-    return hashlib.sha256(f"{share_code}\0{password}".encode()).hexdigest()
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        f"{share_code}\0{password}".encode(),
+        salt,
+        SHARE_PASSWORD_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${SHARE_PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
 
 
 def verify_share_password(share_code: str, password: str, expected_hash: str) -> bool:
-    return hmac.compare_digest(hash_share_password(share_code, password), expected_hash)
+    try:
+        algorithm, raw_iterations, salt_hex, expected_hex = expected_hash.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        actual = hashlib.pbkdf2_hmac(
+            "sha256",
+            f"{share_code}\0{password}".encode(),
+            bytes.fromhex(salt_hex),
+            int(raw_iterations),
+        )
+    except (ValueError, UnicodeError, OverflowError):
+        return False
+    return hmac.compare_digest(actual.hex().encode("ascii"), expected_hex.encode())
 
 
 def require_password(expected_hash: str | None, share_code: str, password: str | None) -> None:
@@ -98,7 +119,6 @@ class DownloadDecision:
     start: int
     end: int
     status_code: int
-    count_download: bool
 
     @property
     def content_length(self) -> int:
@@ -119,13 +139,13 @@ def decide_download(size: int, range_header: str | None) -> DownloadDecision:
     if size < 0:
         raise DomainError(ErrorCode.INVALID_INPUT, "文件大小不能为负数")
     if range_header is None:
-        return DownloadDecision(0, size - 1, 200, True)
+        return DownloadDecision(0, size - 1, 200)
     unit, separator, value = range_header.strip().partition("=")
     if unit.lower() != "bytes":
-        return DownloadDecision(0, size - 1, 200, True)
+        return DownloadDecision(0, size - 1, 200)
     if "," in value:
         if value.count(",") == 1 and all(value.split(",")):
-            return DownloadDecision(0, size - 1, 200, True)
+            return DownloadDecision(0, size - 1, 200)
         raise _unsatisfiable()
     if not separator or size == 0:
         raise _unsatisfiable()
@@ -149,8 +169,7 @@ def decide_download(size: int, range_header: str | None) -> DownloadDecision:
                 raise _unsatisfiable()
         else:
             end = size - 1
-    full_entity = start == 0 and end == size - 1
-    return DownloadDecision(start, end, 206, full_entity)
+    return DownloadDecision(start, end, 206)
 
 
 def plan_share_download(

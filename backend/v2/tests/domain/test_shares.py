@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -59,6 +61,33 @@ def test_share_password_is_hashed_and_compared_without_storing_plaintext() -> No
         require_password(None, "code", "anything")
 
 
+def test_share_password_uses_salted_slow_hash() -> None:
+    first = hash_share_password("code", "secret")
+    second = hash_share_password("code", "secret")
+    assert first != second
+    assert first.startswith("pbkdf2_sha256$120000$")
+    assert "secret" not in first
+    assert first != hashlib.sha256(b"code\0secret").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "a" * 64,  # 旧格式单次 SHA-256：无 $，升级已撤销，验证层也不再认
+        "pbkdf2_sha256$120000$not-hex$abcd",
+        "pbkdf2_sha256$abc$00$abcd",
+        "pbkdf2_sha256$0$00$abcd",
+        f"pbkdf2_sha256${2**31 + 1}$00$abcd",
+        "md5$120000$00$abcd",
+        "pbkdf2_sha256$120000$00$非十六进制",
+        "pbkdf2_sha256$120000$00",
+        "",
+    ],
+)
+def test_verify_share_password_rejects_malformed_stored_hashes(stored: str) -> None:
+    assert verify_share_password("code", "secret", stored) is False
+
+
 def test_share_password_length_is_bounded() -> None:
     validate_share_options(60, 1, "x" * 100)
     with pytest.raises(DomainError):
@@ -77,26 +106,25 @@ def test_share_capacity_has_a_fixed_per_file_limit() -> None:
 
 
 @pytest.mark.parametrize(
-    "header,start,end,status,count",
+    "header,start,end,status",
     [
-        (None, 0, 99, 200, True),
-        ("bytes=0-99", 0, 99, 206, True),
-        ("bytes=0-49", 0, 49, 206, False),
-        ("bytes=50-", 50, 99, 206, False),
-        ("bytes=-100", 0, 99, 206, True),
-        ("bytes=-20", 80, 99, 206, False),
-        ("bytes=90-200", 90, 99, 206, False),
-        ("items=0-10", 0, 99, 200, True),
-        ("bytes=0-10,20-30", 0, 99, 200, True),
+        (None, 0, 99, 200),
+        ("bytes=0-99", 0, 99, 206),
+        ("bytes=0-49", 0, 49, 206),
+        ("bytes=50-", 50, 99, 206),
+        ("bytes=-100", 0, 99, 206),
+        ("bytes=-20", 80, 99, 206),
+        ("bytes=90-200", 90, 99, 206),
+        ("items=0-10", 0, 99, 200),
+        ("bytes=0-10,20-30", 0, 99, 200),
     ],
 )
-def test_range_counting_only_charges_for_the_complete_entity(
-    header: str | None, start: int, end: int, status: int, count: bool
+def test_decide_download_resolves_range_bounds(
+    header: str | None, start: int, end: int, status: int
 ) -> None:
     decision = decide_download(100, header)
     assert (decision.start, decision.end) == (start, end)
     assert decision.status_code == status
-    assert decision.count_download is count
     assert decision.content_length == end - start + 1
 
 
@@ -131,7 +159,7 @@ def test_share_download_checks_availability_before_range_or_count() -> None:
         plan_share_download(expired, now_ms=10, size=100, range_header="bytes=bad")
     assert caught.value.code is ErrorCode.SHARE_EXPIRED
     available = Share(None, None, 1, 0)
-    assert plan_share_download(available, now_ms=0, size=100, range_header=None).count_download
+    assert plan_share_download(available, now_ms=0, size=100, range_header=None).status_code == 200
 
 
 def test_negative_sizes_and_share_counts_are_rejected() -> None:
