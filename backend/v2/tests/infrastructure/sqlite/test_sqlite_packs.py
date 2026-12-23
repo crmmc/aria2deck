@@ -485,6 +485,37 @@ async def test_complete_job_reuses_existing_output_identity(database) -> None:
     assert quota == Quota(10_000, 8, 0)  # 仅输出引用（无既有文件）。
 
 
+async def test_v44_complete_job_rejects_a_pending_delete_output_identity(database) -> None:
+    """V44：产物身份命中删除态对象时抛 CONTENT_PENDING_DELETE，交给 dispatcher 暂态重排。"""
+    owner = await _seed_user(database)
+    digest = f"{11:064x}"
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        existing_id = await content.create_object(
+            kind="file", digest=digest, size=8, storage_path=f"objects/file-{digest}", now_ms=1
+        )
+        assert await content.claim_orphan_delete(
+            existing_id, now_ms=2, lease_owner="content-deletion", lease_ttl_ms=300_000
+        )
+        repo = PackRepository(uow.connection)
+        pack_id = await repo.create_job(
+            owner_id=owner, output_name="out.zip", pack_format="zip", source_size=8,
+            reserved_bytes=8, physical_reserved_bytes=8, delete_source=False, now_ms=1,
+        )
+        await QuotaRepository(uow.connection).reserve(owner, 8)
+        await repo.claim_next_pending(now_ms=2)
+        await repo.update_step(pack_id, from_step=PackStep.VALIDATING, to_step=PackStep.COMPRESSING, now_ms=3)
+        await repo.update_step(pack_id, from_step=PackStep.COMPRESSING, to_step=PackStep.VERIFYING, now_ms=4)
+        await repo.set_prepared(pack_id, PreparedOutput("packs/prepared-1.part", 8, digest), now_ms=5)
+
+        with pytest.raises(DomainError) as caught:
+            await repo.complete_job(pack_id, now_ms=6)
+        job = await repo.get_job(pack_id)
+
+    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
+    assert job.status is PackStatus.PACKING
+
+
 async def test_mark_cancelled_clears_reservation_and_prepared(database) -> None:
     owner = await _seed_user(database)
     digest = f"{3:064x}"

@@ -504,8 +504,9 @@ class PackRepository:
         return result.rowcount == 1
 
     async def content_object_exists(self, content_key: str) -> bool:
-        """只读查询：输出是否已被任何引用登记（安装后回收的安全前提）。"""
-        return await ContentRepository(self.connection).find_object_by_key(content_key) is not None
+        """只读查询：输出是否仍被活跃内容对象登记（安装后回收的安全前提，删除态记录不算）。"""
+        existing = await ContentRepository(self.connection).find_object_by_key(content_key)
+        return existing is not None and existing.deletion_state is ContentDeletionState.ACTIVE
 
     async def complete_job(self, pack_id: int, *, now_ms: int) -> int:
         """Atomically install the output reference and convert reservation to used bytes."""
@@ -526,11 +527,10 @@ class PackRepository:
                 now_ms=now_ms,
             )
         else:
-            if (
-                existing.deletion_state is not ContentDeletionState.ACTIVE
-                or existing.size != job.prepared.size
-                or existing.storage_path != storage_path
-            ):
+            if existing.deletion_state is not ContentDeletionState.ACTIVE:
+                # 删除中的对象不能建立新引用：交给 dispatcher 暂态重排，等删除 worker 收尾后重新安装。
+                raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "产物内容仍在删除中")
+            if existing.size != job.prepared.size or existing.storage_path != storage_path:
                 raise DomainError(ErrorCode.INVALID_STATE, "输出内容身份与现有对象冲突")
             content_id = existing.id
         already_owned = (
