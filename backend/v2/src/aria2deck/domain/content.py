@@ -152,9 +152,18 @@ class RangeFallback:
 
 _RANGE_NUMBER = re.compile(r"[0-9]+")
 
+# 文件大小是 64 位整数（最多 19 位十进制），更长的数字不可能小于任何文件大小。
+RANGE_NUMBER_MAX_DIGITS = 19
+
 
 def _unsatisfiable() -> DomainError:
     return DomainError(ErrorCode.RANGE_NOT_SATISFIABLE, "请求的区间无法满足")
+
+
+def _range_number(text: str) -> int:
+    if len(text) > RANGE_NUMBER_MAX_DIGITS:
+        raise _unsatisfiable()
+    return int(text)
 
 
 def parse_range_header(header: str, total_size: int) -> RangeSpec | RangeFallback:
@@ -175,19 +184,19 @@ def parse_range_header(header: str, total_size: int) -> RangeSpec | RangeFallbac
         # 后缀形式 bytes=-n：-0 非法，n 超过总大小按总大小截断（RFC 9110）。
         if _RANGE_NUMBER.fullmatch(tail) is None:
             raise _unsatisfiable()
-        suffix = int(tail)
+        suffix = _range_number(tail)
         if suffix == 0 or total_size == 0:
             raise _unsatisfiable()
         return RangeSpec(max(total_size - suffix, 0), total_size - 1)
     if _RANGE_NUMBER.fullmatch(start_text) is None:
         raise _unsatisfiable()
-    start = int(start_text)
+    start = _range_number(start_text)
     if tail == "":
         end = total_size - 1
     elif _RANGE_NUMBER.fullmatch(tail) is None:
         raise _unsatisfiable()
     else:
-        end = min(int(tail), total_size - 1)
+        end = min(_range_number(tail), total_size - 1)
     if start > end or total_size == 0 or start >= total_size:
         raise _unsatisfiable()
     return RangeSpec(start, end)

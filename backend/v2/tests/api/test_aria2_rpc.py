@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import time
 
 import pytest
@@ -491,6 +492,19 @@ def test_token_three_states(rpc_client: TestClient) -> None:
     assert missing.status_code == 200
     assert missing.json()["error"]["code"] == 1
     assert missing.json()["id"] == 7
+
+
+def test_lone_surrogate_token_is_rejected_like_a_wrong_token(rpc_client: TestClient) -> None:
+    # httpx 的 json= 用 ensure_ascii=False 序列化，lone surrogate 在客户端就编不了码；
+    # 标准库 json.dumps 默认转义成 \ud800 字面量，服务端 json.loads 才会解出 lone surrogate。
+    body = json.dumps(
+        {"jsonrpc": "2.0", "id": "1", "method": "system.listMethods", "params": ["token:\ud800"]}
+    )
+    response = rpc_client.post(
+        "/aria2/jsonrpc", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": 1, "message": "RPC 访问令牌无效"}
 
 
 def test_notification_without_id_returns_204(rpc_client: TestClient) -> None:

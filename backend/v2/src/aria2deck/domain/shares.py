@@ -5,6 +5,7 @@ import hmac
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .content import RANGE_NUMBER_MAX_DIGITS
 from .errors import DomainError, ErrorCode
 
 MAX_SHARE_EXPIRY_SECONDS = 30 * 24 * 60 * 60
@@ -108,6 +109,12 @@ def _unsatisfiable() -> DomainError:
     return DomainError(ErrorCode.RANGE_NOT_SATISFIABLE, "请求的文件范围无效")
 
 
+def _range_number(text: str) -> int:
+    if len(text) > RANGE_NUMBER_MAX_DIGITS:
+        raise _unsatisfiable()
+    return int(text)
+
+
 def decide_download(size: int, range_header: str | None) -> DownloadDecision:
     if size < 0:
         raise DomainError(ErrorCode.INVALID_INPUT, "文件大小不能为负数")
@@ -126,18 +133,18 @@ def decide_download(size: int, range_header: str | None) -> DownloadDecision:
     if not dash or not start_text.isdigit() and not end_text.isdigit():
         raise _unsatisfiable()
     if not start_text:
-        suffix = int(end_text)
+        suffix = _range_number(end_text)
         if suffix == 0:
             raise _unsatisfiable()
         start, end = max(size - suffix, 0), size - 1
     else:
-        start = int(start_text)
+        start = _range_number(start_text)
         if start >= size:
             raise _unsatisfiable()
         if end_text:
             if not end_text.isdigit():
                 raise _unsatisfiable()
-            end = min(int(end_text), size - 1)
+            end = min(_range_number(end_text), size - 1)
             if end < start:
                 raise _unsatisfiable()
         else:
