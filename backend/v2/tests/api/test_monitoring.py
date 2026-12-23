@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,6 +11,8 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message
 
 from aria2deck.api.system import LogDownloadResponse
+from aria2deck.application.downloads.lifecycle import DownloadLifecycleService
+from aria2deck.bootstrap import create_app
 from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
@@ -78,6 +81,35 @@ def test_metrics_reuse_status_without_extra_work(
     traversal.assert_not_called()
     rpc.assert_not_called()
     logs.assert_not_called()
+
+
+@pytest.mark.background_workers
+def test_restarting_worker_is_visible_in_metrics_and_readiness(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+
+    async def fail(self: DownloadLifecycleService) -> None:
+        raise RuntimeError("polling worker failure")
+
+    async def gated_sleep(_delay: float) -> None:
+        await gate.wait()
+
+    monkeypatch.setattr(DownloadLifecycleService, "run_polling", fail)
+    app = create_app(settings=settings)
+    # 退避等待挂起，让 download-polling 停在 restarting 供接口断言
+    app.state.supervisor.sleep = gated_sleep
+    with TestClient(app) as client:
+        create_admin(client)
+        login(client)
+        workers = {item["name"]: item for item in client.get(METRICS).json()["workers"]}
+        assert workers["download-polling"] == {
+            "name": "download-polling", "state": "restarting", "required": True,
+            "error_type": "RuntimeError",
+        }
+        ready = client.get("/api/health/ready")
+        assert ready.status_code == 503
+        assert "download-polling" in ready.text
 
 
 def test_preview_and_download_share_redacted_snapshot(
