@@ -175,14 +175,14 @@ export function toBrowseItemView(item: { name: string; size: number; kind: strin
 }
 
 export function toSearchHitView(hit: FileSearchHitResponse): SearchHitView {
-  const segments = hit.path.split("/").filter(Boolean);
   return {
     userFileId: hit.user_file_id,
     name: hit.display_name,
     path: hit.path,
     size: hit.size,
     isDirectory: hit.kind === "directory",
-    entryPath: segments.length > 1 ? segments.join("/") : null,
+    // 后端根命中 path 固定为空串；条目命中 path 相对文件夹根，可含 "/"。
+    entryPath: hit.path === "" ? null : hit.path,
   };
 }
 
