@@ -243,11 +243,13 @@ class DownloadLinkService:
         self,
         *,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         token_repository_factory: TokenRepositoryFactory,
         store: DownloadLinkStore,
     ) -> None:
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.token_repository_factory = token_repository_factory
         self.store = store
@@ -286,6 +288,10 @@ class DownloadLinkService:
         logger.info("签发下载链接 user_id=%s total=%s issued=%s", user_id, len(results), issued)
         return results
 
+    def cached(self, token: str) -> bool:
+        """纯内存预探：正缓存命中或负缓存命中都算有结论，调用方不必先查库。"""
+        return self.store.lookup(token) is not None or self.store.is_missing(token)
+
     async def verify(self, token: str) -> LinkCheck:
         grant = self.store.lookup(token)
         if grant is not None:
@@ -294,8 +300,8 @@ class DownloadLinkService:
             return LinkCheck(None, database_miss=False)
         digest = self.store.digest(token)
         now_ms = self.store.clock_ms()
-        async with self.uow_factory() as uow:
-            record = await self.token_repository_factory(uow).get_token(digest)
+        async with self.read_factory() as read:
+            record = await self.token_repository_factory(read).get_token(digest)
         if record is None or self.store.expired(record, now_ms):
             self.store.mark_missing(token)
             return LinkCheck(None, database_miss=True)

@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
+import sqlite3
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response as FastAPIResponse
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -422,6 +426,108 @@ def test_authenticated_api_rate_limit_shares_one_bucket_across_endpoints(
     assert limited.status_code == 429
     assert limited.headers["Retry-After"] == "60"
     assert client.get("/api/v2/public/site-info").status_code == 200
+
+
+@pytest.mark.parametrize("credential", ["cookie", "bearer"])
+def test_invalid_credentials_are_rate_limited_before_database(
+    client: TestClient, app: FastAPI, credential: str
+) -> None:
+    """无效 Cookie / Bearer 在查库之前按来源 IP 限流：前 3 次 401、第 4 次 429，零 BEGIN IMMEDIATE。"""
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"public_api_rate_limit": 3}
+    ).status_code == 200
+    # 匿名来源用独立 IP：管理员 PATCH /settings 本身也消耗同 IP 的公开额度。
+    anon = portal_client(client, client=("anon-invalid-credential", 50001))
+    engine = app.state.account_service.uow_factory().database.engine.sync_engine
+    statements: list[str] = []
+
+    def listener(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        responses: list[Response] = []
+        for _ in range(4):
+            forged = secrets.token_urlsafe(32)
+            header = (
+                {"Cookie": f"{COOKIE}={forged}"}
+                if credential == "cookie"
+                else {"Authorization": f"Bearer {forged}"}
+            )
+            responses.append(anon.get("/api/v2/auth/me", headers=header))
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+
+    begin_immediate = [sql for sql in statements if sql.strip().upper() == "BEGIN IMMEDIATE"]
+    assert (
+        [response.status_code for response in responses],
+        [response.headers.get("Retry-After") for response in responses],
+        len(begin_immediate),
+    ) == ([401, 401, 401, 429], [None, None, None, "60"], 0)
+
+
+def test_valid_session_reads_without_write_lock(
+    client: TestClient, settings: Settings
+) -> None:
+    """R2：另一连接持住写锁不放，带有效 Cookie 的只读请求仍在 1 秒内返回 200。"""
+    create_admin(client)
+    login(client)
+    hold = threading.Event()
+    release = threading.Event()
+
+    def hold_write_lock() -> None:
+        connection = sqlite3.connect(settings.database_path, timeout=30, isolation_level=None)
+        connection.execute("BEGIN IMMEDIATE")
+        hold.set()
+        release.wait(10)
+        connection.execute("ROLLBACK")
+        connection.close()
+
+    thread = threading.Thread(target=hold_write_lock, daemon=True)
+    thread.start()
+    try:
+        assert hold.wait(10), "未能取得写锁"
+        started = time.perf_counter()
+        response = client.get("/api/v2/auth/me")
+        elapsed_ms = (time.perf_counter() - started) * 1000
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert response.status_code == 200, response.text
+    assert elapsed_ms < 1000, f"持写锁期间 /auth/me 耗时 {elapsed_ms:.0f} ms"
+
+
+def test_logout_immediately_invalidates_cookie(client: TestClient) -> None:
+    """R3：退出登录是已提交的 revoke_session UPDATE，读连接立即看到，旧 Cookie 马上 401。"""
+    create_admin(client)
+    old_session = login(client)
+    assert client.post("/api/v2/auth/logout").status_code == 200
+    client.cookies.clear()
+    client.cookies.set(COOKIE, old_session)
+    assert client.get("/api/v2/auth/me").status_code == 401
+
+
+def test_frozen_user_api_token_is_rejected_after_read_session_change(
+    client: TestClient, app: FastAPI, settings: Settings
+) -> None:
+    """API Token 改走读连接后仍按用户状态拒绝：冻结前 200、冻结后 401。"""
+    from tests.api.test_download_links import _api_token
+
+    create_admin(client)
+    login(client)
+    user = create_user(client, "token-user")
+    user_id = int(user["id"])
+    raw_token = _api_token(app, settings, user_id)
+    assert client.get(
+        "/api/v2/auth/me", headers={"Authorization": f"Bearer {raw_token}"}
+    ).status_code == 200
+    assert client.patch(f"/api/v2/users/{user_id}", json={"status": "frozen"}).status_code == 200
+
+    client.cookies.clear()
+    response = client.get("/api/v2/auth/me", headers={"Authorization": f"Bearer {raw_token}"})
+    assert response.status_code == 401
 
 
 def test_frozen_and_locked_logins_return_dedicated_403_before_password_check(
