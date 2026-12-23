@@ -35,3 +35,6 @@ Object.defineProperty(window, "matchMedia", {
     media: query,
   })),
 });
+
+// jsdom 不实现 scrollIntoView：FilesPage 在 rAF 中调用它，未单独 stub 的测试会因 rAF 时序抛错。
+Element.prototype.scrollIntoView = jest.fn();

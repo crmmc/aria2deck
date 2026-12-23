@@ -11,8 +11,8 @@ import { CURRENT_LOAD_STATUSES } from "./model";
 
 /**
  * C21/T1 全量聚合：为保持归档参考的无分页界面，顺序读取全部页。
- * 初始加载只取在下载管线的状态（与归档参考 `status_filter=current` 同口径）。
- * 失败任务由 WebSocket 单帧保留在当前视图，刷新后才消失。
+ * 只请求下载管线状态（与归档参考 `status_filter=current` 同口径，不含 failed 等终态）。
+ * 任务页单段式：终态任务不在任务页显示，只在历史页查看。
  */
 export async function fetchTasksAll(): Promise<TaskResponse[]> {
   return fetchAllPages((page) =>

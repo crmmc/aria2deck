@@ -6,7 +6,7 @@ import type { ShareFilterStatus } from "../model";
 
 type SharesToolbarProps = {
   selectedCount: number;
-  filteredCount: number;
+  allSelected: boolean;
   filterCounts: Record<ShareFilterStatus, number>;
   filterStatus: ShareFilterStatus;
   searchKeyword: string;
@@ -21,7 +21,7 @@ type SharesToolbarProps = {
 
 export function SharesToolbar({
   selectedCount,
-  filteredCount,
+  allSelected,
   filterCounts,
   filterStatus,
   searchKeyword,
@@ -82,7 +82,7 @@ export function SharesToolbar({
             className="button secondary btn-sm"
             onClick={onToggleSelectAll}
           >
-            {selectedCount === filteredCount && filteredCount > 0 ? "取消全选" : "全选"}
+            {allSelected ? "取消全选" : "全选"}
           </button>
           <button
             type="button"

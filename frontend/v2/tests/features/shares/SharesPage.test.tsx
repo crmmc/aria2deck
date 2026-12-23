@@ -826,3 +826,50 @@ it("一组显示为一条记录，失效操作传组链接 ID", async () => {
     method: "POST", body: JSON.stringify({ share_ids: [12] }),
   })));
 });
+
+describe("分享页选择集只作用于可见记录", () => {
+  const header = () => screen.getByLabelText("选择全部分享") as HTMLInputElement;
+  const checkedRows = () =>
+    document.querySelectorAll(".share-card-item input[type=checkbox]:checked");
+
+  it("V66 可见 3 勾 2 表头不勾选，点按钮全选后变为取消全选", async () => {
+    setup(() => list([share(1), share(2), share(3)]));
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-1.zip"));
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-2.zip"));
+    expect(header()).not.toBeChecked();
+    expect(header()).toBePartiallyChecked();
+    expect(screen.getByRole("button", { name: "全选" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "全选" }));
+    expect(header()).toBeChecked();
+    expect(header()).not.toBePartiallyChecked();
+    expect(checkedRows()).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "取消全选" })).toBeInTheDocument();
+  });
+
+  it("V66 切换筛选清空", async () => {
+    setup(() => list([share(1), share(2), share(3, { status: "revoked" })]));
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-1.zip"));
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-2.zip"));
+    // 批量态下筛选栏带 hidden（07-tasks.css），用户无法在勾选状态下切筛选；此处驱动隐藏控件锁定 reducer 语义。
+    fireEvent.click(screen.getByRole("tab", { name: /^已失效/, hidden: true }));
+    expect(checkedRows()).toHaveLength(0);
+    expect(document.querySelector(".toolbar-default")).not.toHaveAttribute("hidden");
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+
+    fireEvent.click(screen.getByRole("tab", { name: /^全部/, hidden: true }));
+    expect(checkedRows()).toHaveLength(0);
+  });
+
+  it("V66 搜索清空", async () => {
+    setup(() => list([share(1), share(2), share(3)]));
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-1.zip"));
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-2.zip"));
+    fireEvent.change(screen.getByLabelText("搜索分享"), { target: { value: "share-file-1" } });
+    expect(checkedRows()).toHaveLength(0);
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+  });
+});
