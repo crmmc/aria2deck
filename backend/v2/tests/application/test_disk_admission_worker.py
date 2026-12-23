@@ -348,6 +348,9 @@ async def test_step_once_degrades_unexpected_errors_without_dying(harness: Harne
     harness.queue.start()
 
     class BrokenStore:
+        def is_deleting(self, path: str) -> bool:
+            return False
+
         async def verify_canonical(
             self, path: str, *, on_progress: ProgressCallback | None = None
         ) -> tuple[Any, list[ContentEntryIdentity]]:
@@ -360,6 +363,36 @@ async def test_step_once_degrades_unexpected_errors_without_dying(harness: Harne
     assert (item.state, item.error_code) == (QueueState.FAILED, ErrorCode.INVALID_STATE.value)
     assert item.message == "处理失败，请重新加入队列重试"
     assert await worker.step_once() is False, "worker 不退出，下一轮没有排队项就返回 False"
+
+
+async def test_claim_next_skips_entries_being_deleted(harness: Harness) -> None:
+    first = harness.write_file(b"first-payload")
+    second = harness.write_file(b"second-payload")
+    await harness.enqueue(first)
+    await harness.enqueue(second)
+    harness.queue.start()
+    harness.store.mark_deleting(first)
+
+    claimed = harness.queue.claim_next(now_ms=2, skip=harness.store.is_deleting)
+    assert claimed is not None
+    assert claimed.storage_path == second
+    queued_first = harness.queue.get(first)
+    assert queued_first is not None and queued_first.state is QueueState.QUEUED
+    harness.queue.release(second)
+
+    # worker 认领同样跳过正在删除的条目，未删除的另一条照常入库。
+    assert await harness.worker().step_once() is True
+    first_entry = harness.queue.get(first)
+    assert first_entry is not None and first_entry.state is QueueState.QUEUED
+    admitted_second = harness.queue.get(second)
+    assert admitted_second is not None and admitted_second.state is QueueState.DONE
+    assert harness.store.is_deleting(first) is True
+
+    # 模拟删除收尾：解除标记、删掉磁盘字节并移除队列项，条目从队列消失。
+    await harness.store.physical_delete(first)
+    harness.store.unmark_deleting(first)
+    harness.queue.remove(first)
+    assert harness.queue.get(first) is None
 
 
 async def test_run_worker_polls_with_the_configured_interval(harness: Harness) -> None:

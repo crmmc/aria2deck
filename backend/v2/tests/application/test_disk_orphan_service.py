@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path
 
 import pytest
+from sqlalchemy import event
 
 from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.disk_scan import (
@@ -404,6 +406,90 @@ async def test_start_stop_and_snapshot_delegate_to_the_queue(harness: Harness) -
 
     assert service.stop().running is False
     assert service.snapshot().running is False
+
+
+async def test_physical_delete_runs_after_transaction_commit(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage_path = harness.write_file(b"abc")
+    original_physical_delete = harness.store.physical_delete
+    delete_times: list[float] = []
+    inside_tx_calls = 0
+    begin_at: float | None = None
+    commit_at: float | None = None
+
+    async def recording_physical_delete(path: str) -> None:
+        nonlocal inside_tx_calls
+        now = time.monotonic()
+        delete_times.append(now)
+        if begin_at is not None and commit_at is None:
+            inside_tx_calls += 1
+        await original_physical_delete(path)
+
+    def on_cursor_execute(
+        conn: object,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        nonlocal begin_at, commit_at
+        if statement.startswith("BEGIN IMMEDIATE"):
+            begin_at = time.monotonic()
+        elif statement == "COMMIT":
+            commit_at = time.monotonic()
+
+    def on_commit(conn: object) -> None:
+        # aiosqlite 的 commit 走 DBAPI commit()，不发 COMMIT SQL，需监听 commit 事件。
+        nonlocal commit_at
+        commit_at = time.monotonic()
+
+    monkeypatch.setattr(harness.store, "physical_delete", recording_physical_delete)
+    event.listen(harness.database.engine.sync_engine, "after_cursor_execute", on_cursor_execute)
+    event.listen(harness.database.engine.sync_engine, "commit", on_commit)
+    try:
+        outcomes = await harness.service().delete([storage_path])
+    finally:
+        event.remove(harness.database.engine.sync_engine, "after_cursor_execute", on_cursor_execute)
+        event.remove(harness.database.engine.sync_engine, "commit", on_commit)
+
+    assert [(item.accepted, item.mode) for item in outcomes] == [(True, "immediate")]
+    assert len(delete_times) == 1
+    delete_called_at = delete_times[0]
+    assert commit_at is not None, (
+        f"未观察到 COMMIT：delete_called_at={delete_called_at}, commit_at={commit_at}"
+    )
+    assert delete_called_at > commit_at, (
+        f"physical_delete 必须在 COMMIT 之后执行："
+        f"delete_called_at={delete_called_at} <= commit_at={commit_at}"
+    )
+    assert inside_tx_calls == 0, (
+        f"BEGIN IMMEDIATE 到 COMMIT 之间不得调用 physical_delete："
+        f"inside_tx_calls={inside_tx_calls}, delete_called_at={delete_called_at}, commit_at={commit_at}"
+    )
+
+
+async def test_delete_unmarks_path_when_physical_delete_fails(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage_path = harness.write_file(b"abc")
+    original = harness.store.physical_delete
+
+    async def failing_delete(path: str) -> None:
+        raise OSError("simulated rmtree failure")
+
+    monkeypatch.setattr(harness.store, "physical_delete", failing_delete)
+    with pytest.raises(OSError, match="simulated rmtree failure"):
+        await harness.service().delete([storage_path])
+
+    assert harness.store.is_deleting(storage_path) is False, "rmtree 失败也必须在 finally 解除标记"
+    assert (harness.downloads / storage_path).read_bytes() == b"abc"
+
+    monkeypatch.setattr(harness.store, "physical_delete", original)
+    retry = await harness.service().delete([storage_path])
+    assert retry[0].accepted is True
+    assert harness.store.is_deleting(storage_path) is False
 
 
 async def _admit(harness: Harness, storage_path: str) -> int:
