@@ -712,6 +712,32 @@ describe("SettingsPage aria2 连接测试", () => {
     expect(screen.getAllByText("请求过于频繁，请稍后重试")).toHaveLength(2);
     expect(screen.queryByText("测试结果：连接失败")).not.toBeInTheDocument();
   });
+
+  it("RPC Secret 被拒绝时提示 Secret 问题而不是连接失败", async () => {
+    setupAt("/settings/aria2", (url, init) =>
+      url === "/api/v2/settings/aria2/test" && init?.method === "POST"
+        ? json(200, { connected: false, version: null, features: [], reason: "unauthorized" })
+        : null,
+    );
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByText("测试结果：RPC Secret 被拒绝")).toBeInTheDocument();
+    expect(screen.getByText("RPC Secret 被拒绝，请检查系统设置中的密钥。")).toBeInTheDocument();
+    expect(screen.queryByText(/连接失败/)).not.toBeInTheDocument();
+  });
+
+  it("backend unreachable 时仍提示连接失败", async () => {
+    setupAt("/settings/aria2", (url, init) =>
+      url === "/api/v2/settings/aria2/test" && init?.method === "POST"
+        ? json(200, { connected: false, version: null, features: [], reason: "unreachable" })
+        : null,
+    );
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByText("测试结果：连接失败")).toBeInTheDocument();
+    expect(screen.getByText(/连接失败/)).toBeInTheDocument();
+    expect(screen.queryByText(/RPC Secret 被拒绝/)).not.toBeInTheDocument();
+  });
 });
 
 describe("SettingsPage Tracker 与凭证独立操作", () => {

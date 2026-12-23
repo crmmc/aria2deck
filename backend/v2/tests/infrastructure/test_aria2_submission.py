@@ -1051,7 +1051,7 @@ def _non_200_error_body(
     return 400, json_codec.dumps(payload).encode()
 
 
-async def test_rpc_non_200_method_error_code_one_is_missing_not_uncertain(
+async def test_rpc_non_200_not_found_message_is_missing_not_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = FakeSession(lambda request: _non_200_error_body(request, code=1))
@@ -1069,6 +1069,30 @@ async def test_rpc_non_200_method_error_non_one_code_is_unavailable(
     client = make_client(tmp_path)
     with pytest.raises(DomainError) as caught:
         await client.remove_result(gid="gid")
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+# --- 回归 V21：RPC secret 配错时 aria2 对 tellStatus / removeDownloadResult 同样回 code=1， ---
+# --- 只有 message 是 Unauthorized；必须按不可用处理，不得翻译成「GID 缺失」。 ---
+async def test_snapshot_treats_unauthorized_as_unavailable_not_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+    with pytest.raises(DomainError) as caught:
+        await client.snapshot(gid="abc", attempt_id=1)
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+async def test_remove_result_treats_unauthorized_as_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+    with pytest.raises(DomainError) as caught:
+        await client.remove_result(gid="abc")
     assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
 
 
@@ -1172,6 +1196,27 @@ async def test_lifecycle_call_hides_original_error_and_logs_it(
     assert "127.0.0.1" not in str(caught.value)
     assert "127.0.0.1" in caplog.text
     assert "method=aria2.removeDownloadResult" in caplog.text
+
+
+async def test_lifecycle_call_logs_rejection_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """横幅只说「连接失败」，管理员要靠这条日志看到 code=1 message=Unauthorized 才能定位到 secret。"""
+    session = FakeSession(lambda request: _non_200_error_body(request, code=1, message="Unauthorized"))
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+
+    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
+        with pytest.raises(DomainError) as caught:
+            await client.remove_result(gid="gid")
+
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+    assert str(caught.value) == "aria2 暂时不可用"
+    assert "aria2 拒绝请求" in caplog.text
+    assert "method=aria2.removeDownloadResult" in caplog.text
+    assert "code=1" in caplog.text
+    assert "message=Unauthorized" in caplog.text
+
 
 
 async def test_stop_validates_result_and_accepts_terminal_after_rejection(
@@ -1325,6 +1370,35 @@ def test_nested_submission_uses_engine_rpc_secret(tmp_path: Path) -> None:
     assert spec["params"][0] == f"token:{RPC_VALUE}"
 
 
+def test_magnet_call_spec_passes_user_out_and_max_connections(tmp_path: Path) -> None:
+    item = submission("magnet", "0000000000000001")
+    item = replace(
+        item,
+        source=replace(item.source, options={"out": "movie.mkv", "max-connection-per-server": 8}),
+    )
+    params = make_client(tmp_path)._call_spec(item, ())["params"]
+    assert params[1]["out"] == "movie.mkv"
+    assert params[1]["max-connection-per-server"] == "8"
+
+
+@pytest.mark.parametrize(
+    "url,secret",
+    [("http://other.example:6800/jsonrpc", None), (None, "form-secret")],
+)
+async def test_version_with_form_values_replaces_settings_without_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str | None, secret: str | None
+) -> None:
+    def reply(request: dict[str, object]) -> dict[str, object]:
+        return {"jsonrpc": "2.0", "id": request["id"], "result": {"version": "1.37.0", "enabledFeatures": []}}
+
+    session = FakeSession(reply)
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
+    client = make_client(tmp_path)
+
+    assert await client.version(url=url, secret=secret) == ("1.37.0", [])
+    assert client.settings().aria2_rpc_secret == SystemSettings().aria2_rpc_secret
+
+
 async def test_top_level_multicall_rejection_is_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1364,22 +1438,48 @@ async def test_version_returns_version_and_filters_features(
 
 
 @pytest.mark.parametrize(
-    "reply",
+    "reply,expected_code,expected_message",
     [
-        # 错误 Secret：JSON-RPC error 响应
-        {"jsonrpc": "2.0", "id": "dynamic", "error": {"code": 1, "message": "Unauthorized"}},
+        # 错误 Secret：R6 起 version() 抛 INVALID_CREDENTIALS；文案保留「请求被拒绝」供 check_deployment 归类
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "error": {"code": 1, "message": "Unauthorized"}},
+            ErrorCode.INVALID_CREDENTIALS,
+            "aria2 拒绝了 RPC Secret（连接测试请求被拒绝）",
+        ),
+        # 其它 code=1 message（如 GID 不存在）不是 Secret 问题，仍按不可达处理
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "error": {"code": 1, "message": "GID abc is not found"}},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 连接测试请求被拒绝",
+        ),
         # 空 URL / 不可达：传输层失败
-        aiohttp.ClientError("connection refused"),
+        (aiohttp.ClientError("connection refused"), ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败"),
         # 超时
-        TimeoutError("timed out"),
+        (TimeoutError("timed out"), ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败"),
         # 响应形态无效
-        {"jsonrpc": "2.0", "id": "dynamic", "result": "1.37.0"},
-        {"jsonrpc": "2.0", "id": "dynamic", "result": {"enabledFeatures": ["HTTPS"]}},
-        {"jsonrpc": "2.0", "id": "dynamic", "result": {"version": 1}},
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "result": "1.37.0"},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 版本响应无效",
+        ),
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "result": {"enabledFeatures": ["HTTPS"]}},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 版本响应无效",
+        ),
+        (
+            {"jsonrpc": "2.0", "id": "dynamic", "result": {"version": 1}},
+            ErrorCode.SUBMISSION_UNCERTAIN,
+            "aria2 版本响应无效",
+        ),
     ],
 )
 async def test_version_failures_raise_domain_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: object
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: object,
+    expected_code: ErrorCode,
+    expected_message: str,
 ) -> None:
     def respond(request: dict[str, object]) -> object:
         if isinstance(reply, dict) and reply.get("id") == "dynamic":
@@ -1392,7 +1492,8 @@ async def test_version_failures_raise_domain_error(
 
     with pytest.raises(DomainError) as caught:
         await client.version()
-    assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+    assert caught.value.code is expected_code
+    assert str(caught.value) == expected_message
 
 
 async def test_duplicate_webseeds_are_deduplicated(

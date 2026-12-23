@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -150,11 +151,20 @@ async def test_missing_snapshot_and_result_are_idempotent_but_other_rejections_f
     adapter = client(tmp_path)
 
     async def missing(*args: object, **kwargs: object) -> object:
-        raise _RpcRejected(1)
+        raise _RpcRejected(1, f"GID {GID} is not found")
 
     monkeypatch.setattr(adapter, "_call", missing)
     assert await adapter.snapshot(gid=GID, attempt_id=ATTEMPT_ID) is None
     await adapter.remove_result(gid=GID)
+
+    # secret 配错同样回 code=1，但 message 不含 not found：按不可用处理，不能当缺失。
+    async def unauthorized(*args: object, **kwargs: object) -> object:
+        raise _RpcRejected(1, "Unauthorized")
+
+    monkeypatch.setattr(adapter, "_call", unauthorized)
+    with pytest.raises(DomainError) as caught:
+        await adapter.snapshot(gid=GID, attempt_id=ATTEMPT_ID)
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
 
     async def rejected(*args: object, **kwargs: object) -> object:
         raise _RpcRejected(2)
@@ -338,6 +348,15 @@ async def test_websocket_listener_maps_error_frames_and_network_failures(
     )
     with pytest.raises(DomainError) as caught:
         await client(tmp_path, url="http://aria2.example/jsonrpc").listen(lambda gid: asyncio_sleep(gid))
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+async def test_websocket_listener_rejects_non_http_scheme(tmp_path: Path) -> None:
+    adapter = client(tmp_path)
+    # 领域模型已限制 http/https；此处用替身绕过校验，单测传输层兜底分支。
+    adapter.settings = lambda: SimpleNamespace(aria2_rpc_url="ftp://aria2.example/jsonrpc")
+    with pytest.raises(DomainError) as caught:
+        await adapter.listen(lambda gid: asyncio_sleep(gid))
     assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
 
 
