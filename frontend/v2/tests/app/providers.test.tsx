@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
+import { AppRouter } from "@/app/router";
 import { useAuth } from "@/shared/auth/hooks";
 import { DEFAULT_SITE_TITLE, getSiteTitle, setSiteTitle } from "@/shared/lib/siteTitle";
 import type { UserResponse } from "@/shared/api/types";
@@ -22,6 +23,42 @@ const ME: UserResponse = {
   available_bytes: 100,
 };
 
+const BOB: UserResponse = { ...ME, id: 2, username: "bob", is_admin: false };
+
+const SITE_INFO = {
+  site_title: "Aria2Deck",
+  ws_reconnect_max_delay_seconds: 30,
+  ws_reconnect_jitter_seconds: 1,
+  ws_reconnect_factor: 2,
+};
+
+let authHandle: ReturnType<typeof useAuth> | null = null;
+
+/** 暴露 auth 句柄供用例直接调用，同时渲染当前用户名。 */
+function AuthHandle() {
+  authHandle = useAuth();
+  return <span data-testid="user">{authHandle.user?.username ?? "anonymous"}</span>;
+}
+
+/** 任务页挂载时的后台请求，认证端点之外的请求返回空数据。 */
+function tasksPageStub(url: string): unknown {
+  if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
+  if (url === "/api/v2/system/status") return json(200, { download_backend: { status: "ok", message: "" } });
+  if (url === "/api/v2/tasks/stats") {
+    return json(200, {
+      counts: { queued: 0, active: 0, waiting: 0, paused: 0, completed: 0, failed: 0, cancelled: 0, expired: 0 },
+      total: 0,
+      download_speed: 0,
+      upload_speed: 0,
+      quota: { quota_bytes: 100, used_bytes: 0, reserved_bytes: 0, available_bytes: 100 },
+    });
+  }
+  if (url.startsWith("/api/v2/tasks") || url.startsWith("/api/v2/history")) {
+    return json(200, { items: [], total: 0, page: 1, page_size: 20 });
+  }
+  return json(404, { error: { code: "not_found", message: "未找到" } });
+}
+
 function Probe() {
   const { user, loading } = useAuth();
   return (
@@ -36,6 +73,7 @@ describe("AppProviders auth", () => {
   beforeEach(() => {
     mockFetch.mockReset();
     setSiteTitle(DEFAULT_SITE_TITLE);
+    authHandle = null;
   });
 
   it("loads me on mount and exposes user", async () => {
@@ -246,6 +284,96 @@ describe("AppProviders auth", () => {
     const { api } = await import("@/shared/api/client");
     await expect(api.get("/api/v2/tasks")).rejects.toMatchObject({ status: 401 });
     await waitFor(() => expect(auth!.user).toBeNull());
+  });
+
+  it("V72 refresh 在途时 logout，慢到的 /auth/me 200 不恢复用户且路由跳 /login", async () => {
+    let meCalls = 0;
+    let resolveMe: ((value: unknown) => void) | null = null;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") {
+        meCalls += 1;
+        if (meCalls === 1) return json(200, ME); // initialize
+        return new Promise((resolve) => {
+          resolveMe = resolve; // refresh：挂起
+        });
+      }
+      if (url === "/api/v2/auth/logout" && init?.method === "POST") return json(200, { ok: true });
+      return tasksPageStub(url);
+    });
+    render(
+      <MemoryRouter initialEntries={["/tasks"]}>
+        <AppProviders>
+          <AuthHandle />
+          <AppRouter />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+    let refreshing!: Promise<void>;
+    act(() => {
+      refreshing = authHandle!.refresh();
+    });
+    await waitFor(() => expect(meCalls).toBe(2));
+    await act(async () => {
+      await authHandle!.logout();
+    });
+    await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+    await act(async () => {
+      resolveMe!(json(200, ME));
+      await refreshing;
+    });
+    // 慢到的会话刷新不得恢复登录态，也不得把登录页弹回受保护路由。
+    expect(screen.getByTestId("user").textContent).toBe("anonymous");
+    expect(screen.getByLabelText("用户名")).toBeInTheDocument();
+    const logoutCalls = mockFetch.mock.calls.filter(
+      ([url, init]) => url === "/api/v2/auth/logout" && init?.method === "POST",
+    );
+    expect(logoutCalls).toHaveLength(1);
+  });
+
+  const STALE_RESPONSES: { title: string; respond: () => unknown }[] = [
+    { title: "慢到的旧 /auth/me 200 不覆盖新账号", respond: () => json(200, ME) },
+    {
+      title: "慢到的旧 /auth/me 401 不清掉新账号",
+      respond: () => json(401, { error: { code: "unauthenticated", message: "请先登录" } }),
+    },
+  ];
+
+  it.each(STALE_RESPONSES)("V72 refresh 在途时 login 换账号，$title", async ({ respond }) => {
+    let meCalls = 0;
+    let resolveMe: ((value: unknown) => void) | null = null;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
+      if (url === "/api/v2/auth/me") {
+        meCalls += 1;
+        if (meCalls === 1) return json(200, ME); // initialize
+        return new Promise((resolve) => {
+          resolveMe = resolve; // refresh：挂起
+        });
+      }
+      if (url === "/api/v2/auth/login" && init?.method === "POST") return json(200, BOB);
+      return json(404, { error: { code: "not_found", message: "未找到" } });
+    });
+    render(
+      <AppProviders>
+        <AuthHandle />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(screen.getByTestId("user").textContent).toBe("admin"));
+    let refreshing!: Promise<void>;
+    act(() => {
+      refreshing = authHandle!.refresh();
+    });
+    await waitFor(() => expect(meCalls).toBe(2));
+    await act(async () => {
+      await authHandle!.login("bob", "pw");
+    });
+    expect(screen.getByTestId("user").textContent).toBe("bob");
+    await act(async () => {
+      resolveMe!(respond());
+      await refreshing;
+    });
+    expect(screen.getByTestId("user").textContent).toBe("bob");
   });
 });
 

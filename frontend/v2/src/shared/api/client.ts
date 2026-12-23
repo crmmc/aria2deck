@@ -28,6 +28,8 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** 附加请求头（公开分享页的 Bearer 访问令牌）。 */
   headers?: Record<string, string>;
+  /** 401 不触发全局登出回调，由调用方自己处理（会话刷新用它丢弃慢到的旧响应）。 */
+  skipUnauthorized?: boolean;
 }
 
 async function request<T>(
@@ -54,7 +56,7 @@ async function request<T>(
   if (response.status === 401) {
     // 带 Bearer 令牌的是公开分享访问，401 属于页面内业务结果，不触发会话登出。
     const bearer = options?.headers?.Authorization !== undefined;
-    if (!bearer) onUnauthorized?.();
+    if (!bearer && !options?.skipUnauthorized) onUnauthorized?.();
     const error = await parseError(response);
     // 会话 401 沿用 归档参考 固定文案（登录页自行覆盖为“用户名或密码无效”）。
     const message = bearer ? (error?.message ?? "请先登录") : "会话已过期，请重新登录";
