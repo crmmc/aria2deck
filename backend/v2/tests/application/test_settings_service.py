@@ -68,7 +68,37 @@ async def test_aria2_connection_failure_reports_disconnected_without_raising(
 ) -> None:
     port = FakeVersionPort(failure)
     result = await make_service(port).test_aria2(admin_principal())
-    assert result == Aria2TestResult(connected=False, version=None, features=())
+    assert result == Aria2TestResult(connected=False, version=None, features=(), reason="unreachable")
+
+
+async def test_aria2_distinguishes_unauthorized_from_unreachable() -> None:
+    """R6：aria2 拒绝 RPC Secret 与后端不可达要给出不同的 reason，连接成功时 reason 为空。"""
+    port = FakeVersionPort(DomainError(ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret"))
+    assert await make_service(port).test_aria2(admin_principal()) == Aria2TestResult(
+        connected=False, reason="unauthorized"
+    )
+
+    port = FakeVersionPort(TimeoutError("timed out"))
+    assert await make_service(port).test_aria2(admin_principal()) == Aria2TestResult(
+        connected=False, reason="unreachable"
+    )
+
+    port = FakeVersionPort(OSError("connection refused"))
+    assert await make_service(port).test_aria2(admin_principal()) == Aria2TestResult(
+        connected=False, reason="unreachable"
+    )
+
+    port = FakeVersionPort(("1.37.0", ["HTTPS"]))
+    assert await make_service(port).test_aria2(admin_principal()) == Aria2TestResult(
+        connected=True, version="1.37.0", features=("HTTPS",), reason=None
+    )
+
+
+async def test_aria2_other_domain_errors_are_unreachable() -> None:
+    port = FakeVersionPort(DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "aria2 连接失败"))
+    assert await make_service(port).test_aria2(admin_principal()) == Aria2TestResult(
+        connected=False, reason="unreachable"
+    )
 
 
 @pytest.mark.parametrize("kind", [CredentialKind.API_TOKEN, CredentialKind.RPC_SECRET])

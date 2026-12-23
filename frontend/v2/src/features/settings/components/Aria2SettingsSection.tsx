@@ -9,6 +9,7 @@ export type Aria2ConnectionState = {
   connected: boolean;
   version: string | null;
   features: string[];
+  reason?: "unauthorized" | "unreachable" | null;
 };
 
 type Aria2SettingsSectionProps = {
@@ -132,11 +133,21 @@ export function Aria2SettingsSection({
         <div className={`inline-status ${testResult.connected ? "success" : "error"} admin-settings-test-result`}>
           <span className={`status-dot ${testResult.connected ? "status-dot-success" : "status-dot-danger"}`} />
           <div className="inline-status-copy">
-            <strong>测试结果：{testResult.connected ? "连接成功" : "连接失败"}</strong>
+            <strong>
+              {testResult.connected
+                ? "测试结果：连接成功"
+                : testResult.reason === "unauthorized"
+                  ? "测试结果：RPC Secret 被拒绝"
+                  : "测试结果：连接失败"}
+            </strong>
             <span>
               {testResult.connected
-                ? testResult.version ? `aria2 版本: ${testResult.version}` : "连接成功，未返回版本。"
-                : "请检查 RPC 地址与 Secret 是否正确。"}
+                ? testResult.version
+                  ? `aria2 版本: ${testResult.version}`
+                  : "连接成功，未返回版本。"
+                : testResult.reason === "unauthorized"
+                  ? "RPC Secret 被拒绝，请检查系统设置中的密钥。"
+                  : "请检查 RPC 地址与 Secret 是否正确。"}
             </span>
           </div>
         </div>

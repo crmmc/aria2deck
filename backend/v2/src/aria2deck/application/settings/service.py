@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Literal, Protocol
 
 from ...domain.accounts import Permission, authorize_admin_session
 from ...domain.errors import DomainError, ErrorCode
@@ -33,6 +33,12 @@ class Aria2TestResult:
     connected: bool
     version: str | None = None
     features: tuple[str, ...] = ()
+    reason: Literal["unauthorized", "unreachable"] | None = None
+
+
+def _failure_reason(error: DomainError) -> Literal["unauthorized", "unreachable"]:
+    """version() 用 INVALID_CREDENTIALS 表示 aria2 拒绝了 Secret；其余 DomainError 都是后端不可达。"""
+    return "unauthorized" if error.code is ErrorCode.INVALID_CREDENTIALS else "unreachable"
 
 
 class SettingsService:
@@ -128,8 +134,10 @@ class SettingsService:
         if url is None and (secret is None or secret == SECRET_MASK):
             try:
                 version, features = await self.aria2_version.version()
-            except (DomainError, TimeoutError, OSError):
-                return Aria2TestResult(connected=False)
+            except DomainError as error:
+                return Aria2TestResult(connected=False, reason=_failure_reason(error))
+            except (TimeoutError, OSError):
+                return Aria2TestResult(connected=False, reason="unreachable")
             return Aria2TestResult(
                 connected=True, version=version, features=tuple(features)
             )
@@ -148,8 +156,10 @@ class SettingsService:
             version, features = await self.aria2_version.version(
                 url=current.aria2_rpc_url, secret=current.aria2_rpc_secret
             )
-        except (DomainError, TimeoutError, OSError):
-            return Aria2TestResult(connected=False)
+        except DomainError as error:
+            return Aria2TestResult(connected=False, reason=_failure_reason(error))
+        except (TimeoutError, OSError):
+            return Aria2TestResult(connected=False, reason="unreachable")
         return Aria2TestResult(
             connected=True, version=version, features=tuple(features)
         )

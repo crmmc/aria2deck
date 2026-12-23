@@ -181,6 +181,10 @@ class Aria2TestResponse(BaseModel):
     connected: bool
     version: str | None = Field(default=None, description="连接成功时的 aria2 版本号")
     features: list[str] = Field(default_factory=list, description="连接成功时启用的特性列表")
+    reason: Literal["unauthorized", "unreachable"] | None = Field(
+        default=None,
+        description="失败原因：aria2 拒绝了 RPC Secret 为 unauthorized，后端不可达为 unreachable",
+    )
 
 
 class Aria2TestRequest(BaseModel):

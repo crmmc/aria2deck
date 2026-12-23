@@ -57,6 +57,11 @@ class _RpcRejected(Exception):
         # aria2 对「GID 不存在」和「secret 错误」都返回 code=1，只能靠 message 区分。
         return self.code == 1 and "not found" in (self.message or "").lower()
 
+    @property
+    def unauthorized(self) -> bool:
+        # aria2 1.37 对 secret 配错返回 code=1 且 message="Unauthorized"（RpcMethod.cc:86）。
+        return self.code == 1 and "unauthorized" in (self.message or "").lower()
+
 
 async def _require_public_host(host: str, port: int, resolver: PublicResolver) -> None:
     normalized = host.rstrip(".").lower()
@@ -471,7 +476,13 @@ class Aria2SubmissionClient:
             )
         try:
             result = await self._call(settings, "aria2.getVersion", [])
-        except _RpcRejected:
+        except _RpcRejected as error:
+            if error.unauthorized:
+                # message 保留「请求被拒绝」子串：deployment_check.check_deployment 按它归类为 rejected。
+                # test_aria2 只看 code 分流 reason，不展示该文案。
+                raise DomainError(
+                    ErrorCode.INVALID_CREDENTIALS, "aria2 拒绝了 RPC Secret（连接测试请求被拒绝）"
+                ) from None
             raise _uncertain("aria2 连接测试请求被拒绝") from None
         if not isinstance(result, dict):
             raise _uncertain("aria2 版本响应无效")
@@ -522,8 +533,17 @@ class Aria2SubmissionClient:
         try:
             return await self._call(self.settings(), method, params)
         except _RpcRejected as error:
-            if missing_ok and error.code == 1:
+            if missing_ok and error.missing_gid:
                 return _MISSING
+            # 与 stop() 同口径：只有「not found」才是 GID 缺失；Unauthorized 等 code=1 拒绝
+            # 按 RPC_UNAVAILABLE 上抛，否则 secret 配错会让全部活跃任务被判 aria2_gid_missing 并删目录。
+            # aria2 的拒绝 message 是协议文本（Unauthorized / <gid> is not found），不含 secret。
+            logger.warning(
+                "aria2 拒绝请求 method=%s code=%s message=%s",
+                method,
+                error.code,
+                (error.message or "")[:200],
+            )
             raise self._unavailable() from None
         except DomainError as error:
             # 用户级文案固定，原始异常细节只进日志。

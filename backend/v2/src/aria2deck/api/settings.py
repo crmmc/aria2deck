@@ -89,6 +89,7 @@ async def test_aria2_connection(
         connected=result.connected,
         version=result.version,
         features=list(result.features),
+        reason=result.reason,
     )
 
 
@@ -109,6 +110,7 @@ async def aria2_version(
         connected=result.connected,
         version=result.version,
         features=list(result.features),
+        reason=result.reason,
     )
 
 

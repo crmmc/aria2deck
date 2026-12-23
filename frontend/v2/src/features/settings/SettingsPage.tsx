@@ -193,7 +193,7 @@ export function SettingsPage() {
   async function testConnection() {
     setTestError(null);
     if (!form.aria2RpcUrl) {
-      setTestResult({ connected: false, version: null, features: [] });
+      setTestResult({ connected: false, version: null, features: [], reason: "unreachable" });
       return;
     }
 
