@@ -95,4 +95,4 @@ class CredentialManager:
         self, *, attempt_id: int, source_index: int, capability: str
     ) -> bool:
         expected = self.sign_download_fetch(attempt_id=attempt_id, source_index=source_index)
-        return hmac.compare_digest(expected, capability)
+        return hmac.compare_digest(expected.encode("ascii"), capability.encode("utf-8"))

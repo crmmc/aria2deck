@@ -100,7 +100,19 @@ def test_range_counting_only_charges_for_the_complete_entity(
     assert decision.content_length == end - start + 1
 
 
-@pytest.mark.parametrize("header", ["bytes=", "bytes=a-b", "bytes=-0", "bytes=100-", "bytes=20-10", "bytes=0-1,,"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "bytes=",
+        "bytes=a-b",
+        "bytes=-0",
+        "bytes=100-",
+        "bytes=20-10",
+        "bytes=0-1,,",
+        "bytes=" + "9" * 4301 + "-",
+        "bytes=-" + "9" * 4301,
+    ],
+)
 def test_invalid_range_never_consumes_a_download(header: str) -> None:
     with pytest.raises(DomainError) as caught:
         decide_download(100, header)

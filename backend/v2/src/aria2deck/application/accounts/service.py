@@ -462,6 +462,8 @@ class AccountService:
 
     async def authenticate_rpc_secret(self, raw_secret: str) -> Principal:
         """External RPC clients authenticate with the per-user RPC secret (ACC-10)."""
+        if not raw_secret.isascii():
+            raise _authentication_failed()
         async with self.uow_factory() as uow:
             candidates = await self.repository_factory(uow).list_rpc_enabled_users()
         for user in candidates:
