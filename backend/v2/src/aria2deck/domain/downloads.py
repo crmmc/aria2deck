@@ -370,7 +370,7 @@ def _normalize_http(uri: str) -> NormalizedResource:
     try:
         parsed = urlsplit(uri)
         host = parsed.hostname
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         raise _invalid_resource() from None
     if (
@@ -380,10 +380,11 @@ def _normalize_http(uri: str) -> NormalizedResource:
         or parsed.password is not None
     ):
         raise _invalid_resource("仅支持 HTTP(S) 或 Magnet 下载地址")
-    canonical = urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, ""))
+    default_port = 443 if parsed.scheme == "https" else 80
     safe_netloc = f"[{host}]" if ":" in host else host
-    if parsed.port is not None:
-        safe_netloc = f"{safe_netloc}:{parsed.port}"
+    if port is not None and port != default_port:
+        safe_netloc = f"{safe_netloc}:{port}"
+    canonical = urlunsplit((parsed.scheme, safe_netloc, parsed.path or "/", parsed.query, ""))
     display = urlunsplit((parsed.scheme, safe_netloc, parsed.path or "/", "", ""))
     return NormalizedResource("http", canonical, _resource_key("http", canonical), display)
 
@@ -512,7 +513,7 @@ def normalize_download_options(
     if len(raw_headers) > 50 or len(raw_mirrors) > 10:
         raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头或镜像数量过多")
     headers: dict[str, str] = {}
-    forbidden = {"host", "content-length", "connection", "transfer-encoding", "x-aria2deck-fetch-capability"}
+    forbidden = {"host", "content-length", "connection", "transfer-encoding", "x-mjiz-fetch-capability"}
     for raw_name, raw_value in raw_headers.items():
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头格式无效")

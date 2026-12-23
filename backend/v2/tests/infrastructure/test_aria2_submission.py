@@ -824,6 +824,14 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
         return [[item.gid] for item in submissions]
 
     submissions = [submission("http", "0000000000000001"), submission("magnet", "0000000000000002"), submission("torrent", "0000000000000003")]
+    http_submission = submissions[0]
+    submissions[0] = replace(
+        http_submission,
+        source=replace(
+            http_submission.source,
+            options={**http_submission.source.options, "max-connection-per-server": 16},
+        ),
+    )
     monkeypatch.setattr(client, "_call", fake_call)
     replies = await client.submit_many(submissions, trackers=("udp://tracker.example:80",))
 
@@ -834,6 +842,7 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
     http = nested[0]["params"][1]
     assert http["pause"] == "true"
     assert http["pause-metadata"] == "true"
+    assert http["max-connection-per-server"] == "16"
     assert "bt-tracker" not in http
     assert http["header"][0].startswith("X-Mjiz-Fetch-Capability:")
     assert nested[0]["params"][0] == [
@@ -892,6 +901,7 @@ async def test_bt_stop_timeout_is_a_string_for_bt_submissions_only(
     torrent_options = calls[2]["params"][2]
     assert "bt-stop-timeout" not in http_options
     assert "seed-time" not in http_options
+    assert "max-connection-per-server" not in http_options
     assert magnet_options["bt-stop-timeout"] == "17"
     assert torrent_options["bt-stop-timeout"] == "17"
     assert magnet_options["seed-time"] == "0"

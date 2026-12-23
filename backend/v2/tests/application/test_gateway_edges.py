@@ -348,3 +348,38 @@ async def test_gateway_maps_http_credentials_to_basic_authorization(
         )
         _, no_password_headers, _ = fake.calls[-1]
         assert no_password_headers["Authorization"] == f"Basic {base64.b64encode(b'bob:').decode()}"
+
+
+async def test_gateway_forwards_normalized_canonical_uri(tmp_path: Path) -> None:
+    settings = Settings(tmp_path / "v2.db", tmp_path / "downloads", tmp_path / "static", True)
+    app = create_app(settings=settings)
+    async with app.router.lifespan_context(app):
+        view = await app.state.account_service.create_user(
+            None,
+            username="admin",
+            password_hash="ab" * 32,
+            is_admin=True,
+            is_initial_password=False,
+            quota_bytes=None,
+        )
+        app.state.download_commands.backend = FakeSubmissionBackend()
+        created = (
+            await app.state.download_commands.create_uris(
+                user_id=view.user.id,
+                items=[UriDownloadInput("http://Example.com:80/a.zip")],
+            )
+        )[0]
+        gateway = app.state.download_gateway
+        gateway.settings = lambda: SystemSettings(min_free_disk=0)
+        gateway.machine_space = FixedMachineSpace(1000)
+        upstream = FakeUpstream(response([b"abc"], total=3, body_bytes=3)[0])
+        gateway.upstream = upstream
+
+        opened = await gateway.open(
+            attempt_id=created.attempt_id,
+            source_index=0,
+            capability=capability(created.attempt_id),
+            range_header=None,
+        )
+        assert [chunk async for chunk in opened.body] == [b"abc"]
+        assert upstream.calls[0][0] == "http://example.com/a.zip"

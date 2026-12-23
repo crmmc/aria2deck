@@ -493,3 +493,27 @@ def test_task_failure_message_never_replays_unmapped_codes(code: str) -> None:
 
 def test_task_failure_message_is_empty_without_error_code() -> None:
     assert task_failure_message(None) == ""
+
+
+@pytest.mark.parametrize(
+    "raw_uri,expected_canonical",
+    [
+        ("http://Example.com/a.zip", "http://example.com/a.zip"),
+        ("http://example.com:80/a.zip", "http://example.com/a.zip"),
+        ("https://example.com:443/a.zip", "https://example.com/a.zip"),
+    ],
+)
+def test_http_host_case_and_default_port_share_identity(
+    raw_uri: str, expected_canonical: str
+) -> None:
+    resource = normalize_resource(raw_uri)
+    expected = normalize_resource(expected_canonical)
+    assert resource.resource_key == expected.resource_key
+    assert resource.canonical_uri == expected_canonical
+
+
+def test_http_non_default_port_is_distinct_identity() -> None:
+    custom_port = normalize_resource("http://example.com:8080/a.zip")
+    default_port = normalize_resource("http://example.com/a.zip")
+    assert custom_port.resource_key != default_port.resource_key
+    assert custom_port.canonical_uri == "http://example.com:8080/a.zip"
