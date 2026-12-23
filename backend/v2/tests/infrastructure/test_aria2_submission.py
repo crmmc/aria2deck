@@ -6,6 +6,7 @@ import json as json_codec
 import logging
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +17,13 @@ from aria2deck.application.downloads.models import SourceRecord, Submission
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import _Parser, parse_torrent
-from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+from aria2deck.infrastructure.aria2_submission import (
+    Aria2SubmissionClient,
+    _filter_nodes,
+    _filter_trackers,
+    _filter_webseeds,
+)
+from aria2deck.infrastructure.http import PublicResolver
 from aria2deck.infrastructure.security import CredentialManager
 from tests.download_fakes import bencode, make_torrent
 
@@ -388,6 +395,115 @@ async def test_unresolvable_peer_hosts_are_skipped_not_fatal(
     else:
         root, _payload = decoded_torrent_call(calls)
         assert root[b"nodes"] == [[b"dht.example", 6881]]
+
+
+# IDNA 单段标签上限 63 字符；超长标签让 socket.getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
+_LONG_IDNA_LABEL = "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("filter_peers", "bad", "good", "expected"),
+    [
+        (
+            _filter_trackers,
+            f"udp://{_LONG_IDNA_LABEL}.com:6969/announce",
+            "udp://tracker.example:6969/announce",
+            ("udp://tracker.example:6969/announce",),
+        ),
+        (
+            _filter_webseeds,
+            f"https://{_LONG_IDNA_LABEL}.com/file.iso",
+            "https://good.example/file.iso",
+            ("https://good.example/file.iso",),
+        ),
+        (
+            _filter_nodes,
+            (_LONG_IDNA_LABEL + ".com", 6881),
+            ("dht.example", 6881),
+            (("dht.example", 6881),),
+        ),
+    ],
+    ids=["trackers", "webseeds", "nodes"],
+)
+async def test_idna_label_too_long_peer_is_skipped_not_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+    filter_peers: Callable[..., Awaitable[tuple[object, ...]]],
+    bad: object,
+    good: object,
+    expected: tuple[object, ...],
+) -> None:
+    """超长 IDNA 标签的解析失败与 gaierror 同口径：只剔除该条目，不向上抛错。"""
+
+    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
+        if host.startswith(_LONG_IDNA_LABEL):
+            raise UnicodeError("label empty or too long")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    assert await filter_peers((bad, good), PublicResolver()) == expected
+
+
+async def test_resolver_unicode_error_is_skipped_at_require_public_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolver 实例被替换时，_require_public_host 自身也把 UnicodeError 归入「目标域名无法解析」。"""
+
+    async def raise_unicode_error(self: object, host: str, port: int = 0, family: int = 0) -> list[object]:
+        raise UnicodeError("label empty or too long")
+
+    monkeypatch.setattr(PublicResolver, "resolve", raise_unicode_error)
+    assert await _filter_trackers(("udp://tracker.example:6969/announce",), PublicResolver()) == ()
+
+
+async def test_unexpected_resolver_error_is_skipped_with_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """解析层抛出非 DomainError 的程序错误时只剔除该条目，并记一条含主机名的 warning。"""
+
+    async def resolve(self: object, host: str, port: int = 0, family: int = 0) -> list[object]:
+        if host == "dead.example":
+            raise RuntimeError("boom")
+        return []
+
+    monkeypatch.setattr(PublicResolver, "resolve", resolve)
+    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
+        kept = await _filter_trackers(
+            ("udp://dead.example:6969/announce?key=pass", "udp://tracker.example:6969/announce"),
+            PublicResolver(),
+        )
+
+    assert kept == ("udp://tracker.example:6969/announce",)
+    assert "dead.example" in caplog.text
+    assert "RuntimeError" in caplog.text
+    # 完整 URI 及其查询参数不得进日志。
+    assert "announce" not in caplog.text
+    assert "pass" not in caplog.text
+
+
+async def test_torrent_peer_filter_crash_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """三路 filter 任一整体抛出时整条提交按 upstream_failure 失败，不伪装成空 tracker 种子提交。"""
+
+    async def crash(webseeds: tuple[str, ...], resolver: PublicResolver) -> tuple[str, ...]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._filter_webseeds", crash)
+    item = torrent_submission({
+        "info": {"length": 3, "name": "file"},
+        "announce": "https://tracker.example/announce",
+    })
+    client = make_client(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    async def fake_call(*args: object, **kwargs: object) -> object:
+        calls.append({"args": args})
+        return [[item.gid]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(DomainError) as caught:
+        await client.submit_many([item], trackers=())
+
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert calls == []
 
 
 async def test_unresolvable_tracker_hosts_are_logged_without_uri_parameters(

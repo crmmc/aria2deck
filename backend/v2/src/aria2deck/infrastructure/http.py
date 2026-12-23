@@ -62,7 +62,8 @@ class PublicResolver(AbstractResolver):
             infos = await asyncio.to_thread(
                 socket.getaddrinfo, host, port, family=family, type=socket.SOCK_STREAM
             )
-        except socket.gaierror:
+        except (socket.gaierror, UnicodeError):
+            # 超长 IDNA 标签让 getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
             raise _upstream_error("目标域名无法解析") from None
         results: list[ResolveResult] = []
         seen: set[tuple[int, str, int]] = set()
@@ -191,7 +192,7 @@ class SafeHttpClient:
         except DomainError:
             await session.close()
             raise
-        except (TimeoutError, aiohttp.ClientError, OSError):
+        except (TimeoutError, aiohttp.ClientError, OSError, UnicodeError):
             await session.close()
             raise _upstream_error() from None
 

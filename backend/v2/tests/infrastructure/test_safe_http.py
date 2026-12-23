@@ -80,6 +80,21 @@ async def test_resolver_rejects_private_dns_and_handles_empty_or_failed_lookup(
         await PublicResolver().resolve("empty.example", 80)
 
 
+async def test_resolver_maps_idna_label_too_long_to_upstream_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超长 IDNA 标签让 getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError），
+    必须与 gaierror 同样按「目标域名无法解析」处理，不能穿出成 500。"""
+
+    def too_long(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
+        raise UnicodeError("label empty or too long")
+
+    monkeypatch.setattr(socket, "getaddrinfo", too_long)
+    with pytest.raises(DomainError) as caught:
+        await PublicResolver().resolve("a" * 64 + ".com", 80)
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+
+
 class Content:
     def __init__(self, chunks: list[bytes]) -> None:
         self.chunks = chunks
@@ -176,6 +191,7 @@ async def test_same_origin_redirect_keeps_authentication(monkeypatch: pytest.Mon
         ([Response(413)], ErrorCode.TASK_TOO_LARGE),
         ([Response(500)], ErrorCode.UPSTREAM_FAILURE),
         ([aiohttp.ClientError("offline")], ErrorCode.UPSTREAM_FAILURE),
+        ([UnicodeError("label empty or too long")], ErrorCode.UPSTREAM_FAILURE),
     ],
 )
 async def test_http_boundaries_map_errors_and_close_session(
