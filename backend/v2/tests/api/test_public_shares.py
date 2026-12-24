@@ -236,6 +236,24 @@ def test_download_matrix_authorization_and_token_semantics(client: TestClient, s
     assert exhausted.json()["error"]["code"] == "share_exhausted"
 
 
+def test_download_rejects_malformed_ranges_with_416(client: TestClient, settings) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=31, payload=b"0123456789")[1]
+    code = _make_share(client, file_id, max_downloads=2)
+    anon = portal_client(client)
+
+    for range_header in (b"bytes=abc-5", b"bytes=1.5-3", b"bytes=\xb2-5"):
+        rejected = anon.get(f"/api/s/{code}/download", headers={"Range": range_header})
+        assert rejected.status_code == 416, (range_header, rejected.text)
+        assert rejected.json()["error"]["code"] == "range_not_satisfiable"
+    assert _download_count(settings, code) == 0
+
+    valid = anon.get(f"/api/s/{code}/download", headers={"Range": "bytes=0-3"})
+    assert valid.status_code == 200
+    assert valid.headers["x-accel-redirect"] == "/_aria2deck_content/objects/file-31"
+    assert _download_count(settings, code) == 1
+
+
 def test_form_download_uses_form_token_and_counts_download(
     client: TestClient, settings
 ) -> None:
