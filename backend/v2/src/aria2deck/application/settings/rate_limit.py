@@ -32,6 +32,13 @@ class RateLimiter:
             ("login-user", ip, username.strip().casefold()), limit, _LOGIN_WINDOW_MS
         )
 
+    def check_create_user(self, ip: str) -> None:
+        self._check(
+            ("create-user-ip", ip),
+            self.settings().account_security_rate_limit,
+            _LOGIN_WINDOW_MS,
+        )
+
     def check_authenticated(self, *, user_id: int) -> None:
         self._check(
             ("authenticated-api", str(user_id)),

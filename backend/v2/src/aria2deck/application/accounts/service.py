@@ -292,6 +292,12 @@ class AccountService:
         is_initial_password: bool,
         quota_bytes: int | None,
     ) -> UserView:
+        # 已有用户时权限预检必须在 PBKDF2 之前；写事务内仍保留复核，防止首个用户并发创建。
+        async with self.read_factory() as read:
+            if await self.repository_factory(read).count_users():
+                if actor is None:
+                    raise DomainError(ErrorCode.UNAUTHENTICATED, "请先登录")
+                self._require_admin(actor, Permission.MANAGE_USERS)
         validate_password_hash(password_hash)
         stored_hash = await asyncio.to_thread(self.credentials.hash_password, password_hash)
         now_ms = self.clock_ms()
@@ -509,8 +515,8 @@ class AccountService:
         """External RPC clients authenticate with the per-user RPC secret (ACC-10)."""
         if not raw_secret.isascii():
             raise _authentication_failed()
-        async with self.uow_factory() as uow:
-            candidates = await self.repository_factory(uow).list_rpc_enabled_users()
+        async with self.read_factory() as read:
+            candidates = await self.repository_factory(read).list_rpc_enabled_users()
         for user in candidates:
             if user.pending_delete or user.status is not AccountStatus.ACTIVE:
                 continue

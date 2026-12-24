@@ -32,8 +32,10 @@ async def test_account_adapters_map_real_service_results(tmp_path: Path) -> None
 
     admin_response = await accounts.create_user(
         UserCreateRequest(username="admin", password=PASSWORD, is_admin=True),
+        request,
         actor=None,
         service=service,
+        limiter=app.state.rate_limiter,
     )
     assert admin_response.is_admin is True
 
@@ -51,8 +53,10 @@ async def test_account_adapters_map_real_service_results(tmp_path: Path) -> None
 
     user = await accounts.create_user(
         UserCreateRequest(username="user", password=OTHER_PASSWORD),
+        request,
         actor=principal,
         service=service,
+        limiter=app.state.rate_limiter,
     )
     users = await accounts.list_users(page=1, page_size=20, principal=principal, service=service)
     assert users.total == 2
@@ -89,6 +93,5 @@ async def test_account_adapters_map_real_service_results(tmp_path: Path) -> None
     logged_out = await accounts.logout(logout_response, principal=rotated, service=service)
     assert logged_out.ok is True
     assert "Max-Age=0" in logout_response.headers["set-cookie"]
-
 
 
