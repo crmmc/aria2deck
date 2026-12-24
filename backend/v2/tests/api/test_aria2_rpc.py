@@ -1374,6 +1374,31 @@ def test_addtorrent_canonical_param_positions(rpc_client: TestClient) -> None:
     assert empty_uris.json()["error"]["code"] == 1  # 种子无效，code 1。
 
 
+@pytest.mark.parametrize("select_file", ["abc", "1,abc", [1, "2"], [True]])
+def test_addtorrent_invalid_select_file_returns_parameter_error(
+    rpc_client: TestClient, select_file: object
+) -> None:
+    payload = make_torrent(files=[("a.bin", 3), ("b.bin", 4)])
+    response = _rpc(rpc_client, "aria2.addTorrent", [payload, {"select-file": select_file}])
+
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": 1, "message": "select-file 参数无效"}
+    assert rpc_client.get("/api/v2/tasks").json()["total"] == 0
+
+
+@pytest.mark.parametrize("select_file", ["1,2", [1, 2]])
+def test_addtorrent_valid_select_file_preserves_selection(
+    rpc_client: TestClient, select_file: object
+) -> None:
+    payload = make_torrent(files=[("a.bin", 3), ("b.bin", 4), ("c.bin", 5)])
+    response = _rpc(rpc_client, "aria2.addTorrent", [payload, {"select-file": select_file}])
+
+    assert "result" in response.json(), response.text
+    tasks = rpc_client.get("/api/v2/tasks").json()
+    assert tasks["total"] == 1
+    assert tasks["items"][0]["total_bytes"] == 7
+
+
 def test_get_405_has_allow_header(client: TestClient) -> None:
     response = client.get("/aria2/jsonrpc")
     assert response.status_code == 405
