@@ -46,6 +46,17 @@ class HistoryRepository(Protocol):
 RepositoryFactory = Callable[[UnitOfWork], HistoryRepository]
 
 
+def _filter_statuses(
+    status: SubscriptionStatus | None,
+) -> tuple[SubscriptionStatus, ...]:
+    if status is None:
+        return tuple(TERMINAL_SUBSCRIPTION_STATUSES)
+    if status is SubscriptionStatus.FAILED:
+        # 前端把 expired 归入“失败”页签：failed 筛选同时命中 expired，计数才与“全部”一致。
+        return (SubscriptionStatus.FAILED, SubscriptionStatus.EXPIRED)
+    return (status,)
+
+
 async def _search_history(
     repository: HistoryRepository,
     *,
@@ -96,11 +107,7 @@ class HistoryService:
     ) -> HistoryPage:
         if status is not None and status not in TERMINAL_SUBSCRIPTION_STATUSES:
             raise DomainError(ErrorCode.INVALID_INPUT, "历史状态筛选无效")
-        statuses = (
-            (status,)
-            if status is not None
-            else tuple(TERMINAL_SUBSCRIPTION_STATUSES)
-        )
+        statuses = _filter_statuses(status)
         keyword = search.strip().casefold()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)

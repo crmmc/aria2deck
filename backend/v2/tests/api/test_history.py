@@ -149,6 +149,68 @@ def test_history_filters_paginates_and_deletes_only_terminal_tasks(
     assert retry.status_code == 200, retry.text
 
 
+def test_history_failed_filter_includes_expired_tasks(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    _, completed = seed_task(
+        settings, user_id=user_id, name="Alpha done",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED, created_at_ms=base,
+    )
+    _, failed = seed_task(
+        settings, user_id=user_id, name="Broken failed",
+        subscription_status=SubscriptionStatus.FAILED,
+        attempt_status=AttemptStatus.FAILED, created_at_ms=base + 1,
+    )
+    _, cancelled = seed_task(
+        settings, user_id=user_id, name="Gamma cancelled",
+        subscription_status=SubscriptionStatus.CANCELLED,
+        attempt_status=AttemptStatus.CANCELLED, created_at_ms=base + 2,
+    )
+    _, expired = seed_task(
+        settings, user_id=user_id, name="Broken expired",
+        subscription_status=SubscriptionStatus.EXPIRED,
+        attempt_status=AttemptStatus.FAILED, created_at_ms=base + 3,
+    )
+
+    all_page = client.get("/api/v2/history").json()
+    failed_page = client.get("/api/v2/history", params={"status": "failed"}).json()
+    expired_page = client.get("/api/v2/history", params={"status": "expired"}).json()
+    completed_page = client.get("/api/v2/history", params={"status": "completed"}).json()
+    cancelled_page = client.get("/api/v2/history", params={"status": "cancelled"}).json()
+
+    assert all_page["total"] == 4
+    assert failed_page["total"] == 2
+    assert {item["id"]: item["status"] for item in failed_page["items"]} == {
+        failed: "failed",
+        expired: "expired",
+    }
+    assert [item["id"] for item in expired_page["items"]] == [expired]
+    assert [item["id"] for item in completed_page["items"]] == [completed]
+    assert [item["id"] for item in cancelled_page["items"]] == [cancelled]
+    assert all_page["total"] == (
+        completed_page["total"] + cancelled_page["total"] + failed_page["total"]
+    )
+
+    searched = client.get(
+        "/api/v2/history", params={"status": "failed", "q": " BROKEN "}
+    ).json()
+    assert searched["total"] == 2
+    assert {item["id"] for item in searched["items"]} == {failed, expired}
+    only_expired = client.get(
+        "/api/v2/history", params={"status": "failed", "q": "expired"}
+    ).json()
+    assert [item["id"] for item in only_expired["items"]] == [expired]
+    only_failed = client.get(
+        "/api/v2/history", params={"status": "failed", "q": "failed"}
+    ).json()
+    assert [item["id"] for item in only_failed["items"]] == [failed]
+
+
 @pytest.mark.parametrize("detached_marker", [True, False], ids=["purged", "empty-payload"])
 def test_recreating_empty_source_rebuilds_payload_and_supports_new_retry(
     client: TestClient, settings: Settings, detached_marker: bool
