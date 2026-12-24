@@ -71,8 +71,42 @@ describe("api client", () => {
     mockFetch.mockResolvedValueOnce(
       jsonResponse(401, { error: { code: "unauthenticated", message: "请先登录" } }),
     );
-    await expect(api.get("/api/v2/c")).rejects.toBeInstanceOf(ApiRequestError);
+    await expect(api.get("/api/v2/c")).rejects.toMatchObject({
+      status: 401,
+      code: "unauthenticated",
+      message: "会话已过期，请重新登录",
+    });
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips logout and preserves the server message for 401 when skipUnauthorized is set", async () => {
+    const handler = jest.fn();
+    setUnauthorizedHandler(handler);
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse(401, { error: { code: "credential_invalid", message: "当前密码不正确" } }),
+    );
+    await expect(
+      api.post("/api/v2/auth/password", {}, { skipUnauthorized: true }),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: "credential_invalid",
+      message: "当前密码不正确",
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("uses the default 401 message when skipUnauthorized has no server message", async () => {
+    const handler = jest.fn();
+    setUnauthorizedHandler(handler);
+    mockFetch.mockResolvedValueOnce(jsonResponse(401, {}));
+    await expect(
+      api.post("/api/v2/auth/password", {}, { skipUnauthorized: true }),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: "unauthenticated",
+      message: "会话已过期，请重新登录",
+    });
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it("returns undefined for 204", async () => {

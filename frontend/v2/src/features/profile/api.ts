@@ -8,10 +8,14 @@ export async function changePassword(
   oldPassword: string | null,
   newPassword: string,
 ): Promise<OkResponse> {
-  return api.post<OkResponse>("/api/v2/auth/password", {
-    old_password: oldPassword === null ? null : await passwordClientHash(username, oldPassword),
-    new_password: await passwordClientHash(username, newPassword),
-  });
+  return api.post<OkResponse>(
+    "/api/v2/auth/password",
+    {
+      old_password: oldPassword === null ? null : await passwordClientHash(username, oldPassword),
+      new_password: await passwordClientHash(username, newPassword),
+    },
+    { skipUnauthorized: true },
+  );
 }
 
 export function fetchRpcAccess(): Promise<RpcAccessResponse> {

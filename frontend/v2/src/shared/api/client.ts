@@ -54,12 +54,14 @@ async function request<T>(
     throw new ApiRequestError(0, "network_error", NETWORK_MESSAGE);
   }
   if (response.status === 401) {
-    // 带 Bearer 令牌的是公开分享访问，401 属于页面内业务结果，不触发会话登出。
     const bearer = options?.headers?.Authorization !== undefined;
-    if (!bearer && !options?.skipUnauthorized) onUnauthorized?.();
+    const skipUnauthorized = options?.skipUnauthorized === true;
+    // 带 Bearer 令牌的是公开分享访问，401 属于页面内业务结果，不触发会话登出。
+    if (!bearer && !skipUnauthorized) onUnauthorized?.();
     const error = await parseError(response);
     // 会话 401 沿用 归档参考 固定文案（登录页自行覆盖为“用户名或密码无效”）。
-    const message = bearer ? (error?.message ?? "请先登录") : "会话已过期，请重新登录";
+    const fallback = bearer ? "请先登录" : "会话已过期，请重新登录";
+    const message = bearer || skipUnauthorized ? (error?.message ?? fallback) : fallback;
     throw new ApiRequestError(401, error?.code ?? "unauthenticated", message);
   }
 
