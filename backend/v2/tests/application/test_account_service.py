@@ -151,6 +151,101 @@ async def test_user_update_rejects_pending_invalid_hash_and_cas_conflict(
     assert caught.value.code is ErrorCode.INVALID_STATE
 
 
+async def test_create_user_rejects_before_hashing_when_users_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    user_principal = await current_principal(service, user.user.id)
+
+    def unexpected_hash(password_hash: str) -> str:
+        raise AssertionError("权限预检失败前不得执行 PBKDF2")
+
+    monkeypatch.setattr(service.credentials, "hash_password", unexpected_hash)
+    with pytest.raises(DomainError) as caught:
+        await service.create_user(
+            None,
+            username="anonymous",
+            password_hash=PASSWORD,
+            is_admin=False,
+            is_initial_password=False,
+            quota_bytes=None,
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    with pytest.raises(DomainError) as caught:
+        await service.create_user(
+            user_principal,
+            username="another",
+            password_hash=PASSWORD,
+            is_admin=False,
+            is_initial_password=False,
+            quota_bytes=None,
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+
+
+async def test_create_user_rechecks_existing_users_inside_write_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    real_count = AccountRepository.count_users
+    calls = 0
+
+    async def stale_precheck(self: AccountRepository) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 0  # 只读预检看到并发创建之前的空库
+        return await real_count(self)
+
+    monkeypatch.setattr(AccountRepository, "count_users", stale_precheck)
+    with pytest.raises(DomainError) as caught:
+        await service.create_user(
+            None,
+            username="second",
+            password_hash=PASSWORD,
+            is_admin=False,
+            is_initial_password=False,
+            quota_bytes=None,
+        )
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert calls == 2
+    monkeypatch.undo()
+    async with service.uow_factory() as uow:
+        assert await service.repository_factory(uow).count_users() == 1
+
+
+async def test_create_user_allows_first_user_and_admin_after_precheck(tmp_path: Path) -> None:
+    _app, service = await make_service(tmp_path)
+    first = await service.create_user(
+        None,
+        username="admin",
+        password_hash=PASSWORD,
+        is_admin=True,
+        is_initial_password=False,
+        quota_bytes=None,
+    )
+    assert first.user.is_admin is True
+    second = await service.create_user(
+        Principal(first.user, CredentialKind.SESSION),
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+    assert second.user.username == "user"
+
+
 async def test_user_update_empty_and_password_success_paths(tmp_path: Path) -> None:
     _app, service = await make_service(tmp_path)
     admin = await create_admin(service)
@@ -587,6 +682,24 @@ async def test_undecryptable_rpc_secret_skips_only_that_user(tmp_path: Path) -> 
     assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == healthy.user.id
     with pytest.raises(DomainError) as caught:
         await service.authenticate_rpc_secret("anything")
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+
+async def test_authenticate_rpc_secret_never_opens_write_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    rpc = await service.set_rpc_access(admin, enabled=True)
+    assert rpc.secret is not None
+
+    def unexpected_write() -> None:
+        raise AssertionError("RPC Secret 认证不得申请写事务")
+
+    monkeypatch.setattr(service, "uow_factory", unexpected_write)
+    assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == admin.user.id
+    with pytest.raises(DomainError) as caught:
+        await service.authenticate_rpc_secret("wrong-secret")
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
 
