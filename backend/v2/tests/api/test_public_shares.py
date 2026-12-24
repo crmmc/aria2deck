@@ -157,6 +157,12 @@ def test_browse_and_query_token_ignored(client: TestClient, settings) -> None:
     assert [(item["name"], item["kind"]) for item in body["items"]] == [("docs", "directory")]
     nested = anon.get(f"/api/s/{dir_code}/entries", params={"path": "docs"})
     assert nested.json()["items"][0]["path"] == "docs/child.bin"
+    # page 算出的 offset 超出 SQLite int64：返回空页，不能 500。
+    huge = anon.get(f"/api/s/{dir_code}/entries", params={"page": 10**30})
+    assert huge.status_code == 200, huge.text
+    assert huge.json()["items"] == []
+    assert huge.json()["total"] == 1
+    assert huge.json()["page"] == 10**30
     junk = anon.get(f"/api/s/{dir_code}/entries", headers={"Authorization": "Bearer junk"})
     assert junk.status_code == 200, "无密码分享不校验 token"
 

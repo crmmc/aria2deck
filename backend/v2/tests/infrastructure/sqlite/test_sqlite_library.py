@@ -260,6 +260,34 @@ async def test_entry_listing_pages_sorts_directories_first_and_finds_by_path(
         assert caught.value.code is ErrorCode.NOT_FOUND
 
 
+@pytest.mark.parametrize("offset", [10**19, 10**30])
+async def test_entry_and_storage_listings_clamp_offset_beyond_sqlite_integer(
+    database: SQLiteDatabase, offset: int
+) -> None:
+    """用户可控 page 算出的 offset 超出 SQLite int64 时返回空页，不能 OverflowError。"""
+    content_id = await make_object(database, 1, kind="directory")
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        await repo.add_entry(
+            content_id=content_id, parent_path="", name="a-file",
+            entry_kind="file", size=3, now_ms=1,
+        )
+        first_entries, entries_total = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=5
+        )
+        beyond_entries, beyond_entries_total = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=offset, limit=5
+        )
+        first_objects, objects_total = await repo.list_storage_objects(offset=0, limit=5)
+        beyond_objects, beyond_objects_total = await repo.list_storage_objects(
+            offset=offset, limit=5
+        )
+    assert len(first_entries) == 1 and entries_total == 1
+    assert beyond_entries == [] and beyond_entries_total == entries_total
+    assert len(first_objects) == 1 and objects_total == 1
+    assert beyond_objects == [] and beyond_objects_total == objects_total
+
+
 async def test_search_finds_display_names_and_entry_paths_case_insensitively(
     database: SQLiteDatabase,
 ) -> None:

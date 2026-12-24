@@ -511,6 +511,7 @@ class ContentRepository:
                 )
             ).scalar_one()
         )
+        offset = min(offset, total)
         rows = (
             await self.connection.execute(
                 select(content_entries)
@@ -899,6 +900,7 @@ class ContentRepository:
             count_query = count_query.where(condition)
             rows_query = rows_query.where(condition)
         total = int((await self.connection.execute(count_query)).scalar_one())
+        offset = min(offset, total)
         rows = (
             await self.connection.execute(
                 rows_query.order_by(content_objects.c.id).offset(offset).limit(limit)

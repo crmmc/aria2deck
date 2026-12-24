@@ -525,6 +525,32 @@ MUTANTS: tuple[Mutant, ...] = (
             "测试断言「失败、失败、对端关闭、失败」序列的退避为 1.5, 2.5, 1.5, 2.5。"
         ),
     ),
+    Mutant(
+        name="目录条目分页offset不钳制",
+        path="src/aria2deck/infrastructure/sqlite/repositories/content.py",
+        old="        offset = min(offset, total)\n",
+        new="",
+        tests=("tests/infrastructure/sqlite/test_sqlite_library.py", "tests/api/test_files.py"),
+        rationale=(
+            "offset 超出 SQLite int64 时驱动抛 OverflowError，接口返回 500 而不是空页；"
+            "仓储测试与 /files/{id}/entries 接口测试都传 page=10**30 断言 200 + 空 items。"
+            "同文件出现两处相同文本，必须按行号定位到 list_entries。"
+        ),
+        line=514,
+    ),
+    Mutant(
+        name="存储对象分页offset不钳制",
+        path="src/aria2deck/infrastructure/sqlite/repositories/content.py",
+        old="        offset = min(offset, total)\n",
+        new="",
+        tests=("tests/infrastructure/sqlite/test_sqlite_library.py", "tests/api/test_files.py"),
+        rationale=(
+            "同目录条目分页：越界 offset 必须返回空页与正确 total，"
+            "/storage/files 接口测试传 page=10**30 断言 200 + 空 items。"
+            "同文件出现两处相同文本，必须按行号定位到 list_storage_objects。"
+        ),
+        line=903,
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。
