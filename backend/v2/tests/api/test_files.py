@@ -408,6 +408,13 @@ def test_directory_entries_contract(client: TestClient, settings: Settings) -> N
     assert beyond.json()["items"] == []
     assert beyond.json()["total"] == 2
 
+    # page 算出的 offset 超出 SQLite int64：返回空页，不能 500。
+    huge = client.get(f"/api/v2/files/{dir_file}/entries", params={"page": 10**30})
+    assert huge.status_code == 200
+    assert huge.json()["items"] == []
+    assert huge.json()["total"] == 2
+    assert huge.json()["page"] == 10**30
+
     oversized = client.get(f"/api/v2/files/{dir_file}/entries", params={"page_size": 201})
     assert oversized.status_code == 422
     # 非目录属于输入语义错误：全局映射 INVALID_INPUT -> 422（矩阵 §3.1）。
@@ -462,6 +469,12 @@ def test_storage_admin_endpoints(client: TestClient, app: FastAPI, settings: Set
     assert by_id[orphan]["on_disk"] is True
     oversized_page = client.get("/api/v2/storage/files", params={"page_size": 101})
     assert oversized_page.status_code == 422
+
+    huge = client.get("/api/v2/storage/files", params={"page": 10**30})
+    assert huge.status_code == 200
+    assert huge.json()["items"] == []
+    assert huge.json()["total"] == 2
+    assert huge.json()["page"] == 10**30
 
     orphans = client.get(
         "/api/v2/storage/files", params={"orphans_only": True, "search": "2"}
