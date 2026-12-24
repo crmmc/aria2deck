@@ -596,6 +596,12 @@ async def test_addtorrent_option_parsing_paths() -> None:
     assert service.commands.torrent_calls[1]["selected"] == [0, 2]
     assert service.commands.torrent_calls[1]["allow_rename"] is False
 
+    # 空列表由下游 parse_torrent 统一拒绝，RPC 解析层保持原样透传。
+    await service.dispatch(
+        "aria2.addTorrent", ["dG9ycmVudA==", {"select-file": []}], user_id=USER_ID
+    )
+    assert service.commands.torrent_calls[2]["selected"] == []
+
     with pytest.raises(RpcMethodError):
         await service.dispatch(
             "aria2.addTorrent",
@@ -648,6 +654,26 @@ async def test_addtorrent_option_parsing_paths() -> None:
     service.commands = FailingTorrent()
     with pytest.raises(RpcMethodError):
         await service.dispatch("aria2.addTorrent", ["dG9ycmVudA=="], user_id=USER_ID)
+
+
+@pytest.mark.parametrize(
+    "select_file",
+    ["abc", "1,abc", [1, "2"], [True], ["1"], [1.5], None],
+)
+async def test_addtorrent_rejects_invalid_select_file(select_file: object) -> None:
+    service, _ = _service([])
+    service.commands = RecordingCommands()
+
+    with pytest.raises(RpcMethodError) as caught:
+        await service.dispatch(
+            "aria2.addTorrent",
+            ["dG9ycmVudA==", {"select-file": select_file}],
+            user_id=USER_ID,
+        )
+
+    assert caught.value.code == 1
+    assert str(caught.value) == "select-file 参数无效"
+    assert service.commands.torrent_calls == []
 
 
 async def test_keys_and_int_param_edges() -> None:

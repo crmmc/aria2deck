@@ -163,6 +163,22 @@ def _coerce_int(value: object, name: str) -> int:
     raise _bad(f"{name} 参数无效")
 
 
+def _select_file_indexes(value: object) -> list[int]:
+    """解析 aria2 select-file：字符串按逗号宽容转换，列表只接受非布尔整数。"""
+    if isinstance(value, list):
+        selected: list[int] = []
+        for index in value:
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise _bad("select-file 参数无效")
+            selected.append(index)
+        return selected
+    if isinstance(value, str):
+        return [
+            _coerce_int(part, "select-file") for part in value.split(",") if part.strip()
+        ]
+    raise _bad("select-file 参数无效")
+
+
 def _int_param(params: list[object], position: int, name: str, default: int) -> int:
     if len(params) <= position:
         return default
@@ -244,12 +260,7 @@ class Aria2RpcService:
         allow_rename = True
         for key, value in options.items():
             if key == "select-file":
-                if isinstance(value, list):
-                    selected = [int(index) for index in value if isinstance(index, int)]
-                elif isinstance(value, str):
-                    selected = [int(part) for part in value.split(",") if part.strip()]
-                else:
-                    raise _bad("select-file 参数无效")
+                selected = _select_file_indexes(value)
             elif key == "allow_rename":
                 try:
                     allow_rename = parse_allow_rename_policy(value)
