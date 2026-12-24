@@ -173,3 +173,21 @@ def test_non_numeric_range_end_is_rejected() -> None:
     with pytest.raises(DomainError) as caught:
         decide_download(100, "bytes=0-end")
     assert caught.value.code is ErrorCode.RANGE_NOT_SATISFIABLE
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "bytes=abc-5",
+        "bytes=1.5-3",
+        "bytes=²-5",
+        "bytes=0-²",
+        "bytes=１-３",
+        "bytes=-",
+        "bytes=20-10",
+    ],
+)
+def test_non_ascii_and_malformed_range_headers_are_rejected(header: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        decide_download(100, header)
+    assert caught.value.code is ErrorCode.RANGE_NOT_SATISFIABLE

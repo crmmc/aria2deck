@@ -17,6 +17,7 @@ from tests.api.conftest import (
     create_user,
     fetch_user,
     login,
+    portal_client,
     set_user_status,
 )
 
@@ -62,6 +63,73 @@ def test_regular_user_cannot_manage_users(client: TestClient) -> None:
     assert client.post(
         "/api/v2/users", json={"username": "third", "password": PASSWORD}
     ).status_code == 403
+
+
+def test_unauthenticated_create_user_is_rate_limited_by_ip(client: TestClient) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 2}
+    ).status_code == 200
+    client.cookies.clear()
+
+    first = client.post(
+        "/api/v2/users", json={"username": "anonymous", "password": PASSWORD}
+    )
+    second = client.post(
+        "/api/v2/users", json={"username": "anonymous", "password": PASSWORD}
+    )
+
+    assert first.status_code == 401
+    assert first.json()["error"]["code"] == "unauthenticated"
+    assert second.status_code == 429
+    assert second.headers["Retry-After"] == "300"
+    assert second.json() == {
+        "error": {"code": "rate_limited", "message": "请求过于频繁，请稍后重试"}
+    }
+
+
+def test_admin_create_user_ignores_unauthenticated_create_limit(client: TestClient) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 2}
+    ).status_code == 200
+    client.cookies.clear()
+    first = client.post(
+        "/api/v2/users", json={"username": "blocked", "password": PASSWORD}
+    )
+    assert first.status_code == 401
+    second = client.post(
+        "/api/v2/users", json={"username": "blocked", "password": PASSWORD}
+    )
+    assert second.status_code == 429
+
+    login(client)
+    created = client.post(
+        "/api/v2/users", json={"username": "allowed", "password": OTHER_PASSWORD}
+    )
+    assert created.status_code == 201
+    assert created.json()["username"] == "allowed"
+
+
+def test_unauthenticated_create_user_rate_limit_is_isolated_by_ip(client: TestClient) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 1}
+    ).status_code == 200
+    client.cookies.clear()
+
+    blocked = client.post(
+        "/api/v2/users", json={"username": "blocked", "password": PASSWORD}
+    )
+    assert blocked.status_code == 429
+    other = portal_client(client, client=("192.0.2.99", 50001))
+    allowed = other.post(
+        "/api/v2/users", json={"username": "other-ip", "password": PASSWORD}
+    )
+    assert allowed.status_code == 401
 
 
 def test_admin_user_update_rotates_password_and_sessions_atomically(

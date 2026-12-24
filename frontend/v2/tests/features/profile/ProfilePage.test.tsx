@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { ProfilePage } from "@/features/profile/ProfilePage";
+import { useAuth } from "@/shared/auth/hooks";
 import type { RpcAccessResponse, UserResponse } from "@/shared/api/types";
 
 const mockFetch = jest.fn();
@@ -67,6 +68,22 @@ function renderPage(initialEntry = "/profile") {
   return render(
     <MemoryRouter initialEntries={[initialEntry]}>
       <AppProviders>
+        <ProfilePage />
+      </AppProviders>
+    </MemoryRouter>,
+  );
+}
+
+function AuthStateProbe() {
+  const { user } = useAuth();
+  return <span data-testid="auth-state">{user?.username ?? "anonymous"}</span>;
+}
+
+function renderPageWithAuthState(initialEntry = "/profile") {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <AuthStateProbe />
         <ProfilePage />
       </AppProviders>
     </MemoryRouter>,
@@ -274,6 +291,27 @@ describe("ProfilePage 修改密码", () => {
     // 覆盖率插桩下 10000 轮 PBKDF2 可能超过默认 1s。
     expect(await screen.findByText("旧密码不正确", undefined, { timeout: 5000 })).toBeInTheDocument();
     expect(screen.queryByText("密码修改成功")).not.toBeInTheDocument();
+  });
+
+  it("输错当前密码返回 401 时保留服务端消息且不清空登录用户", async () => {
+    setup((url) => {
+      if (url === "/api/v2/auth/password") {
+        return json(401, { error: { code: "credential_invalid", message: "当前密码不正确" } });
+      }
+      return RPC_ON;
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "wrong" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+    expect(
+      await screen.findByText("当前密码不正确", undefined, { timeout: 5000 }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("会话已过期，请重新登录")).not.toBeInTheDocument();
+    expect(screen.getByTestId("auth-state")).toHaveTextContent("alice");
+    expect(screen.getByRole("heading", { name: "用户设置" })).toBeInTheDocument();
   });
 
   it("用户信息未加载时提示刷新页面并不发请求", async () => {

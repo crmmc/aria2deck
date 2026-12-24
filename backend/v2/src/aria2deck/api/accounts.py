@@ -145,9 +145,13 @@ async def change_password(
 )
 async def create_user(
     payload: UserCreateRequest,
+    request: Request,
     actor: Principal | None = Depends(optional_principal),
     service: AccountService = Depends(account_service),
+    limiter: RateLimiter = Depends(rate_limiter),
 ) -> UserResponse:
+    if actor is None:
+        limiter.check_create_user(client_ip(request))
     view = await service.create_user(
         actor,
         username=payload.username,

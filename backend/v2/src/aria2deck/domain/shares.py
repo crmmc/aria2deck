@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from dataclasses import dataclass
 from enum import StrEnum
@@ -130,7 +131,7 @@ def _unsatisfiable() -> DomainError:
 
 
 def _range_number(text: str) -> int:
-    if len(text) > RANGE_NUMBER_MAX_DIGITS:
+    if len(text) > RANGE_NUMBER_MAX_DIGITS or re.fullmatch(r"[0-9]+", text) is None:
         raise _unsatisfiable()
     return int(text)
 
