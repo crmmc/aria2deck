@@ -125,6 +125,7 @@ class Session:
         self.requests: list[tuple[str, dict[str, str]]] = []
         self.closed = False
         self.last_response: Response | None = None
+        self.timeout: aiohttp.ClientTimeout | None = None
 
     async def get(self, url: str, *, headers: dict[str, str], allow_redirects: bool) -> Response:
         self.requests.append((url, headers))
@@ -139,7 +140,13 @@ class Session:
 
 
 def install_session(monkeypatch: pytest.MonkeyPatch, session: Session) -> None:
-    monkeypatch.setattr("aria2deck.infrastructure.http.aiohttp.ClientSession", lambda **kwargs: session)
+    def new_session(**kwargs: object) -> Session:
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, aiohttp.ClientTimeout):
+            session.timeout = timeout
+        return session
+
+    monkeypatch.setattr("aria2deck.infrastructure.http.aiohttp.ClientSession", new_session)
     monkeypatch.setattr("aria2deck.infrastructure.http.aiohttp.TCPConnector", lambda **kwargs: object())
 
 
@@ -437,3 +444,26 @@ async def test_tracker_fetch_is_limited_and_utf8(monkeypatch: pytest.MonkeyPatch
     install_session(monkeypatch, session)
     with pytest.raises(DomainError):
         await SafeHttpClient().fetch_text("https://example.com/invalid")
+
+
+async def test_download_stream_uses_idle_timeouts_and_tracker_fetch_keeps_total_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    download_session = Session([Response(200, {"Content-Length": "2"}, [b"ok"])])
+    install_session(monkeypatch, download_session)
+    response = await SafeHttpClient(timeout_seconds=15.0).open(
+        url="https://example.com/large", headers={}, range_header=None
+    )
+    assert download_session.timeout is not None
+    assert download_session.timeout.total is None
+    assert download_session.timeout.sock_connect == 15.0
+    assert download_session.timeout.sock_read == 15.0
+    await response.close()
+
+    tracker_session = Session([Response(200, chunks=[b"udp://tracker.example:80"])])
+    install_session(monkeypatch, tracker_session)
+    await SafeHttpClient(timeout_seconds=7.5).fetch_text("https://example.com/trackers")
+    assert tracker_session.timeout is not None
+    assert tracker_session.timeout.total == 7.5
+    assert tracker_session.timeout.sock_connect is None
+    assert tracker_session.timeout.sock_read is None

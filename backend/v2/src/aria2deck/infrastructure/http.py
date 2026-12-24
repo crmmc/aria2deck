@@ -141,11 +141,24 @@ class SafeHttpClient:
         self.timeout_seconds = timeout_seconds
 
     async def open(
-        self, *, url: str, headers: Mapping[str, str], range_header: str | None
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        range_header: str | None,
+        total_timeout: bool = False,
     ) -> UpstreamResponse:
         requested_range = None if range_header is None else _request_range(range_header)
         resolver = PublicResolver()
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        timeout = (
+            aiohttp.ClientTimeout(total=self.timeout_seconds)
+            if total_timeout
+            else aiohttp.ClientTimeout(
+                total=None,
+                sock_connect=self.timeout_seconds,
+                sock_read=self.timeout_seconds,
+            )
+        )
         session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(resolver=resolver),
             timeout=timeout,
@@ -280,7 +293,7 @@ class SafeHttpClient:
         )
 
     async def fetch_text(self, url: str) -> str:
-        response = await self.open(url=url, headers={}, range_header=None)
+        response = await self.open(url=url, headers={}, range_header=None, total_timeout=True)
         chunks: list[bytes] = []
         size = 0
         try:
