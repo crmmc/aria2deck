@@ -453,6 +453,8 @@ export function FilesPage() {
   };
 
   const handleToolbarSearchKeyDown = (e: React.KeyboardEvent) => {
+    // 输入法合成期的回车是确认候选，不是提交；keyCode 229 覆盖部分浏览器在 compositionend 之后才报的状态。
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter") {
       void runSearch();
     }

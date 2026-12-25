@@ -285,6 +285,28 @@ describe("CommandPalette", () => {
   });
 
   it.each([
+    ["isComposing", { isComposing: true }],
+    ["keyCode 229", { keyCode: 229 }],
+  ])("输入法合成期（%s）按 Enter 不执行命令，compositionend 后的普通 Enter 执行", async (_, init) => {
+    renderPalette(true);
+    const { dialog } = openWithButton();
+    const input = screen.getByLabelText("搜索操作");
+    const tweensBefore = toMock.mock.calls.length;
+
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "设置" } });
+    fireEvent.keyDown(input, { key: "Enter", ...init });
+    // 合成期的回车是确认候选：面板仍开着，也没有触发退出动画。
+    expect(screen.getByRole("dialog", { name: "快捷操作" })).toBe(dialog);
+    expect(toMock.mock.calls).toHaveLength(tweensBefore);
+
+    fireEvent.compositionEnd(input, { data: "设置" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    completeExit();
+    expect(await screen.findByRole("heading", { name: "用户设置", level: 1 })).toBeInTheDocument();
+  });
+
+  it.each([
     ["添加下载任务", "add"],
     ["批量添加任务", "batch"],
     ["上传种子文件", "torrent"],

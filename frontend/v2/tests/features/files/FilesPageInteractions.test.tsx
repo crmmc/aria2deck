@@ -229,6 +229,32 @@ describe("FilesPage 搜索", () => {
     await waitFor(() => expect(screen.queryByText("搜索 “abc”")).not.toBeInTheDocument());
   });
 
+  it.each([
+    ["isComposing", { isComposing: true }],
+    ["keyCode 229", { keyCode: 229 }],
+  ])("搜索框在输入法合成期（%s）按 Enter 不搜索，compositionend 后的普通 Enter 搜索", async (_, init) => {
+    setup((url) => {
+      if (url.includes("search=")) return { hits: [], truncated: false };
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    const input = screen.getByLabelText("搜索文件");
+    const searchCalls = () => mockFetch.mock.calls.filter(([url]) => String(url).includes("search=")).length;
+
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "设置" } });
+    fireEvent.keyDown(input, { key: "Enter", ...init });
+    // 合成期的回车是确认候选：runSearch 未触发，没有请求也没有弹窗。
+    expect(searchCalls()).toBe(0);
+    expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument();
+
+    fireEvent.compositionEnd(input, { data: "设置" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText("搜索 “设置”")).toBeInTheDocument();
+    expect(searchCalls()).toBe(1);
+  });
+
   it("Escape 只由 ModalOverlay 退出，完成前不卸载且不重复关闭", async () => {
     setup((url) => {
       if (url.includes("search=")) return { hits: [], truncated: false };
