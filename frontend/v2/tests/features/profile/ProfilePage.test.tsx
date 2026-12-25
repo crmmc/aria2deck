@@ -898,18 +898,92 @@ describe("ProfilePage 外部访问", () => {
     expect(await screen.findByText("设置 RPC 访问失败: 状态冲突")).toBeInTheDocument();
   });
 
-  it("RPC 首读失败不阻塞页面渲染", async () => {
-    const consoleError = jest.spyOn(console, "error").mockImplementation(() => undefined);
-    setup((url) => {
-      if (url === "/api/v2/credentials/rpc") {
-        return json(500, { error: { code: "internal", message: "后端错误" } });
-      }
-      return RPC_ON;
-    });
+  it.each([
+    ["服务端错误", (): unknown => json(500, { error: { code: "internal", message: "后端错误" } }), "后端错误"],
+    ["网络异常", (): unknown => { throw new TypeError("offline"); }, "网络异常，请检查连接后重试"],
+    ["限流", (): unknown => json(429, { error: { code: "rate_limited", message: "请求过于频繁" } }), "请求过于频繁"],
+    ["无权限", (): unknown => json(403, {}), "没有执行该操作的权限"],
+  ])("RPC 首读失败（%s）不阻塞页面，显示状态未知与真实错误，不展示密钥且不发 PUT", async (_name, respond, message) => {
+    setup((url) => (url === "/api/v2/credentials/rpc" ? respond() : RPC_ON));
     renderPage();
     expect(await screen.findByRole("heading", { name: "用户设置" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "修改密码" })).toBeInTheDocument();
-    consoleError.mockRestore();
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByText("raw-secret-value")).not.toBeInTheDocument();
+    expect(screen.queryByText("RPC 密钥")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeDisabled();
+    expect(mockFetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+  });
+
+  it.each([
+    ["已启用", RPC_ON],
+    ["已停用", RPC_OFF],
+  ])("读取成功后显示「%s」，开关可用且没有重试入口", async (label, data) => {
+    setup(() => data);
+    renderPage();
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    expect(screen.queryByText("状态未知")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+  });
+
+  it("首读失败后重试：请求中清除旧错误并禁用开关，成功后展示真实状态", async () => {
+    let release: (value: unknown) => void = () => undefined;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    setup((_url, init) => {
+      if (init?.method === "PUT") return RPC_ON;
+      reads += 1;
+      return reads === 1 ? json(500, { error: { code: "internal", message: "后端错误" } }) : pending;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("后端错误");
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(reads).toBe(2));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重试" })).toBeDisabled();
+
+    await act(async () => {
+      release(RPC_ON);
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("已启用")).toBeInTheDocument();
+    expect(screen.queryByText("状态未知")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(screen.getByText("raw-secret-value")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeEnabled();
+  });
+
+  it("重试再次失败仍显示状态未知与本次错误，可再次重试并在成功后恢复", async () => {
+    let reads = 0;
+    setup((_url, init) => {
+      if (init?.method === "PUT") return RPC_ON;
+      reads += 1;
+      if (reads === 1) return json(500, { error: { code: "internal", message: "后端错误" } });
+      if (reads === 2) return json(429, { error: { code: "rate_limited", message: "请求过于频繁" } });
+      return RPC_OFF;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("后端错误");
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请求过于频繁");
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("已停用")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeEnabled();
+    expect(reads).toBe(3);
   });
 
   it("复制密钥与地址调用剪贴板，按钮短暂变为「已复制」", async () => {
