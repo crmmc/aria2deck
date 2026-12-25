@@ -17,7 +17,7 @@ import { DiskOrphanPage } from "@/features/storage/DiskOrphanPage";
 import { PublicSharePage } from "@/features/public-share/PublicSharePage";
 
 function RequireAuth({ children }: { children: ReactNode }) {
-  const { user, loading } = useAuth();
+  const { user, loading, error } = useAuth();
   const location = useLocation();
   if (loading) {
     return (
@@ -27,7 +27,8 @@ function RequireAuth({ children }: { children: ReactNode }) {
       </div>
     );
   }
-  if (user === null) {
+  // 初始化的网络/服务器错误交给 AppLayout 的「连接失败 + 重试」分支，只有未认证才跳登录。
+  if (user === null && error === null) {
     return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   }
   return <>{children}</>;

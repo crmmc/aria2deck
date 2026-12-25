@@ -1,5 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { AppRouter } from "@/app/router";
@@ -7,6 +7,14 @@ import type { UserResponse } from "@/shared/api/types";
 
 const mockFetch = jest.fn();
 global.fetch = mockFetch as unknown as typeof fetch;
+
+const UNAUTHENTICATED = { error: { code: "unauthenticated", message: "请先登录" } };
+const SERVER_ERROR = { error: { code: "internal", message: "数据库不可用" } };
+
+function LocationProbe() {
+  const location = useLocation();
+  return <span data-testid="pathname">{location.pathname}</span>;
+}
 
 const ME: UserResponse = {
   status: "active",
@@ -73,9 +81,14 @@ function settingsBody(): Record<string, unknown> {
 }
 
 function renderAt(path: string, me: UserResponse = ME) {
+  return renderWithMe(path, () => json(200, me));
+}
+
+/** 渲染完整 AppProviders + AppRouter，/auth/me 的响应由用例控制，其余后台请求返回空数据。 */
+function renderWithMe(path: string, meRespond: () => unknown) {
   mockFetch.mockReset();
   mockFetch.mockImplementation(async (url: string) => {
-    if (url === "/api/v2/auth/me") return json(200, me);
+    if (url === "/api/v2/auth/me") return meRespond();
     if (url === "/api/v2/public/site-info") {
       return json(200, {
         site_title: "Aria2Deck", ws_reconnect_max_delay_seconds: 30,
@@ -129,6 +142,7 @@ function renderAt(path: string, me: UserResponse = ME) {
   return render(
     <MemoryRouter initialEntries={[path]}>
       <AppProviders>
+        <LocationProbe />
         <AppRouter />
       </AppProviders>
     </MemoryRouter>,
@@ -136,19 +150,10 @@ function renderAt(path: string, me: UserResponse = ME) {
 }
 
 describe("router guards", () => {
-  it("redirects unauthenticated users to /login", async () => {
-    mockFetch.mockReset();
-    mockFetch.mockResolvedValueOnce(json(401, { error: { code: "unauthenticated", message: "请先登录" } }));
-    render(
-      <MemoryRouter initialEntries={["/tasks"]}>
-        <AppProviders>
-          <AppRouter />
-        </AppProviders>
-      </MemoryRouter>,
-    );
-    await waitFor(() => {
-      expect(screen.getByLabelText("用户名")).toBeInTheDocument();
-    });
+  it("redirects unauthenticated users to /login without the connection-failure screen", async () => {
+    renderWithMe("/tasks", () => json(401, UNAUTHENTICATED));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    expect(screen.queryByText("连接失败")).not.toBeInTheDocument();
   });
 
   it("renders tasks page for authenticated users", async () => {
@@ -192,6 +197,80 @@ describe("router guards", () => {
       expect(screen.getByText("公开文件.zip")).toBeInTheDocument();
     });
     expect(screen.queryByLabelText("用户名")).not.toBeInTheDocument(); // 不跳登录。
+  });
+});
+
+describe("auth bootstrap failures", () => {
+  const BOOTSTRAP_FAILURES = [
+    {
+      title: "network error",
+      respond: () => {
+        throw new TypeError("fetch failed");
+      },
+      message: "无法连接服务器，请检查网络连接",
+    },
+    { title: "500", respond: () => json(500, SERVER_ERROR), message: "服务器错误: 数据库不可用" },
+    {
+      title: "429",
+      respond: () => json(429, { error: { code: "rate_limited", message: "请求过于频繁" } }),
+      message: "服务器错误: 请求过于频繁",
+    },
+  ];
+
+  it.each(BOOTSTRAP_FAILURES)("shows the connection-failure screen with retry on $title instead of the login form", async ({ respond, message }) => {
+    renderWithMe("/tasks", respond);
+    expect(await screen.findByText("连接失败")).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("用户名")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/tasks");
+  });
+
+  const RETRY_OUTCOMES = [
+    {
+      title: "recovers to the original page when the retry succeeds",
+      respond: () => json(200, ME),
+      outcome: () => {
+        expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument();
+        expect(screen.getByTestId("pathname").textContent).toBe("/tasks");
+      },
+    },
+    {
+      title: "keeps the failure screen when the retry fails again",
+      respond: () => json(500, SERVER_ERROR),
+      outcome: () => {
+        expect(screen.getByText("连接失败")).toBeInTheDocument();
+        expect(screen.getByText("服务器错误: 数据库不可用")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+        expect(screen.queryByLabelText("用户名")).not.toBeInTheDocument();
+      },
+    },
+  ];
+
+  it.each(RETRY_OUTCOMES)("retry shows loading and then $title", async ({ respond, outcome }) => {
+    let meRespond: () => unknown = () => json(500, SERVER_ERROR);
+    renderWithMe("/tasks", () => meRespond());
+    expect(await screen.findByText("连接失败")).toBeInTheDocument();
+
+    let release: (value: unknown) => void = () => undefined;
+    meRespond = () => new Promise((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.getByText("正在加载")).toBeInTheDocument());
+    expect(screen.queryByText("连接失败")).not.toBeInTheDocument();
+
+    await act(async () => {
+      release(respond());
+    });
+    await waitFor(outcome);
+  });
+
+  it("keeps /login directly reachable when me returns 401", async () => {
+    renderWithMe("/login", () => json(401, UNAUTHENTICATED));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    expect(screen.queryByText("连接失败")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
   });
 });
 
