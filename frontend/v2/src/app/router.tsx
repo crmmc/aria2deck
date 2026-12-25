@@ -28,8 +28,9 @@ function RequireAuth({ children }: { children: ReactNode }) {
     );
   }
   // 初始化的网络/服务器错误交给 AppLayout 的「连接失败 + 重试」分支，只有未认证才跳登录。
+  // from 带上 search，登录后回到原页时文件定位等站内查询参数不丢。
   if (user === null && error === null) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   }
   return <>{children}</>;
 }
