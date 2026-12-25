@@ -247,6 +247,62 @@ describe("公开分享页 · V1 失效与错误卡片", () => {
     expect(screen.getByText(icon)).toBeInTheDocument();
   });
 
+  it.each([
+    ["share_expired", "该分享已失效", "分享链接已过期，请联系分享者重新分享", "⏰"],
+    ["share_exhausted", "下载次数已用完", "该分享的下载次数已达上限", "📊"],
+    ["share_revoked", "该分享已失效", "分享已撤销", "⏰"],
+    ["share_unavailable", "该分享已失效", "分享文件已删除", "⏰"],
+  ])("D18 验密返回 410 %s 时离开提取码表单显示失效卡", async (code, title, hint, icon) => {
+    setup(
+      (url, init) => {
+        if (init?.method === "POST" && url.includes("/verify")) {
+          return json(410, { error: { code, message: hint } });
+        }
+        return info({ has_password: true });
+      },
+      { routeProbe: true },
+    );
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    expect(screen.getByText(icon)).toBeInTheDocument();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.queryByRole("button", { name: "提取文件" })).toBeNull();
+    // 页面内业务结果：仍停在分享路由，不跳登录页。
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+  });
+
+  it("D18 撤销的失效卡提示用后端原因，与过期卡的固定提示可区分", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(410, { error: { code: "share_revoked", message: "分享已撤销" } });
+      }
+      return info({ has_password: true });
+    });
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText("分享已撤销")).toBeInTheDocument();
+    expect(screen.getByText("⏰")).toBeInTheDocument();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.queryByText("分享链接已过期，请联系分享者重新分享")).toBeNull();
+  });
+
+  it("D18 验密返回 403 时停留提取码表单并显示后端原提示，不显示失效卡", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(403, { error: { code: "password_invalid", message: "分享密码错误" } });
+      }
+      return info({ has_password: true });
+    });
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "错的" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText("分享密码错误")).toBeInTheDocument();
+    expect(screen.getByLabelText("提取码")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "提取文件" })).toBeInTheDocument();
+    expect(screen.queryByText("该分享已失效")).toBeNull();
+  });
+
   it.each([404, 500])("%i 显示 V1「访问出错」卡", async (status) => {
     setup(() => json(status, {
       error: { code: status === 404 ? "not_found" : "internal", message: status === 404 ? "分享不存在" : "服务器内部错误" },

@@ -167,6 +167,12 @@ function ShareContent({ code }: { code: string }) {
       }
     } catch (err: unknown) {
       if (!mountedRef.current) return;
+      // 410（过期、次数用尽、撤销、文件已删）与 info / 目录浏览同口径：转失效卡，不留在密码表单。
+      const card = goneCardFor(err);
+      if (card !== null) {
+        setGoneCard(card);
+        return;
+      }
       setPasswordError(errorMessage(err, "密码错误"));
     }
   };
