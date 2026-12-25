@@ -146,7 +146,7 @@ async def aria2_jsonrpc(
         allowed_origins=cors.allowed_origins,
     )
     if request.method == "GET":
-        return Response(status_code=405, headers={"Allow": "POST, OPTIONS"})
+        return Response(status_code=405, headers={**headers, "Allow": "POST, OPTIONS"})
     if request.method == "OPTIONS":
         # 未配置来源时不放行预检。
         return Response(status_code=204 if headers else 403, headers=headers)
