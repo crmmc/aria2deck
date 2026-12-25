@@ -1373,6 +1373,33 @@ describe("FilesPage 目录导航失败保留旧页与页码", () => {
     await screen.findByText("子目录第1页.txt");
   });
 
+  it("进入子目录与面包屑导航各只发一笔第 1 页请求，成功后不闪现旧页", async () => {
+    const urls: string[] = [];
+    const listing = pagedListing(() => false);
+    setup((url) => {
+      if (url.includes("/entries")) urls.push(url);
+      return listing(url);
+    });
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+
+    const pagesSince = (from: number) =>
+      urls.slice(from).map((u) => new URL(u, "http://localhost").searchParams.get("page"));
+    const afterEnter = urls.length;
+    fireEvent.click(screen.getByRole("button", { name: "子目录" }));
+    await screen.findByText("子目录第1页.txt");
+    expect(pagesSince(afterEnter)).toEqual(["1"]);
+    expect(screen.queryByText("素材第1页.txt")).not.toBeInTheDocument();
+
+    const afterSubdir = urls.length;
+    fireEvent.click(screen.getByRole("button", { name: "素材" }));
+    await screen.findByText("素材第1页.txt");
+    expect(pagesSince(afterSubdir)).toEqual(["1"]);
+    expect(screen.queryByText("子目录第1页.txt")).not.toBeInTheDocument();
+  });
+
   it("根目录进入文件夹失败：提示后回到根列表，再进入另一文件夹从第 1 页开始", async () => {
     setup((url) => {
       if (url.startsWith("/api/v2/files?")) {
