@@ -400,7 +400,7 @@ async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.PENDING
     assert job.retry_count == 1
-    assert job.prepared == prepared, "暂态重排本身保留登记，但无归属物理输出必须按 ownership 回收"
+    assert job.prepared is None, "part 已删：登记随重排同事务清空，一次失败只计一次"
     canonical = root / "objects" / f"file-{prepared.digest}"
     assert not canonical.exists(), "complete 失败后不得留下本次新建且无内容对象的 canonical"
     assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
@@ -408,14 +408,9 @@ async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp
     clock.advance(RETRY_DELAYS[0])
     await dispatcher.step_once()
     job = await get_job(database, pack_id)
-    assert job.status is PackStatus.PENDING and job.retry_count == 2
-    assert job.prepared is None, "part 与 canonical 均缺失后清登记，下一轮重新压缩"
-    assert writer.calls == [], "双缺失恢复先重排，不直接写新归档"
-
-    clock.advance(RETRY_DELAYS[1])
-    await dispatcher.step_once()
-    assert (await get_job(database, pack_id)).status is PackStatus.DONE
-    assert len(writer.calls) == 1, "无可用 part/canonical 时才重新压缩一次"
+    assert job.status is PackStatus.DONE
+    assert job.retry_count == 1, "下一轮直接重新压缩完成，不再因双缺失多排一次"
+    assert len(writer.calls) == 1, "恢复安装失败一次、下一轮重压一次"
 
 
 async def test_recovery_completion_failure_reclaims_the_canonical_created_by_this_attempt(
@@ -513,10 +508,6 @@ async def test_v44_tombstoned_output_fails_without_leaving_an_orphan_file(tmp_pa
 
     assert job.status is PackStatus.FAILED
     assert not (root / "objects" / f"file-{digest}").exists(), "本次新建的规范位必须回收，不留无记录引用的孤儿"
-    # B9 统一恢复上限后的中间语义：双计数（F04 修复对象）让最后一次重排发生在
-    # 「part 与规范位都缺失」的恢复分支，终态由该分支的上限结算落 retry_exhausted。
-    # F04 单次计数落地后每轮只消耗一次计数，终态回到进程内 complete_job 失败分支，
-    # 本断言必须恢复为 content_pending_delete（规范 v2-pack-share 的错误矩阵）。
-    assert job.error_code == "retry_exhausted"
+    assert job.error_code == "content_pending_delete"
     assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
     assert not (root / "packs" / f"prepared-{second}.part").exists()

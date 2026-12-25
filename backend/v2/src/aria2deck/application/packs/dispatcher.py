@@ -679,7 +679,9 @@ class PackDispatcher:
                     exc_info=True,
                 )
                 return
-            await self._requeue(job)
+            # part 已删：已登记的 prepared 随之失效，同事务清空，否则下一轮恢复会因
+            # 「part 与规范位都缺失」再排一次，一次真实失败消耗两次 retry_count。
+            await self._requeue(job, discard_prepared=job.prepared is not None)
             return
         await self._settle_permanent_failure(
             job,

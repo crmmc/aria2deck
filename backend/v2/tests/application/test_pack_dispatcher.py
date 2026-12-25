@@ -316,6 +316,19 @@ class QuotaExhaustedRepository(PackRepository):
         raise DomainError(ErrorCode.QUOTA_EXCEEDED, "配额账目不一致")
 
 
+class FailingOnceCompleteRepository(PackRepository):
+    """首次完成结算抛指定异常：模拟 prepared 已登记后的暂态失败。"""
+
+    def __init__(self, connection, failures: list[Exception]) -> None:
+        super().__init__(connection)
+        self._failures = failures
+
+    async def complete_job(self, pack_id: int, *, now_ms: int) -> int:
+        if self._failures:
+            raise self._failures.pop()
+        return await super().complete_job(pack_id, now_ms=now_ms)
+
+
 def make_dispatcher(
     database: SQLiteDatabase,
     clock: FakeClock,
@@ -3210,3 +3223,83 @@ async def test_repeated_resume_settlement_neither_releases_nor_publishes_twice(
         assert await QuotaRepository(uow.connection).get(user_id) == settled
     assert len(events.frames) == published
     assert (await get_job(database, pack_id)).status is PackStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("模拟完成结算暂态失败"),
+        DomainError(ErrorCode.CONTENT_PENDING_DELETE, "产物内容仍在删除中"),
+    ],
+    ids=["oserror", "content_pending_delete"],
+)
+async def test_prepared_transient_failure_counts_once_and_recompresses_next_round(
+    tmp_path: Path, error: Exception
+) -> None:
+    """F04：prepared 已登记后的一次暂态失败只消耗一次 retry_count，part 已删则同事务清空登记。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    failures = [error]
+    writer = RecordingWriter()
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        writer=writer,
+        events=events,
+        repository_factory=lambda uow: FailingOnceCompleteRepository(uow.connection, failures),
+    )
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PENDING
+    assert job.retry_count == 1, "一次真实失败只消耗一次 retry_count"
+    assert job.prepared is None, "part 已删，prepared 必须同事务清空"
+    assert job.reserved_bytes > 0, "暂态失败保留预留"
+    assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
+    assert not {"failed", "done", "cancelled"} & set(_frames_for(events, pack_id)), "暂态重排不发终态帧"
+
+    clock.advance(RETRY_DELAYS[0])
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.DONE
+    assert job.retry_count == 1, "下一轮直接重新压缩完成，不再因双缺失多排一次"
+    assert len(writer.calls) == 2, "失败一次、重压一次"
+
+
+async def test_prepared_transient_failures_still_stop_at_the_retry_cap(tmp_path: Path) -> None:
+    """F04：清空 prepared 不绕过 B9 的统一上限，第 5 次暂态失败后落 retry_exhausted。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    await prepare_output(database, clock, store, user_id, pack_id, first)
+    await _inject_retry_count(database, pack_id, MAX_TRANSIENT_RETRIES - 1)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(
+        database, clock, store, writer=FailingWriter(OSError("磁盘抖动")), events=events
+    )
+
+    await dispatcher._handle_failure(pack_id, OSError("模拟完成结算暂态失败"))
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PENDING
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert job.prepared is None
+
+    clock.advance(RETRY_DELAYS[-1])
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "retry_exhausted"
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert _frames_for(events, pack_id).count("failed") == 1
