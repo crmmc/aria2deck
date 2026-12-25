@@ -29,6 +29,7 @@ import {
   isCurrentVisibleStatus,
   isInFlightStatus,
   mergeTaskSnapshot,
+  recordWsFrameVersion,
   searchTasks,
   sortTasks,
   type LegacySortKey,
@@ -146,20 +147,44 @@ export function TasksPage() {
   }
   const deletedTaskIds = deletedTaskIdsRef.current;
   const tasksRef = useRef<TaskResponse[]>([]);
+  const wsVersionsRef = useRef<Map<number, number> | null>(null);
+  if (wsVersionsRef.current === null) {
+    wsVersionsRef.current = new Map();
+  }
+  const wsVersions = wsVersionsRef.current;
+  const tasksRequestIdRef = useRef(0);
 
   useEffect(() => {
     tasksRef.current = tasks;
   }, [tasks]);
 
+  // 卸载后递增序号，在途的列表响应一律作废。
+  useEffect(() => () => {
+    tasksRequestIdRef.current += 1;
+  }, []);
+
+  // 初始加载、提交后刷新与连接后的权威重读统一走这里：只有最新一次请求可以写状态，
+  // 被更新请求超过或已卸载的响应返回 false，不写状态也不报错。
+  const refreshTasks = useCallback(async () => {
+    const requestId = ++tasksRequestIdRef.current;
+    const isStale = () => requestId !== tasksRequestIdRef.current;
+    let currentTasks: TaskResponse[];
+    try {
+      currentTasks = await fetchTasksAll();
+    } catch (err) {
+      if (isStale()) return false;
+      throw err;
+    }
+    if (isStale()) return false;
+    setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds, wsVersions));
+    return true;
+  }, [deletedTaskIds, wsVersions]);
+
   useEffect(() => {
-    fetchTasksAll()
-      .then((currentTasks) => {
-        setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
-      })
-      .catch((err) => {
-        showToast("加载任务失败: " + (err as Error).message, "error");
-      });
-  }, [showToast, deletedTaskIds]);
+    refreshTasks().catch((err: unknown) => {
+      showToast("加载任务失败: " + (err as Error).message, "error");
+    });
+  }, [refreshTasks, showToast]);
 
   const handleTaskUpdate = useCallback((newTask: TaskResponse) => {
     const taskId = newTask.id;
@@ -181,6 +206,7 @@ export function TasksPage() {
     }
 
     const isVisibleStatus = isCurrentVisibleStatus(newTask.status);
+    recordWsFrameVersion(wsVersions, newTask);
 
     setTasks((prev) => {
       const idx = prev.findIndex((task) => task.id === taskId);
@@ -197,18 +223,12 @@ export function TasksPage() {
       next[idx] = newTask;
       return next;
     });
-  }, [deletedTaskIds, showToast]);
+  }, [deletedTaskIds, showToast, wsVersions]);
 
-  const refreshTasks = useCallback(async () => {
-    const currentTasks = await fetchTasksAll();
-    setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
-  }, [deletedTaskIds]);
-
-  // C28：断线补偿轮询由 V2 hook 内置（5s/隐藏态同频）；页面只提供权威重读。
+  // C28：断线补偿轮询由 V2 hook 内置（5s/隐藏态同频）；页面只提供权威重读，被丢弃的响应返回 false 让补偿继续。
   const pollFallback = useCallback(async () => {
     try {
-      await refreshTasks();
-      return true;
+      return await refreshTasks();
     } catch {
       return false;
     }
@@ -227,15 +247,11 @@ export function TasksPage() {
   useEffect(() => {
     if (!connected) return;
     // 连上即权威重读一次（对齐 归档参考 onConnected 语义）。
-    fetchTasksAll()
-      .then((currentTasks) => {
-        setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
-      })
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : "未知错误";
-        showToast(`同步任务状态失败: ${message}`, "warning");
-      });
-  }, [connected, showToast, deletedTaskIds]);
+    refreshTasks().catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : "未知错误";
+      showToast(`同步任务状态失败: ${message}`, "warning");
+    });
+  }, [connected, refreshTasks, showToast]);
 
   const refreshAfterSubmit = useCallback(async () => {
     try {

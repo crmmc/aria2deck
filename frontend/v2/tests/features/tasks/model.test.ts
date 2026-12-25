@@ -4,6 +4,7 @@ import {
   isInFlightStatus,
   mergeTaskSnapshot,
   progressOf,
+  recordWsFrameVersion,
   searchTasks,
   sortTasks,
 } from "@/features/tasks/model";
@@ -33,6 +34,8 @@ function task(overrides: Partial<TaskResponse> & { id: number }): TaskResponse {
     ...overrides,
   };
 }
+
+const NO_WS_VERSIONS: ReadonlyMap<number, number> = new Map();
 
 describe("isCurrentVisibleStatus（任务页可见性：仅管线状态，终态一律移除）", () => {
   it.each<[TaskStatus, boolean]>([
@@ -126,6 +129,7 @@ describe("mergeTaskSnapshot", () => {
     local: TaskResponse[];
     snapshot: TaskResponse[];
     deleted: number[];
+    wsVersions?: Array<[number, number]>;
     expectedIds: number[];
     expectedSpeeds: number[];
   }> = [
@@ -177,11 +181,113 @@ describe("mergeTaskSnapshot", () => {
       expectedIds: [2],
       expectedSpeeds: [10],
     },
+    {
+      name: "mergeTaskSnapshot 本地不存在的任务：快照版本早于 WS 终态版本时丢弃",
+      local: [],
+      snapshot: [task({ id: 1, download_speed: 10, updated_at_ms: 100 })],
+      deleted: [],
+      wsVersions: [[1, 500]],
+      expectedIds: [],
+      expectedSpeeds: [],
+    },
+    {
+      name: "mergeTaskSnapshot 本地不存在的任务：快照版本等于 WS 终态版本时丢弃",
+      local: [],
+      snapshot: [task({ id: 1, download_speed: 10, updated_at_ms: 500 })],
+      deleted: [],
+      wsVersions: [[1, 500]],
+      expectedIds: [],
+      expectedSpeeds: [],
+    },
+    {
+      name: "mergeTaskSnapshot 本地不存在的任务：快照版本晚于 WS 终态版本时保留",
+      local: [],
+      snapshot: [task({ id: 1, download_speed: 10, updated_at_ms: 501 })],
+      deleted: [],
+      wsVersions: [[1, 500]],
+      expectedIds: [1],
+      expectedSpeeds: [10],
+    },
+    {
+      name: "mergeTaskSnapshot WS 版本只遮挡对应任务，不影响同批其它任务",
+      local: [],
+      snapshot: [task({ id: 1, updated_at_ms: 100 }), task({ id: 2, updated_at_ms: 100 })],
+      deleted: [],
+      wsVersions: [[1, 500]],
+      expectedIds: [2],
+      expectedSpeeds: [0],
+    },
+    {
+      name: "mergeTaskSnapshot 本地存在的任务按 updated_at_ms 合并，不受 WS 版本遮挡",
+      local: [task({ id: 1, download_speed: 10, updated_at_ms: 600 })],
+      snapshot: [task({ id: 1, download_speed: 0, updated_at_ms: 300 })],
+      deleted: [],
+      wsVersions: [[1, 500]],
+      expectedIds: [1],
+      expectedSpeeds: [10],
+    },
   ];
 
-  it.each(table)("$name", ({ local, snapshot, deleted, expectedIds, expectedSpeeds }) => {
-    const merged = mergeTaskSnapshot(local, snapshot, new Set(deleted));
+  it.each(table)("$name", ({ local, snapshot, deleted, wsVersions, expectedIds, expectedSpeeds }) => {
+    const merged = mergeTaskSnapshot(
+      local,
+      snapshot,
+      new Set(deleted),
+      wsVersions === undefined ? NO_WS_VERSIONS : new Map(wsVersions),
+    );
     expect(merged.map((item) => item.id)).toEqual(expectedIds);
     expect(merged.map((item) => item.download_speed)).toEqual(expectedSpeeds);
+  });
+});
+
+describe("recordWsFrameVersion（WS 帧版本表：终态记录、较新可见帧清除）", () => {
+  const table: Array<{
+    name: string;
+    before: Array<[number, number]>;
+    frame: Partial<TaskResponse> & { id: number };
+    after: Array<[number, number]>;
+  }> = [
+    {
+      name: "终态帧记录任务版本",
+      before: [],
+      frame: { id: 1, status: "completed", updated_at_ms: 500 },
+      after: [[1, 500]],
+    },
+    {
+      name: "终态帧版本更旧时不回退已记录版本",
+      before: [[1, 500]],
+      frame: { id: 1, status: "failed", updated_at_ms: 400 },
+      after: [[1, 500]],
+    },
+    {
+      name: "终态帧版本更新时覆盖已记录版本",
+      before: [[1, 500]],
+      frame: { id: 1, status: "cancelled", updated_at_ms: 700 },
+      after: [[1, 700]],
+    },
+    {
+      name: "较新可见帧清除该任务的版本记录",
+      before: [[1, 500], [2, 300]],
+      frame: { id: 1, status: "active", updated_at_ms: 600 },
+      after: [[2, 300]],
+    },
+    {
+      name: "可见帧版本不晚于记录时保留版本记录",
+      before: [[1, 500]],
+      frame: { id: 1, status: "paused", updated_at_ms: 500 },
+      after: [[1, 500]],
+    },
+    {
+      name: "无记录的可见帧不新增记录",
+      before: [[2, 300]],
+      frame: { id: 1, status: "active", updated_at_ms: 600 },
+      after: [[2, 300]],
+    },
+  ];
+
+  it.each(table)("$name", ({ before, frame, after }) => {
+    const versions = new Map(before);
+    recordWsFrameVersion(versions, task(frame));
+    expect([...versions.entries()]).toEqual(after);
   });
 });
