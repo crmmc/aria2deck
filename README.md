@@ -61,7 +61,6 @@
 git clone https://github.com/crmmc/aria2deck.git
 cd aria2deck
 export ARIA2DECK_ARIA2_RPC_SECRET="$(openssl rand -hex 32)"
-export ARIA2DECK_SHARE_JWT_SECRET="$(openssl rand -hex 32)"
 export ARIA2DECK_CREDENTIAL_PEPPER="$(openssl rand -hex 32)"
 read -rsp "初始管理员密码（至少 16 个字符）: " ARIA2DECK_INITIAL_ADMIN_PASSWORD
 export ARIA2DECK_INITIAL_ADMIN_PASSWORD
@@ -71,7 +70,7 @@ make docker-up
 
 浏览器打开 `http://localhost`，使用账号 `admin` 和上面设置的初始密码登录。已有管理员的升级部署可省略 `ARIA2DECK_INITIAL_ADMIN_PASSWORD`。
 
-以上三个 secret 中，`ARIA2DECK_ARIA2_RPC_SECRET`、`ARIA2DECK_SHARE_JWT_SECRET`、`ARIA2DECK_CREDENTIAL_PEPPER` 缺失时 Compose 会直接拒绝启动；后两个必须各自至少 32 字节且互不相同，否则后端启动即报配置错误。
+以上两个 secret 中，`ARIA2DECK_ARIA2_RPC_SECRET` 与 `ARIA2DECK_CREDENTIAL_PEPPER` 缺失时 Compose 会直接拒绝启动；`ARIA2DECK_CREDENTIAL_PEPPER` 至少 32 字节，否则后端启动即报配置错误。
 
 ### 独立 Docker 运行
 
@@ -84,7 +83,6 @@ docker run -d \
   -e ARIA2DECK_HOST=127.0.0.1 \
   -e ARIA2DECK_ARIA2_RPC_URL=http://127.0.0.1:6800/jsonrpc \
   -e ARIA2DECK_ARIA2_RPC_SECRET \
-  -e ARIA2DECK_SHARE_JWT_SECRET \
   -e ARIA2DECK_CREDENTIAL_PEPPER \
   -e ARIA2DECK_INITIAL_ADMIN_PASSWORD \
   -e ARIA2DECK_DOWNLOAD_DIR=/Downloads/aria2deck \
@@ -246,10 +244,9 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_DOMAIN` | TLS 域名，开启 TLS 时必填 | - |
 | `ARIA2DECK_TLS_CERT_FILE` | 宿主机证书绝对路径，开启 TLS 时必填 | - |
 | `ARIA2DECK_TLS_KEY_FILE` | 宿主机私钥绝对路径，开启 TLS 时必填 | - |
-| `ARIA2DECK_SHARE_JWT_SECRET` | 分享链接与短时访问令牌签名密钥，非调试模式必填，至少 32 字节 | - |
-| `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节且不能与分享密钥相同 | - |
+| `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节 | - |
 | `ARIA2DECK_INITIAL_ADMIN_PASSWORD` | 首次创建管理员时使用，至少 16 个字符 | - |
-| `ARIA2DECK_DEBUG` | 调试模式：允许不配分享/凭证密钥、Cookie 关闭 Secure、首次启动不强制初始管理员密码；生产必须保持 `false` | `false` |
+| `ARIA2DECK_DEBUG` | 调试模式：允许不配凭证密钥、Cookie 关闭 Secure、首次启动不强制初始管理员密码；生产必须保持 `false` | `false` |
 | `ARIA2C_RPC_ALLOW_ALL_ORIGINS` | 允许任意来源跨域访问 `/aria2/jsonrpc`（AriaNg、Motrix 等前端部署在其他域名时需要）；RPC 密钥认证仍必需，响应不带 Cookie 凭据 | `false` |
 | `ARIA2C_RPC_ALLOWED_ORIGINS` | 额外允许的 RPC 跨域来源，逗号分隔精确匹配 | - |
 
@@ -282,10 +279,10 @@ Docker 部署时需要挂载两个目录：
 <details>
 <summary><strong>安全建议</strong></summary>
 
-- 三个 secret 使用强随机且**互不相同**的值。`ARIA2DECK_SHARE_JWT_SECRET` 只签分享与内部短时令牌；`ARIA2DECK_CREDENTIAL_PEPPER` 只保护 API Token 与用户 RPC Secret 摘要，二者共用会被配置校验拒绝。
+- 两个 secret 使用强随机值。`ARIA2DECK_CREDENTIAL_PEPPER` 只保护 API Token 与用户 RPC Secret 摘要。
 - 轮换 `ARIA2DECK_CREDENTIAL_PEPPER` 后，旧 API Token / RPC Secret 摘要无法再验证。正确做法：
   1. 备份数据库
-  2. 配置新的 `ARIA2DECK_SHARE_JWT_SECRET` 与 `ARIA2DECK_CREDENTIAL_PEPPER`（各至少 32 字节、互不相同）
+  2. 配置新的 `ARIA2DECK_CREDENTIAL_PEPPER`（至少 32 字节）。旧 `data/.deploy/credentials.env` 中的 `ARIA2DECK_SHARE_JWT_SECRET` 行会被忽略，可保留也可手工删除
   3. 启动服务后，管理员在「系统设置 → 安全与限流」点击作废全部 API Token / RPC Secret
   4. 通知用户重新启用外部访问以获取新的 RPC Secret
 - Compose 默认通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。

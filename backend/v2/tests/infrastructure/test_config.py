@@ -47,36 +47,46 @@ def test_nginx_locations_file_is_an_internal_deployment_setting(tmp_path: Path) 
     assert settings.nginx_locations_file == path
 
 
-def test_production_configuration_requires_long_distinct_secrets(tmp_path: Path) -> None:
+def test_production_starts_with_pepper_only(tmp_path: Path) -> None:
+    pepper = "test-pepper-key-" + "p" * 24
     env = environment(tmp_path) | {
         "ARIA2DECK_DEBUG": "false",
-        "ARIA2DECK_SHARE_JWT_SECRET": "test-share-key-" + "s" * 24,
-        "ARIA2DECK_CREDENTIAL_PEPPER": "test-pepper-key-" + "p" * 24,
+        "ARIA2DECK_CREDENTIAL_PEPPER": pepper,
         "ARIA2DECK_INITIAL_ADMIN_PASSWORD": "test-initial-admin-password",
     }
     settings = Settings.from_env(env)
     assert not settings.debug
-    assert "test-share-key-" not in repr(settings)
-    assert "test-pepper-key-" not in repr(settings)
+    assert settings.credential_pepper == pepper
+    assert pepper not in repr(settings)
     assert "test-initial" not in repr(settings)
 
 
-@pytest.mark.parametrize("mode", ["missing", "short", "same"])
-def test_production_configuration_fails_closed(tmp_path: Path, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["missing", "short"])
+def test_missing_or_short_pepper_is_rejected_in_production(tmp_path: Path, mode: str) -> None:
     env = environment(tmp_path) | {"ARIA2DECK_DEBUG": "false"}
-    if mode != "missing":
-        env["ARIA2DECK_SHARE_JWT_SECRET"] = (
-            "short" if mode == "short" else "same-test-value-" + "x" * 20
-        )
-        env["ARIA2DECK_CREDENTIAL_PEPPER"] = (
-            "also-short" if mode == "short" else env["ARIA2DECK_SHARE_JWT_SECRET"]
-        )
+    if mode == "short":
+        env["ARIA2DECK_CREDENTIAL_PEPPER"] = "short"
     else:
         env["SHARE_JWT_SECRET"] = "legacy-secret-must-not-be-used" + "s" * 16
         env["CREDENTIAL_PEPPER"] = "legacy-pepper-must-not-be-used" + "p" * 16
     with pytest.raises(DomainError) as caught:
         Settings.from_env(env)
     assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    assert "凭证密钥" in str(caught.value)
+
+
+@pytest.mark.parametrize("leftover", ["short", "test-pepper-key-" + "p" * 24])
+def test_share_secret_env_is_ignored(tmp_path: Path, leftover: str) -> None:
+    """旧部署残留的分享密钥变量不参与校验：过短或与 pepper 相同都不报错，也不会被读进 Settings。"""
+    pepper = "test-pepper-key-" + "p" * 24
+    env = environment(tmp_path) | {
+        "ARIA2DECK_DEBUG": "false",
+        "ARIA2DECK_CREDENTIAL_PEPPER": pepper,
+        "ARIA2DECK_SHARE_JWT_SECRET": leftover,
+    }
+    settings = Settings.from_env(env)
+    assert settings.credential_pepper == pepper
+    assert not hasattr(settings, "share_jwt_secret")
 
 
 @pytest.mark.parametrize("value", ["", "   "])

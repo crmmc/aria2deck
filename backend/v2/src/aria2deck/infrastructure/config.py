@@ -34,7 +34,6 @@ class Settings:
     internal_base_url: str = "http://127.0.0.1:8001"
     nginx_locations_file: Path | None = None
     aria2_rpc_secret: str | None = field(default=None, repr=False)
-    share_jwt_secret: str | None = field(default=None, repr=False)
     credential_pepper: str | None = field(default=None, repr=False)
     initial_admin_password: str | None = field(default=None, repr=False)
     session_ttl_seconds: int = 43200
@@ -71,16 +70,12 @@ class Settings:
         if static_value is not None and not static_value.strip():
             raise DomainError(ErrorCode.CONFIGURATION_INVALID, "静态站点目录不能为空")
         debug = env.get("ARIA2DECK_DEBUG", "false").lower() == "true"
-        share_secret = env.get("ARIA2DECK_SHARE_JWT_SECRET")
         pepper = env.get("ARIA2DECK_CREDENTIAL_PEPPER")
-        if not debug:
-            if share_secret is None or pepper is None or len(share_secret) < 32 or len(pepper) < 32:
-                raise DomainError(
-                    ErrorCode.CONFIGURATION_INVALID,
-                    "生产环境必须配置至少 32 字节的分享密钥和凭证密钥",
-                )
-            if share_secret == pepper:
-                raise DomainError(ErrorCode.CONFIGURATION_INVALID, "分享密钥和凭证密钥不能相同")
+        if not debug and (pepper is None or len(pepper) < 32):
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID,
+                "生产环境必须配置至少 32 字节的凭证密钥",
+            )
         aria2_rpc_url = env.get(
             "ARIA2DECK_ARIA2_RPC_URL", "http://127.0.0.1:6800/jsonrpc"
         )
@@ -129,7 +124,6 @@ class Settings:
                 else None
             ),
             aria2_rpc_secret=aria2_rpc_secret,
-            share_jwt_secret=share_secret,
             credential_pepper=pepper,
             initial_admin_password=_initial_password(env),
             rpc_allow_all_origins=env.get("ARIA2C_RPC_ALLOW_ALL_ORIGINS", "").strip().lower()

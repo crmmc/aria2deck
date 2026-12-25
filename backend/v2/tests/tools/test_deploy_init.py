@@ -57,7 +57,7 @@ def test_automatic_credentials_survive_concurrent_up_and_restart(
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda _: compose.main("up", []), range(2)))
     assert len(attempts) == 2 and attempts[0] == attempts[1]
-    assert len(set(attempts[0])) == 3
+    assert len(set(attempts[0])) == 2
     assert all(len(value) == 64 for value in attempts[0])
     assert len(passwords) == 1 and len(passwords[0]) >= 24
     assert stat.S_IMODE(compose.SAVED.parent.stat().st_mode) == 0o700
@@ -158,7 +158,7 @@ def test_compose_env_files_and_manual_override_are_not_persisted(
     manual = {
         compose.RPC: rpc,
         compose.PASSWORD: password,
-        compose.SHARE: None,
+        compose.PEPPER: None,
         "ARIA2DECK_TLS_ENABLED": "true",
         "ARIA2DECK_HTTPS_PORT": "8443",
     }
@@ -178,8 +178,8 @@ def test_compose_env_files_and_manual_override_are_not_persisted(
     assert not compose.PENDING.exists()
     output = capsys.readouterr().out
     assert password not in output and rpc not in output
-    override = {compose.RPC: rpc, compose.SHARE: "explicit" * 5}
-    assert compose.prepare("down", override)[compose.SHARE] == override[compose.SHARE]
+    override = {compose.RPC: rpc, compose.PEPPER: "explicit" * 5}
+    assert compose.prepare("down", override)[compose.PEPPER] == override[compose.PEPPER]
     assert compose.SAVED.read_text() == saved
     with pytest.raises(SystemExit, match=compose.RPC):
         compose.prepare("up", {})
@@ -190,8 +190,7 @@ def test_compose_env_files_and_manual_override_are_not_persisted(
     [
         ({}, "交互终端"),
         ({compose.PASSWORD: "short"}, "16 位"),
-        ({compose.SHARE: "short"}, "32 位"),
-        ({compose.SHARE: "x" * 32, compose.PEPPER: "x" * 32}, "互不相同"),
+        ({compose.PEPPER: "short"}, "32 位"),
         ({compose.RPC: "x" * 4097}, "长度无效"),
     ],
 )
@@ -220,6 +219,37 @@ def test_private_files_must_be_safe_and_well_formed(monkeypatch: pytest.MonkeyPa
     compose.SAVED.parent.chmod(0o750)
     with pytest.raises(SystemExit, match="0700"):
         compose.prepare("up", {})
+
+
+def test_legacy_share_line_is_ignored_and_file_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    rpc, pepper = "a" * 64, "b" * 64
+    compose.save_private(
+        compose.SAVED,
+        f"{compose.RPC}={rpc}\n{compose.LEGACY_IGNORED[0]}={'c' * 64}\n{compose.PEPPER}={pepper}\n",
+    )
+    before = compose.SAVED.read_bytes()
+    keys = compose.prepare("up", {})
+    assert compose.SAVED.read_bytes() == before
+    assert keys == {compose.RPC: rpc, compose.PEPPER: pepper, "ARIA2DECK_GATEWAY_PORT": "80"}
+
+
+def test_first_deploy_writes_only_generated_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    keys = compose.prepare("up", {})
+    assert compose.SAVED.read_text() == "".join(f"{name}={keys[name]}\n" for name in compose.KEYS)
+
+
+def test_unknown_saved_field_is_rejected() -> None:
+    content = (
+        f"{compose.RPC}={'a' * 64}\n"
+        f"{compose.LEGACY_IGNORED[0]}={'b' * 64}\n"
+        f"ARIA2DECK_UNKNOWN={'c' * 64}\n"
+    )
+    compose.save_private(compose.SAVED, content)
+    with pytest.raises(SystemExit, match="自动配置无效"):
+        compose.prepare("up", {})
+    assert compose.SAVED.read_text() == content
 
 
 def test_empty_env_reuses_previously_generated_keys() -> None:
