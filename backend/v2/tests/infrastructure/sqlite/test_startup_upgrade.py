@@ -119,11 +119,12 @@ def new_index_names(path: Path) -> list[str]:
 
 
 def index_count(path: Path, table: str, name: str) -> int:
-    return len([row for row in query(path, f"PRAGMA index_list({table})") if str(row[1]) == name])  # noqa: S608
+    return len(query(path, "SELECT 1 FROM pragma_index_list(?) WHERE name = ?", (table, name)))
 
 
 def column_names(path: Path, table: str) -> list[str]:
-    return [str(row[1]) for row in query(path, f"PRAGMA table_info({table})")]  # noqa: S608
+    names = query(path, "SELECT name FROM pragma_table_info(?) ORDER BY cid", (table,))
+    return [str(name) for (name,) in names]
 
 
 def version_of(path: Path) -> tuple[int, int]:
@@ -185,20 +186,17 @@ async def make_version(path: Path, version: tuple[int, int]) -> Path:
     真实的两列版本，而不是被列缺失压成 0 的假值。
     """
     await make_schema_7(path)
+    # 版本号来自参数化用例，走绑定参数。
+    execute(path, "UPDATE schema_meta SET schema_version = ?, schema_minor = ?", parameters=version)
     statements = [
         f"DROP INDEX IF EXISTS {TOMBSTONED_INDEX}",
         f"DROP INDEX IF EXISTS {USERS_INDEX}",
         # 新列只属于 (7,0)：退回更低版本时必须一起删掉，否则夹具不是真实的旧结构。
         f"ALTER TABLE app_settings DROP COLUMN {THREADS_COLUMN}",
-        # 版本号来自本文件的参数化用例，值都是整数常量。
-        f"UPDATE schema_meta SET schema_version = {int(version[0])}",  # noqa: S608
     ]
     if version[1] == 0:
+        # 没有 minor 列的旧库按产品语义读回 minor 0，所以删列即可，不必再写 minor。
         statements.append("ALTER TABLE schema_meta DROP COLUMN schema_minor")
-    else:
-        statements.append(
-            f"UPDATE schema_meta SET schema_minor = {int(version[1])}"  # noqa: S608
-        )
     execute(path, *statements)
     return path
 
@@ -822,6 +820,9 @@ def _integrity_stub(monkeypatch: pytest.MonkeyPatch, problems: tuple[str, ...]) 
             if statement == "PRAGMA integrity_check":
                 return _StubResult()
             return await self._inner.exec_driver_sql(statement, parameters)
+
+        async def execute(self, statement: object, parameters: object = None) -> object:
+            return await self._inner.execute(statement, parameters)
 
     real_disposable = upgrade_module._disposable
 

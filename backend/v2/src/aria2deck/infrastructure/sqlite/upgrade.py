@@ -15,8 +15,8 @@
 真正要动库、或调用方明确要求时才执行。
 
 每一步的结构改动、版本写入与 `PRAGMA foreign_key_check` 在同一个 `BEGIN IMMEDIATE`
-事务里提交，异常整体回滚；每条 DDL 都幂等（`CREATE INDEX IF NOT EXISTS`、`PRAGMA
-table_info` 守卫的 `ADD COLUMN`）。因此任一步骤失败或进程中断后重新启动，只会重做该步骤。
+事务里提交，异常整体回滚；每条 DDL 都幂等（`CREATE INDEX IF NOT EXISTS`、`pragma_table_info`
+守卫的 `ADD COLUMN`）。因此任一步骤失败或进程中断后重新启动，只会重做该步骤。
 
 每次读版本、检查、执行步骤与校验都用一次性 `SQLiteDatabase`（见 `_disposable`），交出事务
 后立即 dispose：连接级 PRAGMA 与临时状态不会经调用方连接池泄漏给运行期请求。
@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -139,9 +140,11 @@ def index_statement_if_not_exists(name: str) -> str:
 
 
 async def _column_exists(connection: AsyncConnection, table: str, column: str) -> bool:
-    """表名与列名都是内部常量，不来自请求或数据库文本。"""
-    rows = (await connection.exec_driver_sql(f"PRAGMA table_info({table})")).all()
-    return any(str(row[1]) == column for row in rows)
+    """表名走绑定参数：`PRAGMA table_info(...)` 语句形式不接受参数，表值函数形式可以。"""
+    names = await connection.execute(
+        text("SELECT name FROM pragma_table_info(:table_name)"), {"table_name": table}
+    )
+    return column in names.scalars().all()
 
 
 async def _execute(
@@ -165,8 +168,8 @@ async def _add_schema_minor_column(connection: AsyncConnection) -> None:
     await _execute(
         connection,
         f"为 {_SCHEMA_META} 增加 {_SCHEMA_MINOR_COLUMN} 列",
-        f"ALTER TABLE {_SCHEMA_META} "  # noqa: S608  # 表名与列名来自内部常量
-        f"ADD COLUMN {_SCHEMA_MINOR_COLUMN} INTEGER DEFAULT 0 NOT NULL",
+        "ALTER TABLE schema_meta "
+        "ADD COLUMN schema_minor INTEGER DEFAULT 0 NOT NULL",
     )
 
 
@@ -181,8 +184,8 @@ async def _add_pack_compression_threads_column(connection: AsyncConnection) -> N
         await _execute(
             connection,
             f"为 {_APP_SETTINGS} 增加 {_PACK_COMPRESSION_THREADS_COLUMN} 列",
-            f"ALTER TABLE {_APP_SETTINGS} "  # noqa: S608  # 表名与列名来自内部常量
-            f"ADD COLUMN {_PACK_COMPRESSION_THREADS_COLUMN} INTEGER DEFAULT 0 NOT NULL",
+            "ALTER TABLE app_settings "
+            "ADD COLUMN pack_compression_threads INTEGER DEFAULT 0 NOT NULL",
         )
     # 旧契约不区分格式，允许 (zip, 10..22) 落库；新的领域校验按格式卡上限，这种组合会让
     # 应用启动即失败且无法经 API 修正。这里把非法组合钳到 zlib 上限，幂等可重放；
@@ -190,7 +193,7 @@ async def _add_pack_compression_threads_column(connection: AsyncConnection) -> N
     await _execute(
         connection,
         f"把 {_APP_SETTINGS} 的 zip 打包压缩等级钳制到 {_MAX_ZIP_COMPRESSION_LEVEL}",
-        f"UPDATE {_APP_SETTINGS} SET pack_compression_level = :level"  # noqa: S608
+        "UPDATE app_settings SET pack_compression_level = :level"
         " WHERE pack_format = :format AND pack_compression_level > :level",
         {"level": _MAX_ZIP_COMPRESSION_LEVEL, "format": "zip"},
     )
@@ -202,15 +205,18 @@ async def _add_share_members(connection: AsyncConnection) -> None:
     )
     if existing.scalar() is not None:
         return
-    columns = (
-        "id, code, owner_id, user_file_id, file_name, file_size, file_kind, content_key, "
-        "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
-        "created_at_ms, last_accessed_at_ms"
-    )
     for operation, statement in (
         ("暂存旧分享表", "ALTER TABLE share_links RENAME TO share_links_v7"),
         ("创建分享链接表", create_table_statement("share_links")),
-        ("复制现有分享记录", f"INSERT INTO share_links ({columns}) SELECT {columns} FROM share_links_v7"),  # noqa: S608
+        (
+            "复制现有分享记录",
+            "INSERT INTO share_links (id, code, owner_id, user_file_id, file_name, file_size, "
+            "file_kind, content_key, password_hash, expires_at_ms, max_downloads, "
+            "download_count, revoked_at_ms, created_at_ms, last_accessed_at_ms) "
+            "SELECT id, code, owner_id, user_file_id, file_name, file_size, file_kind, "
+            "content_key, password_hash, expires_at_ms, max_downloads, download_count, "
+            "revoked_at_ms, created_at_ms, last_accessed_at_ms FROM share_links_v7",
+        ),
         ("移除旧分享表", "DROP TABLE share_links_v7"),
         ("重建旧分享索引", index_statement("ix_share_links_active_file")),
         ("重建下载计数触发器", SHARE_DOWNLOAD_COUNT_TRIGGER),
@@ -225,7 +231,7 @@ async def _update_bt_stop_timeout_default(connection: AsyncConnection) -> None:
     await _execute(
         connection,
         f"把 {_APP_SETTINGS} 的 BT 停止超时旧默认值改为两天",
-        f"UPDATE {_APP_SETTINGS} SET aria2_bt_stop_timeout_seconds = :new"  # noqa: S608
+        "UPDATE app_settings SET aria2_bt_stop_timeout_seconds = :new"
         " WHERE aria2_bt_stop_timeout_seconds = :old",
         {"new": 172800, "old": 300},
     )
@@ -275,8 +281,12 @@ def _version_integer(value: object, column: str) -> int:
 
 async def _read_version(connection: AsyncConnection) -> tuple[int, int]:
     has_minor = await _column_exists(connection, _SCHEMA_META, _SCHEMA_MINOR_COLUMN)
-    minor_expression = _SCHEMA_MINOR_COLUMN if has_minor else "0"
-    statement = f"SELECT schema_version, {minor_expression} FROM schema_meta WHERE id = 1"  # noqa: S608  # 内部常量
+    # 旧库没有 schema_minor 列：按列是否存在选一条静态语句，缺失时 minor 视为 0。
+    statement = (
+        "SELECT schema_version, schema_minor FROM schema_meta WHERE id = 1"
+        if has_minor
+        else "SELECT schema_version, 0 FROM schema_meta WHERE id = 1"
+    )
     try:
         row = (await connection.exec_driver_sql(statement)).first()
     except SQLAlchemyError as error:
