@@ -376,7 +376,7 @@ class AccountService:
                 actor_role=principal.user.role,
                 current_is_admin=user.is_admin,
                 new_is_admin=new_is_admin,
-                admin_count=await repository.count_admins(),
+                admin_count=await repository.count_active_admins(),
             )
             quota = await repository.get_quota(user.id)
             new_quota_bytes = int(cast(int, changes.get("quota_bytes", user.quota_bytes)))
@@ -504,7 +504,7 @@ class AccountService:
                 target_id=user.id,
                 actor_role=principal.user.role,
                 target_is_admin=user.is_admin,
-                admin_count=await repository.count_admins(),
+                admin_count=await repository.count_active_admins(),
             )
             await repository.mark_pending_delete(user_id=user.id, now_ms=self.clock_ms())
         self._publish_revocation(

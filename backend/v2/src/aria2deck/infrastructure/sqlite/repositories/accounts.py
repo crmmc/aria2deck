@@ -86,12 +86,6 @@ class AccountRepository:
     async def count_users(self) -> int:
         return int((await self.connection.execute(select(func.count(users.c.id)))).scalar_one())
 
-    async def count_admins(self) -> int:
-        result = await self.connection.execute(
-            select(func.count(users.c.id)).where(users.c.is_admin.is_(True))
-        )
-        return int(result.scalar_one())
-
     async def count_active_admins(self) -> int:
         result = await self.connection.execute(
             select(func.count(users.c.id))

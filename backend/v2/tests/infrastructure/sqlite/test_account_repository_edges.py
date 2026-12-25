@@ -213,8 +213,6 @@ async def test_status_round_trip_and_active_admin_counting(database: SQLiteDatab
             quota_bytes=100,
             now_ms=5,
         )
-        assert await repository.count_admins() == 2
         assert await repository.count_active_admins() == 2
         await repository.mark_pending_delete(user_id=second, now_ms=6)
-        assert await repository.count_admins() == 2
         assert await repository.count_active_admins() == 1
