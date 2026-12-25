@@ -121,6 +121,12 @@ export function FilterPopover({
     };
   }, [trigger]);
 
+  // 打开即把焦点放到浮层根节点，键盘用户不必穿过背后的页面；Tab 从根节点进入浮层内第一个控件，不做焦点陷阱。
+  // 只在挂载时聚焦一次，之后条件变化不把焦点从用户正在操作的控件上拉走。
+  useEffect(() => {
+    rootRef.current?.focus();
+  }, []);
+
   const updateRow = (index: number, patch: Partial<FilterCondition>) => {
     onChange(conditions.map((condition, i) => (i === index ? { ...condition, ...patch } : condition)));
   };
@@ -160,6 +166,7 @@ export function FilterPopover({
       className={closing ? "pack-pop filter-pop is-closing" : "pack-pop filter-pop is-open"}
       role="dialog"
       aria-label="筛选"
+      tabIndex={-1}
     >
       <div className="filter-head">
         <span className="font-medium text-sm">按条件筛选</span>

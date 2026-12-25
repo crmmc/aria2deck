@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { renderToString } from "react-dom/server";
 
@@ -509,6 +510,66 @@ describe("PackRecordsPopover 关闭与焦点", () => {
       />,
     );
     expect(html).toBe("");
+  });
+});
+
+describe("PackRecordsPopover 初始焦点", () => {
+  it("F10 鼠标打开后焦点在浮层根节点，Tab 进入第一个控件，Escape 后回到入口", async () => {
+    const user = userEvent.setup();
+    mockFetch.mockResolvedValue(json(200, listEnvelope([pack()])));
+    renderEntry();
+    const entry = await screen.findByRole("button", { name: /打包记录/ });
+    await user.click(entry);
+    const popover = await screen.findByRole("dialog", { name: "打包记录" });
+    expect(popover).toHaveAttribute("tabindex", "-1");
+    expect(popover).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "下载 archive.zip" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "打包记录" })).not.toBeInTheDocument());
+    expect(entry).toHaveFocus();
+  });
+
+  it("F10 键盘打开后焦点同样进入浮层根节点", async () => {
+    const user = userEvent.setup();
+    mockFetch.mockResolvedValue(json(200, listEnvelope([])));
+    renderEntry();
+    const entry = await screen.findByRole("button", { name: /打包记录/ });
+    entry.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog", { name: "打包记录" })).toHaveFocus();
+    expect(await screen.findByText("还没有打包记录")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+  });
+
+  it("F10 从加载中切换到列表时焦点仍在根节点", async () => {
+    let resolveFetch: ((value: unknown) => void) | undefined;
+    mockFetch.mockReturnValue(new Promise((resolve) => { resolveFetch = resolve; }));
+    renderEntry();
+    await openPopover();
+    expect(screen.getByRole("status", { name: "" })).toHaveTextContent("正在读取打包记录...");
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+    await act(async () => {
+      resolveFetch?.(json(200, listEnvelope([pack()])));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("archive.zip")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+  });
+
+  it("F10 空列表与加载失败状态下焦点同样在根节点", async () => {
+    mockFetch.mockResolvedValueOnce(json(200, listEnvelope([])));
+    const first = renderEntry();
+    await openPopover();
+    expect(await screen.findByText("还没有打包记录")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+    first.unmount();
+
+    mockFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+    renderEntry();
+    await openPopover();
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载失败：网络异常，请检查连接后重试");
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
   });
 });
 
