@@ -138,6 +138,15 @@ export function HistoryPage() {
 
   const deleteRecord = useCallback(
     async (record: HistoryRecordView) => {
+      // 单条删除与批量删除一样不可恢复：先走危险确认，取消不发请求。
+      const confirmed = await showConfirm({
+        title: "删除历史",
+        message: `确定要删除历史记录 "${record.taskName}" 吗？`,
+        confirmText: "删除",
+        danger: true,
+      });
+      if (!confirmed) return;
+      if (!mountedRef.current) return;
       try {
         const result = await deleteHistory([record.id]);
         const first = result.items[0];
@@ -165,7 +174,7 @@ export function HistoryPage() {
         if (mountedRef.current) loadHistory();
       }
     },
-    [showToast, loadHistory, loadHistoryCounts, setSelectedRecords, records.length, currentPage],
+    [showConfirm, showToast, loadHistory, loadHistoryCounts, setSelectedRecords, records.length, currentPage],
   );
 
   const retryRecord = useCallback(

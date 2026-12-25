@@ -166,6 +166,12 @@ function packCalls(): number {
   return mockFetch.mock.calls.filter(([url]) => url === "/api/v2/packs?limit=50").length;
 }
 
+/** 清空已结束先走危险确认：点「清空已结束」后在确认框里再点「清空」。 */
+async function confirmClear() {
+  const dialog = await screen.findByRole("dialog", { name: "清空打包记录" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "清空" }));
+}
+
 describe("PackEntryButton 入口与记录展示", () => {
   it("空记录也常显入口，浮层展示空态且清空禁用", async () => {
     mockFetch.mockResolvedValue(json(200, listEnvelope([])));
@@ -779,6 +785,7 @@ describe("PackEntryButton 真实操作", () => {
     renderEntry();
     await openPopover();
     fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    await confirmClear();
     expect(await screen.findByRole("button", { name: "清空中..." })).toBeDisabled();
     const beforeReload = packCalls();
     await act(async () => {
@@ -798,7 +805,50 @@ describe("PackEntryButton 真实操作", () => {
     renderEntry();
     await openPopover();
     fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    await confirmClear();
     expect(await screen.findByText("清空失败: 服务器错误")).toBeInTheDocument();
+  });
+  it("F09 清空已结束先弹危险确认，写明全部已结束记录不可恢复，确认后一次请求", async () => {
+    let clearCalls = 0;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/packs?limit=50") return json(200, listEnvelope([pack()]));
+      if (url === "/api/v2/packs/records" && init?.method === "DELETE") {
+        clearCalls += 1;
+        return json(200, { cleared_count: 1 });
+      }
+      return json(404, {});
+    });
+    renderEntry();
+    await openPopover();
+    fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    const dialog = await screen.findByRole("dialog", { name: "清空打包记录" });
+    expect(dialog.textContent).toContain("确定要清空全部已结束的打包记录吗？");
+    expect(dialog.textContent).toContain("包括未显示在浮层里的记录");
+    expect(dialog.textContent).toContain("此操作不可恢复");
+    expect(clearCalls).toBe(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "清空" }));
+    expect(await screen.findByText("已清空 1 条记录")).toBeInTheDocument();
+    expect(clearCalls).toBe(1);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "清空打包记录" })).not.toBeInTheDocument());
+  });
+
+  it("F09 清空确认被驳回时不发请求，浮层保持打开", async () => {
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === "/api/v2/packs?limit=50") return json(200, listEnvelope([pack()]));
+      return json(404, {});
+    });
+    renderEntry();
+    await openPopover();
+    fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    const dialog = await screen.findByRole("dialog", { name: "清空打包记录" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "清空打包记录" })).not.toBeInTheDocument());
+    expect(
+      mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "DELETE"),
+    ).toBe(false);
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toBeInTheDocument();
+    expect(screen.getByText("archive.zip")).toBeInTheDocument();
   });
 });
 
@@ -1034,6 +1084,7 @@ describe("PackEntryButton 轮询与完成刷新", () => {
       }
       if (operation === "clear") {
         fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+        await confirmClear();
       }
       await waitFor(() => expect(requests).toBe(3));
       await waitFor(() => expect(screen.queryByText("finished.zip")).not.toBeInTheDocument());

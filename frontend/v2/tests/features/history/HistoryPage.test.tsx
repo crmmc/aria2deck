@@ -73,6 +73,13 @@ function renderPage() {
   );
 }
 
+/** 单条删除先走危险确认：点卡片「删除」后在确认框里再点「删除」。 */
+async function confirmSingleDelete() {
+  fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+  const dialog = await screen.findByRole("dialog", { name: "删除历史" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
+}
+
 let originalShowModal: HTMLDialogElement["showModal"] | undefined;
 let originalClose: HTMLDialogElement["close"] | undefined;
 
@@ -221,9 +228,11 @@ describe("HistoryPage（V1 历史页）", () => {
     expect(writeText).toHaveBeenCalledWith(infoHash);
   });
 
-  it("single delete has no confirm and toasts success", async () => {
+  it("F09 单条删除先弹危险确认，确认后只发一次请求并提示成功", async () => {
+    let deleteCalls = 0;
     setup((url, init) => {
       if (url === "/api/v2/history" && init?.method === "DELETE") {
+        deleteCalls += 1;
         return { items: [{ accepted: true, task: historyItem(1), outcome: null, error: null, stop_confirmed: null }], accepted_count: 1, rejected_count: 0 };
       }
       return listEnvelope([historyItem(1)]);
@@ -231,8 +240,28 @@ describe("HistoryPage（V1 历史页）", () => {
     renderPage();
     await screen.findByText("item-1.zip");
     fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    const dialog = await screen.findByRole("dialog", { name: "删除历史" });
+    expect(dialog).toHaveTextContent('确定要删除历史记录 "item-1.zip" 吗？');
+    expect(deleteCalls).toBe(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
     await screen.findByText("已删除该条历史记录");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteCalls).toBe(1);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除历史" })).not.toBeInTheDocument());
+  });
+
+  it("F09 单条删除确认被驳回时不发请求", async () => {
+    setup(() => listEnvelope([historyItem(1)]));
+    renderPage();
+    await screen.findByText("item-1.zip");
+    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    const dialog = await screen.findByRole("dialog", { name: "删除历史" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(
+      mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "DELETE"),
+    ).toBe(false);
+    expect(screen.getByText("item-1.zip")).toBeInTheDocument();
   });
 
   it("batch delete confirms and reports counts", async () => {
@@ -268,7 +297,7 @@ describe("HistoryPage（V1 历史页）", () => {
     });
     renderPage();
     await screen.findByText("item-1.zip");
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     await screen.findByText("删除失败：记录不存在");
   });
 
@@ -463,7 +492,7 @@ describe("HistoryPage（V1 历史页）", () => {
     await screen.findByText("item-1.zip");
     await waitFor(() => expect(pendingCounts).toHaveLength(4));
 
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     await screen.findByText("已删除该条历史记录");
     await waitFor(() => expect(pendingCounts).toHaveLength(8));
     act(() => {
@@ -544,7 +573,7 @@ describe("HistoryPage 补齐分支", () => {
     });
     renderPage();
     await screen.findByText("item-1.zip");
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     expect(await screen.findByText("删除失败：未知错误")).toBeInTheDocument();
   });
 
@@ -570,7 +599,7 @@ describe("HistoryPage 补齐分支", () => {
     renderPage();
     await screen.findByText("item-1.zip");
     const listCallsBefore = mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/history?")).length;
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     expect(await screen.findByText("删除失败：服务器错误")).toBeInTheDocument();
     expect(deleteCalls).toBe(1);
     await waitFor(() => {
@@ -596,7 +625,7 @@ describe("HistoryPage 补齐分支", () => {
     // 翻到第 2 页，让该页只有一条记录。
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await screen.findByText("item-1.zip");
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     await screen.findByText("已删除该条历史记录");
     await waitFor(() => {
       const urls = mockFetch.mock.calls.map(([url]) => String(url));
