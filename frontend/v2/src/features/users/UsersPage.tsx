@@ -34,7 +34,7 @@ const DEFAULT_QUOTA_UNIT = "GB";
 /** 归档参考 用户管理页原文迁移（react-router 版）：状态域、表单流程和弹窗与 归档参考 一致。 */
 export function UsersPage() {
   const navigate = useNavigate();
-  const { user: currentUser, refresh } = useAuth();
+  const { user: currentUser, logout } = useAuth();
   const { showToast } = useToast();
   const [users, setUsers] = useState<UserResponse[]>([]);
   const [loading, setLoading] = useState(true);
@@ -189,11 +189,14 @@ export function UsersPage() {
         // 归档参考规则（user_service.py:317）：改他人密码标记初始密码，改自己密码不标记。
         markInitialPassword: target.id !== currentUser?.id,
       });
-      if (usernameChanged && updated.id === currentUser?.id) {
-        await refresh();
-      }
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       requestModalClose(form);
+      if (passwordChanged && updated.id === currentUser?.id) {
+        // 后端改自己密码会撤销当前会话：明确提示并退出，不做无缝续签。
+        showToast("密码已修改，请重新登录", "success");
+        void logout();
+        return;
+      }
       showToast("用户信息已更新", "success");
     } catch (caught) {
       setEditError(errorMessage(caught, "更新用户失败"));
