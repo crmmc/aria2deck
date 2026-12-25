@@ -641,6 +641,7 @@ class DownloadRepository:
                     task_subscriptions.c.status,
                     task_subscriptions.c.reserved_bytes,
                     download_attempts.c.status.label("attempt_status"),
+                    download_attempts.c.submission_state,
                 )
                 .join(
                     download_attempts,
@@ -671,6 +672,13 @@ class DownloadRepository:
                     .values(
                         status=AttemptStatus.CANCELLED,
                         physical_reserved_bytes=0,
+                        # 与 cancel_subscription 同一状态机：已提交过的停止交给恢复器确认；
+                        # planned 从未到达 aria2，不需要停。
+                        submission_state=(
+                            "uncertain"
+                            if row.submission_state != "planned"
+                            else row.submission_state
+                        ),
                         updated_at_ms=now_ms,
                         finished_at_ms=now_ms,
                     )

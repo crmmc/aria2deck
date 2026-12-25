@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from aria2deck.application.accounts.models import CleanupReport, Principal
 from aria2deck.application.accounts.service import AccountService
 from aria2deck.application.downloads.cleanup import DownloadControlPort, DownloadUserCleanup
+from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
 from aria2deck.application.packs.cleanup import PackControlPort, PackUserCleanup
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
@@ -42,6 +43,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     users,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
 from tests.infrastructure.test_external_cleanup import (
     NOT_FOUND,
     UNAUTHORIZED,
@@ -750,6 +752,161 @@ async def test_account_cleanup_keeps_the_user_pending_when_aria2_rejects_the_sto
         "aria2.tellStatus",
         "aria2.forceRemove",
     ]
+
+
+async def _seed_submitted_attempt(
+    service: AccountService, *, gid: str, subscriber_ids: list[int]
+) -> tuple[int, list[int]]:
+    """已提交到 aria2 的活跃 attempt，由给定用户共同订阅；返回 attempt id 与各自的订阅行 id。"""
+    async with service.uow_factory() as uow:
+        downloads = DownloadRepository(uow.connection)
+        source = await downloads.create_source(
+            kind="http",
+            resource_key=f"http:{gid}",
+            payload_json="{}",
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name="task",
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt = await downloads.create_attempt(
+            source_id=source,
+            resource_key=f"http:{gid}",
+            gid=gid,
+            status=AttemptStatus.ACTIVE,
+            total_length=50,
+            physical_reserved_bytes=50,
+            now_ms=1,
+        )
+        await downloads.mark_submitted(attempt)
+        subscriptions = [
+            await downloads.create_subscription(
+                attempt_id=attempt,
+                user_id=user_id,
+                reserved_bytes=10,
+                display_name="task",
+                display_uri=None,
+                now_ms=1,
+            )
+            for user_id in subscriber_ids
+        ]
+    return attempt, subscriptions
+
+
+async def _attempt_state(service: AccountService, attempt_id: int) -> tuple[str, str]:
+    async with service.uow_factory() as uow:
+        return (
+            await uow.connection.execute(
+                select(
+                    download_attempts.c.status, download_attempts.c.submission_state
+                ).where(download_attempts.c.id == attempt_id)
+            )
+        ).one()
+
+
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [("planned", "planned"), ("submitted", "uncertain"), ("uncertain", "uncertain")],
+)
+async def test_cleanup_user_marks_a_stopped_attempt_uncertain_like_cancel_does(
+    tmp_path: Path, initial: str, expected: str
+) -> None:
+    """与 cancel_subscription 同一状态机：提交过的停止交给恢复器确认，planned 从未到达 aria2 不写。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    attempt, _subscriptions = await _seed_submitted_attempt(
+        service, gid="aaaaaaaaaaaaaaaa", subscriber_ids=[user.user.id]
+    )
+    async with service.uow_factory() as uow:
+        await uow.connection.execute(
+            text("UPDATE download_attempts SET submission_state = :state WHERE id = :id"),
+            {"state": initial, "id": attempt},
+        )
+        await DownloadRepository(uow.connection).cleanup_user(user_id=user.user.id, now_ms=2)
+
+    assert await _attempt_state(service, attempt) == (AttemptStatus.CANCELLED, expected)
+
+
+class CancelSharedTaskDuringStop(RecordingDownloadControl):
+    """A 的清理停在独占任务的 RPC 时，B 取消共享任务：A 的订阅仍在，B 不会停 aria2。"""
+
+    service: AccountService
+    other_user_id: int
+    other_task_id: int
+
+    async def stop(self, *, gid: str) -> None:
+        await super().stop(gid=gid)
+        async with self.service.uow_factory() as uow:
+            await DownloadRepository(uow.connection).cancel_subscription(
+                user_id=self.other_user_id, task_id=self.other_task_id, now_ms=3
+            )
+
+
+async def test_account_cleanup_interleaved_with_another_subscriber_cancel_still_stops_the_gid(
+    tmp_path: Path,
+) -> None:
+    """两个清理事务之间共享 attempt 被另一订阅者取消：必须留下 uncertain，由恢复器停止并确认。"""
+    control = CancelSharedTaskDuringStop()
+    _app, service = await make_service(tmp_path, download_control=control)
+    admin = await create_admin(service)
+    owner = await service.create_user(
+        admin,
+        username="owner",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    other = await service.create_user(
+        admin,
+        username="other",
+        password_hash=THIRD_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    exclusive_gid = "bbbbbbbbbbbbbbbb"
+    shared_gid = "cccccccccccccccc"
+    await _seed_submitted_attempt(service, gid=exclusive_gid, subscriber_ids=[owner.user.id])
+    shared_attempt, subscriptions = await _seed_submitted_attempt(
+        service, gid=shared_gid, subscriber_ids=[owner.user.id, other.user.id]
+    )
+    control.service = service
+    control.other_user_id = other.user.id
+    control.other_task_id = subscriptions[1]
+    await service.delete_user(admin, user_id=owner.user.id)
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=1, busy=0, failed=0)
+    assert control.gids == [exclusive_gid], "共享任务在第一个事务时不需要停，交错后交给恢复器"
+    assert await _attempt_state(service, shared_attempt) == (AttemptStatus.CANCELLED, "uncertain")
+
+    backend = FakeSubmissionBackend()
+    recovery = DownloadRecoveryService(
+        uow_factory=service.uow_factory,
+        read_factory=service.read_factory,
+        repository_factory=lambda uow: DownloadRepository(uow.connection),
+        backend=backend,
+        trackers=FakeTrackers(),
+        clock_ms=service.clock_ms,
+    )
+
+    assert await recovery.recover_pending() == RecoveryReport(
+        recovered=0, uncertain=0, stopped=2, failed=0
+    )
+    # 账户清理停止过的独占任务与交错后被取消的共享任务都经恢复器确认，顺序按 attempt id。
+    assert backend.stop_calls == [exclusive_gid, shared_gid]
+    assert await _attempt_state(service, shared_attempt) == (AttemptStatus.CANCELLED, "submitted")
 
 
 async def test_pack_stop_failure_keeps_pending_state_until_retry(tmp_path: Path) -> None:
