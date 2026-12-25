@@ -618,9 +618,19 @@ class AccountService:
                 )
         return CleanupReport(deleted, busy, failed)
 
+    async def cleanup_expired_sessions(self) -> None:
+        now_ms = self.clock_ms()
+        # 只读预判：没有过期会话就不开写事务。
+        async with self.read_factory() as read:
+            if not await self.repository_factory(read).count_expired_sessions(now_ms):
+                return
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).delete_expired_sessions(now_ms)
+
     async def run_deletion_worker(self) -> None:
         while True:
             await self.cleanup_pending_users()
+            await self.cleanup_expired_sessions()
             await self.sleep(self.poll_interval_seconds)
 
     @staticmethod

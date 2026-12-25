@@ -35,6 +35,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     content_objects,
     download_attempts,
     pack_jobs,
+    sessions,
     task_subscriptions,
     user_files,
     users,
@@ -455,6 +456,59 @@ async def test_deletion_worker_lets_failure_reach_supervisor(tmp_path: Path) -> 
     service.sleep = stop_after_first_round
     with pytest.raises(RuntimeError, match="stop test worker"):
         await service.run_deletion_worker()
+
+
+async def _seed_sessions(service: AccountService, user_id: int, *, now_ms: int) -> None:
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        for session_id, expires_at_ms in (("fresh", now_ms + 60_000), ("expired", now_ms - 1)):
+            await repository.create_session(
+                session_id=session_id,
+                user_id=user_id,
+                credential_generation=1,
+                now_ms=now_ms - 60_000,
+                expires_at_ms=expires_at_ms,
+            )
+
+
+async def test_deletion_worker_removes_expired_sessions_every_round(tmp_path: Path) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    await _seed_sessions(service, admin.user.id, now_ms=service.clock_ms())
+    rounds = 0
+
+    async def stop_after_second_round(_delay: float) -> None:
+        nonlocal rounds
+        rounds += 1
+        if rounds == 2:
+            raise RuntimeError("stop test worker")
+
+    service.sleep = stop_after_second_round
+    with pytest.raises(RuntimeError, match="stop test worker"):
+        await service.run_deletion_worker()
+
+    async with service.uow_factory() as uow:
+        remaining = (await uow.connection.execute(select(sessions.c.id))).scalars().all()
+    assert remaining == ["fresh"], "首轮删掉过期会话，次轮无待办且未过期会话不受影响"
+
+
+@pytest.mark.parametrize("failing", ["count_expired_sessions", "delete_expired_sessions"])
+async def test_expired_session_cleanup_failure_reaches_supervisor_and_keeps_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    result = await service.login(username="admin", password_hash=PASSWORD)
+    await _seed_sessions(service, admin.user.id, now_ms=service.clock_ms())
+
+    async def fail(self: AccountRepository, now_ms: int) -> int:
+        raise RuntimeError("模拟过期会话清理失败")
+
+    monkeypatch.setattr(AccountRepository, failing, fail)
+    with pytest.raises(RuntimeError, match="模拟过期会话清理失败"):
+        await service.run_deletion_worker()
+    principal = await service.authenticate_session(result.session_id)
+    assert principal.user.id == admin.user.id
 
 
 async def test_service_guards_invalid_pagination_and_missing_session_id(tmp_path: Path) -> None:

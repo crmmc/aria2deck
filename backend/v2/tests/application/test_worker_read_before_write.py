@@ -258,6 +258,7 @@ async def test_idle_polling_rounds_are_read_only_and_probe_once_per_minute(tmp_p
         ("pack-dispatcher", 2),
         ("pack-source-cleanup", 1),
         ("account-deletion", 1),
+        ("account-expired-sessions", 1),
         ("download-recovery-pending", 2),
     ],
 )
@@ -268,6 +269,7 @@ async def test_idle_tick_opens_no_write_transaction(tmp_path: Path, worker: str,
         "pack-dispatcher": make_dispatcher(database, clock, DownloadContentStore(root)).step_once,
         "pack-source-cleanup": cleanup_worker(database, clock).step_once,
         "account-deletion": account_service(database, clock).cleanup_pending_users,
+        "account-expired-sessions": account_service(database, clock).cleanup_expired_sessions,
         "download-recovery-pending": recovery_service(database, clock).recover_pending,
     }
     with recorded(database) as statements:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -11,6 +11,11 @@ from ....domain.accounts import AccountStatus, ApiToken, Session, User, validate
 from ....domain.errors import DomainError, ErrorCode
 from ....domain.quota import Quota
 from ..schema import api_tokens, quota_accounts, sessions, users
+
+
+def _expired(now_ms: int) -> ColumnElement[bool]:
+    # worker 的只读预判与写事务内的删除共用这一份谓词。
+    return sessions.c.expires_at_ms <= now_ms
 
 
 class AccountRepository:
@@ -284,6 +289,16 @@ class AccountRepository:
             .where(sessions.c.revoked_at_ms.is_(None))
             .values(revoked_at_ms=now_ms)
         )
+
+    async def count_expired_sessions(self, now_ms: int) -> int:
+        result = await self.connection.execute(
+            select(func.count()).select_from(sessions).where(_expired(now_ms))
+        )
+        return int(result.scalar_one())
+
+    async def delete_expired_sessions(self, now_ms: int) -> int:
+        result = await self.connection.execute(delete(sessions).where(_expired(now_ms)))
+        return result.rowcount
 
 
     @staticmethod
