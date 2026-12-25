@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import TracebackType
 
 import pytest
@@ -32,8 +33,21 @@ class Repository:
         self.records = records
         self.cutoffs: list[int] = []
 
-    async def list_tasks(self, *, user_id: int) -> list[DownloadRecord]:
-        return self.records
+    async def list_tasks(
+        self, *, user_id: int, sort: str = "updated_at", order: str = "desc"
+    ) -> list[DownloadRecord]:
+        assert user_id == 1
+        values = {
+            "created_at": lambda record: record.created_at_ms,
+            "updated_at": lambda record: record.updated_at_ms,
+            "name": lambda record: record.name,
+            "size": lambda record: record.total_bytes or 0,
+        }
+        return sorted(
+            self.records,
+            key=lambda record: (values[sort](record), record.id),
+            reverse=order == "desc",
+        )
 
     async def page_tasks(
         self,
@@ -44,10 +58,20 @@ class Repository:
         order: str,
         page: int,
         page_size: int,
-    ) -> tuple[list[DownloadRecord], int]:
-        """假件内复刻仓储契约：复合有效态过滤 + updated_at 排序 + 分页。"""
-        assert sort == "updated_at" and order == "desc"
-        rows = sorted(self.records, key=lambda r: (r.updated_at_ms, r.id), reverse=True)
+    ) -> tuple[list[DownloadRecord], int, bool]:
+        """假件内复刻仓储契约：复合有效态过滤、服务端排序与分页。"""
+        assert user_id == 1
+        values = {
+            "created_at": lambda record: record.created_at_ms,
+            "updated_at": lambda record: record.updated_at_ms,
+            "name": lambda record: record.name,
+            "size": lambda record: record.total_bytes or 0,
+        }
+        rows = sorted(
+            self.records,
+            key=lambda record: (values[sort](record), record.id),
+            reverse=order == "desc",
+        )
         if statuses is not None:
             wanted = set(statuses)
             rows = [
@@ -56,7 +80,8 @@ class Repository:
                 if effective_task_status(r.subscription_status, r.attempt_status) in wanted
             ]
         start = (page - 1) * page_size
-        return rows[start : start + page_size], len(rows), start + page_size < len(rows)
+        end = start + page_size
+        return rows[start:end], len(rows), end < len(rows)
 
     async def user_file_ids_for_contents(
         self, *, user_id: int, content_ids: set[int]
@@ -114,6 +139,58 @@ async def test_history_query_filters_searches_and_pages_terminal_records() -> No
     assert [item.task.id for item in by_uri.items] == [2]
     with pytest.raises(DomainError):
         await service.list_history(user_id=1, status=SubscriptionStatus.ACTIVE, search="", page=1, page_size=20)
+
+
+async def test_history_sort_created_at_name_and_size_on_both_paths() -> None:
+    service, _repository = make_service([
+        replace(
+            record(1, "Item 1", SubscriptionStatus.COMPLETED),
+            created_at_ms=10,
+            updated_at_ms=40,
+            total_bytes=400,
+        ),
+        replace(
+            record(2, "Item 2", SubscriptionStatus.COMPLETED),
+            created_at_ms=30,
+            updated_at_ms=20,
+            total_bytes=100,
+        ),
+        replace(
+            record(3, "Item 3", SubscriptionStatus.COMPLETED),
+            created_at_ms=30,
+            updated_at_ms=30,
+            total_bytes=300,
+        ),
+        replace(
+            record(4, "Item 4", SubscriptionStatus.COMPLETED),
+            created_at_ms=20,
+            updated_at_ms=10,
+            total_bytes=200,
+        ),
+    ])
+
+    async def ids(**params: object) -> list[int]:
+        page = await service.list_history(
+            user_id=1,
+            status=None,
+            search=str(params.get("search", "")),
+            page=int(params.get("page", 1)),
+            page_size=int(params.get("page_size", 20)),
+            sort=str(params.get("sort", "updated_at")),
+            order=str(params.get("order", "desc")),
+        )
+        assert page.total == 4
+        return [item.task.id for item in page.items]
+
+    assert await ids() == [1, 3, 2, 4]
+    assert await ids(sort="created_at", page_size=2) == [3, 2]
+    assert await ids(sort="created_at", page=2, page_size=2) == [4, 1]
+    assert await ids(sort="created_at", order="asc") == [1, 4, 2, 3]
+    assert await ids(sort="created_at", search=" ITEM ", page_size=2) == [3, 2]
+    assert await ids(sort="name", order="asc") == [1, 2, 3, 4]
+    assert await ids(sort="name", order="desc") == [4, 3, 2, 1]
+    assert await ids(sort="size", order="asc") == [2, 4, 3, 1]
+    assert await ids(sort="size", order="desc") == [1, 3, 4, 2]
 
 
 async def test_history_delete_validates_batch_and_returns_item_failures() -> None:

@@ -296,6 +296,8 @@ async def list_history(
     page_size: int = Query(default=20, ge=1, le=100),
     status: SubscriptionStatus | None = None,
     q: str = Query(default="", max_length=200),
+    sort: Literal["created_at", "updated_at", "name", "size"] = "updated_at",
+    order: Literal["asc", "desc"] = "desc",
     principal: Principal = Depends(required_principal),
     service: HistoryService = Depends(download_history),
 ) -> HistoryListResponse:
@@ -305,6 +307,8 @@ async def list_history(
         search=q,
         page=page,
         page_size=page_size,
+        sort=sort,
+        order=order,
     )
     return HistoryListResponse(
         items=[

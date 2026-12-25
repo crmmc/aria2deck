@@ -19,7 +19,13 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
 class HistoryRepository(Protocol):
-    async def list_tasks(self, *, user_id: int) -> list[DownloadRecord]: ...
+    async def list_tasks(
+        self,
+        *,
+        user_id: int,
+        sort: str = "updated_at",
+        order: str = "desc",
+    ) -> list[DownloadRecord]: ...
 
     async def page_tasks(
         self,
@@ -65,8 +71,10 @@ async def _search_history(
     keyword: str,
     page: int,
     page_size: int,
+    sort: str,
+    order: str,
 ) -> tuple[list[DownloadRecord], int, bool]:
-    records = await repository.list_tasks(user_id=user_id)
+    records = await repository.list_tasks(user_id=user_id, sort=sort, order=order)
     matches = [
         record
         for record in records
@@ -105,6 +113,8 @@ class HistoryService:
         search: str,
         page: int,
         page_size: int,
+        sort: str = "updated_at",
+        order: str = "desc",
     ) -> HistoryPage:
         if status is not None and status not in TERMINAL_SUBSCRIPTION_STATUSES:
             raise DomainError(ErrorCode.INVALID_INPUT, "历史状态筛选无效")
@@ -116,13 +126,14 @@ class HistoryService:
                 await _search_history(
                     repository, user_id=user_id, statuses=statuses,
                     keyword=keyword, page=page, page_size=page_size,
+                    sort=sort, order=order,
                 )
                 if keyword
                 else await repository.page_tasks(
                     user_id=user_id,
                     statuses=statuses,
-                    sort="updated_at",
-                    order="desc",
+                    sort=sort,
+                    order=order,
                     page=page,
                     page_size=page_size,
                 )

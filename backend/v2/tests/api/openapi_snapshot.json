@@ -360,9 +360,11 @@
       },
       "get": {
         "parameters": [
+          "order",
           "page",
           "page_size",
           "q",
+          "sort",
           "status"
         ],
         "responses": {

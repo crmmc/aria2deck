@@ -5,7 +5,6 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AppProviders } from "@/app/providers";
 import { FilesPage } from "@/features/files/FilesPage";
 import { HistoryPage } from "@/features/history/HistoryPage";
-import { sortHistoryRecords, type HistoryRecordView } from "@/features/history/model";
 import type { HistoryItemResponse, UserResponse } from "@/shared/api/types";
 import * as toastContext from "@/shared/components/toast-context";
 
@@ -122,6 +121,25 @@ describe("HistoryPage（V1 历史页）", () => {
     expect(screen.getByText("存储配额不足")).toBeInTheDocument();
     expect(screen.queryByText("quota_exceeded")).not.toBeInTheDocument();
     expect(screen.getByText("100.0 B")).toBeInTheDocument();
+  });
+
+  it("请求服务端创建时间排序并保留响应顺序", async () => {
+    setup(() => listEnvelope([
+      historyItem(2, "completed", { created_at_ms: 200, updated_at_ms: 1 }),
+      historyItem(1, "completed", { created_at_ms: 100, updated_at_ms: 300 }),
+    ]));
+    renderPage();
+    const second = await screen.findByText("item-2.zip");
+    const first = screen.getByText("item-1.zip");
+    expect(second.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const historyCalls = mockFetch.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.startsWith("/api/v2/history?"));
+    expect(historyCalls.length).toBeGreaterThan(0);
+    for (const url of historyCalls) {
+      expect(url).toContain("sort=created_at");
+      expect(url).toContain("order=desc");
+    }
   });
 
   it("shows empty state when no records", async () => {
@@ -658,7 +676,7 @@ describe("HistoryPage 补齐分支", () => {
           rejected_count: 0,
         };
       }
-      return listEnvelope([historyItem(1), historyItem(2)]);
+      return listEnvelope([historyItem(2), historyItem(1)]);
     });
     renderPage();
     await screen.findByText("item-1.zip");
@@ -669,7 +687,7 @@ describe("HistoryPage 补齐分支", () => {
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
     expect(await screen.findByText("已删除 2 条历史记录")).toBeInTheDocument();
-    // 列表按 created_at_ms 降序排列，请求顺序即 2、1。
+    // 服务端按 created_at_ms 降序返回，前端按该顺序提交请求。
     expect(deleteBodies).toEqual([[2, 1]]);
     // 响应缺 task 时按请求顺序回填 id：两条都算已删除，随后重新拉取列表并清空选中。
     await waitFor(() => {
@@ -986,27 +1004,6 @@ describe("HistoryPage 补齐分支", () => {
       const urls = mockFetch.mock.calls.map(([url]) => String(url));
       expect(urls.some((u) => u.includes("/api/v2/history?") && u.includes("page_size=50") && u.includes("page=1"))).toBe(true);
     });
-  });
-});
-
-describe("sortHistoryRecords（V1 排序口径）", () => {
-  const record = (id: number, createdAtMs: number): HistoryRecordView => ({
-    id,
-    taskName: `item-${id}`,
-    totalLength: 0,
-    finishedAtMs: createdAtMs,
-    createdAtMs,
-    result: "completed",
-    reason: null,
-    retryable: false,
-    uri: null,
-    userFileId: null,
-  });
-
-  it("按 created_at_ms 降序、id 降序排列", () => {
-    const input = [record(1, 100), record(2, 300), record(3, 300), record(4, 200)];
-    expect(sortHistoryRecords(input).map((r) => r.id)).toEqual([3, 2, 4, 1]);
-    expect(input.map((r) => r.id)).toEqual([1, 2, 3, 4]);
   });
 });
 
