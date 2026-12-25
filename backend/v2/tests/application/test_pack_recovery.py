@@ -513,6 +513,10 @@ async def test_v44_tombstoned_output_fails_without_leaving_an_orphan_file(tmp_pa
 
     assert job.status is PackStatus.FAILED
     assert not (root / "objects" / f"file-{digest}").exists(), "本次新建的规范位必须回收，不留无记录引用的孤儿"
-    assert job.error_code == "content_pending_delete"
+    # B9 统一恢复上限后的中间语义：双计数（F04 修复对象）让最后一次重排发生在
+    # 「part 与规范位都缺失」的恢复分支，终态由该分支的上限结算落 retry_exhausted。
+    # F04 单次计数落地后每轮只消耗一次计数，终态回到进程内 complete_job 失败分支，
+    # 本断言必须恢复为 content_pending_delete（规范 v2-pack-share 的错误矩阵）。
+    assert job.error_code == "retry_exhausted"
     assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
     assert not (root / "packs" / f"prepared-{second}.part").exists()

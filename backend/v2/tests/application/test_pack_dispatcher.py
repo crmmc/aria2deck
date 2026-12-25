@@ -2832,3 +2832,184 @@ async def test_v44_pending_delete_output_converges_to_done_once_the_deletion_fin
             )
         ).scalars().all()
     assert states == ["active"], "该摘要只有一行且为 active"
+
+
+async def _inject_retry_count(database: SQLiteDatabase, pack_id: int, retry_count: int) -> None:
+    """恢复状态注入：直接改写重试计数，模拟反复崩溃重启后留下的 packing 残留行。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET retry_count = :retry WHERE id = :id"),
+            {"retry": retry_count, "id": pack_id},
+        )
+
+
+async def _packing_job_with_retry(
+    database: SQLiteDatabase,
+    clock: FakeClock,
+    store: DownloadContentStore,
+    user_id: int,
+    file_id: int,
+    retry_count: int,
+) -> int:
+    pack_id = await _packing_job(database, clock, store, user_id, file_id)
+    await _inject_retry_count(database, pack_id, retry_count)
+    return pack_id
+
+
+def _frames_for(events: RecordingEvents, pack_id: int) -> list[str]:
+    return [str(frame["status"]) for _user, frame in events.frames if frame["id"] == pack_id]
+
+
+async def test_resume_retry_exhaustion_settles_failed_and_releases_quota(
+    tmp_path: Path,
+) -> None:
+    """B9：prepared 为空的恢复重排同样受 MAX_TRANSIENT_RETRIES 约束，耗尽后走永久失败结算。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job_with_retry(
+        database, clock, store, user_id, first, MAX_TRANSIENT_RETRIES
+    )
+    part = root / "packs" / f"prepared-{pack_id}.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"stale part")
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "retry_exhausted"
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert job.next_attempt_at_ms is None
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert not part.exists()
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(user_id)
+    assert quota.reserved_bytes == 0
+    assert quota == rebuilt, "配额口径必须与权威 rebuild 一致"
+    assert _frames_for(events, pack_id) == ["failed"]
+
+
+async def test_resume_retry_boundary_requeues_at_four_and_fails_at_five(tmp_path: Path) -> None:
+    """B9：retry_count=4 仍重排并递增到 5；再次崩溃后 5 落 failed，边界恰好正确。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job_with_retry(
+        database, clock, store, user_id, first, MAX_TRANSIENT_RETRIES - 1
+    )
+    frozen = await get_job(database, pack_id)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PENDING
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert job.next_attempt_at_ms == clock() + RETRY_DELAYS[-1]
+    assert job.reserved_bytes == frozen.reserved_bytes, "未到上限的重排保留预留"
+    assert _frames_for(events, pack_id) == []
+
+    # 再次崩溃重启：到期认领后留下的 packing 残留已到上限，必须落 failed 而不是第 6 次重排。
+    clock.advance(RETRY_DELAYS[-1] + 1)
+    async with SQLiteUnitOfWork(database) as uow:
+        assert await PackRepository(uow.connection).claim_next_pending(now_ms=clock()) == pack_id
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "retry_exhausted"
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert _frames_for(events, pack_id) == ["failed"]
+
+
+@pytest.mark.parametrize("scenario", ["both_missing", "part_mismatch"])
+async def test_resume_retry_cap_covers_every_requeue_branch(
+    tmp_path: Path, scenario: str
+) -> None:
+    """B9：part 与规范位都缺失、part 不匹配两个重排分支执行同一上限。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    await prepare_output(database, clock, store, user_id, pack_id, first)
+    part = root / "packs" / f"prepared-{pack_id}.part"
+    if scenario == "both_missing":
+        await store.remove_prepared(f"packs/prepared-{pack_id}.part")
+    else:
+        part.write_bytes(b"tampered")
+    await _inject_retry_count(database, pack_id, MAX_TRANSIENT_RETRIES)
+    events = RecordingEvents()
+
+    await make_dispatcher(database, clock, store, events=events).step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.FAILED
+    assert job.error_code == "retry_exhausted"
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert not part.exists()
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert quota.reserved_bytes == 0
+    assert _frames_for(events, pack_id) == ["failed"]
+
+
+async def test_resume_with_valid_prepared_completes_at_the_retry_cap(tmp_path: Path) -> None:
+    """B9：prepared 有效的恢复安装不经过重排，计数到上限也照常完成。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    await prepare_output(database, clock, store, user_id, pack_id, first)
+    await _inject_retry_count(database, pack_id, MAX_TRANSIENT_RETRIES)
+    writer = RecordingWriter()
+    events = RecordingEvents()
+
+    await make_dispatcher(database, clock, store, writer=writer, events=events).step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.DONE
+    assert job.output_content_id is not None
+    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert writer.calls == [], "有效 prepared 直接安装，不重新压缩"
+    assert _frames_for(events, pack_id) == ["done"]
+
+
+async def test_repeated_resume_settlement_neither_releases_nor_publishes_twice(
+    tmp_path: Path,
+) -> None:
+    """B9：同一快照的重复恢复与之后的再次调度都不重复释放配额或重复发布终态。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await _packing_job_with_retry(
+        database, clock, store, user_id, first, MAX_TRANSIENT_RETRIES
+    )
+    stale = await get_job(database, pack_id)  # 恢复读到的 packing 快照。
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+
+    await dispatcher.step_once()
+    assert (await get_job(database, pack_id)).status is PackStatus.FAILED
+    async with SQLiteUnitOfWork(database) as uow:
+        settled = await QuotaRepository(uow.connection).get(user_id)
+    published = len(events.frames)
+
+    await dispatcher._requeue(stale)
+    await dispatcher.step_once()
+
+    async with SQLiteUnitOfWork(database) as uow:
+        assert await QuotaRepository(uow.connection).get(user_id) == settled
+    assert len(events.frames) == published
+    assert (await get_job(database, pack_id)).status is PackStatus.FAILED

@@ -377,6 +377,12 @@ class PackDispatcher:
         await self._install_and_complete(job, cancel_event)
 
     async def _requeue(self, job: PackJobRecord, *, discard_prepared: bool = False) -> None:
+        if job.retry_count >= MAX_TRANSIENT_RETRIES:
+            # 恢复重排与进程内失败共用同一上限：反复崩溃/重启不得让任务无限循环。
+            await self._settle_permanent_failure(
+                job, error_code=RETRY_EXHAUSTED_ERROR_CODE, error_type="recovery"
+            )
+            return
         # transient=True 时 retry_delay_ms 必有返回值。
         delay = retry_delay_ms(job.retry_count + 1, transient=True) or 0
         async with self.uow_factory() as uow:
@@ -649,17 +655,31 @@ class PackDispatcher:
                 return
             await self._requeue(job)
             return
-        error_code = _failure_error_code(error, job.retry_count)
+        await self._settle_permanent_failure(
+            job,
+            error_code=_failure_error_code(error, job.retry_count),
+            error_type=type(error).__name__,
+        )
+
+    async def _settle_permanent_failure(
+        self, job: PackJobRecord, *, error_code: str, error_type: str
+    ) -> None:
+        """永久失败结算：清 part，再在同一 UoW 内重读、释放预留并落 failed。
+
+        进程内失败与恢复重排耗尽共用这一入口。重读时状态已不是 packing 就什么都不做，
+        所以重复恢复、与取消竞态都只结算一次。
+        """
+        pack_id = job.id
         logger.warning(
             "打包任务失败 pack_id=%s error_type=%s error_code=%s retry_count=%s",
             pack_id,
-            type(error).__name__,
+            error_type,
             error_code,
             job.retry_count,
         )
         try:
             # 仍在 packing 时先清现场；删除失败不得提交 FAILED，否则物理清理再无入口。
-            await self.content_store.remove_prepared(part)
+            await self.content_store.remove_prepared(_part_path(pack_id))
         except OSError:
             logger.warning(
                 "打包失败后的现场清理失败，保留 packing 待恢复重试 pack_id=%s",
