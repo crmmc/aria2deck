@@ -134,6 +134,8 @@ class WriterControlPort(Protocol):
 
     def allows_resume(self, pack_id: int) -> bool: ...
 
+    def cancel_unsettled(self, pack_id: int) -> bool: ...
+
 
 RepositoryFactory = Callable[[UnitOfWork], PackRepositoryPort]
 QuotaRepositoryFactory = Callable[[UnitOfWork], QuotaRepositoryPort]
@@ -141,6 +143,7 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 ClockMs = Callable[[], int]
 SettingsGetter = Callable[[], SystemSettings]
 Sleep = Callable[[float], Awaitable[object]]
+SettleCancel = Callable[[int], Awaitable[None]]
 
 
 def _part_path(pack_id: int) -> str:
@@ -190,6 +193,7 @@ class PackDispatcher:
         writer: ArchiveWriterPort,
         content_store: PackContentStorePort,
         writer_control: WriterControlPort,
+        settle_cancel: SettleCancel,
         settings: SettingsGetter,
         clock_ms: ClockMs,
         events: PackEventPort,
@@ -204,6 +208,7 @@ class PackDispatcher:
         self.writer = writer
         self.content_store = content_store
         self.writer_control = writer_control
+        self.settle_cancel = settle_cancel
         self.settings = settings
         self.clock_ms = clock_ms
         self.events = events
@@ -287,12 +292,18 @@ class PackDispatcher:
         cancel_event = threading.Event()
         task = asyncio.create_task(self._run_registered_job(pack_id, runner, cancel_event))
         try:
-            self.writer_control.register(pack_id, task, cancel_event)
+            registered = self.writer_control.register(pack_id, task, cancel_event)
         except BaseException:
             # 注册失败也不得留下未等待的孤儿任务。
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             raise
+        if not registered:
+            # 取消请求早于注册：业务一行不跑，写入者立即结束，由本进程完成取消结算。
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await self._settle_requested_cancel(pack_id)
+            return
         await self._supervise(pack_id, task)
 
     async def _run_registered_job(
@@ -344,10 +355,25 @@ class PackDispatcher:
 
     async def _resume_packing_jobs(self, jobs: list[PackJobRecord]) -> None:
         for job in jobs:
-            if not self.writer_control.allows_resume(job.id):
-                # 本进程仍在停止/已请求停止：保持 packing 与单活跃槽位，不得自动重排。
+            if self.writer_control.allows_resume(job.id):
+                await self._run_job(job.id, partial(self._resume, job))
                 continue
-            await self._run_job(job.id, partial(self._resume, job))
+            if self.writer_control.cancel_unsettled(job.id):
+                # 本进程仍在停止/已请求停止：写入者还在跑时不得重排也不得结算；
+                # 写入者已结束而取消未落库（上次结算失败或刚被停止），本轮接管。
+                await self._settle_requested_cancel(job.id)
+
+    async def _settle_requested_cancel(self, pack_id: int) -> None:
+        try:
+            await self.settle_cancel(pack_id)
+        except OSError:
+            # 现场清理暂态失败：保留取消记录与活动状态，下一轮重试；其他异常上抛，
+            # 由 supervisor 退避重启并把持续故障反映到健康状态。
+            logger.warning(
+                "打包取消结算清理现场失败，保留取消请求待重试 pack_id=%s",
+                pack_id,
+                exc_info=True,
+            )
 
     async def _resume(self, job: PackJobRecord, cancel_event: threading.Event) -> None:
         """Restart recovery for a packing job left behind by a crash."""

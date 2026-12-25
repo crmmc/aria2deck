@@ -212,6 +212,7 @@ async def test_cancel_race_terminal_between_stop_and_write(tmp_path: Path) -> No
         quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
         stop_writer=racing_stop,
         clear_writer=control.clear,
+        cancel_unsettled=control.cancel_unsettled,
         prepared_store=store,
         clock_ms=clock,
         lease_owner="content-deletion",

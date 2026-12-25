@@ -57,6 +57,11 @@ from .test_pack_dispatcher import RecordingWriter, create_pack, get_job, make_di
 WRITE_PREFIXES = ("BEGIN", "INSERT", "UPDATE", "DELETE", "REPLACE")
 
 
+async def _unused_settle_cancel(pack_id: int) -> None:
+    """本文件不驱动自取消：结算入口一旦被调用就是测试写错了时序。"""
+    raise AssertionError(f"不应触发取消结算 pack_id={pack_id}")
+
+
 @contextmanager
 def recorded(database: SQLiteDatabase) -> Iterator[list[str]]:
     statements: list[str] = []
@@ -551,6 +556,7 @@ async def test_workers_never_hold_a_read_session_while_opening_a_write_transacti
         writer=ArchiveWriter(),
         content_store=store,
         writer_control=PackWriterControl(),
+        settle_cancel=_unused_settle_cancel,
         settings=lambda: SystemSettings(
             pack_format="zip", pack_compression_level=3, min_free_disk=0
         ),

@@ -89,6 +89,13 @@ class PackWriterControl:
     def allows_resume(self, pack_id: int) -> bool:
         return pack_id not in self._records
 
+    def cancel_unsettled(self, pack_id: int) -> bool:
+        """已请求取消且本进程已无运行中的写入者：结算尚未完成，可由调度器接管。"""
+        record = self._records.get(pack_id)
+        if record is None or not record.cancel_requested:
+            return False
+        return record.writer is None or record.writer.done()
+
     async def _await_writer(self, writer: asyncio.Task[None]) -> bool:
         done, _ = await asyncio.wait({writer}, timeout=self._stop_timeout_seconds)
         return bool(done)

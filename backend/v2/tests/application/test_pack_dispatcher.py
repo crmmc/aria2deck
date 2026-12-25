@@ -207,6 +207,9 @@ class RecordingControl:
     def allows_resume(self, pack_id: int) -> bool:
         return self.inner.allows_resume(pack_id)
 
+    def cancel_unsettled(self, pack_id: int) -> bool:
+        return self.inner.cancel_unsettled(pack_id)
+
 
 class FrozenStepRepository(PackRepository):
     """update_step never advances: the dispatcher must stop the stage instead of guessing."""
@@ -320,6 +323,7 @@ def make_dispatcher(
     *,
     writer=None,
     control: PackWriterControl | None = None,
+    settle_cancel=None,
     settings: SystemSettings | None = None,
     repository_factory=None,
     cpu_count: int | None = 8,
@@ -331,6 +335,20 @@ def make_dispatcher(
         pack_format="zip", pack_compression_level=3, min_free_disk=0
     )
     resolved_repository = repository_factory or (lambda uow: PackRepository(uow.connection))
+    resolved_control = control or PackWriterControl()
+    resolved_events = events or RecordingEvents()
+    # 调度器自取消结算走与 API 相同的控制服务：首次结算时才构造并与 dispatcher 共享事件端口；
+    # 需要与 API 取消互斥的用例显式传入同一个服务的 settle_stopped。
+    service: PackControlService | None = None
+
+    async def default_settle(pack_id: int) -> None:
+        nonlocal service
+        if service is None:
+            service = make_pack_control_service(
+                database, clock, store, resolved_control, events=resolved_events
+            )
+        await service.settle_stopped(pack_id)
+
     return PackDispatcher(
         uow_factory=lambda: SQLiteUnitOfWork(database),
         read_factory=lambda: SQLiteReadSession(database),
@@ -338,10 +356,11 @@ def make_dispatcher(
         quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
         writer=writer or ArchiveWriter(),
         content_store=store,
-        writer_control=control or PackWriterControl(),
+        writer_control=resolved_control,
+        settle_cancel=settle_cancel or default_settle,
         settings=lambda: resolved_settings,
         clock_ms=clock,
-        events=events or RecordingEvents(),
+        events=resolved_events,
         cpu_count=lambda: cpu_count,
         **({} if sleep is None else {"sleep": sleep}),
         **(
@@ -358,20 +377,24 @@ def make_pack_control_service(
     store: DownloadContentStore,
     control: PackWriterControl,
     *,
+    lock: asyncio.Lock | None = None,
+    quota_repository_factory=None,
     events: RecordingEvents | None = None,
 ) -> PackControlService:
     return PackControlService(
         uow_factory=lambda: SQLiteUnitOfWork(database),
         repository_factory=lambda uow: PackRepository(uow.connection),
         content_repository_factory=lambda uow: ContentRepository(uow.connection),
-        quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
+        quota_repository_factory=quota_repository_factory
+        or (lambda uow: QuotaRepository(uow.connection)),
         stop_writer=control.stop_and_wait,
         clear_writer=control.clear,
+        cancel_unsettled=control.cancel_unsettled,
         prepared_store=store,
         clock_ms=clock,
         lease_owner="content-deletion",
         lease_ttl_ms=300_000,
-        lock=asyncio.Lock(),
+        lock=lock or asyncio.Lock(),
         events=events or RecordingEvents(),
     )
 
@@ -1113,30 +1136,63 @@ async def test_over_budget_canonical_output_fails_when_resuming_completion(
     assert quota.reserved_bytes == 0
 
 
-async def test_early_stop_before_claim_registers_without_running_the_writer(
+async def test_cancel_unsettled_distinguishes_a_live_writer_from_a_finished_one() -> None:
+    """B10：调度器只接管「已请求取消且写入者已结束」的记录，活写入者必须继续等。"""
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+    assert control.cancel_unsettled(1) is False  # 无记录。
+    cancel_event = threading.Event()
+    running = asyncio.create_task(asyncio.sleep(10))
+    assert control.register(1, running, cancel_event) is True
+    assert control.cancel_unsettled(1) is False  # 未请求取消。
+
+    stopping = asyncio.create_task(control.stop_and_wait(1))
+    await asyncio.sleep(0)
+    assert control.cancel_unsettled(1) is False, "写入者仍在运行：不得结算"
+
+    running.cancel()
+    await asyncio.gather(running, stopping, return_exceptions=True)
+    assert control.cancel_unsettled(1) is True  # 写入者结束：可接管。
+    control.clear(1)
+    assert control.cancel_unsettled(1) is False
+
+
+async def test_early_stop_before_claim_settles_cancel_without_running_the_writer(
     tmp_path: Path,
 ) -> None:
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
+    other_id = await create_pack_user(database, "other")
     _, first = await seed_pack_file(database, root, user_id, 1)
+    _, other_file = await seed_pack_file(database, root, other_id, 2, payload=b"b" * 20)
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first])
+    later = await create_pack(database, clock, store, other_id, [other_file], output_name="later.zip")
     control = PackWriterControl(stop_timeout_seconds=1.0)
     await control.stop_and_wait(pack_id)  # 取消请求早于 claim：关闭 PENDING→claim 窗口。
+    part = root / "packs" / f"prepared-{pack_id}.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"stale part")
 
     writer = RecordingWriter()
-    dispatcher = make_dispatcher(database, clock, store, writer=writer, control=control)
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, writer=writer, control=control, events=events)
     await dispatcher.step_once()
 
     assert writer.calls == [], "已请求停止的任务不得启动写入"
     job = await get_job(database, pack_id)
-    assert job.status is PackStatus.PACKING and job.step is PackStep.VALIDATING
-    assert control.allows_resume(pack_id) is False
-    assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
+    assert job.status is PackStatus.CANCELLED, "register 返回 False 的自取消必须当轮结算"
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert not part.exists()
+    assert control.allows_resume(pack_id) is True, "结算后控制记录必须清除"
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert quota.reserved_bytes == 0
+    assert _frames_for(events, pack_id) == ["cancelled"]
 
-    await make_pack_control_service(database, clock, store, control).cancel(user_id, pack_id)
-    assert (await get_job(database, pack_id)).status is PackStatus.CANCELLED
-    assert control.allows_resume(pack_id) is True
+    await dispatcher.step_once()
+
+    assert (await get_job(database, later)).status is PackStatus.DONE, "全局单活跃槽位已释放"
+    assert len(writer.calls) == 1
 
 
 async def test_concurrent_stop_requests_share_the_running_writer(tmp_path: Path) -> None:
@@ -1225,13 +1281,151 @@ async def test_timed_out_stop_pauses_the_queue_and_is_not_resumed(tmp_path: Path
     stubborn.release.set()
     await asyncio.wait_for(asyncio.gather(writer_task, return_exceptions=True), timeout=5)
 
-    # 写入者结束不等于取消已落库：记录黏住，下一轮不得自动恢复。
+    # 写入者结束不等于可以重跑：下一轮不得自动恢复。取消意图已明确且写入者已停，
+    # 调度器接管结算，不让全局单活跃槽位被已停止的任务占住。
     await dispatcher.step_once()
     assert stubborn.calls == 1
-    assert (await get_job(database, pack_id)).status is PackStatus.PACKING
-
-    await make_pack_control_service(database, clock, store, control).cancel(user_id, pack_id)
+    assert (await get_job(database, pack_id)).status is PackStatus.CANCELLED
     assert control.allows_resume(pack_id) is True
+
+    with pytest.raises(DomainError) as caught:
+        await make_pack_control_service(database, clock, store, control).cancel(user_id, pack_id)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+def _counting_quota_factory(quotas: list[CountingQuotaRepository]):
+    def make_quota(uow) -> CountingQuotaRepository:
+        instance = CountingQuotaRepository(uow.connection)
+        quotas.append(instance)
+        return instance
+
+    return make_quota
+
+
+async def test_self_cancel_retries_after_a_transient_part_cleanup_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """B10：part 删除暂态失败保留取消意图与 packing，下一轮接管并只释放一次配额。"""
+    caplog.set_level(logging.WARNING)
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = PartCleanupFailureStore(root, failures=1)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    frozen = await get_job(database, pack_id)
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+    await control.stop_and_wait(pack_id)
+    quotas: list[CountingQuotaRepository] = []
+    events = RecordingEvents()
+    service = make_pack_control_service(
+        database, clock, store, control,
+        quota_repository_factory=_counting_quota_factory(quotas), events=events,
+    )
+    dispatcher = make_dispatcher(
+        database, clock, store, control=control, settle_cancel=service.settle_stopped, events=events
+    )
+    part = root / "packs" / f"prepared-{pack_id}.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"half")
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PACKING, "清理失败不得先提交 cancelled"
+    assert job.reserved_bytes == frozen.reserved_bytes
+    assert part.exists()
+    assert control.allows_resume(pack_id) is False, "取消请求必须保留到清理成功"
+    assert "保留取消请求" in caplog.text
+    assert all(quota.released == [] for quota in quotas)
+    assert _frames_for(events, pack_id) == []
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert not part.exists()
+    assert control.allows_resume(pack_id) is True
+    assert sum(len(quota.released) for quota in quotas) == 1, "配额只释放一次"
+    assert _frames_for(events, pack_id) == ["cancelled"]
+
+
+async def test_api_cancel_and_self_cancel_settle_once(tmp_path: Path) -> None:
+    """B10：API 取消与调度器自取消并发时，后到者只看到已结算，不重复释放、删 part 或发帧。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = PartCleanupFailureStore(root, failures=0)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+    await control.stop_and_wait(pack_id)
+    quotas: list[CountingQuotaRepository] = []
+    events = RecordingEvents()
+    lock = asyncio.Lock()
+    service = make_pack_control_service(
+        database, clock, store, control, lock=lock,
+        quota_repository_factory=_counting_quota_factory(quotas), events=events,
+    )
+    dispatcher = make_dispatcher(
+        database, clock, store, control=control, settle_cancel=service.settle_stopped, events=events
+    )
+    part = root / "packs" / f"prepared-{pack_id}.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"half")
+
+    api_result, _ = await asyncio.gather(
+        service.cancel(user_id, pack_id), dispatcher.step_once(), return_exceptions=True
+    )
+
+    if api_result is not None:
+        assert isinstance(api_result, DomainError)
+        assert api_result.code is ErrorCode.INVALID_STATE, "后到者只能得到已结束"
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert not part.exists()
+    assert control.allows_resume(pack_id) is True
+    assert sum(len(quota.released) for quota in quotas) == 1
+    assert len(store.removed) == 1
+    assert _frames_for(events, pack_id) == ["cancelled"]
+
+
+class UserGoneQuotaRepository(QuotaRepository):
+    """账目行缺失且用户不存在：rebuild 自己抛 NOT_FOUND，结算必须上抛而不是伪装成功。"""
+
+    async def rebuild(self, user_id: int) -> Quota:
+        raise DomainError(ErrorCode.NOT_FOUND, "用户不存在")
+
+
+async def test_self_cancel_lets_a_missing_user_error_escape(tmp_path: Path) -> None:
+    """B10：rebuild 仍找不到用户时异常上抛，任务与控制记录保持原状等待 supervisor 重启。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    frozen = await get_job(database, pack_id)
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+    await control.stop_and_wait(pack_id)
+    service = make_pack_control_service(
+        database, clock, store, control,
+        quota_repository_factory=lambda uow: UserGoneQuotaRepository(uow.connection),
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("DELETE FROM quota_accounts WHERE user_id = :id"), {"id": user_id}
+        )
+    dispatcher = make_dispatcher(
+        database, clock, store, control=control, settle_cancel=service.settle_stopped
+    )
+
+    with pytest.raises(DomainError) as caught:
+        await dispatcher.step_once()
+
+    assert caught.value.code is ErrorCode.NOT_FOUND
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PACKING and job.reserved_bytes == frozen.reserved_bytes
+    assert control.allows_resume(pack_id) is False
 
 
 async def test_update_step_false_stops_the_stage_without_writing(tmp_path: Path) -> None:
@@ -1600,6 +1794,9 @@ async def test_register_failure_reaps_the_new_task(tmp_path: Path) -> None:
         writer=RecordingWriter(),
         content_store=store,
         writer_control=control,
+        settle_cancel=make_pack_control_service(
+            database, clock, store, PackWriterControl()
+        ).settle_stopped,
         settings=lambda: SystemSettings(pack_format="zip", pack_compression_level=3, min_free_disk=0),
         clock_ms=clock,
         events=RecordingEvents(),
