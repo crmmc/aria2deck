@@ -459,3 +459,99 @@ def test_dev_backend_target_explicitly_enables_debug_configuration() -> None:
     makefile = (REPO_ROOT / "Makefile").read_text()
     target = makefile.split("dev-back:\n", 1)[1].split("\n\n", 1)[0]
     assert "cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn" in target
+
+
+def test_run_target_explicitly_enables_debug_configuration() -> None:
+    """`make run` 必须显式进入开发模式：直连 8001 没有文件正文，不能伪装成非 DEBUG 的完整服务。"""
+    makefile = (REPO_ROOT / "Makefile").read_text()
+    target = makefile.split("\nrun:\n", 1)[1].split("\n\n", 1)[0]
+    assert "cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn" in target
+    assert "不含文件下载验收" in target
+
+
+@pytest.mark.parametrize("gateway_configured", [False, True], ids=["missing", "configured"])
+def test_application_refuses_to_start_without_gateway_in_production(
+    tmp_path: Path, gateway_configured: bool
+) -> None:
+    """非 DEBUG 缺网关配置时在导入期退出，端口未绑定、健康接口不会开始服务；补上即可启动。"""
+    program = "import aria2deck.main"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHONPATH": str(BACKEND_ROOT / "src"),
+            "ARIA2DECK_DEBUG": "false",
+            "ARIA2DECK_CREDENTIAL_PEPPER": "test-pepper-" + "p" * 24,
+            "ARIA2DECK_DATABASE_PATH": str(tmp_path / "v2.db"),
+            "ARIA2DECK_DOWNLOAD_DIR": str(tmp_path / "downloads"),
+            "ARIA2DECK_STATIC_DIR": str(tmp_path / "static"),
+        }
+    )
+    environment.pop("ARIA2DECK_NGINX_LOCATIONS_FILE", None)
+    if gateway_configured:
+        environment["ARIA2DECK_NGINX_LOCATIONS_FILE"] = str(tmp_path / "download-locations.conf")
+    result = subprocess.run(  # noqa: S603  # 参数固定，无 shell 或外部输入
+        [sys.executable, "-c", program],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if gateway_configured:
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode != 0
+    assert "ARIA2DECK_NGINX_LOCATIONS_FILE" in result.stderr
+    assert "文件下载依赖 Nginx 网关" in result.stderr
+    assert not (tmp_path / "downloads").exists()
+
+
+def test_release_package_is_a_compose_build_kit() -> None:
+    """发布包复用根 Dockerfile 与 Compose，不再附带只会返回空正文的纯 uvicorn 启动脚本。"""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text()
+    job = workflow.split("  build-standalone:\n", 1)[1].split("\n  create-release:\n", 1)[0]
+
+    for forbidden in (
+        "start.sh <<",
+        "uv run --no-sync uvicorn",
+        "uv sync",
+        "bun install",
+        "bun run build",
+    ):
+        assert forbidden not in job, forbidden
+
+    archive = re.search(r"git archive HEAD (?P<paths>.+?) \|\s*tar -x -C dist/aria2deck", job, re.DOTALL)
+    assert archive is not None
+    packed = archive.group("paths").replace("\\\n", " ").split()
+    assert packed == [
+        "Dockerfile",
+        ".dockerignore",
+        "docker-compose.yml",
+        "README.md",
+        "deploy",
+        "backend/v2/pyproject.toml",
+        "backend/v2/uv.lock",
+        "backend/v2/src",
+        "frontend/v2",
+    ]
+
+    # 包内清单必须覆盖根 Dockerfile 的每个 COPY 源路径
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    copy_lines = re.findall(r"^COPY (?!--from)(.+?) \S+\s*$", dockerfile, re.MULTILINE)
+    copied = {source.rstrip("/") for line in copy_lines for source in line.split()}
+    assert copied == {
+        "frontend/v2/package.json",
+        "frontend/v2/bun.lock",
+        "frontend/v2",
+        "backend/v2/pyproject.toml",
+        "backend/v2/uv.lock",
+        "backend/v2/src",
+    }
+    assert all(
+        any(source == path or source.startswith(f"{path}/") for path in packed) for source in copied
+    )
+
+    assert "test ! -e start.sh" in job
+    assert "docker compose -p aria2deck-release-check --env-file ../compose.env config" in job
+    assert "docker compose -p aria2deck-release-check --env-file ../compose.env build" in job
+    assert "path: dist/aria2deck-${{ github.ref_name }}.tar.gz" in job

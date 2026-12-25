@@ -9,7 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +19,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.deployment_check import check_deployment
+from aria2deck.infrastructure.nginx import NginxConfigReloader
 
 SCRIPT = Path(__file__).resolve().parents[4] / "deploy/nginx/compose.py"
 spec = importlib.util.spec_from_file_location("deploy_compose", SCRIPT)
@@ -310,6 +311,8 @@ async def test_probe_verifies_actual_account_and_persisted_remote_engine(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    # 容器里 Nginx 热重载依赖 /proc 与 PID 1 信号，测试机没有；热重载本身由 test_nginx.py 覆盖。
+    monkeypatch.setattr(NginxConfigReloader, "apply", AsyncMock())
     remote_url = "http://remote.example:1234/jsonrpc"
     env = compose.prepare("up", {})
     config = Settings.from_env({
@@ -318,6 +321,7 @@ async def test_probe_verifies_actual_account_and_persisted_remote_engine(
         "ARIA2DECK_DATABASE_PATH": str(compose.DATABASE),
         "ARIA2DECK_DOWNLOAD_DIR": "data/downloads",
         "ARIA2DECK_ARIA2_RPC_URL": remote_url,
+        "ARIA2DECK_NGINX_LOCATIONS_FILE": "/etc/nginx/aria2deck/download-locations.conf",
     })
     with TestClient(create_app(settings=config)):
         pass
