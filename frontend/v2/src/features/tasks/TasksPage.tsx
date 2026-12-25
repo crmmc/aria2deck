@@ -84,12 +84,21 @@ export function TasksPage() {
   const visibleIds = useMemo(() => filteredTasks.map((t) => t.id), [filteredTasks]);
   const {
     selected: selectedTasks,
+    setSelected: setSelectedTasks,
     toggle: toggleTaskSelection,
     setItemSelected,
     clear: clearSelection,
     toggleAll,
     isAllSelected,
   } = useSelection<number>(visibleIds);
+  // 终态帧与权威快照移出任务后同步修剪选择集；无变化时返回原 Set，避免 WS 进度帧多余渲染。
+  useEffect(() => {
+    setSelectedTasks((prev) => {
+      const taskIds = new Set(tasks.map((task) => task.id));
+      const next = new Set([...prev].filter((id) => taskIds.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [tasks, setSelectedTasks]);
   const [showBatchAddModal, setShowBatchAddModal] = useState(false);
   const [isBatchAdding, setIsBatchAdding] = useState(false);
   const [cancelFailures, setCancelFailures] = useState<BatchFailure[]>([]);

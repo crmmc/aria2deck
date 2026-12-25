@@ -1281,3 +1281,84 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     await waitFor(() => expect(taskCard()).toHaveTextContent("30.0 B/s"));
   });
 });
+
+describe("任务页：终态与权威快照移除后修剪选择集", () => {
+  const header = () => screen.getByLabelText("选择全部可见任务") as HTMLInputElement;
+  const checkedRows = () => document.querySelectorAll(".task-card-inner input[type=checkbox]:checked");
+  const bulkCount = () => document.querySelector(".bulk-count");
+
+  it("D19 唯一勾选任务终态后默认工具栏恢复", async () => {
+    await renderWithTasks([task(1), task(2)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    expect(bulkCount()).toHaveTextContent("已选 1 个任务");
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "task_update", task: task(1, "completed", { updated_at_ms: 500 }) }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+    expect(document.querySelector(".toolbar-default")).not.toHaveAttribute("hidden");
+    expect(screen.queryByRole("button", { name: "取消下载" })).not.toBeInTheDocument();
+  });
+
+  it("D19 部分勾选任务终态后计数与确认框只保留剩余任务", async () => {
+    await renderWithTasks([task(1), task(2), task(3)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    fireEvent.click(screen.getByLabelText("选择 task-2.bin"));
+    expect(bulkCount()).toHaveTextContent("已选 2 个任务");
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "failed", { error_code: "download_error", updated_at_ms: 500 }),
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(bulkCount()).toHaveTextContent("已选 1 个任务");
+    expect(checkedRows()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "取消下载" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("确定要取消选中的 1 个任务吗？");
+  });
+
+  it("D19 权威快照丢弃本地任务后选择同步清理，进度帧不影响其余选择", async () => {
+    let snapshot: TaskResponse[] = [task(1, "active"), task(2, "active")];
+    await renderWithTasks([], (url) => {
+      if (url.startsWith("/api/v2/tasks?")) {
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+      }
+      return undefined;
+    });
+    fireEvent.click(header());
+    expect(bulkCount()).toHaveTextContent("已选 2 个任务");
+
+    // 进度帧只更新字段、任务仍在列表：两条选择保持不变。
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "active", { download_speed: 10, updated_at_ms: 500 }),
+        }),
+      });
+    });
+    const firstCard = () => screen.getByText("task-1.bin").closest(".task-card-inner") as HTMLElement;
+    await waitFor(() => expect(firstCard()).toHaveTextContent("10.0 B/s"));
+    expect(checkedRows()).toHaveLength(2);
+    expect(bulkCount()).toHaveTextContent("已选 2 个任务");
+
+    // 重连快照只含 task-1：task-2 的选择随之清理，task-1 保持选中且表头勾选。
+    snapshot = [task(1, "active", { updated_at_ms: 600 })];
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument());
+    expect(bulkCount()).toHaveTextContent("已选 1 个任务");
+    expect(checkedRows()).toHaveLength(1);
+    expect(header()).toBeChecked();
+  });
+});
