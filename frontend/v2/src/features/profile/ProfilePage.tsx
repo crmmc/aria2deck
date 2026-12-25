@@ -50,6 +50,7 @@ export function ProfilePage() {
   const [notificationSupported, setNotificationSupported] = useState(false);
 
   const [rpcAccess, setRpcAccess] = useState<RpcAccessResponse | null>(null);
+  const [rpcError, setRpcError] = useState<string | null>(null);
   const [rpcLoading, setRpcLoading] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -61,11 +62,16 @@ export function ProfilePage() {
   const mountedRef = useRef(true);
 
   const loadRpcAccess = async () => {
+    setRpcLoading(true);
+    setRpcError(null);
     try {
       const data = await fetchRpcAccess();
       if (mountedRef.current) setRpcAccess(data);
     } catch (err) {
-      console.error("加载 RPC 访问状态失败", err);
+      if (!mountedRef.current) return;
+      setRpcError(errorMessage(err, "加载 RPC 访问状态失败"));
+    } finally {
+      if (mountedRef.current) setRpcLoading(false);
     }
   };
 
@@ -266,12 +272,14 @@ export function ProfilePage() {
           />
           <RpcAccessSection
             rpcAccess={rpcAccess}
+            rpcError={rpcError}
             rpcLoading={rpcLoading}
             copiedSecret={copiedSecret}
             copiedUrl={copiedUrl}
             rpcUrl={rpcEndpointUrl()}
             onToggle={handleRpcToggle}
             onRefreshSecret={handleRefreshSecret}
+            onRetry={() => void loadRpcAccess()}
             onCopySecret={copySecret}
             onCopyRpcUrl={copyRpcUrl}
           />
