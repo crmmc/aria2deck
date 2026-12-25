@@ -650,13 +650,13 @@ def test_full_quota_user_is_blocked_by_known_size_and_keeps_read_access(
     asyncio.run(exercise())
 
 
-def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
+def test_torrent_with_idna_label_too_long_tracker_is_accepted_unchanged(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """超长 IDNA 标签的 tracker 只剔除自己一条：POST /tasks/torrent 返回 200，不出现 500。"""
+    """提交链不解析 tracker：含超长 IDNA 标签 tracker 的种子 POST /tasks/torrent 返回 200，提交字节与上传字节一致。"""
     create_admin(client)
     login(client)
-    # 保留真实 Aria2SubmissionClient：只有它会解析 tracker，FakeSubmissionBackend 不走 PublicResolver。
+    # 保留真实 Aria2SubmissionClient：它是唯一会组装 aria2.addTorrent 参数的提交后端。
     backend = client.app.state.download_commands.backend
     calls: list[dict[str, object]] = []
 
@@ -669,14 +669,12 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
         return [[item["params"][-1]["gid"]] for item in params[0]]
 
     monkeypatch.setattr(backend, "_call", fake_call)
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise AssertionError("提交链不应解析 tracker 或其他端点")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
     long_label = "a" * 64
-
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        if host.startswith(long_label):
-            raise UnicodeError("label empty or too long")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
     good = "udp://tracker.example:6969/announce"
     bad = f"udp://{long_label}.com:80/announce"
     payload = base64.b64encode(
@@ -693,9 +691,10 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
 
     assert response.status_code == 200
     assert response.json()["accepted"] is True
-    # 提交给 aria2 的种子里只剩合法 tracker：不合法的 announce 整键删除，合法项留在 announce-list。
+    # 端点原样交付：超长标签的 announce 与 announce-list 条目都保留，不做任何剔除。
     submitted = base64.b64decode(calls[0]["params"][0][0]["params"][0])
+    assert calls[0]["params"][0][0]["params"][0] == payload
     root = _Parser(submitted).parse()
-    assert b"announce" not in root
-    assert root[b"announce-list"] == [[good.encode()]]
-    assert long_label.encode() not in submitted
+    assert root[b"announce"] == bad.encode()
+    assert root[b"announce-list"] == [[good.encode(), bad.encode()]]
+    assert long_label.encode() in submitted
