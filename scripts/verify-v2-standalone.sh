@@ -101,19 +101,17 @@ with socket.socket() as app_socket, socket.socket() as aria2_socket:
 PY
 )
 
-read -r TEST_SHARE_SECRET TEST_CREDENTIAL_PEPPER TEST_INITIAL_PASSWORD TEST_ARIA2_SECRET < <(
+read -r TEST_CREDENTIAL_PEPPER TEST_INITIAL_PASSWORD TEST_ARIA2_SECRET < <(
     python3 - <<'PY'
 import secrets
 
 print(
-    secrets.token_urlsafe(48),
     secrets.token_urlsafe(48),
     secrets.token_urlsafe(24),
     secrets.token_urlsafe(32),
 )
 PY
 )
-export ARIA2DECK_SHARE_JWT_SECRET="${TEST_SHARE_SECRET}"
 export ARIA2DECK_CREDENTIAL_PEPPER="${TEST_CREDENTIAL_PEPPER}"
 export ARIA2DECK_INITIAL_ADMIN_PASSWORD="${TEST_INITIAL_PASSWORD}"
 export ARIA2DECK_DATABASE_PATH="${WORK_DIR}/data/app/v2.db"

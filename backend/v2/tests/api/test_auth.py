@@ -295,7 +295,6 @@ def test_production_session_cookie_is_secure(tmp_path: Path) -> None:
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=False,
-        share_jwt_secret="share-" + "s" * 32,
         credential_pepper="pepper-" + "p" * 32,
         initial_admin_password=INITIAL_ADMIN_PASSWORD,
     )
@@ -327,7 +326,6 @@ def production_settings(tmp_path: Path, initial_password: str | None) -> Setting
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=False,
-        share_jwt_secret="share-" + "s" * 32,
         credential_pepper="pepper-" + "p" * 32,
         initial_admin_password=initial_password,
     )

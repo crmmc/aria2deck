@@ -12,10 +12,10 @@ import tempfile
 from pathlib import Path
 
 RPC = "ARIA2DECK_ARIA2_RPC_SECRET"
-SHARE = "ARIA2DECK_SHARE_JWT_SECRET"
 PEPPER = "ARIA2DECK_CREDENTIAL_PEPPER"
 PASSWORD = "ARIA2DECK_INITIAL_ADMIN_PASSWORD"
-KEYS = (RPC, SHARE, PEPPER)
+KEYS = (RPC, PEPPER)
+LEGACY_IGNORED = ("ARIA2DECK_SHARE_JWT_SECRET",)
 SAVED = Path("data/.deploy/credentials.env")
 PENDING = Path("data/app/.initial-admin-password")
 DATABASE = Path("data/app/v2.db")
@@ -68,6 +68,8 @@ def prepare(operation: str, configured: dict[str, str]) -> dict[str, str]:
     if SAVED.exists() or SAVED.is_symlink():
         for line in read_private(SAVED).splitlines():
             name, _, value = line.partition("=")
+            if name in LEGACY_IGNORED:
+                continue
             if name not in KEYS or name in saved or not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise SystemExit(f"自动配置无效，请从备份恢复 {SAVED}")
             saved[name] = value
@@ -81,8 +83,8 @@ def prepare(operation: str, configured: dict[str, str]) -> dict[str, str]:
         )
     generated = {name: secrets.token_hex(32) for name in missing}
     keys.update(generated)
-    if len(keys[SHARE]) < 32 or len(keys[PEPPER]) < 32 or keys[SHARE] == keys[PEPPER]:
-        raise SystemExit("分享密钥和凭证密钥须各至少 32 位且互不相同")
+    if len(keys[PEPPER]) < 32:
+        raise SystemExit("凭证密钥须至少 32 位")
     if len(keys[RPC]) > 4096:
         raise SystemExit("aria2 RPC 密钥长度无效")
     tls = configured.get("ARIA2DECK_TLS_ENABLED") == "true"
