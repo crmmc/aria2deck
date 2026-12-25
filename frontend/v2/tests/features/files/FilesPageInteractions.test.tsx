@@ -986,6 +986,57 @@ describe("FilesPage 批量操作", () => {
     expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled();
   });
 
+  it("签发中点 × 关闭后，迟到的成功结果不重开弹窗，导出按钮恢复", async () => {
+    let resolveIssue: ((value: unknown) => void) | undefined;
+    setup((url) => {
+      if (url === ISSUES_PATH) return new Promise((resolve) => { resolveIssue = resolve; });
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    expect(within(dialog).getByText("正在生成 1 个链接…")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭下载链接" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument());
+
+    await act(async () => {
+      resolveIssue?.(json(200, { links: [{ index: 0, url: "/api/v2/dl/t9/1.bin", filename: "1.bin", error: null }] }));
+      await Promise.resolve();
+    });
+    // 关闭后的迟到结果被丢弃：弹窗不重开、不抢焦点。
+    expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument();
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    // finally 仍恢复共享签发锁。
+    await waitFor(() => expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled());
+    expect(within(bulkBar()).getByRole("button", { name: "批量下载" })).toBeEnabled();
+  });
+
+  it("签发中点 × 关闭后，迟到的失败结果只提示不重开弹窗", async () => {
+    let resolveIssue: ((value: unknown) => void) | undefined;
+    setup((url) => {
+      if (url === ISSUES_PATH) return new Promise((resolve) => { resolveIssue = resolve; });
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭下载链接" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument());
+
+    await act(async () => {
+      resolveIssue?.(json(500, { error: { code: "internal", message: "签发服务不可用" } }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("生成下载链接失败: 签发服务不可用")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument();
+    await waitFor(() => expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled());
+  });
+
   it("打包预计算失败关闭弹窗并提示", async () => {
     setup((url) => {
       if (url === "/api/v2/packs/precompute") {

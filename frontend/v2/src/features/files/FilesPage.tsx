@@ -570,9 +570,11 @@ export function FilesPage() {
     setIssuing(true);
     try {
       const issued = await issueLinks(entries);
-      setLinksDialog(
-        issued ? { status: "ready", links: issued.urls, failedCount: issued.failedCount } : null,
-      );
+      // 签发期间可用右上角 × 关闭：结果只写回仍在签发中的弹窗，关闭后不重开。
+      setLinksDialog((prev) => {
+        if (prev?.status !== "issuing") return prev;
+        return issued ? { status: "ready", links: issued.urls, failedCount: issued.failedCount } : null;
+      });
     } finally {
       setIssuing(false);
     }
