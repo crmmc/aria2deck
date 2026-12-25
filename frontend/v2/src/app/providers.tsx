@@ -116,12 +116,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
       setError(null);
     } catch (caught) {
       if (seq !== authSeq.current || !mountedRef.current) return;
-      if (caught instanceof ApiRequestError && caught.status === 0) return;
+      // 只有明确的 401 才代表会话失效；网络、403、429、5xx 与未知错误都保留当前登录状态，不误登出。
       if (caught instanceof ApiRequestError && caught.status === 401) {
         setUser(null);
-        return;
       }
-      setUser(null);
     }
   }, []);
 

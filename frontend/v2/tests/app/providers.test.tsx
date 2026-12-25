@@ -134,31 +134,73 @@ describe("AppProviders auth", () => {
     });
   });
 
-  it("keeps the user when refresh fails with a network error (G9)", async () => {
+  const REFRESH_FAILURES = [
+    {
+      title: "网络错误时保留用户",
+      respond: () => {
+        throw new TypeError("fetch failed");
+      },
+      clearsUser: false,
+    },
+    {
+      title: "403 时保留用户",
+      respond: () => json(403, { error: { code: "forbidden", message: "没有执行该操作的权限" } }),
+      clearsUser: false,
+    },
+    {
+      title: "429 时保留用户",
+      respond: () => json(429, { error: { code: "rate_limited", message: "请求过于频繁" } }),
+      clearsUser: false,
+    },
+    {
+      title: "500 时保留用户",
+      respond: () => json(500, { error: { code: "internal", message: "数据库不可用" } }),
+      clearsUser: false,
+    },
+    {
+      title: "非 ApiRequestError 的未知错误时保留用户",
+      respond: () => ({ status: 200, ok: true }),
+      clearsUser: false,
+    },
+    {
+      title: "明确的 401 时清空用户并进入登录页",
+      respond: () => json(401, { error: { code: "unauthenticated", message: "请先登录" } }),
+      clearsUser: true,
+    },
+  ];
+
+  it.each(REFRESH_FAILURES)("F14 已登录 refresh $title", async ({ respond, clearsUser }) => {
+    let meCalls = 0;
     mockFetch.mockImplementation(async (url: string) => {
-      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
-      if (url === "/api/v2/auth/me") return json(200, ME);
-      return json(401, { error: { code: "unauthenticated", message: "请先登录" } });
+      if (url === "/api/v2/auth/me") {
+        meCalls += 1;
+        return meCalls === 1 ? json(200, ME) : respond();
+      }
+      return tasksPageStub(url);
     });
-    let auth: ReturnType<typeof useAuth> | null = null;
-    function Refresher() {
-      auth = useAuth();
-      return null;
-    }
     render(
-      <AppProviders>
-        <Refresher />
-      </AppProviders>,
+      <MemoryRouter initialEntries={["/tasks"]}>
+        <AppProviders>
+          <AuthHandle />
+          <AppRouter />
+        </AppProviders>
+      </MemoryRouter>,
     );
-    await waitFor(() => expect(auth!.user).not.toBeNull());
-    // 网络瞬断：refresh 失败但保留用户。
-    mockFetch.mockImplementation(async () => {
-      throw new TypeError("fetch failed");
-    });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+
     await act(async () => {
-      await auth!.refresh();
+      await authHandle!.refresh();
     });
-    expect(auth!.user).not.toBeNull();
+    if (clearsUser) {
+      await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+      expect(screen.queryByRole("heading", { name: "任务" })).not.toBeInTheDocument();
+      expect(authHandle!.user).toBeNull();
+      return;
+    }
+    expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument();
+    expect(screen.getByTestId("user").textContent).toBe("admin");
+    expect(authHandle!.user).not.toBeNull();
+    expect(authHandle!.error).toBeNull();
   });
 
   it("fetches site info once and falls back on failure (G1)", async () => {

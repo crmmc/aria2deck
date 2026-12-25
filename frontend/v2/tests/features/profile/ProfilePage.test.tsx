@@ -245,6 +245,32 @@ describe("ProfilePage 修改密码", () => {
     });
   });
 
+  it("F14 改密成功后刷新 /auth/me 返回 500 时保留登录状态", async () => {
+    let meCalls = 0;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === "/api/v2/auth/me") {
+        meCalls += 1;
+        return meCalls === 1
+          ? json(200, ME)
+          : json(500, { error: { code: "internal", message: "数据库不可用" } });
+      }
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      return json(200, RPC_ON);
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "oldpw" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+
+    expect(await screen.findByText("密码修改成功")).toBeInTheDocument();
+    await waitFor(() => expect(meCalls).toBe(2), { timeout: 5000 });
+    expect(screen.getByTestId("auth-state").textContent).toBe("alice");
+    expect(screen.getByRole("heading", { name: "用户设置" })).toBeInTheDocument();
+  });
+
   it("初始密码用户隐藏当前密码框并提交 null 旧密码", async () => {
     setup(() => RPC_ON, ME_INITIAL);
     renderPage();
