@@ -175,6 +175,32 @@ def test_nginx_preserves_request_body_and_file_error_contracts() -> None:
     assert '"code":"internal_error"' in locations
 
 
+def test_proxy_forwards_original_host_and_whitelists_forwarded_proto() -> None:
+    """WebSocket 同源判断依赖代理头：Host 必须带浏览器实际端口，XFP 只透传 http/https，其他值回退本层协议。"""
+    proxy = (
+        REPO_ROOT / "deploy" / "nginx" / "templates" / "locations" / "proxy.conf.template"
+    ).read_text(encoding="utf-8")
+    assert "proxy_set_header Host $http_host;" in proxy
+    assert "proxy_set_header Host $host;" not in proxy
+    assert "proxy_set_header X-Forwarded-Proto $aria2deck_forwarded_proto;" in proxy
+    assert "proxy_set_header X-Forwarded-Proto $scheme;" not in proxy
+    assert "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;" in proxy
+    assert "proxy_set_header Upgrade $http_upgrade;" in proxy
+    assert "proxy_set_header Connection $connection_upgrade;" in proxy
+
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    forwarded_proto = nginx.split("map $http_x_forwarded_proto $aria2deck_forwarded_proto {", 1)
+    assert len(forwarded_proto) == 2
+    body, rest = forwarded_proto[1].split("}", 1)
+    assert [line.strip() for line in body.strip().splitlines()] == [
+        "default $scheme;",
+        "http http;",
+        "https https;",
+    ]
+    # map 必须先于 conf.d 的 server 块定义，否则 include 时变量不存在
+    assert "include /etc/nginx/conf.d/*.conf;" in rest
+
+
 def _gateway_service(compose: str) -> str:
     return compose.split("\n  gateway:\n", 1)[1].split("\n  app:\n", 1)[0]
 
