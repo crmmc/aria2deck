@@ -882,7 +882,8 @@ describe("HistoryPage 补齐分支", () => {
     const showToast = jest.fn();
     const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
       showToast,
-      showConfirm: jest.fn(),
+      // 单条删除现在先走确认：确认通过才进入请求在途场景。
+      showConfirm: jest.fn(() => Promise.resolve(true)),
     });
     try {
       const holder: { resolve?: (value: unknown) => void } = {};
@@ -897,6 +898,10 @@ describe("HistoryPage 补齐分支", () => {
       const { unmount } = renderPage();
       await screen.findByText("item-1.zip");
       fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+      // 确认框 promise 在微任务里续跑：先等 DELETE 真正发出再卸载，否则场景没进入“请求在途”就结束了。
+      await waitFor(() => {
+        expect(mockFetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
+      });
       unmount();
       // setup() 会把 handler 返回值包成 Response，挂起请求应 resolve 响应体本身（否则走不到成功路径）。
       holder.resolve?.({
@@ -907,6 +912,35 @@ describe("HistoryPage 补齐分支", () => {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("F09 单条删除确认框打开期间卸载：不发请求也不提示", async () => {
+    const showToast = jest.fn();
+    let resolveConfirm: ((value: boolean) => void) | undefined;
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(() => new Promise<boolean>((resolve) => {
+        resolveConfirm = resolve;
+      })),
+    });
+    try {
+      setup(() => listEnvelope([historyItem(1)]));
+      const { unmount } = renderPage();
+      await screen.findByText("item-1.zip");
+      fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+      await waitFor(() => expect(resolveConfirm).toBeDefined());
+      unmount();
+      await act(async () => {
+        resolveConfirm?.(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(
+        mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "DELETE"),
+      ).toBe(false);
       expect(showToast).not.toHaveBeenCalled();
     } finally {
       useToastSpy.mockRestore();
