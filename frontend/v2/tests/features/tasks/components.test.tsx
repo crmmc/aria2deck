@@ -491,6 +491,78 @@ describe("StatsWidget", () => {
     }
   });
 
+  /** 推进一个轮询周期并冲刷微任务：假定时器同步推进 Date.now()，每轮恰好多一个采样。 */
+  async function advancePoll(ms: number) {
+    await act(async () => {
+      jest.advanceTimersByTime(ms);
+      await Promise.resolve();
+    });
+  }
+
+  it("活跃时每 2 秒采样，推进到 60 秒得到 31 个真实采样", async () => {
+    jest.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValue(json(200, buildStats({ counts: activeCount(1) })));
+      render(<StatsWidget />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const statsCalls = () => mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/stats").length;
+      expect(statsCalls()).toBe(1);
+
+      for (let tick = 1; tick <= 30; tick += 1) {
+        await advancePoll(2000);
+        expect(statsCalls()).toBe(tick + 1);
+      }
+      expect(screen.getByRole("img", { name: /31 次真实采样/ })).toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("推进到 62 秒后最旧点落在 60 秒边界，首个折线点回到左侧", async () => {
+    jest.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValue(
+        json(200, { ...buildStats({ counts: activeCount(1) }), download_speed: 100, upload_speed: 10 }),
+      );
+      const { container } = render(<StatsWidget />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      for (let tick = 0; tick < 31; tick += 1) {
+        await advancePoll(2000);
+      }
+      expect(screen.getByRole("img", { name: /31 次真实采样/ })).toBeInTheDocument();
+      const line = container.querySelector(".speed-line")?.getAttribute("d") ?? "";
+      expect(line.startsWith("M10.0 ")).toBe(true);
+      expect(line).toContain("L630.0 ");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("空闲时每 5 秒采样，推进到 60 秒仍是 13 个真实采样", async () => {
+    jest.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValue(json(200, buildStats({})));
+      render(<StatsWidget />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const statsCalls = () => mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/stats").length;
+
+      for (let tick = 1; tick <= 12; tick += 1) {
+        await advancePoll(5000);
+        expect(statsCalls()).toBe(tick + 1);
+      }
+      expect(screen.getByRole("img", { name: /13 次真实采样/ })).toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("上一次轮询仍在途时跳过新请求", async () => {
     jest.useFakeTimers();
     try {

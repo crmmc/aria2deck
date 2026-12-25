@@ -8,10 +8,12 @@ import { Icon } from "@/shared/components/Icon";
 import type { TaskStatsResponse } from "@/shared/api/types";
 
 const SAMPLE_WINDOW_MS = 60_000;
-const MAX_SAMPLES = 13;
-// 有任务在跑时加快刷新，否则短任务的冻结量会落在采样间隙里看不见
+// 有任务在跑时每 2 秒采样，否则短任务的冻结量会落在采样间隙里看不见；空闲时放慢到 5 秒。
 const ACTIVE_POLL_MS = 2_000;
 const IDLE_POLL_MS = 5_000;
+// 缓存容量按最密的活跃采样算：60 秒窗口每 2 秒一点再加首点共 31 个，时间窗口才是真正的上界；
+// 空闲 5 秒采样只有 13 个，不会触顶。
+const MAX_SAMPLES = Math.ceil(SAMPLE_WINDOW_MS / ACTIVE_POLL_MS) + 1;
 // 与 svg 的 viewBox 一致：端点标记用百分比定位到这一坐标系
 const VIEW_WIDTH = 640;
 const VIEW_HEIGHT = 160;
