@@ -58,13 +58,15 @@ async def update_settings(
     service: SettingsService = Depends(settings_service),
     trackers: TrackerService = Depends(tracker_service),
 ) -> SettingsResponse:
-    """保存配置；远程源集合变化时立即重建 Tracker 缓存，保证生效列表与页面一致。"""
-    previous_remote_urls = service.read(principal).tracker_remote_urls
+    """保存配置；远程源集合变化时立即重建 Tracker 缓存，刷新间隔变化时唤醒后台刷新重算到期。"""
+    previous = service.read(principal)
     updated = await service.update(
         principal, payload.model_dump(exclude_unset=True, exclude_none=True)
     )
-    if updated.tracker_remote_urls != previous_remote_urls:
+    if updated.tracker_remote_urls != previous.tracker_remote_urls:
         await trackers.rebuild()
+    if updated.tracker_refresh_interval_minutes != previous.tracker_refresh_interval_minutes:
+        trackers.wake()
     return _settings_response(updated)
 
 
