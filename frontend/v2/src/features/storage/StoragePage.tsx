@@ -124,7 +124,7 @@ export function StoragePage() {
   const referenceRequestIdRef = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const userModalCloseRef = useRef<HTMLButtonElement>(null);
-  const searchSettledRef = useRef(true);
+  const debouncedKeywordRef = useRef("");
 
   const currentPageSelectedCount = files.reduce(
     (count, file) => count + (selected.has(file.id) ? 1 : 0),
@@ -133,8 +133,7 @@ export function StoragePage() {
   const allCurrentPageSelected = files.length > 0 && currentPageSelectedCount === files.length;
   const loading = !initialLoadDone;
   const filtersActive = debouncedKeyword !== "" || orphanOnly;
-  const searchSettled = searchKeyword.trim() === debouncedKeyword;
-  searchSettledRef.current = searchSettled;
+  debouncedKeywordRef.current = debouncedKeyword;
 
   const loadFiles = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -169,7 +168,7 @@ export function StoragePage() {
   }, []);
 
   useEffect(() => {
-    if (user?.is_admin && searchSettledRef.current) {
+    if (user?.is_admin) {
       void loadFiles();
     }
   }, [user, loadFiles]);
@@ -177,7 +176,11 @@ export function StoragePage() {
   useEffect(() => {
     const timer = setTimeout(() => {
       const next = searchKeyword.trim();
-      setDebouncedKeyword((previous) => previous === next ? previous : next);
+      // 原始输入不算条件变化：去空白后真的变了才作废旧请求、回第 1 页并提交新关键词，输入又删掉不触发。
+      if (next === debouncedKeywordRef.current) return;
+      requestIdRef.current += 1;
+      setPage(1);
+      setDebouncedKeyword(next);
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [searchKeyword]);
@@ -195,10 +198,6 @@ export function StoragePage() {
 
   const handleSearchChange = (value: string) => {
     clear();
-    if (value.trim() !== debouncedKeyword) {
-      requestIdRef.current += 1;
-      setPage(1);
-    }
     setSearchKeyword(value);
   };
 
