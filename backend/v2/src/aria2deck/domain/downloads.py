@@ -37,6 +37,34 @@ class SubscriptionStatus(StrEnum):
     EXPIRED = "expired"
 
 
+@dataclass(frozen=True, slots=True)
+class TaskCursor:
+    created_at_ms: int
+    id: int
+
+    def encode(self) -> str:
+        return f"{self.created_at_ms}:{self.id}"
+
+
+def parse_task_cursor(value: str) -> TaskCursor:
+    created_at, separator, task_id = value.partition(":")
+    try:
+        if (
+            not separator
+            or not created_at.isascii()
+            or not created_at.isdigit()
+            or not task_id.isascii()
+            or not task_id.isdigit()
+        ):
+            raise ValueError
+        cursor = TaskCursor(created_at_ms=int(created_at), id=int(task_id))
+    except ValueError:
+        raise DomainError(ErrorCode.INVALID_INPUT, "任务游标无效") from None
+    if cursor.id < 1 or cursor.created_at_ms > 2**63 - 1 or cursor.id > 2**63 - 1:
+        raise DomainError(ErrorCode.INVALID_INPUT, "任务游标无效")
+    return cursor
+
+
 ADMISSION_PAUSED = "admission_paused"
 METADATA_ADMISSION_PAUSED = "metadata_admission_paused"
 EXTERNAL_PAUSED = "external_paused"

@@ -111,6 +111,7 @@ async def list_tasks(
     q: str = Query(default="", max_length=200),
     sort: Literal["created_at", "name", "size"] = "created_at",
     order: Literal["asc", "desc"] = "desc",
+    cursor: str | None = Query(default=None),
     principal: Principal = Depends(required_principal),
     service: DownloadQueryService = Depends(download_queries),
 ) -> TaskListResponse:
@@ -122,12 +123,14 @@ async def list_tasks(
         page_size=page_size,
         sort=sort,
         order=order,
+        cursor=cursor,
     )
     return TaskListResponse(
         items=[_task(task) for task in result.items],
         total=result.total,
         page=result.page,
         page_size=result.page_size,
+        next_cursor=result.next_cursor,
     )
 
 

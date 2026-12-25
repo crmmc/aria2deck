@@ -63,10 +63,13 @@ function json(status: number, body: unknown): unknown {
 }
 
 function tasksEnvelope(tasks: TaskResponse[]): unknown {
-  return { items: tasks, total: tasks.length, page: 1, page_size: 100 };
+  return { items: tasks, total: tasks.length, page: 1, page_size: 100, next_cursor: null };
 }
 
-function setup(tasks: TaskResponse[] = [task(1), task(2, "failed")]): void {
+function setup(
+  tasks: TaskResponse[] = [task(1), task(2, "failed")],
+  listResponse: (url: string, tasks: TaskResponse[]) => unknown = (_url, selected) => tasksEnvelope(selected),
+): void {
   mockFetch.mockReset();
   window.localStorage.clear();
   mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
@@ -79,7 +82,7 @@ function setup(tasks: TaskResponse[] = [task(1), task(2, "failed")]): void {
       // 真实后端按 status 参数过滤：mock 也必须遵守，否则测不出「初始只取管线任务」。
       const requested = new URLSearchParams(String(url).split("?")[1] ?? "").getAll("status");
       const selected = requested.length ? tasks.filter((item) => requested.includes(item.status)) : tasks;
-      return json(200, tasksEnvelope(selected));
+      return json(200, listResponse(String(url), selected));
     }
     return json(404, { error: { code: "not_found", message: "未找到" } });
   });
@@ -153,6 +156,32 @@ describe("TasksPage（V1 任务页）", () => {
 
   
   
+  it("首页不带游标，后续页携带上一页游标直到 null", async () => {
+    let page = 0;
+    setup(
+      [task(1), task(2), task(3)],
+      (_url, selected) => {
+        page += 1;
+        return {
+          items: [selected[page - 1]],
+          total: 3,
+          page,
+          page_size: 100,
+          next_cursor: page < 3 ? `${page}:${page}` : null,
+        };
+      },
+    );
+    renderPage();
+    await waitFor(() => expect(document.querySelectorAll(".task-card-inner")).toHaveLength(3));
+    const urls = mockFetch.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.startsWith("/api/v2/tasks?") && url.includes("page_size=100"));
+    expect(urls).toHaveLength(3);
+    expect(urls[0]).not.toContain("cursor=");
+    expect(urls[1]).toContain("cursor=1%3A1");
+    expect(urls[2]).toContain("cursor=2%3A2");
+  });
+
   it("搜索过滤任务", async () => {
     // task-2 必须先是 active 可见状态，负断言才有意义（默认 failed 根本进不了列表）
     await renderWithTasks([task(1), task(2, "active")]);

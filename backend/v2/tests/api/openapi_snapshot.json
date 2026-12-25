@@ -796,6 +796,7 @@
     "/api/v2/tasks": {
       "get": {
         "parameters": [
+          "cursor",
           "order",
           "page",
           "page_size",
@@ -2204,12 +2205,14 @@
     "TaskListResponse": {
       "fields": [
         "items",
+        "next_cursor",
         "page",
         "page_size",
         "total"
       ],
       "required": [
         "items",
+        "next_cursor",
         "page",
         "page_size",
         "total"

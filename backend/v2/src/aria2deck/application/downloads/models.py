@@ -100,6 +100,7 @@ class TaskPage:
     total: int
     page: int
     page_size: int
+    next_cursor: str | None
 
 
 @dataclass(frozen=True, slots=True)

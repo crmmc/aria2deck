@@ -56,7 +56,7 @@ class Repository:
                 if effective_task_status(r.subscription_status, r.attempt_status) in wanted
             ]
         start = (page - 1) * page_size
-        return rows[start : start + page_size], len(rows)
+        return rows[start : start + page_size], len(rows), start + page_size < len(rows)
 
     async def user_file_ids_for_contents(
         self, *, user_id: int, content_ids: set[int]

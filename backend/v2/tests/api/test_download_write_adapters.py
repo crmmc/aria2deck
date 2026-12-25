@@ -34,7 +34,7 @@ def principal() -> Principal:
 
 async def test_history_api_adapters_map_requests_and_typed_responses() -> None:
     service = AsyncMock(spec=HistoryService)
-    service.list_history.return_value = TaskPage([], 0, 2, 10)
+    service.list_history.return_value = TaskPage([], 0, 2, 10, None)
     listed = await list_history_handler(
         page=2, page_size=10, status=SubscriptionStatus.FAILED, q="archive", principal=principal(), service=service,
     )
