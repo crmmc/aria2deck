@@ -98,6 +98,7 @@ export function FilesPage() {
   const [highlightName, setHighlightName] = useState<string | null>(null);
   const searchCloseTargetRef = useRef<Element | null>(null);
   const toolbarSearchInputRef = useRef<HTMLInputElement>(null);
+  const searchRequestIdRef = useRef(0);
 
   // Batch selection state
   const [isBatchOperating, setIsBatchOperating] = useState(false);
@@ -178,9 +179,17 @@ export function FilesPage() {
   // Pagination state
   const [totalFiles, setTotalFiles] = useState(0);
 
+  // 关闭弹窗或卸载后，在途搜索的响应不再写回；被丢弃请求的 finally 不会再恢复 loading，
+  // 所以关闭时同步恢复，避免工具栏查询按钮停在“查询中…”。
   const closeSearchModal = useCallback(() => {
     searchCloseTargetRef.current = null;
+    searchRequestIdRef.current += 1;
     setShowSearchModal(false);
+    setSearchLoading(false);
+  }, []);
+
+  useEffect(() => () => {
+    searchRequestIdRef.current += 1;
   }, []);
 
   const isMobile = useIsMobile();
@@ -291,19 +300,22 @@ export function FilesPage() {
     setShowSearchModal(true);
     setSearchLoading(true);
     setSearchError(null);
+    const requestId = ++searchRequestIdRef.current;
     try {
       // C08：V2 作用域参数只支持整个目录（file_id），不支持目录内子路径；
       // 非全局且在目录中时，按目录 id 作为作用域。
       const scopeFileId = !searchGlobal && browseContext ? browseContext.fileId : null;
       const response = await searchFiles(keyword, scopeFileId);
+      if (requestId !== searchRequestIdRef.current) return;
       setSearchResults(response.hits.map(toSearchHitView));
       setSearchTruncated(response.truncated);
     } catch (err) {
+      if (requestId !== searchRequestIdRef.current) return;
       setSearchResults([]);
       setSearchTruncated(false);
       setSearchError((err as Error).message);
     } finally {
-      setSearchLoading(false);
+      if (requestId === searchRequestIdRef.current) setSearchLoading(false);
     }
   }, [toolbarSearchKeyword, searchGlobal, browseContext, showToast]);
 

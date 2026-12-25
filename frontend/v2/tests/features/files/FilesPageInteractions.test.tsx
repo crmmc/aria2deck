@@ -322,6 +322,116 @@ describe("FilesPage 搜索", () => {
   });
 });
 
+describe("FilesPage 搜索迟到响应守卫", () => {
+  // 每个关键词的搜索请求各自挂起，由用例决定返回顺序。
+  function deferredSearch() {
+    const pending = new Map<string, { resolve: (value: unknown) => void }>();
+    setup((url) => {
+      if (url.includes("search=")) {
+        const keyword = new URL(String(url), "http://localhost").searchParams.get("search") ?? "";
+        return new Promise((resolve) => {
+          pending.set(keyword, { resolve });
+        });
+      }
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    const settle = (keyword: string, value: unknown) => act(async () => {
+      pending.get(keyword)?.resolve(value);
+    });
+    return {
+      succeed: (keyword: string) => settle(keyword, json(200, {
+        hits: [{ user_file_id: 1, display_name: `${keyword}.txt`, path: `目录/${keyword}.txt`, kind: "file", size: 10 }],
+        truncated: false,
+      })),
+      fail: (keyword: string) => settle(keyword, json(500, {
+        error: { code: "internal", message: `搜索 ${keyword} 失败` },
+      })),
+    };
+  }
+
+  function search(keyword: string) {
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: keyword } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+  }
+
+  // 回车不受查询按钮禁用限制：关闭弹窗后在途请求未返回时也能再次搜索。
+  function searchByEnter(keyword: string) {
+    const input = screen.getByLabelText("搜索文件");
+    fireEvent.change(input, { target: { value: keyword } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+
+  async function closeSearch() {
+    fireEvent(screen.getByRole("dialog", { name: "搜索结果" }), new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument());
+  }
+
+  /** 搜索 ab 后关闭弹窗，再回车搜索 abc；两个请求都在途，弹窗显示 abc 的加载态。 */
+  async function staleAbThenAbc() {
+    const responses = deferredSearch();
+    renderPage();
+    await screen.findByText("a.txt");
+    search("ab");
+    await screen.findByText("搜索 “ab”");
+    await closeSearch();
+    searchByEnter("abc");
+    const dialog = await screen.findByRole("dialog", { name: "搜索结果" });
+    expect(within(dialog).getByText("搜索中...")).toBeInTheDocument();
+    return { responses, dialog };
+  }
+
+  it("关闭弹窗后查询按钮立即恢复，迟到的成功不重开弹窗", async () => {
+    const responses = deferredSearch();
+    renderPage();
+    await screen.findByText("a.txt");
+    search("ab");
+    await screen.findByText("搜索 “ab”");
+    expect(screen.getByRole("button", { name: "查询中..." })).toBeDisabled();
+
+    await closeSearch();
+    expect(screen.getByRole("button", { name: "查询" })).toBeEnabled();
+
+    await responses.succeed("ab");
+    expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument();
+    expect(screen.queryByText("ab.txt")).not.toBeInTheDocument();
+  });
+
+  it("旧关键词的成功晚到不覆盖新关键词的结果", async () => {
+    const { responses, dialog } = await staleAbThenAbc();
+
+    await responses.succeed("abc");
+    expect(await within(dialog).findByText("abc.txt")).toBeInTheDocument();
+    await responses.succeed("ab");
+    expect(within(dialog).queryByText("ab.txt")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("abc.txt")).toBeInTheDocument();
+    expect(within(dialog).getByText("搜索 “abc”")).toBeInTheDocument();
+  });
+
+  it("旧关键词的失败晚到不显示错误", async () => {
+    const { responses, dialog } = await staleAbThenAbc();
+
+    await responses.succeed("abc");
+    expect(await within(dialog).findByText("abc.txt")).toBeInTheDocument();
+    await responses.fail("ab");
+    expect(within(dialog).queryByText("搜索 ab 失败")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("abc.txt")).toBeInTheDocument();
+  });
+
+  it("旧请求先返回时不提前结束新请求的加载态，也不闪现旧结果", async () => {
+    const { responses, dialog } = await staleAbThenAbc();
+
+    await responses.succeed("ab");
+    expect(within(dialog).getByText("搜索中...")).toBeInTheDocument();
+    expect(within(dialog).queryByText("ab.txt")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查询中..." })).toBeDisabled();
+
+    await responses.succeed("abc");
+    expect(await within(dialog).findByText("abc.txt")).toBeInTheDocument();
+    expect(within(dialog).queryByText("搜索中...")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查询" })).toBeEnabled();
+  });
+});
+
 describe("FilesPage 搜索定位", () => {
   it("定位到根列表另一页后高亮目标行", async () => {
     const rafSpy = jest.fn();
