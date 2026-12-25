@@ -154,6 +154,26 @@ async def test_expired_session_cleanup_keeps_revoked_rows_until_expiry(
     assert sorted(remaining) == ["fresh", "revoked-fresh"]
 
 
+async def test_pending_users_page_follows_the_id_cursor(database: SQLiteDatabase) -> None:
+    """键集分页：id > after_id 按升序取 limit 条，游标到末尾返回空页。"""
+    first = await create_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = AccountRepository(uow.connection)
+        second = await repository.create_user(
+            username="second", password_hash=HASH, is_admin=False, quota_bytes=100, now_ms=2
+        )
+        third = await repository.create_user(
+            username="third", password_hash=HASH, is_admin=False, quota_bytes=100, now_ms=3
+        )
+        for user_id in (first, second, third):
+            await repository.mark_pending_delete(user_id=user_id, now_ms=4)
+
+        assert await repository.list_pending_users(after_id=0, limit=2) == [first, second]
+        assert await repository.list_pending_users(after_id=second, limit=2) == [third]
+        assert await repository.list_pending_users(after_id=third, limit=2) == []
+        assert await repository.list_pending_users(after_id=0, limit=1) == [first]
+
+
 async def test_status_round_trip_and_active_admin_counting(database: SQLiteDatabase) -> None:
     admin_id = await create_user(database)
     async with SQLiteUnitOfWork(database) as uow:

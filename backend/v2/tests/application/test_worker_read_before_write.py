@@ -402,13 +402,14 @@ async def test_account_cleanup_skips_user_taken_between_peek_and_cleanup(tmp_pat
     service.read_factory = racing_read
     with recorded(database) as statements:
         report = await service.cleanup_pending_users()
-    assert len(racing) == 1 and racing[0].ran == 1
+    # 键集分页在本页处理完后再读一页确认结束，钩子随之触发两次。
+    assert len(racing) == 2 and all(session.ran == 1 for session in racing)
     assert report == CleanupReport(deleted=0, busy=0, failed=0)
     async with SQLiteUnitOfWork(database) as uow:
         assert (await uow.connection.execute(select(users.c.id).where(users.c.id == user_id))).first() is None
-    # 两个写事务：钩子的 DELETE 与 hard_delete_user；后者条件不满足，rowcount 为 0。
-    assert sum(s.startswith("BEGIN") for s in statements) == 2
-    assert sum(s.startswith("DELETE") for s in statements) == 2
+    # 三个写事务：两次钩子的 DELETE 与 hard_delete_user；后者条件不满足，rowcount 为 0。
+    assert sum(s.startswith("BEGIN") for s in statements) == 3
+    assert sum(s.startswith("DELETE") for s in statements) == 3
 
 
 async def test_recovery_skips_submission_taken_between_peek_and_submit(tmp_path: Path) -> None:

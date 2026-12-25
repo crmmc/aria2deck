@@ -909,6 +909,89 @@ async def test_account_cleanup_interleaved_with_another_subscriber_cancel_still_
     assert await _attempt_state(service, shared_attempt) == (AttemptStatus.CANCELLED, "submitted")
 
 
+async def _seed_pending_users(service: AccountService, count: int) -> list[int]:
+    """直接用仓储造 count 个待删除用户（跳过 PBKDF2），按 id 升序返回。"""
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        ids = []
+        for index in range(count):
+            user_id = await repository.create_user(
+                username=f"pending-{index}",
+                password_hash=OTHER_PASSWORD,
+                is_admin=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await repository.mark_pending_delete(user_id=user_id, now_ms=2)
+            ids.append(user_id)
+    return ids
+
+
+async def _remaining_users(service: AccountService, ids: list[int]) -> list[int]:
+    async with service.uow_factory() as uow:
+        rows = await uow.connection.execute(
+            select(users.c.id).where(users.c.id.in_(ids)).order_by(users.c.id)
+        )
+    return [int(value) for value in rows.scalars().all()]
+
+
+async def test_cleanup_pages_past_users_that_keep_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """前 16 个持续失败时第 17 个仍被处理；下一轮从 0 重新开始再次尝试失败的用户。"""
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    ids = await _seed_pending_users(service, 17)
+    stuck = set(ids[:16])
+    original = AccountRepository.hard_delete_user
+
+    async def fail_the_first_sixteen(self: AccountRepository, user_id: int) -> bool:
+        if user_id in stuck:
+            raise RuntimeError("模拟持续失败")
+        return await original(self, user_id)
+
+    monkeypatch.setattr(AccountRepository, "hard_delete_user", fail_the_first_sixteen)
+
+    first = await service.cleanup_pending_users()
+
+    assert first == CleanupReport(deleted=1, busy=0, failed=16)
+    assert await _remaining_users(service, ids) == ids[:16]
+
+    second = await service.cleanup_pending_users()
+
+    assert second == CleanupReport(deleted=0, busy=0, failed=16)
+
+
+async def test_cleanup_advances_the_cursor_when_a_user_is_deleted_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """分页间用户被他人硬删除：hard_delete_user 返回 False，游标照常推进到下一页。"""
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    ids = await _seed_pending_users(service, 17)
+    taken_elsewhere: list[int] = []
+    download_cleanup = service.cleanup_ports[0]
+    original_cleanup = download_cleanup.cleanup_user
+
+    async def delete_the_next_one_elsewhere(user_id: int) -> None:
+        # 页面已读出、尚未处理到 ids[1] 时，别处硬删除它；此处不在账户清理的写事务内。
+        if not taken_elsewhere:
+            async with service.uow_factory() as uow:
+                await uow.connection.execute(
+                    text("DELETE FROM users WHERE id = :id"), {"id": ids[1]}
+                )
+            taken_elsewhere.append(ids[1])
+        await original_cleanup(user_id)
+
+    monkeypatch.setattr(download_cleanup, "cleanup_user", delete_the_next_one_elsewhere)
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=16, busy=0, failed=0)
+    assert taken_elsewhere == [ids[1]]
+    assert await _remaining_users(service, ids) == []
+
+
 async def test_pack_stop_failure_keeps_pending_state_until_retry(tmp_path: Path) -> None:
     control = RecordingPackControl(stop_failures=1)
     _app, service = await make_service(tmp_path, pack_control=control)

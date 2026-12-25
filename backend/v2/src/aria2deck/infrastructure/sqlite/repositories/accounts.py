@@ -214,9 +214,13 @@ class AccountRepository:
             .values(revoked_at_ms=now_ms)
         )
 
-    async def list_pending_users(self) -> list[int]:
+    async def list_pending_users(self, *, after_id: int, limit: int) -> list[int]:
         result = await self.connection.execute(
-            select(users.c.id).where(users.c.pending_delete.is_(True)).order_by(users.c.id).limit(16)
+            select(users.c.id)
+            .where(users.c.pending_delete.is_(True))
+            .where(users.c.id > after_id)
+            .order_by(users.c.id)
+            .limit(limit)
         )
         return [int(value) for value in result.scalars().all()]
 
