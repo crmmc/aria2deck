@@ -307,7 +307,8 @@ export function FilesPage() {
     }
   }, [toolbarSearchKeyword, searchGlobal, browseContext, showToast]);
 
-  // 目录浏览分页加载：requestId 守卫丢弃过期响应
+  // 目录浏览分页加载：requestId 守卫丢弃过期响应；contents、total 和 page 只在成功后一起提交，
+  // 导航失败时保留旧页的行与页码。
   const loadBrowsePage = useCallback(
     async (fileId: number, path: string | undefined, page: number) => {
       const requestId = ++browseRequestIdRef.current;
@@ -343,7 +344,6 @@ export function FilesPage() {
     const segments = item.entryPath?.split("/").filter(Boolean) ?? [];
     const name = segments[segments.length - 1];
     const parentSegments = segments.slice(0, -1);
-    setBrowsePage(1);
     try {
       const result = await loadBrowsePage(
         item.userFileId,
@@ -680,7 +680,7 @@ export function FilesPage() {
     }
   };
 
-  // Folder in-page navigation（导航事件内同步重置页码，保证只发一笔「第 1 页」请求）
+  // 从根目录进入文件夹：切换上下文后发一笔「第 1 页」请求，失败时清空上下文回根列表。
   const enterFolder = async (file: FileView) => {
     setBrowseContext({ fileId: file.id, fileName: file.name, path: [] });
     clearRootSelection();
@@ -699,7 +699,6 @@ export function FilesPage() {
   const navigateIntoSubfolder = async (name: string) => {
     if (!browseContext) return;
     const newPath = [...browseContext.path, name];
-    setBrowsePage(1);
     try {
       const result = await loadBrowsePage(browseContext.fileId, newPath.join("/"), 1);
       if (!result) return;
@@ -713,7 +712,6 @@ export function FilesPage() {
   const navigateToBreadcrumb = async (index: number) => {
     if (!browseContext) return;
     const newPath = index < 0 ? [] : browseContext.path.slice(0, index + 1);
-    setBrowsePage(1);
     try {
       const result = await loadBrowsePage(
         browseContext.fileId,

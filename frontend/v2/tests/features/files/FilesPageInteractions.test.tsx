@@ -1284,6 +1284,140 @@ describe("FilesPage 目录浏览", () => {
   });
 });
 
+describe("FilesPage 目录导航失败保留旧页与页码", () => {
+  // 「素材」根与「子目录」各有两页（共 400 项）；「子目录」第 2 页另含目录项「孙目录」。
+  // failPath 按路径、页码和同键第几次调用决定是否失败；其余导航路径一律失败。
+  function pagedListing(failPath: (path: string, call: number) => boolean) {
+    const calls = new Map<string, number>();
+    return (url: string): unknown => {
+      if (url.startsWith("/api/v2/files?")) return filesEnvelope([fileItem(2, "素材", { kind: "directory" })]);
+      if (!url.includes("/entries")) return {};
+      const parsed = new URL(String(url), "http://localhost");
+      const path = parsed.searchParams.get("path") ?? "";
+      const page = Number(parsed.searchParams.get("page") ?? "1");
+      const call = (calls.get(`${path}|${page}`) ?? 0) + 1;
+      calls.set(`${path}|${page}`, call);
+      if (failPath(path, call)) return json(500, { error: { code: "internal", message: "导航失败原因" } });
+      const label = path || "素材";
+      const items: unknown[] = [
+        { name: `${label}第${page}页.txt`, path: `${path}/${label}第${page}页.txt`.replace(/^\//, ""), kind: "file", size: 1 },
+      ];
+      if (path === "" && page === 1) items.unshift({ name: "子目录", path: "子目录", kind: "directory", size: 0 });
+      if (path === "子目录" && page === 2) items.unshift({ name: "孙目录", path: "子目录/孙目录", kind: "directory", size: 0 });
+      return entriesEnvelope(items, 400);
+    };
+  }
+
+  async function enterSubdirPageTwo() {
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "子目录" }));
+    await screen.findByText("子目录第1页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("子目录第2页.txt");
+  }
+
+  function expectStaysOnPageTwo() {
+    expect(screen.getByText("子目录第2页.txt")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "2" })).toHaveClass("primary");
+    expect(screen.getByRole("button", { name: "1" })).not.toHaveClass("primary");
+    expect(screen.getByRole("button", { name: "上一页" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "首页" })).toBeEnabled();
+  }
+
+  it("进入子目录失败时保留第 2 页的行与页码，点 1 可恢复", async () => {
+    setup(pagedListing((path) => path === "子目录/孙目录"));
+    await enterSubdirPageTwo();
+    fireEvent.click(screen.getByRole("button", { name: "孙目录" }));
+    expect(await screen.findByText("打开文件夹失败: 导航失败原因")).toBeInTheDocument();
+    expectStaysOnPageTwo();
+    expect(document.querySelector(".path-breadcrumb")?.textContent).not.toContain("孙目录");
+
+    fireEvent.click(screen.getByRole("button", { name: "1" }));
+    await screen.findByText("子目录第1页.txt");
+    expect(screen.queryByText("子目录第2页.txt")).not.toBeInTheDocument();
+  });
+
+  it("面包屑导航失败时保留第 2 页的行与页码", async () => {
+    // 第一次进「素材」根成功；在「子目录」第 2 页点面包屑「素材」时同一请求失败。
+    setup(pagedListing((path, call) => path === "" && call === 2));
+    await enterSubdirPageTwo();
+    fireEvent.click(screen.getByRole("button", { name: "素材" }));
+    expect(await screen.findByText("导航失败: 导航失败原因")).toBeInTheDocument();
+    expectStaysOnPageTwo();
+    expect(document.querySelector(".path-breadcrumb")?.textContent).toContain("子目录");
+  });
+
+  it("目录内定位失败时保留第 2 页的行与页码", async () => {
+    setup((url) => {
+      if (url.includes("search=")) {
+        return {
+          hits: [{ user_file_id: 2, display_name: "素材", path: "别处/x.txt", kind: "file", size: 10 }],
+          truncated: false,
+        };
+      }
+      return pagedListing((path) => path !== "" && path !== "子目录")(url);
+    });
+    await enterSubdirPageTwo();
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "x" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    fireEvent.click(await screen.findByRole("button", { name: "定位" }));
+    expect(await screen.findByText("定位失败: 导航失败原因")).toBeInTheDocument();
+    fireEvent(screen.getByRole("dialog", { name: "搜索结果" }), new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument());
+    expectStaysOnPageTwo();
+
+    fireEvent.click(screen.getByRole("button", { name: "1" }));
+    await screen.findByText("子目录第1页.txt");
+  });
+
+  it("根目录进入文件夹失败：提示后回到根列表，再进入另一文件夹从第 1 页开始", async () => {
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([
+          fileItem(2, "素材", { kind: "directory" }),
+          fileItem(3, "素材二", { kind: "directory" }),
+        ]);
+      }
+      if (url.includes("/entries")) {
+        // 进入文件夹时 path 为空，用 URL 里的 fileId 区分目标文件夹。
+        if (url.includes("/files/3/entries")) {
+          const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
+          return entriesEnvelope([{ name: `二第${page}页.txt`, path: `二第${page}页.txt`, kind: "file", size: 1 }], 400);
+        }
+        return json(500, { error: { code: "internal", message: "无法读取目录" } });
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    // 先在「素材二」翻到第 2 页，再回根目录。
+    fireEvent.click(screen.getAllByRole("button", { name: "浏览" })[1]);
+    await screen.findByText("二第1页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("二第2页.txt");
+    fireEvent.click(screen.getByRole("button", { name: /根目录/ }));
+    await screen.findByText("素材");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "浏览" })[0]);
+    expect(await screen.findByText("打开文件夹失败: 无法读取目录")).toBeInTheDocument();
+    // 退出目录视图回到根文件列表：面包屑不含文件夹名，不残留空目录或加载态。
+    await waitFor(() =>
+      expect(document.querySelector(".path-breadcrumb")?.textContent).not.toContain("素材"),
+    );
+    expect(screen.getByText("素材二")).toBeInTheDocument();
+    expect(screen.queryByText("加载中...")).not.toBeInTheDocument();
+    expect(screen.queryByText("文件夹为空")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "浏览" })[1]);
+    await screen.findByText("二第1页.txt");
+    expect(screen.getByRole("button", { name: "1" })).toHaveClass("primary");
+    expect(screen.queryByText("二第2页.txt")).not.toBeInTheDocument();
+  });
+});
+
 describe("FilesPage 打包任务完成回调", () => {
 });
 
