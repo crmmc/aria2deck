@@ -325,6 +325,39 @@ describe("SettingsPage 六分区与权限", () => {
     expect(mockFetch.mock.calls.some(([url]) => url === "/api/v2/trackers")).toBe(false);
   });
 
+  it("offers retry after a failed read: a failed retry keeps the error card and a successful one enters the form", async () => {
+    let reads = 0;
+    const secondRead = deferred<unknown>();
+    setup((url) => {
+      if (url !== "/api/v2/settings") return null;
+      reads += 1;
+      if (reads === 1) return json(500, { error: { code: "internal", message: "后端错误" } });
+      if (reads === 2) return secondRead.promise;
+      return json(200, settings());
+    });
+    expect(await screen.findByText("加载配置失败")).toBeInTheDocument();
+    expect(screen.queryByLabelText("网站标题")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(reads).toBe(2));
+    expect(screen.getByRole("button", { name: "重试" })).toBeDisabled();
+    expect(screen.getByText("加载配置失败")).toBeInTheDocument();
+    expect(screen.queryByLabelText("网站标题")).not.toBeInTheDocument();
+
+    await act(async () => {
+      secondRead.resolve(json(500, { error: { code: "internal", message: "还是失败" } }));
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "重试" })).toBeEnabled());
+    expect(screen.getByText("加载配置失败")).toBeInTheDocument();
+    expect(screen.queryByLabelText("网站标题")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByLabelText("网站标题")).toBeInTheDocument();
+    expect(screen.queryByText("加载配置失败")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(reads).toBe(3);
+  });
+
   it("keeps the form usable and reports real unavailable states when independent reads fail", async () => {
     setup((url) => {
       if (url === "/api/v2/trackers") {
@@ -485,10 +518,11 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
     expect(await screen.findByText("配置已保存")).toBeInTheDocument();
     expect(bodies).toEqual([expected]);
     expect(saveBar()).toHaveClass("clean");
+    // PATCH 返回的就是持久化快照，保存后不再重读配置。
     const reads = mockFetch.mock.calls.filter(([url, init]) =>
       url === "/api/v2/settings" && (init?.method ?? "GET") === "GET"
     );
-    expect(reads).toHaveLength(2);
+    expect(reads).toHaveLength(1);
   });
 
   it("V74 以 * 开头的 Secret 保存进 PATCH", async () => {
@@ -612,44 +646,41 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
     expect(screen.queryByText("配置已保存")).not.toBeInTheDocument();
   });
 
-  it("uses the page error and never announces success when the post-save read fails", async () => {
+  it("does not re-read settings after a successful save and announces success with a clean form", async () => {
     let reads = 0;
     setup((url, init) => {
       if (url === "/api/v2/settings" && init?.method === "PATCH") return json(200, settings());
-      if (url === "/api/v2/settings") {
-        reads += 1;
-        if (reads >= 2) return json(500, { error: { code: "internal", message: "后端错误" } });
-      }
+      if (url === "/api/v2/settings") reads += 1;
       return null;
     });
     await screen.findByLabelText("网站标题");
     fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "新标题" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    expect(await screen.findByText("加载配置失败")).toBeInTheDocument();
-    expect(screen.queryByText("配置已保存")).not.toBeInTheDocument();
+    expect(await screen.findByText("配置已保存")).toBeInTheDocument();
+    expect(reads).toBe(1);
+    expect(screen.getByLabelText("网站标题")).toHaveValue("Aria2Deck");
+    expect(saveBar()).toHaveClass("clean");
+    expect(screen.getByText("所有配置已保存")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "放弃更改" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存配置" })).toBeDisabled();
   });
 
-  it("adopts the successfully re-read server snapshot instead of the PATCH response", async () => {
-    let reads = 0;
-    setup((url, init) => {
-      if (url === "/api/v2/settings" && init?.method === "PATCH") {
-        return json(200, settings({ site_title: "PATCH 响应不应直接采用" }));
-      }
-      if (url === "/api/v2/settings") {
-        reads += 1;
-        return json(200, settings({ site_title: reads === 1 ? "Aria2Deck" : "重读后的标题" }));
-      }
-      return null;
-    });
+  it("adopts the persisted snapshot returned by PATCH as both the form and the saved baseline", async () => {
+    setup((url, init) =>
+      url === "/api/v2/settings" && init?.method === "PATCH"
+        ? json(200, settings({ site_title: "服务端规范化后的标题" }))
+        : null,
+    );
     await screen.findByLabelText("网站标题");
-    fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "本地标题" } });
+    fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "  本地标题  " } });
+    expect(saveBar()).not.toHaveClass("clean");
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     await screen.findByText("配置已保存");
-    expect(screen.getByLabelText("网站标题")).toHaveValue("重读后的标题");
+    expect(screen.getByLabelText("网站标题")).toHaveValue("服务端规范化后的标题");
     expect(saveBar()).toHaveClass("clean");
   });
 
-  it("disables editing and duplicate saves until PATCH and re-read finish", async () => {
+  it("disables editing and duplicate saves until PATCH finishes", async () => {
     const patch = deferred<unknown>();
     setup((url, init) =>
       url === "/api/v2/settings" && init?.method === "PATCH" ? patch.promise : null,
@@ -999,35 +1030,6 @@ describe("SettingsPage 卸载保护", () => {
     pending.reject(new Error("晚到的读取失败"));
     await act(async () => new Promise((done) => setTimeout(done, 0)));
     expect(showToast).not.toHaveBeenCalled();
-    useToastSpy.mockRestore();
-  });
-
-  it("drops the success path when the post-save re-read lands after unmount", async () => {
-    const showToast = jest.fn();
-    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
-      showToast,
-      showConfirm: jest.fn().mockResolvedValue(true),
-    });
-    const reread = deferred<unknown>();
-    let reads = 0;
-    const view = setup((url, init) => {
-      if (url === "/api/v2/settings" && init?.method === "PATCH") return json(200, settings());
-      if (url === "/api/v2/settings") {
-        reads += 1;
-        if (reads >= 2) return reread.promise;
-      }
-      return null;
-    });
-    await screen.findByLabelText("网站标题");
-    fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "新标题" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2));
-    const callsBeforeResolve = mockFetch.mock.calls.length;
-    view.unmount();
-    reread.resolve(json(200, settings()));
-    await act(async () => new Promise((done) => setTimeout(done, 0)));
-    expect(showToast).not.toHaveBeenCalled();
-    expect(mockFetch.mock.calls).toHaveLength(callsBeforeResolve);
     useToastSpy.mockRestore();
   });
 });
