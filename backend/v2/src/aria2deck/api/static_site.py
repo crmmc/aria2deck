@@ -12,12 +12,26 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Scope
 
 
+class _StaticFiles(StaticFiles):
+    """静态资源挂载：含 NUL 的路径在 lookup_path 的 os.path.realpath 处抛 ValueError，
+    Starlette 只接 PermissionError 与 OSError，这里转成明确 404。"""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        try:
+            return await super().get_response(path, scope)
+        except ValueError:
+            raise StarletteHTTPException(status_code=404) from None
+
+
 class _SpaStaticFiles(StaticFiles):
     """SPA 站点：真实文件按文件返回，其余路径回 index.html；条件请求协商由 StaticFiles 完成。"""
 
     async def get_response(self, path: str, scope: Scope) -> Response:
         try:
             response = await super().get_response(path, scope)
+        except ValueError:
+            # 含 NUL 的路径不是未知路由：明确 404，不回退 index.html。
+            raise StarletteHTTPException(status_code=404) from None
         except StarletteHTTPException as error:
             if error.status_code != 404:
                 raise
@@ -46,7 +60,7 @@ class _SpaStaticFiles(StaticFiles):
 def register_static_site(app: FastAPI, *, static_dir: Path) -> None:
     assets_dir = static_dir / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        app.mount("/assets", _StaticFiles(directory=assets_dir), name="assets")
     site = _SpaStaticFiles(directory=static_dir, html=True, check_dir=False)
 
     @app.get("/{requested_path:path}", include_in_schema=False)
