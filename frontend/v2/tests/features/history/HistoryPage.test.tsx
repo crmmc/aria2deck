@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
+import { AppRouter } from "@/app/router";
 import { FilesPage } from "@/features/files/FilesPage";
 import { HistoryPage } from "@/features/history/HistoryPage";
 import type { HistoryItemResponse, UserResponse } from "@/shared/api/types";
@@ -805,33 +806,88 @@ describe("HistoryPage 补齐分支", () => {
   });
 
   it("过期请求的失败结果被丢弃", async () => {
-    let calls = 0;
-    const holder: { reject?: (reason: unknown) => void } = {};
-    mockFetch.mockImplementation(async (url: string) => {
-      if (url === "/api/v2/auth/me") return json(200, ME);
-      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
-      if (url.startsWith("/api/v2/history")) {
-        calls += 1;
-        if (calls === 1) {
-          return new Promise((_resolve, reject) => {
-            holder.reject = reject;
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      let calls = 0;
+      const holder: { reject?: (reason: unknown) => void } = {};
+      mockFetch.mockReset();
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === "/api/v2/auth/me") return json(200, ME);
+        if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+        if (url.startsWith("/api/v2/history")) {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise((_resolve, reject) => {
+              holder.reject = reject;
+            });
+          }
+          return json(200, listEnvelope([historyItem(77)]));
+        }
+        return json(200, {});
+      });
+      renderPage();
+      await screen.findByRole("tablist", { name: "历史筛选" });
+      fireEvent.click(screen.getByRole("tab", { name: /^失败/ }));
+      await screen.findByText("item-77.zip");
+      holder.reject?.(new TypeError("late failure"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText("item-77.zip")).toBeInTheDocument();
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("当前请求卸载后返回 401 时提示一次并进入登录页", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const holder: { resolve?: (value: unknown) => void } = {};
+      mockFetch.mockReset();
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === "/api/v2/auth/me") return json(200, ME);
+        if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+        if (url === "/api/v2/system/status") {
+          return json(200, { download_backend: { status: "ok", message: "" } });
+        }
+        if (url.startsWith("/api/v2/history?")) {
+          if (String(url).includes("page_size=1")) return json(200, listEnvelope([]));
+          return new Promise((resolve) => {
+            holder.resolve = resolve;
           });
         }
-        return json(200, listEnvelope([historyItem(77)]));
-      }
-      return json(200, {});
-    });
-    renderPage();
-    await screen.findByRole("tablist", { name: "历史筛选" });
-    fireEvent.click(screen.getByRole("tab", { name: /^失败/ }));
-    await screen.findByText("item-77.zip");
-    // 第一笔（已过期）请求随后失败：不得再覆盖界面或额外提示。
-    holder.reject?.(new TypeError("late failure"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(screen.getByText("item-77.zip")).toBeInTheDocument();
-    expect(screen.queryByText("加载历史失败:")).not.toBeInTheDocument();
+        return json(200, {});
+      });
+      render(
+        <MemoryRouter initialEntries={["/history"]}>
+          <AppProviders>
+            <AppRouter />
+          </AppProviders>
+        </MemoryRouter>,
+      );
+      await screen.findByRole("tablist", { name: "历史筛选" });
+      await waitFor(() => expect(holder.resolve).toBeDefined());
+      holder.resolve?.(
+        json(401, { error: { code: "unauthenticated", message: "会话已失效" } }),
+      );
+      expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(showToast).toHaveBeenCalledWith(
+        "加载历史失败: 会话已过期，请重新登录",
+        "error",
+      );
+    } finally {
+      useToastSpy.mockRestore();
+    }
   });
 
   it("请求尚未返回时卸载：不再写入状态", async () => {

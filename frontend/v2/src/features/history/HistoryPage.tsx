@@ -70,9 +70,10 @@ export function HistoryPage() {
       setSelectedRecords(new Set());
       setTotal(result.total);
     } catch (err) {
+      if (requestId !== requestIdRef.current) return;
       // 归档参考语义：401 等加载失败即使随后守卫跳转卸载本页也要提示（ToastHost 在路由外）。
       showToast("加载历史失败: " + ((err as Error)?.message ?? ""), "error");
-      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      if (!mountedRef.current) return;
     } finally {
       if (mountedRef.current && requestId === requestIdRef.current) setLoading(false);
     }
