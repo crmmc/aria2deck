@@ -43,6 +43,61 @@ def test_public_address_rejects_malformed_ip() -> None:
         require_public_address("not-an-ip")
 
 
+# 知名 NAT64 前缀 64:ff9b::/96 的末 32 位是内嵌 IPv4，Python 3.12 的 is_global 对整个前缀放行。
+_NAT64_EMBEDDED_PRIVATE = [
+    "64:ff9b::7f00:1",  # 回环 127.0.0.1
+    "64:ff9b::a00:1",  # RFC 1918 10.0.0.1
+    "64:ff9b::c0a8:101",  # RFC 1918 192.168.1.1
+    "64:ff9b::169.254.169.254",  # 链路本地
+    "64:ff9b::",  # 未指定 0.0.0.0
+    "64:ff9b::100.64.0.1",  # 共享地址空间 100.64.0.0/10
+]
+_IPV6_REJECTED = [
+    *_NAT64_EMBEDDED_PRIVATE,
+    "::127.0.0.1",  # 已废弃的 IPv4 兼容地址
+    "::8.8.8.8",  # 兼容范围整体拒绝，即使内嵌公网 IPv4
+    "::",
+    "::1",
+    "::ffff:127.0.0.1",  # IPv4 映射私网
+    "64:ff9b:1::7f00:1",  # 本地 NAT64 前缀 64:ff9b:1::/48 维持拒绝
+    "64:ff9b:1::808:808",
+    "2002:0808:0808::",  # 6to4 维持现有整体拒绝
+    "2001:db8::1",
+    "fc00::1",
+    "fe80::1",
+]
+_IPV6_ACCEPTED = [
+    "64:ff9b::808:808",  # 内嵌 8.8.8.8
+    "64:ff9b::1.1.1.1",
+    "::ffff:8.8.8.8",  # IPv4 映射公网
+    "2001:4860:4860::8888",
+]
+
+
+@pytest.mark.parametrize("address", _IPV6_REJECTED)
+def test_public_address_rejects_nat64_private_and_ipv4_compatible(address: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        require_public_address(address)
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+
+
+@pytest.mark.parametrize("address", ["8.8.8.8", "1.1.1.1", *_IPV6_ACCEPTED])
+def test_public_address_keeps_nat64_public_and_existing_semantics(address: str) -> None:
+    require_public_address(address)
+
+
+@pytest.mark.parametrize("address", _IPV6_REJECTED)
+def test_public_url_rejects_nat64_private_and_ipv4_compatible_literals(address: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        validate_public_url(f"http://[{address}]:8080/file")
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+
+
+@pytest.mark.parametrize("address", _IPV6_ACCEPTED)
+def test_public_url_keeps_nat64_public_literals(address: str) -> None:
+    validate_public_url(f"https://[{address}]/file")
+
+
 async def test_resolver_validates_real_dns_results_and_deduplicates(monkeypatch: pytest.MonkeyPatch) -> None:
     def addresses(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
         return [
@@ -93,6 +148,34 @@ async def test_resolver_maps_idna_label_too_long_to_upstream_failure(
     with pytest.raises(DomainError) as caught:
         await PublicResolver().resolve("a" * 64 + ".com", 80)
     assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+
+
+@pytest.mark.parametrize(
+    ("dns_address", "accepted"),
+    [
+        ("64:ff9b::7f00:1", False),
+        ("64:ff9b::a00:1", False),
+        ("64:ff9b::169.254.169.254", False),
+        ("::127.0.0.1", False),
+        ("64:ff9b::808:808", True),
+    ],
+)
+async def test_resolver_applies_nat64_rules_to_dns_results(
+    monkeypatch: pytest.MonkeyPatch, dns_address: str, accepted: bool
+) -> None:
+    def nat64(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_address, port, 0, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", nat64)
+    if accepted:
+        results = await PublicResolver().resolve("cdn.example", 443)
+        assert [(result["host"], result["family"]) for result in results] == [
+            (dns_address, socket.AF_INET6)
+        ]
+        return
+    with pytest.raises(DomainError) as caught:
+        await PublicResolver().resolve("rebind.example", 443)
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
 
 
 class Content:

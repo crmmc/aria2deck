@@ -418,6 +418,31 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
+        name="公网校验不提取NAT64内嵌IPv4",
+        path="src/aria2deck/infrastructure/http.py",
+        old=(
+            "        if address in _NAT64_WELL_KNOWN:\n"
+            "            address = ipaddress.IPv4Address(address.packed[-4:])\n"
+        ),
+        new="",
+        tests=("tests/infrastructure/test_safe_http.py",),
+        rationale=(
+            "去掉内嵌 IPv4 提取等于回到修复前：is_global 对整个 64:ff9b::/96 放行，"
+            "64:ff9b::a00:1 这类 NAT64 私网地址会重新通过预检、URL 字面量与 DNS 结果校验。"
+        ),
+    ),
+    Mutant(
+        name="公网校验放行IPv4兼容地址",
+        path="src/aria2deck/infrastructure/http.py",
+        old="        if address in _IPV4_COMPATIBLE:\n",
+        new="        if False:\n",
+        tests=("tests/infrastructure/test_safe_http.py",),
+        rationale=(
+            "已废弃的 ::/96 兼容地址在 Python 3.12 下 is_global 为 True，"
+            "去掉整体拒绝后 ::127.0.0.1 会通过预检与 DNS 结果校验。"
+        ),
+    ),
+    Mutant(
         name="注册判据忽略文件归属",
         path="src/aria2deck/domain/downloads.py",
         old="    if subscription_status is SubscriptionStatus.COMPLETED and owns_content:",
