@@ -428,7 +428,7 @@ export function Sidebar({ user, sidebarExpanded, setSidebarExpanded }: SidebarPr
         </nav>
 
         <div className="sidebar-footer">
-          <button type="button" onClick={() => void logout()} className="nav-item logout-btn">
+          <button type="button" onClick={() => void logout()} className="nav-item logout-btn" aria-label="退出登录">
             <span className="nav-icon">
               <LogoutIcon />
             </span>
