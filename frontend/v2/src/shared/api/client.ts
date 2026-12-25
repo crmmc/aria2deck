@@ -22,6 +22,11 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
   onUnauthorized = handler;
 }
 
+/** 触发已注册的未授权处理器，供 client 之外检测到会话失效的通道（如 WS 4401）复用同一登出链路。 */
+export function triggerUnauthorized(): void {
+  onUnauthorized?.();
+}
+
 const NETWORK_MESSAGE = "网络异常，请检查连接后重试";
 
 export interface RequestOptions {

@@ -331,6 +331,49 @@ describe("login redirect keeps the query string", () => {
   });
 });
 
+describe("websocket 4401 wiring", () => {
+  class QuietSocket {
+    static OPEN = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: ((event: { code: number }) => void) | null = null;
+    readyState = 0;
+    send = jest.fn();
+    close = jest.fn();
+  }
+
+  let sockets: QuietSocket[] = [];
+  const OriginalWebSocket = (global as Record<string, unknown>).WebSocket;
+
+  beforeEach(() => {
+    sockets = [];
+    (global as Record<string, unknown>).WebSocket = class extends QuietSocket {
+      constructor() {
+        super();
+        sockets.push(this);
+      }
+    };
+  });
+
+  afterEach(() => {
+    (global as Record<string, unknown>).WebSocket = OriginalWebSocket;
+  });
+
+  it("clears the user and shows the login page when the tasks page socket closes with 4401", async () => {
+    renderWithMe("/tasks", () => json(200, ME));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    await act(async () => {
+      sockets[0].onclose?.({ code: 4401 });
+    });
+    await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: "任务" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
+    expect(sockets).toHaveLength(1);
+  });
+});
+
 describe("batch-3 routes", () => {
   it("renders the profile page for authenticated users", async () => {
     renderAt("/profile");
