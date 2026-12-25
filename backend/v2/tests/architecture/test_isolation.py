@@ -93,7 +93,14 @@ def test_runtime_and_project_configs_have_no_archive_path_reference() -> None:
     violations = [
         str(path)
         for path in _runtime_files()
-        if archive_token.search(path.read_text(encoding="utf-8"))
+        # BitTorrent v1 的资源键前缀 bt:v1:<hash>、函数名 bt_v1_* 与文档术语 BT v1（B3），
+        # 都是 BT 协议版本，不是归档 V1 实现的引用；其余独立 v1 仍照常检出。
+        if archive_token.search(
+            path.read_text(encoding="utf-8")
+            .replace("bt:v1:", "bt:")
+            .replace("bt_v1", "bt")
+            .replace("BT v1", "BT")
+        )
     ]
     assert violations == []
 

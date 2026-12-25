@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     download_attempts,
     quota_accounts,
     task_subscriptions,
+    user_files,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
@@ -66,11 +68,11 @@ async def test_live_resource_is_unique_and_terminal_retry_gets_a_new_attempt(dat
         first_id = await repo.create_attempt(source_id=source_id, resource_key="http:key", gid=GID, now_ms=1)
         with pytest.raises(DomainError):
             await repo.create_attempt(source_id=source_id, resource_key="http:key", gid="fedcba0987654321", now_ms=2)
-        assert (await repo.find_live_attempt("http:key")).id == first_id
+        assert (await repo.find_live_attempt(("http:key",))).id == first_id
         await uow.connection.execute(update(download_attempts).where(download_attempts.c.id == first_id).values(status=AttemptStatus.FAILED))
         second_id = await repo.create_attempt(source_id=source_id, resource_key="http:key", gid="fedcba0987654321", now_ms=3)
         assert second_id != first_id
-        assert (await repo.find_live_attempt("http:key")).id == second_id
+        assert (await repo.find_live_attempt(("http:key",))).id == second_id
 
 
 async def test_gid_and_subscription_identities_are_unique(database: SQLiteDatabase) -> None:
@@ -118,10 +120,151 @@ async def test_source_duplicate_and_missing_attempt_are_stable(database: SQLiteD
         await source(database)
     async with SQLiteUnitOfWork(database) as uow:
         repo = DownloadRepository(uow.connection)
-        assert await repo.find_live_attempt("missing") is None
+        assert await repo.find_live_attempt(("missing",)) is None
         with pytest.raises(DomainError) as caught:
             await repo.get_attempt(999)
     assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_legacy_key_live_and_completed_rows_are_found_by_lookup_keys(
+    database: SQLiteDatabase,
+) -> None:
+    """升级前的 magnet:<sha256> 旧行不迁移：新键查询靠 lookup_keys 的第二项命中，旧键行保留。"""
+    user_id = await create_user(database)
+    info_hash = "ab" * 20
+    legacy = "magnet:" + hashlib.sha256(
+        f"magnet\0magnet:?xt=urn:btih:{info_hash}".encode()
+    ).hexdigest()
+    keys = (f"bt:v1:{info_hash}:all", legacy)
+    async with SQLiteUnitOfWork(database) as uow:
+        source_id = await DownloadRepository(uow.connection).create_source(
+            kind="magnet", resource_key=legacy, payload_json="{}", options_json="{}",
+            selected_file_indexes_json=None, display_name=info_hash,
+            display_uri=f"magnet:?xt=urn:btih:{info_hash}", now_ms=1,
+        )
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        attempt_id = await repo.create_attempt(source_id=source_id, resource_key=legacy, gid=GID, now_ms=1)
+        assert (await repo.find_live_attempt(keys)).id == attempt_id
+        assert (await repo.find_live_attempt((keys[0],))) is None
+        content_id = await ContentRepository(uow.connection).create_object(
+            kind="file", digest="ab" * 32, size=10, storage_path="objects/legacy", now_ms=1
+        )
+        await repo.complete_attempt(attempt_id, content_id=content_id, now_ms=2)
+        assert (await repo.find_completed_attempt(keys)).id == attempt_id
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        subscription_id = await repo.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=0, display_name=info_hash,
+            display_uri=None, now_ms=3, status=SubscriptionStatus.COMPLETED,
+        )
+        latest = await repo.find_latest_subscription(resource_keys=keys, user_id=user_id)
+        assert latest is not None and latest.id == subscription_id
+        assert (await repo.find_latest_subscription(resource_keys=("bt:v1:" + "cd" * 20 + ":all",), user_id=user_id)) is None
+        # 新键另起一行来源与尝试；同键第二个 live attempt 仍被部分唯一索引拒绝。
+        new_source = await repo.create_source(
+            kind="torrent", resource_key=keys[0], payload_json="{}", options_json="{}",
+            selected_file_indexes_json=None, display_name="bundle", display_uri=f"torrent:{info_hash}", now_ms=4,
+        )
+        new_attempt = await repo.create_attempt(source_id=new_source, resource_key=keys[0], gid="fedcba0987654321", now_ms=4)
+        assert (await repo.find_live_attempt(keys)).id == new_attempt
+        assert (await repo.get_source(source_id)).resource_key == legacy
+        with pytest.raises(DomainError):
+            await repo.create_attempt(source_id=new_source, resource_key=keys[0], gid="0123456789abcdee", now_ms=5)
+
+
+async def test_list_occupied_display_names_can_exclude_one_subscription(
+    database: SQLiteDatabase,
+) -> None:
+    user_id = await create_user(database)
+    source_id = await source(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        attempt_id = await repo.create_attempt(source_id=source_id, resource_key="http:key", gid=GID, now_ms=1)
+        task_id = await repo.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=1, display_name="Movie.mkv",
+            display_uri=None, now_ms=1,
+        )
+        assert await repo.list_occupied_display_names(user_id) == {"Movie.mkv"}
+        assert await repo.list_occupied_display_names(user_id, exclude_task_id=task_id) == set()
+        content = ContentRepository(uow.connection)
+        content_id = await content.create_object(
+            kind="file", digest="ab" * 32, size=1, storage_path="objects/movie", now_ms=1
+        )
+        await content.add_user_file(user_id=user_id, content_id=content_id, display_name="Movie.mkv", now_ms=1)
+        # 排除订阅自身后同名用户文件仍在占用集：同名其他内容仍要加后缀。
+        assert await repo.list_occupied_display_names(user_id, exclude_task_id=task_id) == {"Movie.mkv"}
+        assert await repo.list_occupied_display_names(user_id, exclude_task_id=task_id + 1000) == {"Movie.mkv"}
+
+
+async def test_adopt_display_name_allocates_per_user_without_touching_other_occupants(
+    database: SQLiteDatabase,
+) -> None:
+    """共享 attempt 的订阅者按各自占用集分配：有冲突加后缀，无冲突用真名，自定义名不动，重复观测幂等。"""
+    first_user = await create_user(database)
+    second_user = await create_user(database, "second", admin=False)
+    third_user = await create_user(database, "third", admin=False)
+    fourth_user = await create_user(database, "fourth", admin=False)
+    source_id = await source(database)
+    fallback = "ab" * 20
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        attempt_id = await repo.create_attempt(source_id=source_id, resource_key="http:key", gid=GID, now_ms=1)
+        tasks = [
+            await repo.create_subscription(
+                attempt_id=attempt_id, user_id=user_id, reserved_bytes=1,
+                display_name=name, display_uri=None, now_ms=1,
+            )
+            for user_id, name in (
+                (first_user, fallback),
+                (second_user, fallback),
+                (third_user, "my-name.mkv"),
+                (fourth_user, fallback),
+            )
+        ]
+        content = ContentRepository(uow.connection)
+        owned = (
+            (first_user, "aa", "Movie.mkv"),
+            (second_user, "bb", "Movie.mkv"),
+            (second_user, "cc", "Movie (2).mkv"),
+        )
+        for index, (user_id, digest, name) in enumerate(owned):
+            content_id = await content.create_object(
+                kind="file", digest=digest * 32, size=1, storage_path=f"objects/{index}", now_ms=1
+            )
+            await content.add_user_file(user_id=user_id, content_id=content_id, display_name=name, now_ms=1)
+
+        await repo.adopt_display_name(attempt_id, fallback_name=fallback, display_name="Movie.mkv", now_ms=5)
+
+        rows = (
+            await uow.connection.execute(
+                select(task_subscriptions.c.id, task_subscriptions.c.display_name, task_subscriptions.c.updated_at_ms)
+                .where(task_subscriptions.c.id.in_(tasks))
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        assert [(row.display_name, row.updated_at_ms) for row in rows] == [
+            ("Movie (2).mkv", 5),
+            ("Movie (3).mkv", 5),
+            ("my-name.mkv", 1),
+            ("Movie.mkv", 5),
+        ]
+
+        # 重复观测：三条兜底名订阅都已改名，没有行再被更新。
+        await repo.adopt_display_name(attempt_id, fallback_name=fallback, display_name="Movie.mkv", now_ms=9)
+        rows = (
+            await uow.connection.execute(
+                select(task_subscriptions.c.updated_at_ms)
+                .where(task_subscriptions.c.id.in_(tasks))
+                .order_by(task_subscriptions.c.id)
+            )
+        ).scalars().all()
+        assert rows == [5, 5, 1, 5]
+        # 用户文件没有被改名触碰。
+        names = (
+            await uow.connection.execute(select(user_files.c.display_name).order_by(user_files.c.id))
+        ).scalars().all()
+        assert names == ["Movie.mkv", "Movie.mkv", "Movie (2).mkv"]
 
 
 

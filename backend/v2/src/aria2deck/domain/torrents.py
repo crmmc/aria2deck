@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import dataclass
 
 from .content import validate_display_name
-from .downloads import torrent_resource_key
+from .downloads import bt_v1_resource_key
 from .errors import DomainError, ErrorCode
 
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
@@ -210,6 +210,6 @@ def parse_torrent(
         total_size=sum(file.size for file in files),
         selected_file_indexes=selected,
         selected_size=sum(file.size for file in chosen),
-        resource_key=torrent_resource_key(info_hash, selected),
+        resource_key=bt_v1_resource_key(info_hash, selected),
         payload_base64=payload_base64,
     )

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import socket
 import time
+from typing import cast
 
 import pytest
 from fastapi import FastAPI
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from aria2deck.application.downloads.models import BackendSubmissionResult
 from aria2deck.domain.downloads import AttemptStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.domain.torrents import _Parser
+from aria2deck.domain.torrents import _Parser, parse_torrent
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
@@ -26,7 +27,14 @@ from aria2deck.infrastructure.sqlite.schema import (
     user_files,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, fetch_task, login
+from tests.api.conftest import (
+    OTHER_PASSWORD,
+    THIRD_PASSWORD,
+    create_admin,
+    create_user,
+    fetch_task,
+    login,
+)
 from tests.download_fakes import FakeSubmissionBackend, bencode, make_torrent
 
 
@@ -262,6 +270,70 @@ def test_cancel_stop_failure_is_reported_unconfirmed_and_recoverable(client: Tes
     assert result["accepted"] is True
     assert result["stop_confirmed"] is False
     assert result["task"]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("first_kind", ["magnet", "torrent"])
+def test_torrent_joins_live_magnet_attempt_of_the_same_info_hash(
+    client: TestClient, settings: Settings, first_kind: str
+) -> None:
+    """统一 BT v1 身份：hex / Base32 磁力与默认全部种子跨 kind 共享 live attempt 与完成内容。"""
+    admin = create_admin(client)
+    other_kind = "torrent" if first_kind == "magnet" else "magnet"
+    login(client)
+    create_user(client, "second", password=OTHER_PASSWORD)
+    create_user(client, "third", password=THIRD_PASSWORD)
+    backend = install_backend(client)
+    torrent = make_torrent([("Movie.mkv", 3)], name="Movie.mkv")
+    info_hash = parse_torrent(torrent).info_hash
+    magnet = f"magnet:?xt=urn:btih:{info_hash.upper()}"
+
+    def create(kind: str) -> dict[str, object]:
+        if kind == "magnet":
+            return client.post("/api/v2/tasks", json={"tasks": [{"uri": magnet}]}).json()["items"][0]
+        return client.post("/api/v2/tasks/torrent", json={"torrent": torrent}).json()
+
+    first = create(first_kind)
+    assert first["outcome"] == "created"
+    base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+    duplicate = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": f"magnet:?xt=urn:btih:{base32}"}]}
+    ).json()["items"][0]
+    assert duplicate["outcome"] == "duplicate"
+    assert duplicate["task"]["id"] == first["task"]["id"]
+
+    login(client, "second", OTHER_PASSWORD)
+    joined = create(other_kind)
+    assert joined["outcome"] == "joined_live"
+    assert joined["task"]["id"] != first["task"]["id"]
+    assert len(backend.submit_calls) == 1
+
+    async def complete() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                downloads = DownloadRepository(uow.connection)
+                record = await downloads.get_task(
+                    user_id=int(admin["id"]), task_id=int(cast(int, first["task"]["id"]))
+                )
+                now_ms = time.time_ns() // 1_000_000
+                content_id = await ContentRepository(uow.connection).create_object(
+                    kind="file", digest="ab" * 32, size=3, storage_path="objects/movie", now_ms=now_ms
+                )
+                await downloads.begin_completion(
+                    record.attempt_id, expected_gid=record.gid, content_id=content_id, now_ms=now_ms
+                )
+                await downloads.finalize_completion(
+                    record.attempt_id, expected_gid=record.gid, now_ms=now_ms
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(complete())
+    login(client, "third", THIRD_PASSWORD)
+    attached = create(other_kind)
+    assert attached["outcome"] == "attached_completed"
+    assert attached["task"]["status"] == "completed"
+    assert len(backend.submit_calls) == 1
 
 
 def test_completed_content_attaches_to_another_user_and_same_user_is_idempotent(

@@ -182,6 +182,8 @@ class PreparedDownload:
     display_uri: str | None = None
     total_bytes: int | None = None
     allow_rename: bool = True
+    # 去重查询键：新键在前，升级前旧键在后；写入（source / attempt 行）仍用 resource_key。
+    lookup_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

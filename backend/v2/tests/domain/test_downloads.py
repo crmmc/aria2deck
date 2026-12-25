@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 
 import pytest
 
@@ -9,6 +10,8 @@ from aria2deck.domain.downloads import (
     AttemptStatus,
     RegistrationOutcome,
     SubscriptionStatus,
+    bt_lookup_keys,
+    bt_v1_resource_key,
     decide_registration,
     derive_planned_gid,
     normalize_resource,
@@ -18,7 +21,6 @@ from aria2deck.domain.downloads import (
     require_orphan_cleanup_safe,
     require_retryable,
     task_failure_message,
-    torrent_resource_key,
     transition_attempt,
     transition_subscription,
 )
@@ -258,22 +260,25 @@ def test_cancellation_rejects_negative_reservation_before_any_release() -> None:
 
 
 @pytest.mark.parametrize(
-    "uri,kind,canonical",
+    "uri,kind,canonical,prefix",
     [
-        (" https://example.com/a.iso?token=hidden#part ", "http", "https://example.com/a.iso?token=hidden"),
-        ("magnet:?xt=urn:btih:" + "A" * 40, "magnet", "magnet:?xt=urn:btih:" + "a" * 40),
+        (" https://example.com/a.iso?token=hidden#part ", "http", "https://example.com/a.iso?token=hidden", "http:"),
+        ("magnet:?xt=urn:btih:" + "A" * 40, "magnet", "magnet:?xt=urn:btih:" + "a" * 40, "bt:v1:"),
     ],
 )
 def test_resource_normalization_is_deterministic_and_display_is_sanitized(
-    uri: str, kind: str, canonical: str
+    uri: str, kind: str, canonical: str, prefix: str
 ) -> None:
     resource = normalize_resource(uri)
     assert resource.kind == kind
     assert resource.canonical_uri == canonical
-    assert resource.resource_key.startswith(f"{kind}:")
+    assert resource.resource_key.startswith(prefix)
     assert "token=hidden" not in resource.display_uri
     if kind == "http":
         assert resource.display_uri == "https://example.com/a.iso"
+        assert resource.info_hash is None
+    else:
+        assert resource.info_hash == "a" * 40
 
 
 def test_base32_magnet_is_normalized_to_the_same_info_hash() -> None:
@@ -283,6 +288,82 @@ def test_base32_magnet_is_normalized_to_the_same_info_hash() -> None:
         "magnet:?xt=urn:btih:" + base64.b32encode(raw).decode("ascii")
     )
     assert base32_magnet.resource_key == hex_magnet.resource_key
+
+
+def test_magnet_and_default_torrent_share_the_all_key() -> None:
+    """hex / Base32 / 带 dn 与 tr 的磁力与默认全部文件种子是同一个 BT v1 资源。"""
+    info_hash = "ab" * 20
+    base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+    keys = {
+        normalize_resource(f"magnet:?xt=urn:btih:{info_hash.upper()}"),
+        normalize_resource(f"magnet:?xt=urn:btih:{base32}"),
+        normalize_resource(
+            f"magnet:?xt=urn:btih:{info_hash}&dn=Movie.mkv&tr=udp://tracker.example:6969/announce"
+        ),
+    }
+    assert {resource.resource_key for resource in keys} == {f"bt:v1:{info_hash}:all"}
+    assert {resource.kind for resource in keys} == {"magnet"}
+    assert bt_v1_resource_key(info_hash, None) == f"bt:v1:{info_hash}:all"
+    assert bt_v1_resource_key(info_hash.upper(), None) == f"bt:v1:{info_hash}:all"
+
+
+@pytest.mark.parametrize(
+    ("uri", "accepted"),
+    [
+        ("magnet:?xt=urn:btmh:1220" + "ab" * 32, False),
+        ("magnet:?xt=urn:btih:" + "ab" * 20 + "&xt=urn:btih:" + "cd" * 20, False),
+        (
+            "magnet:?xt=urn:btih:" + "ab" * 20
+            + "&xt=urn:btih:" + base64.b32encode(bytes.fromhex("ab" * 20)).decode("ascii"),
+            True,
+        ),
+        (
+            "magnet:?xt=urn:btih:" + "ab" * 20 + "&xt=urn:btmh:1220" + "cd" * 32,
+            True,
+        ),
+        ("magnet:?xt=urn:btih:" + "0" * 32, False),
+        ("magnet:?xt=urn:btih:" + "g" * 40, False),
+    ],
+    ids=["pure-v2", "two-distinct-btih", "same-btih-twice", "hybrid", "bad-base32", "bad-hex"],
+)
+def test_magnet_edge_inputs_have_explicit_outcomes(uri: str, accepted: bool) -> None:
+    if not accepted:
+        with pytest.raises(DomainError) as caught:
+            normalize_resource(uri)
+        assert caught.value.code is ErrorCode.INVALID_INPUT
+        return
+    assert normalize_resource(uri).resource_key == f"bt:v1:{'ab' * 20}:all"
+
+
+def test_magnet_with_multiple_distinct_btih_is_rejected() -> None:
+    with pytest.raises(DomainError) as caught:
+        normalize_resource("magnet:?xt=urn:btih:" + "ab" * 20 + "&xt=urn:btih:" + "cd" * 20)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert "多个" in str(caught.value)
+
+
+def test_bt_lookup_keys_put_new_key_before_legacy_key() -> None:
+    """升级前 magnet:<sha256> / torrent:<hash>:... 旧键继续参与去重查询。"""
+    info_hash = "ab" * 20
+    legacy_magnet = "magnet:" + hashlib.sha256(
+        f"magnet\0magnet:?xt=urn:btih:{info_hash}".encode()
+    ).hexdigest()
+    assert bt_lookup_keys("magnet", info_hash, None) == (
+        f"bt:v1:{info_hash}:all",
+        legacy_magnet,
+    )
+    assert bt_lookup_keys("torrent", info_hash, None) == (
+        f"bt:v1:{info_hash}:all",
+        f"torrent:{info_hash}:all",
+    )
+    assert bt_lookup_keys("torrent", info_hash.upper(), [2, 1]) == (
+        f"bt:v1:{info_hash}:selected:1,2",
+        f"torrent:{info_hash}:selected:1,2",
+    )
+    with pytest.raises(DomainError):
+        bt_lookup_keys("http", info_hash, None)
+    with pytest.raises(DomainError):
+        bt_lookup_keys("torrent", info_hash, [1, 1])
 
 
 @pytest.mark.parametrize(
@@ -305,15 +386,16 @@ def test_resource_normalization_rejects_unsupported_or_ambiguous_input(uri: str)
 
 def test_torrent_selection_changes_identity_and_rejects_bad_selection() -> None:
     info_hash = "ab" * 20
-    all_files = torrent_resource_key(info_hash, None)
-    selected = torrent_resource_key(info_hash, [3, 1, 2])
-    assert selected == torrent_resource_key(info_hash.upper(), [1, 2, 3])
+    all_files = bt_v1_resource_key(info_hash, None)
+    selected = bt_v1_resource_key(info_hash, [3, 1, 2])
+    assert selected == bt_v1_resource_key(info_hash.upper(), [1, 2, 3])
+    assert selected == f"bt:v1:{info_hash}:selected:1,2,3"
     assert selected != all_files
     for indexes in ([], [1, 1], [-1]):
         with pytest.raises(DomainError):
-            torrent_resource_key(info_hash, indexes)
+            bt_v1_resource_key(info_hash, indexes)
     with pytest.raises(DomainError):
-        torrent_resource_key("bad", None)
+        bt_v1_resource_key("bad", None)
 
 
 def test_planned_gid_is_stable_but_attempt_and_pepper_scoped() -> None:
@@ -369,7 +451,7 @@ def test_http_port_is_validated_and_kept_in_safe_display() -> None:
 
 def test_torrent_selection_must_be_an_index_sequence() -> None:
     with pytest.raises(DomainError):
-        torrent_resource_key("ab" * 20, "1,2")
+        bt_v1_resource_key("ab" * 20, "1,2")
 
 
 def test_base32_alphabet_is_validated_by_the_decoder() -> None:

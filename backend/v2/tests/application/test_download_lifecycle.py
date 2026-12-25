@@ -45,7 +45,12 @@ from aria2deck.infrastructure.sqlite.repositories.accounts import AccountReposit
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
-from aria2deck.infrastructure.sqlite.schema import content_entries, content_objects, user_files
+from aria2deck.infrastructure.sqlite.schema import (
+    content_entries,
+    content_objects,
+    task_subscriptions,
+    user_files,
+)
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.download_fakes import FakeSubmissionBackend, make_torrent
 
@@ -2677,3 +2682,130 @@ async def test_rename_happens_before_ingestion_so_the_file_gets_the_real_name(
                 )
             ).all()
         assert [row.display_name for row in rows] == ["Big Buck Bunny"]
+
+
+async def test_magnet_adopting_an_existing_name_gets_a_suffix_and_completes(
+    tmp_path: Path,
+) -> None:
+    """回归（B3）：已有不同内容 Movie.mkv 时，无 dn/out 磁力采用同名应得到 Movie (2).mkv 并正常完成。
+
+    修复前：改名直接批量 UPDATE，入库时 user_files 撞 UNIQUE(user_id, display_name)，
+    共享 attempt 被判 duplicate_resource 并清理，新下载目录被删，原文件保留。
+    """
+    async with runtime(
+        tmp_path,
+        kind="magnet",
+        total=None,
+        pause_code=None,
+        display_name=INFO_HASH,
+        display_uri=MAGNET_URI,
+    ) as state:
+        async with SQLiteUnitOfWork(state.database) as uow:
+            content = ContentRepository(uow.connection)
+            existing_id = await content.create_object(
+                kind="file", digest="cd" * 32, size=4, storage_path="objects/other-movie", now_ms=1
+            )
+            await content.add_user_file(
+                user_id=state.user_id, content_id=existing_id, display_name="Movie.mkv", now_ms=1
+            )
+        put_download(state)
+        await state.lifecycle.reconcile(
+            dataclass_replace(
+                named_observation("Movie.mkv"),
+                status="complete",
+                files=manifest_files(("file.bin", 3)),
+            )
+        )
+
+        attempt, task, _ = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert attempt.error_code is None
+        assert task.name == "Movie (2).mkv"
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert task.completed_content_id is not None
+        async with SQLiteUnitOfWork(state.database) as uow:
+            rows = (
+                await uow.connection.execute(
+                    select(user_files).where(user_files.c.user_id == state.user_id)
+                )
+            ).all()
+        assert [row.display_name for row in rows] == ["Movie.mkv", "Movie (2).mkv"]
+        assert {row.content_id for row in rows} == {existing_id, task.completed_content_id}
+
+
+async def test_magnet_name_adoption_allocates_per_subscriber(tmp_path: Path) -> None:
+    """共享 attempt 的订阅者各自按占用集分配：后缀独立递增，重复快照幂等，没有连带失败。"""
+    async with runtime(
+        tmp_path,
+        kind="magnet",
+        total=None,
+        pause_code=None,
+        display_name=INFO_HASH,
+        display_uri=MAGNET_URI,
+    ) as state:
+        async with SQLiteUnitOfWork(state.database) as uow:
+            second_user = await AccountRepository(uow.connection).create_user(
+                username="second",
+                password_hash="ab" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await DownloadRepository(uow.connection).create_subscription(
+                attempt_id=state.attempt_id,
+                user_id=second_user,
+                reserved_bytes=0,
+                display_name=INFO_HASH,
+                display_uri=MAGNET_URI,
+                now_ms=1,
+            )
+            content = ContentRepository(uow.connection)
+            for index, (user_id, name) in enumerate(
+                (
+                    (state.user_id, "Movie.mkv"),
+                    (second_user, "Movie.mkv"),
+                    (second_user, "Movie (2).mkv"),
+                )
+            ):
+                content_id = await content.create_object(
+                    kind="file",
+                    digest=f"{index:064x}",
+                    size=1,
+                    storage_path=f"objects/owned-{index}",
+                    now_ms=1,
+                )
+                await content.add_user_file(
+                    user_id=user_id, content_id=content_id, display_name=name, now_ms=1
+                )
+        put_download(state)
+        complete = dataclass_replace(
+            named_observation("Movie.mkv"), status="complete", files=manifest_files(("file.bin", 3))
+        )
+        await state.lifecycle.reconcile(complete)
+
+        attempt, _, _ = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert attempt.error_code is None
+        async with SQLiteUnitOfWork(state.database) as uow:
+            subscriptions = (
+                await uow.connection.execute(
+                    select(task_subscriptions)
+                    .where(task_subscriptions.c.attempt_id == state.attempt_id)
+                    .order_by(task_subscriptions.c.id)
+                )
+            ).all()
+            owned = (
+                await uow.connection.execute(
+                    select(user_files).order_by(user_files.c.id)
+                )
+            ).all()
+        assert [row.display_name for row in subscriptions] == ["Movie (2).mkv", "Movie (3).mkv"]
+        assert [row.display_name for row in owned] == [
+            "Movie.mkv",
+            "Movie.mkv",
+            "Movie (2).mkv",
+            "Movie (2).mkv",
+            "Movie (3).mkv",
+        ]
+        assert {row.status for row in subscriptions} == {SubscriptionStatus.COMPLETED}

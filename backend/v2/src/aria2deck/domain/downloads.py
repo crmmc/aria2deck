@@ -358,6 +358,7 @@ class NormalizedResource:
     canonical_uri: str
     resource_key: str
     display_uri: str
+    info_hash: str | None = None
 
 
 def _invalid_resource(message: str = "下载地址无效") -> DomainError:
@@ -392,25 +393,39 @@ def _normalize_http(uri: str) -> NormalizedResource:
     return NormalizedResource("http", canonical, _resource_key("http", canonical), display)
 
 
-def _normalize_magnet(uri: str) -> NormalizedResource:
-    values = parse_qs(urlsplit(uri).query).get("xt", [])
-    info_hash = next(
-        (value[9:] for value in values if value.lower().startswith("urn:btih:")),
-        None,
-    )
-    if info_hash is None:
-        raise _invalid_resource("Magnet 缺少有效的 info-hash")
-    if re.fullmatch(r"[0-9a-fA-F]{40}", info_hash):
-        normalized_hash = info_hash.lower()
-    elif re.fullmatch(r"[0-9A-Z2-7]{32}", info_hash):
+def _normalize_btih(value: str) -> str:
+    """40 位 hex 与 32 位 Base32 都是同一个 20 字节 info hash，统一成小写 hex。"""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        return value.lower()
+    if re.fullmatch(r"[0-9A-Z2-7]{32}", value):
         try:
-            normalized_hash = base64.b32decode(info_hash).hex()
+            return base64.b32decode(value).hex()
         except binascii.Error:
             raise _invalid_resource("Magnet info-hash 无效") from None
-    else:
-        raise _invalid_resource("Magnet info-hash 无效")
+    raise _invalid_resource("Magnet info-hash 无效")
+
+
+def _normalize_magnet(uri: str) -> NormalizedResource:
+    values = parse_qs(urlsplit(uri).query).get("xt", [])
+    # 纯 v2（只有 btmh）没有 btih，这里明确不支持；btih + btmh 的混合磁力按 btih 进入 BT v1 路径。
+    hashes = {
+        _normalize_btih(value[9:])
+        for value in values
+        if value.lower().startswith("urn:btih:")
+    }
+    if not hashes:
+        raise _invalid_resource("Magnet 缺少有效的 info-hash")
+    if len(hashes) > 1:
+        raise _invalid_resource("Magnet 包含多个不同的 info-hash")
+    normalized_hash = hashes.pop()
     canonical = f"magnet:?xt=urn:btih:{normalized_hash}"
-    return NormalizedResource("magnet", canonical, _resource_key("magnet", canonical), canonical)
+    return NormalizedResource(
+        "magnet",
+        canonical,
+        bt_v1_resource_key(normalized_hash, None),
+        canonical,
+        normalized_hash,
+    )
 
 
 def normalize_resource(uri: str) -> NormalizedResource:
@@ -430,12 +445,13 @@ def normalize_resource(uri: str) -> NormalizedResource:
     raise _invalid_resource("仅支持 HTTP(S)、Magnet 或种子下载")
 
 
-def torrent_resource_key(info_hash: str, selected_file_indexes: object) -> str:
+def bt_v1_resource_key(info_hash: str, selected_file_indexes: object) -> str:
+    """BT v1 资源身份：磁力与种子共用，默认全部文件为 all，精确子集按升序索引。"""
     if not re.fullmatch(r"[0-9a-fA-F]{40}", info_hash):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子 info-hash 无效")
     normalized_hash = info_hash.lower()
     if selected_file_indexes is None:
-        return f"torrent:{normalized_hash}:all"
+        return f"bt:v1:{normalized_hash}:all"
     if not isinstance(selected_file_indexes, list | tuple):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子文件选择无效")
     indexes = list(selected_file_indexes)
@@ -444,7 +460,22 @@ def torrent_resource_key(info_hash: str, selected_file_indexes: object) -> str:
     if len(set(indexes)) != len(indexes):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子文件选择不能重复")
     selection = ",".join(str(index) for index in sorted(indexes))
-    return f"torrent:{normalized_hash}:selected:{selection}"
+    return f"bt:v1:{normalized_hash}:selected:{selection}"
+
+
+def bt_lookup_keys(kind: str, info_hash: str, selected_file_indexes: object) -> tuple[str, ...]:
+    """BT v1 资源的查询键：新键在前，升级前的旧键（magnet:<sha256> / torrent:<hash>:...）在后。
+
+    旧键行被历史 attempt 的复合外键锁定，不改写；去重查询同时命中两代键，升级前后连续。
+    """
+    current = bt_v1_resource_key(info_hash, selected_file_indexes)
+    if kind == "magnet":
+        legacy = _resource_key("magnet", f"magnet:?xt=urn:btih:{info_hash.lower()}")
+    elif kind == "torrent":
+        legacy = f"torrent:{current.removeprefix('bt:v1:')}"
+    else:
+        raise DomainError(ErrorCode.INVALID_INPUT, "下载类型无效")
+    return (current, legacy)
 
 
 def derive_planned_gid(attempt_id: int, *, pepper: str) -> str:
