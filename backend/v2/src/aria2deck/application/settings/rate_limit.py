@@ -53,6 +53,14 @@ class RateLimiter:
             _AUTHENTICATED_WINDOW_MS,
         )
 
+    def check_auth_failure(self, ip: str) -> None:
+        # 认证失败按来源 IP 计数，上限沿用公共限流：有效凭证只走用户桶，不与匿名请求连坐。
+        self._check(
+            ("auth-fail", ip),
+            self.settings().public_api_rate_limit,
+            _AUTHENTICATED_WINDOW_MS,
+        )
+
     def check_create_task(self, *, user_id: int) -> None:
         self._check(
             ("create-task", str(user_id)),
