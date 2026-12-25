@@ -59,8 +59,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
       .catch(() => {
         /* 失败保持默认标题 */
       });
+    // skipUnauthorized：迟到的旧 401 不能走全局登出回调踢掉刚登录的新用户，由 initialize 自己按代际处理。
     const userPromise = api
-      .get<UserResponse>("/api/v2/auth/me")
+      .get<UserResponse>("/api/v2/auth/me", { skipUnauthorized: true })
       .then(
         (me) => ({ ok: true as const, me }),
         (caught: unknown) => ({ ok: false as const, caught }),
@@ -127,6 +128,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     authSeq.current += 1;
     setUser(null);
+    // 在途的 initialize 会因代际失效被丢弃而不再清 loading，这里立即清掉。
+    setLoading(false);
     try {
       await api.post("/api/v2/auth/logout");
     } catch {
@@ -137,6 +140,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const login = useCallback(async (username: string, password: string) => {
     // 发请求前就换代：登录在途期间旧 refresh 的响应到达即丢弃，不闪现旧账号。
     authSeq.current += 1;
+    // 在途的 initialize 会因代际失效被丢弃而不再清 loading，这里立即清掉，失败时表单也能继续重试。
+    setLoading(false);
     const me = await api.post<UserResponse>("/api/v2/auth/login", {
       username,
       password,

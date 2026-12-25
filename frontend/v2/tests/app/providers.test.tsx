@@ -1,5 +1,5 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { AppRouter } from "@/app/router";
@@ -38,6 +38,19 @@ let authHandle: ReturnType<typeof useAuth> | null = null;
 function AuthHandle() {
   authHandle = useAuth();
   return <span data-testid="user">{authHandle.user?.username ?? "anonymous"}</span>;
+}
+
+function PathProbe() {
+  const location = useLocation();
+  return <span data-testid="pathname">{location.pathname}</span>;
+}
+
+function submitLogin(username: string, password: string) {
+  fireEvent.change(screen.getByLabelText("用户名"), { target: { value: username } });
+  fireEvent.change(document.querySelector(".password-input-wrap .password-input") as HTMLInputElement, {
+    target: { value: password },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "登录" }));
 }
 
 /** 任务页挂载时的后台请求，认证端点之外的请求返回空数据。 */
@@ -374,6 +387,152 @@ describe("AppProviders auth", () => {
       await refreshing;
     });
     expect(screen.getByTestId("user").textContent).toBe("bob");
+  });
+
+  /** /login 挂载时首次 /auth/me 挂起，用户经表单登录成功进入任务页；返回释放旧请求的句柄。 */
+  async function loginWhileInitializePending(loginRespond: () => unknown = () => json(200, ME)) {
+    let resolveMe: (value: unknown) => void = () => undefined;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
+      if (url === "/api/v2/auth/me") {
+        return new Promise((resolve) => {
+          resolveMe = resolve; // initialize：挂起
+        });
+      }
+      if (url === "/api/v2/auth/login" && init?.method === "POST") return loginRespond();
+      return tasksPageStub(url);
+    });
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <AppProviders>
+          <AuthHandle />
+          <PathProbe />
+          <AppRouter />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+    return {
+      release: (value: unknown) => act(async () => {
+        resolveMe(value);
+      }),
+    };
+  }
+
+  const STALE_INITIALIZE = [
+    { title: "慢到的首次 /auth/me 200 不影响新登录", respond: () => json(200, ME) },
+    {
+      title: "慢到的首次 /auth/me 401 不踢掉新登录",
+      respond: () => json(401, { error: { code: "unauthenticated", message: "请先登录" } }),
+    },
+    {
+      title: "慢到的首次 /auth/me 500 不覆盖新登录状态",
+      respond: () => json(500, { error: { code: "internal", message: "数据库不可用" } }),
+    },
+  ];
+
+  it.each(STALE_INITIALIZE)("C2 /login 挂载时 initialize 在途，登录成功后 $title", async ({ respond }) => {
+    const { release } = await loginWhileInitializePending();
+    submitLogin("admin", "pw");
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+    expect(authHandle!.loading).toBe(false);
+
+    await release(respond());
+    expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/tasks");
+    expect(screen.getByTestId("user").textContent).toBe("admin");
+    expect(authHandle!.loading).toBe(false);
+    expect(authHandle!.error).toBeNull();
+  });
+
+  it("C2 login 失败时 user 为空、loading=false，表单可重试", async () => {
+    let resolveMe: (value: unknown) => void = () => undefined;
+    let loginStatus = 401;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
+      if (url === "/api/v2/auth/me") {
+        return new Promise((resolve) => {
+          resolveMe = resolve; // initialize：挂起
+        });
+      }
+      if (url === "/api/v2/auth/login" && init?.method === "POST") {
+        return loginStatus === 200
+          ? json(200, ME)
+          : json(401, { error: { code: "credential_invalid", message: "无效" } });
+      }
+      return tasksPageStub(url);
+    });
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <AppProviders>
+          <AuthHandle />
+          <AppRouter />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+
+    submitLogin("admin", "wrong");
+    await waitFor(() => expect(screen.getByText("用户名或密码无效")).toBeInTheDocument());
+    expect(authHandle!.user).toBeNull();
+    expect(authHandle!.loading).toBe(false);
+
+    loginStatus = 200;
+    submitLogin("admin", "right");
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+    await act(async () => {
+      resolveMe(json(200, ME));
+    });
+    expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument();
+    expect(authHandle!.loading).toBe(false);
+  });
+
+  it("C2 retryAuth 在途时 logout 立即清 loading 并跳登录页，慢到的 /auth/me 200 不恢复用户", async () => {
+    let meCalls = 0;
+    let resolveMe: (value: unknown) => void = () => undefined;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
+      if (url === "/api/v2/auth/me") {
+        meCalls += 1;
+        if (meCalls === 1) return json(200, ME); // initialize
+        return new Promise((resolve) => {
+          resolveMe = resolve; // retryAuth：挂起
+        });
+      }
+      if (url === "/api/v2/auth/logout" && init?.method === "POST") return json(200, { ok: true });
+      return tasksPageStub(url);
+    });
+    render(
+      <MemoryRouter initialEntries={["/tasks"]}>
+        <AppProviders>
+          <AuthHandle />
+          <PathProbe />
+          <AppRouter />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+
+    act(() => {
+      authHandle!.retryAuth();
+    });
+    await waitFor(() => expect(meCalls).toBe(2));
+    expect(authHandle!.loading).toBe(true);
+    expect(screen.getByText("正在加载")).toBeInTheDocument();
+
+    await act(async () => {
+      await authHandle!.logout();
+    });
+    await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
+    expect(authHandle!.loading).toBe(false);
+
+    await act(async () => {
+      resolveMe(json(200, ME));
+    });
+    expect(screen.getByTestId("user").textContent).toBe("anonymous");
+    expect(screen.getByLabelText("用户名")).toBeInTheDocument();
+    expect(authHandle!.loading).toBe(false);
   });
 });
 
