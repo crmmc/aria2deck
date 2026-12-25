@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
@@ -55,7 +56,7 @@ function RouteProbe() {
 
 function setup(
   handler: (url: string, init?: Init) => unknown,
-  options: { me?: unknown; routeProbe?: boolean } = {},
+  options: { me?: unknown; routeProbe?: boolean; route?: string; strictMode?: boolean } = {},
 ) {
   mockFetch.mockReset();
   window.localStorage.clear();
@@ -82,14 +83,15 @@ function setup(
     return json(200, result);
   });
   // 经由完整路由渲染：等价于直接刷新 /s/:code 的入口路径。
-  return render(
-    <MemoryRouter initialEntries={["/s/abc123"]}>
+  const app = (
+    <MemoryRouter initialEntries={[options.route ?? "/s/abc123"]}>
       <AppProviders>
         <AppRouter />
         {options.routeProbe && <RouteProbe />}
       </AppProviders>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  return render(options.strictMode ? <StrictMode>{app}</StrictMode> : app);
 }
 
 beforeEach(() => {
@@ -204,7 +206,7 @@ describe("公开分享页 · V1 提取码表单（手动提交，C19）", () => 
     );
   });
 
-  it("?password= 只预填不自动提交；手动验密成功后清掉地址栏参数", async () => {
+  it("F13 ?password= 只预填不自动提交；挂载即从地址栏摘掉，验密成功后不再出现", async () => {
     window.history.replaceState(null, "", "/s/abc123?password=s3cret");
     const replaceState = jest.spyOn(window.history, "replaceState");
     try {
@@ -216,20 +218,69 @@ describe("公开分享页 · V1 提取码表单（手动提交，C19）", () => 
       });
       const input = await screen.findByLabelText("提取码");
       expect(input).toHaveValue("s3cret");
-      // V1 语义：URL 参数不回自动提交。
+      // 任何验密请求之前地址栏已无 password；V1 语义：URL 参数不自动提交。
+      expect(window.location.search).toBe("");
       expect(
         mockFetch.mock.calls.some(([, init]) => (init as Init | undefined)?.method === "POST"),
       ).toBe(false);
       expect(screen.getByRole("button", { name: "提取文件" })).toBeInTheDocument();
+      expect(replaceState).toHaveBeenCalledTimes(1);
 
       fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
       await screen.findByRole("button", { name: "下载文件" });
-      await waitFor(() => expect(replaceState).toHaveBeenCalled());
-      const target = String(replaceState.mock.calls.at(-1)![2]);
-      expect(target).not.toContain("password");
+      expect(window.location.search).toBe(""); // 验密后 token 也不进 URL。
+      expect(window.localStorage.length).toBe(0);
+      expect(replaceState).toHaveBeenCalledTimes(1);
     } finally {
       replaceState.mockRestore();
     }
+  });
+
+  it("F13 验密失败后地址栏保持无 password，预填仍在表单内", async () => {
+    window.history.replaceState(null, "", "/s/abc123?password=s3cret");
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(403, { error: { code: "password_invalid", message: "分享密码错误" } });
+      }
+      return info({ has_password: true });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText("分享密码错误")).toBeInTheDocument();
+    expect(window.location.search).toBe("");
+    expect(screen.getByLabelText("提取码")).toHaveValue("s3cret");
+  });
+
+  it("F13 清理 password 时保留其它查询参数与 history.state", async () => {
+    window.history.replaceState({ from: "msg" }, "", "/s/abc123?password=s3cret&referrer=chat");
+    setup(() => info({ has_password: true }));
+    expect(await screen.findByLabelText("提取码")).toHaveValue("s3cret");
+    expect(window.location.search).toBe("?referrer=chat");
+    expect(window.history.state).toEqual({ from: "msg" });
+  });
+
+  it("F13 没有 password 参数时不调用 replaceState，无效分享码也一样先清理", async () => {
+    const replaceState = jest.spyOn(window.history, "replaceState");
+    try {
+      setup(() => info({ has_password: true }));
+      await screen.findByLabelText("提取码");
+      expect(replaceState).not.toHaveBeenCalled();
+
+      window.history.replaceState(null, "", "/s/_?password=s3cret");
+      replaceState.mockClear();
+      setup(() => info(), { route: "/s/_" });
+      expect(await screen.findByText("无效的分享链接")).toBeInTheDocument();
+      expect(window.location.search).toBe("");
+      expect(replaceState).toHaveBeenCalledTimes(1);
+    } finally {
+      replaceState.mockRestore();
+    }
+  });
+
+  it("F13 StrictMode 重放挂载 effect 不清空已预填的密码", async () => {
+    window.history.replaceState(null, "", "/s/abc123?password=s3cret");
+    setup(() => info({ has_password: true }), { strictMode: true });
+    expect(await screen.findByLabelText("提取码")).toHaveValue("s3cret");
+    expect(window.location.search).toBe("");
   });
 
 });
