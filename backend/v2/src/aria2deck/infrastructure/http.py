@@ -15,6 +15,10 @@ from ..domain.errors import DomainError, ErrorCode
 
 _REDIRECTS = {301, 302, 303, 307, 308}
 _RangeRequest = tuple[int, int | None] | int
+# RFC 4291 已废弃的 IPv4 兼容地址 ::a.b.c.d。Python 3.12 的 is_global 不把它判为非公网。
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+# RFC 6052 知名 NAT64 前缀，末 32 位是内嵌 IPv4；is_global 同样不看内嵌地址。
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 
 
 def _upstream_error(message: str = "上游下载服务请求失败") -> DomainError:
@@ -26,6 +30,11 @@ def require_public_address(value: str) -> None:
         address = ipaddress.ip_address(value)
     except ValueError:
         raise DomainError(ErrorCode.PERMISSION_DENIED, "目标地址无效") from None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address in _IPV4_COMPATIBLE:
+            raise DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址")
+        if address in _NAT64_WELL_KNOWN:
+            address = ipaddress.IPv4Address(address.packed[-4:])
     if not address.is_global:
         raise DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址")
 
