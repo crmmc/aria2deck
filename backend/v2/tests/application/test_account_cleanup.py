@@ -21,6 +21,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.packs import PackSourceSnapshot, PackStatus
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.archive_writer import ArchiveWriter
+from aria2deck.infrastructure.aria2 import Aria2DownloadControl
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.pack_writer import PackWriterControl
@@ -41,6 +42,12 @@ from aria2deck.infrastructure.sqlite.schema import (
     users,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.infrastructure.test_external_cleanup import (
+    NOT_FOUND,
+    UNAUTHORIZED,
+    install_replies,
+    rpc_payload,
+)
 
 from .test_library_services import FakeClock
 from .test_pack_admission import make_admission, seed_pack_file
@@ -626,6 +633,123 @@ async def test_download_stop_failure_keeps_pending_state_until_retry(tmp_path: P
     assert retried == CleanupReport(deleted=1, busy=0, failed=0)
     assert settled == CleanupReport(deleted=0, busy=0, failed=0)
     assert control.gids == ["0123456789abcdef", "0123456789abcdef"]
+
+
+async def _use_real_aria2_control(
+    service: AccountService, monkeypatch: pytest.MonkeyPatch, replies: list[bytes]
+) -> list[dict[str, object]]:
+    download_cleanup = service.cleanup_ports[0]
+    assert isinstance(download_cleanup, DownloadUserCleanup)
+    download_cleanup.control = Aria2DownloadControl(settings=SystemSettings)
+    return install_replies(monkeypatch, replies)
+
+
+async def _seed_active_attempt(service: AccountService, user_id: int, gid: str) -> None:
+    async with service.uow_factory() as uow:
+        downloads = DownloadRepository(uow.connection)
+        source = await downloads.create_source(
+            kind="http",
+            resource_key=f"http:{gid}",
+            payload_json="{}",
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name="task",
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt = await downloads.create_attempt(
+            source_id=source,
+            resource_key=f"http:{gid}",
+            gid=gid,
+            status=AttemptStatus.ACTIVE,
+            total_length=50,
+            physical_reserved_bytes=50,
+            now_ms=1,
+        )
+        await downloads.create_subscription(
+            attempt_id=attempt,
+            user_id=user_id,
+            reserved_bytes=10,
+            display_name="task",
+            display_uri=None,
+            now_ms=1,
+        )
+
+
+GID = "0123456789abcdef"
+
+
+async def test_account_cleanup_finishes_the_round_when_aria2_reports_the_gid_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """aria2 明确 not found 的下载不再拖住账户删除：当轮完成，且不发起额外回查。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    await _seed_active_attempt(service, user.user.id, GID)
+    await service.delete_user(admin, user_id=user.user.id)
+    calls = await _use_real_aria2_control(
+        service, monkeypatch, [rpc_payload("aria2.forceRemove", error=NOT_FOUND)]
+    )
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=1, busy=0, failed=0)
+    assert [call["method"] for call in calls] == ["aria2.forceRemove"]
+    async with service.uow_factory() as uow:
+        with pytest.raises(DomainError) as caught:
+            await service.repository_factory(uow).get_user(user.user.id)
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_account_cleanup_keeps_the_user_pending_when_aria2_rejects_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无权限不是 not found：账户保持待删除，下一轮重试成功。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    await _seed_active_attempt(service, user.user.id, GID)
+    await service.delete_user(admin, user_id=user.user.id)
+    calls = await _use_real_aria2_control(
+        service,
+        monkeypatch,
+        [
+            rpc_payload("aria2.forceRemove", error=UNAUTHORIZED),
+            rpc_payload("aria2.tellStatus", error=UNAUTHORIZED),
+            rpc_payload("aria2.forceRemove", result=GID),
+        ],
+    )
+
+    failed = await service.cleanup_pending_users()
+
+    assert failed == CleanupReport(deleted=0, busy=0, failed=1)
+    async with service.uow_factory() as uow:
+        assert (await service.repository_factory(uow).get_user(user.user.id)).pending_delete
+    assert [call["method"] for call in calls] == ["aria2.forceRemove", "aria2.tellStatus"]
+
+    retried = await service.cleanup_pending_users()
+
+    assert retried == CleanupReport(deleted=1, busy=0, failed=0)
+    assert [call["method"] for call in calls] == [
+        "aria2.forceRemove",
+        "aria2.tellStatus",
+        "aria2.forceRemove",
+    ]
 
 
 async def test_pack_stop_failure_keeps_pending_state_until_retry(tmp_path: Path) -> None:
