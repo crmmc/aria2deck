@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from contextlib import closing
@@ -10,6 +11,9 @@ from fastapi.testclient import TestClient
 
 from aria2deck.bootstrap import create_app
 from aria2deck.infrastructure.config import Settings
+from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
 from tests.api.test_files import seed_file
 
@@ -292,6 +296,7 @@ def test_clear_pack_records_endpoint_removes_terminal_and_keeps_outputs(
     _, user_id = _setup_two_users(client)
     first = seed_file(settings, user_id=user_id, index=31, payload=b"a" * 16)
     second = seed_file(settings, user_id=user_id, index=32, payload=b"b" * 8)
+    third = seed_file(settings, user_id=user_id, index=33, payload=b"c" * 4)
 
     done = client.post(
         "/api/v2/packs",
@@ -312,9 +317,10 @@ def test_clear_pack_records_endpoint_removes_terminal_and_keeps_outputs(
             json={"items": [second[1]], "output_name": "clear-live.zip", "delete_source": False},
         ).json()["id"]
         _delay_pack_claim(settings, live_id)
+        # 用不同来源：同来源会被 B8 的活跃复用并回 live_id，取消就分不清两个任务了。
         cancelled_view = client.post(
             "/api/v2/packs",
-            json={"items": [second[1]], "output_name": "clear-cancel.zip", "delete_source": False},
+            json={"items": [third[1]], "output_name": "clear-cancel.zip", "delete_source": False},
         ).json()["id"]
         _delay_pack_claim(settings, cancelled_view)
         client.post(f"/api/v2/packs/{cancelled_view}/cancel")
@@ -412,3 +418,101 @@ def test_output_name_suffix_mismatch_is_rejected(
     assert error["code"] == "invalid_input"
     assert ".tar.zst" in error["message"]
     assert client.get("/api/v2/packs").json()["items"] == [], "被拒绝的创建不得落任务"
+
+
+def _reference_existing_content(
+    settings: Settings, *, user_id: int, content_id: int, display_name: str
+) -> int:
+    """让另一个用户以相同的包内路径引用既有内容：签名因此与首个打包一致。"""
+
+    async def write() -> int:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                repository = ContentRepository(uow.connection)
+                file_id = await repository.add_user_file(
+                    user_id=user_id,
+                    content_id=content_id,
+                    display_name=display_name,
+                    now_ms=1,
+                )
+                from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+                await QuotaRepository(uow.connection).rebuild(user_id)
+                return file_id
+        finally:
+            await database.close()
+
+    return asyncio.run(write())
+
+
+def test_create_returns_the_existing_active_job_for_the_same_sources(
+    client: TestClient, app: FastAPI, settings: Settings
+) -> None:
+    """B8：同用户重复提交同签名活动任务返回同一 id，不新建任务。"""
+    _, user_id = _setup_two_users(client)
+    first = seed_file(settings, user_id=user_id, index=61, payload=b"a" * 10)
+    dispatcher = app.state.pack_dispatcher
+    client.portal.call(dispatcher._step_lock.acquire)
+
+    async def release_step_lock() -> None:
+        dispatcher._step_lock.release()
+
+    try:
+        created = client.post(
+            "/api/v2/packs",
+            json={"items": [first[1]], "output_name": "once.zip", "delete_source": False},
+        )
+        repeated = client.post(
+            "/api/v2/packs",
+            json={"items": [first[1], first[1]], "output_name": "twice.zip", "delete_source": True},
+        )
+    finally:
+        client.portal.call(release_step_lock)
+
+    assert created.status_code == 201 and repeated.status_code == 201, repeated.text
+    assert repeated.json()["id"] == created.json()["id"]
+    assert repeated.json()["status"] == "pending"
+    assert repeated.json()["output_name"] == "once.zip", "以首次请求为准"
+    assert [item["id"] for item in _list_packs(client)] == [created.json()["id"]]
+
+
+@pytest.mark.background_workers
+def test_create_returns_done_when_a_completed_output_is_reused(
+    client: TestClient, settings: Settings
+) -> None:
+    """B8：另一用户对同内容同路径的打包直接挂接已完成产物，响应 status=done 且不重新压缩。"""
+    admin, user_id = _setup_two_users(client)
+    payload = b"shared payload"
+    source = seed_file(settings, user_id=admin, index=62, payload=payload)
+    login(client)
+    first = client.post(
+        "/api/v2/packs",
+        json={"items": [source[1]], "output_name": "admin.zip", "delete_source": False},
+    )
+    assert first.status_code == 201, first.text
+    _wait_pack_then_verify_api(client, settings, first.json()["id"], ("done",))
+    archives = sorted((settings.download_directory / "objects").glob("file-*"))
+    assert len(archives) == 2, "来源 + 一个归档"
+    own_file = _reference_existing_content(
+        settings, user_id=user_id, content_id=source[0], display_name="file-62"
+    )
+
+    login(client, "user", OTHER_PASSWORD)
+    reused = client.post(
+        "/api/v2/packs",
+        json={"items": [own_file], "output_name": "user.zip", "delete_source": False},
+    )
+
+    assert reused.status_code == 201, reused.text
+    view = reused.json()
+    assert view["status"] == "done"
+    assert view["step"] is None and view["step_progress"] == 100
+    assert view["error_code"] is None and view["error_message"] == ""
+    assert view["output"] is not None and view["output"]["display_name"] == "user.zip"
+    assert view["output"]["user_file_id"] != source[1], "每个用户独立获得输出引用"
+    assert sorted((settings.download_directory / "objects").glob("file-*")) == archives
+    listing = client.get("/api/v2/packs").json()["items"]
+    assert [item["id"] for item in listing] == [view["id"]]
+    names = {item["display_name"] for item in client.get("/api/v2/files").json()["items"]}
+    assert names == {"file-62", "user.zip"}

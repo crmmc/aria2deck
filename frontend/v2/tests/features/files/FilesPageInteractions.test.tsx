@@ -2154,6 +2154,100 @@ describe("FilesPage 打包任务完成后的刷新", () => {
   });
 });
 
+describe("FilesPage 打包任务身份驱动的完成刷新", () => {
+  function packView(id: number, status: "pending" | "done") {
+    return {
+      id, status, step: null, step_progress: status === "done" ? 100 : 0, step_started_at_ms: null,
+      created_at_ms: 1, updated_at_ms: 1, finished_at_ms: status === "done" ? 2 : null,
+      error_code: null, error_message: "", delete_source: false, output_name: "archive.zip",
+      output: status === "done" ? { user_file_id: 9, display_name: "archive.zip", size: 100 } : null,
+    };
+  }
+
+  /** 打包读取：首轮空列表，之后由 onList 给出；POST 返回 created。返回读取计数器。 */
+  function packCreationMock(created: unknown, onList: () => unknown[]) {
+    let packReads = 0;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/packs/precompute") {
+        return json(200, { items: [{ user_file_id: 1, accepted: true, display_name: "a.txt", size: 100, error: null }], total_size: 100, available_bytes: 1000 });
+      }
+      if (url === "/api/v2/packs" && init?.method === "POST") return json(201, created);
+      if (url === "/api/v2/packs?limit=50") {
+        packReads += 1;
+        return json(200, { items: packReads === 1 ? [] : onList() });
+      }
+      return json(200, filesEnvelope([fileItem(1, "a.txt")]));
+    });
+    return () => packReads;
+  }
+
+  async function createPackFromDialog() {
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "打包" }));
+    await screen.findByText((_, el) => el?.textContent === "预估大小: 100.0 B");
+    fireEvent.click(await screen.findByRole("button", { name: "确认打包" }));
+  }
+
+  const listCalls = () =>
+    mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/files?")).length;
+
+  it("新建打包后首次权威读取已 done 时文件页只刷新一次", async () => {
+    const packReads = packCreationMock(packView(5, "pending"), () => [packView(5, "done")]);
+    renderPage();
+    await screen.findByText("a.txt");
+    const before = listCalls();
+
+    await createPackFromDialog();
+    await screen.findByText("打包任务已创建");
+
+    await waitFor(() => expect(listCalls()).toBe(before + 1));
+    expect(packReads()).toBe(2);
+    // 任务已完成：没有活跃任务，不再轮询也不建连，刷新次数稳定在一次。
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(listCalls()).toBe(before + 1);
+  });
+
+  it("创建请求直接返回 done 时文件页立即刷新一次且仅一次", async () => {
+    const packReads = packCreationMock(packView(5, "done"), () => [packView(5, "done")]);
+    renderPage();
+    await screen.findByText("a.txt");
+    const before = listCalls();
+
+    await createPackFromDialog();
+    await screen.findByText("打包任务已创建");
+
+    // B8 挂接：响应已是 done，文件页立即刷新；随后的权威读取读到同一 done 不再刷新。
+    await waitFor(() => expect(listCalls()).toBe(before + 1));
+    expect(packReads()).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(listCalls()).toBe(before + 1);
+  });
+
+  it("离开文件页后创建响应与完成读取都不回调", async () => {
+    let resolveCreate!: (value: unknown) => void;
+    const creation = new Promise((resolve) => { resolveCreate = resolve; });
+    const packReads = packCreationMock(creation, () => [packView(5, "done")]);
+    const view = renderPage();
+    await screen.findByText("a.txt");
+    const before = listCalls();
+
+    await createPackFromDialog();
+    await waitFor(() =>
+      expect(mockFetch.mock.calls.some(([url, init]) => url === "/api/v2/packs" && init?.method === "POST")).toBe(true),
+    );
+    view.unmount();
+    resolveCreate(packView(5, "done"));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(packReads()).toBe(1);
+    expect(listCalls()).toBe(before);
+  });
+});
+
 describe("FilesPage 导航竞态（prev 为 null 的回调）", () => {
   /** 进入子目录请求挂起，期间退出目录，再让请求返回：setBrowseContext 的 updater 收到 null。 */
   function hostileSetup(resolveMode: "ok" | "stale-ok" | "stale-error") {

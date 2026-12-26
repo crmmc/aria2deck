@@ -1,9 +1,10 @@
 """启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
 
-夹具从当前代码建出的 (9,0) 库反向退回更低版本，不手写任何整库 DDL：
+夹具从当前代码建出的 (10,0) 库反向退回更低版本，不手写任何整库 DDL：
+- (9,0)：删掉 `pack_jobs.signature` 列与它的索引；
 - (8,2)：把 `content_objects` 退回表级 `UNIQUE(content_key)` 形态并删掉 ACTIVE 部分唯一索引；
 - (5,0)：删两条新索引、删 `schema_minor` 与 `pack_compression_threads` 列、版本写回 5；
-- (1,0)/(4,0)/(9,9)：在 (5,0) 库上只改 `schema_version`；
+- (1,0)/(4,0)/(10,9)：在 (5,0) 库上只改 `schema_version`；
 - (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」；
 - (6,1)：在 (6,0) 库上再执行步骤 (6,1)，模拟「停在 (6,1)」。
 """
@@ -59,6 +60,8 @@ FIXED_TIME = datetime(2026, 12, 6, 2, 30, tzinfo=UTC)
 TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 USERS_INDEX = "ix_users_pending_delete"
 ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
+SIGNATURE_INDEX = "ix_pack_jobs_signature"
+SIGNATURE_COLUMN = "signature"
 CONTENT_OBJECTS_INDEXES = sorted(
     [ACTIVE_KEY_INDEX, "ix_content_objects_pending_delete", TOMBSTONED_INDEX, "sqlite_autoindex_content_objects_1"]
 )
@@ -164,12 +167,24 @@ async def make_current(path: Path) -> Path:
     return path
 
 
+async def make_schema_9(path: Path) -> Path:
+    """退回 (9,0) 形态：`pack_jobs` 没有 `signature` 列与签名索引。"""
+    execute(
+        path,
+        f"DROP INDEX IF EXISTS {SIGNATURE_INDEX}",
+        f"ALTER TABLE pack_jobs DROP COLUMN {SIGNATURE_COLUMN}",
+        "UPDATE schema_meta SET schema_version = 9, schema_minor = 0",
+    )
+    return path
+
+
 async def make_schema_8(path: Path) -> Path:
     """退回 (8,2) 形态：`content_objects` 带表级 UNIQUE(content_key)，没有 ACTIVE 部分唯一索引。
 
     重建手法与 (9,0) 步骤相同：legacy_alter_table=ON 让 RENAME 不改写引用方外键，
     foreign_keys=OFF 让 DROP 不做隐式外键检查，两条缺一不可。
     """
+    await make_schema_9(path)
     old_ddl = create_table_statement("content_objects").replace(
         "CONSTRAINT uq_content_objects_path UNIQUE (storage_path), ",
         "CONSTRAINT uq_content_objects_key UNIQUE (content_key), "
@@ -279,10 +294,10 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (9, 0)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (10, 0)
     assert MINIMUM_VERSION == (5, 0)
     assert [step.version for step in STEPS] == [
-        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0),
+        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0),
     ]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
@@ -292,9 +307,10 @@ def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     ]
     assert [step.rebuilds_referenced_table for step in STEPS] == [
-        False, False, False, False, False, False, True,
+        False, False, False, False, False, False, True, False,
     ]
 
 
@@ -366,6 +382,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -523,6 +540,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -610,6 +628,7 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
@@ -646,15 +665,15 @@ async def test_libraries_below_the_minimum_are_refused(
 
 
 async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> None:
-    path = await make_version(tmp_path / "v2.db", (9, 9))
+    path = await make_version(tmp_path / "v2.db", (10, 9))
     before = path.read_bytes()
 
     with pytest.raises(UpgradeRefused) as caught:
         await upgrade_to_current(path, now=FIXED_TIME)
 
     message = str(caught.value)
-    assert "(9,9)" in message
-    assert "(9,0)" in message
+    assert "(10,9)" in message
+    assert "(10,0)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -680,7 +699,7 @@ def test_startup_refuses_old_libraries_with_actionable_text(
 
 
 def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> None:
-    path = asyncio.run(make_version(tmp_path / "v2.db", (9, 9)))
+    path = asyncio.run(make_version(tmp_path / "v2.db", (10, 9)))
     database = SQLiteDatabase(path)
     try:
         with pytest.raises(DomainError) as caught:
@@ -690,8 +709,8 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
 
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
-    assert "(9,9)" in message
-    assert "(9,0)" in message
+    assert "(10,9)" in message
+    assert "(10,0)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -733,6 +752,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -740,7 +760,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    # 程序已是 (9,0)：把 major 退回 8 才能制造版本漂移（结构不动）。
+    # 程序已是 (10,0)：把 major 退回 8 才能制造版本漂移（结构不动）。
     execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 0")
     database = SQLiteDatabase(path)
     try:
@@ -751,7 +771,7 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
 
     message = str(caught.value)
     assert "schema 版本为 (8,0)" in message
-    assert "期望 (9,0)" in message
+    assert "期望 (10,0)" in message
 
 
 async def test_backup_failure_is_reported_without_touching_the_database(
@@ -964,7 +984,7 @@ async def test_integrity_check_is_skipped_when_the_version_already_matches(
     assert backups(path) == []
 
 
-@pytest.mark.parametrize("stored", [(4, 0), (1, 0), (9, 9)])
+@pytest.mark.parametrize("stored", [(4, 0), (1, 0), (10, 9)])
 async def test_integrity_check_is_skipped_when_the_version_is_refused(
     tmp_path: Path, stored: tuple[int, int]
 ) -> None:
@@ -1024,7 +1044,7 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1075,6 +1095,7 @@ async def test_repaired_database_continues_from_the_failed_step(
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1181,7 +1202,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "9.0" in output
+    assert "10.0" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1294,7 +1315,8 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
         "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级、(8,0) 支持多文件分享成员、"
         "(8,1) BT 停止超时旧默认值改为两天、"
         "(8,2) 撤销旧格式分享密码的分享、"
-        "(9,0) 内容键唯一性限定为 ACTIVE 对象。" in error
+        "(9,0) 内容键唯一性限定为 ACTIVE 对象、"
+        "(10,0) 新增打包签名列与索引。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1384,7 +1406,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (9,0) 后结构校验失败：索引 ix_users_pending_delete")
+    assert message.startswith("升级到 (10,0) 后结构校验失败：索引 ix_users_pending_delete")
     assert "定义不同" in message
 
 
@@ -1593,6 +1615,7 @@ async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path:
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
         "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
     )
     assert query(path, "SELECT * FROM share_links ORDER BY id") == rows
     assert query(path, "PRAGMA foreign_key_check") == []
@@ -1650,7 +1673,12 @@ async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Pa
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("BT 停止超时旧默认值改为两天", "撤销旧格式分享密码的分享", "内容键唯一性限定为 ACTIVE 对象")
+    assert report.steps == (
+        "BT 停止超时旧默认值改为两天",
+        "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
+        "新增打包签名列与索引",
+    )
     assert version_of(path) == SCHEMA_CURRENT
     assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
 
@@ -1749,7 +1777,10 @@ async def test_upgrade_to_9_0_keeps_rows_references_and_rebuilds_indexes(tmp_pat
         "content_objects": "SELECT * FROM content_objects ORDER BY id",
         "user_files": "SELECT * FROM user_files ORDER BY id",
         "content_entries": "SELECT * FROM content_entries ORDER BY id",
-        "pack_jobs": "SELECT * FROM pack_jobs ORDER BY id",
+        # 升到当前版本会顺带执行 (10,0)，pack_jobs 多出 signature 列；这里比对升级前已有的业务列。
+        "pack_jobs": "SELECT id, owner_id, status, pack_format, output_name, source_size, "
+        "output_content_id, delete_source, cleanup_pending, created_at_ms, updated_at_ms "
+        "FROM pack_jobs ORDER BY id",
     }
     foreign_key_queries = {
         "user_files": 'SELECT "from", "table" FROM pragma_foreign_key_list(\'user_files\')',
@@ -1762,7 +1793,7 @@ async def test_upgrade_to_9_0_keeps_rows_references_and_rebuilds_indexes(tmp_pat
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("内容键唯一性限定为 ACTIVE 对象",)
+    assert report.steps == ("内容键唯一性限定为 ACTIVE 对象", "新增打包签名列与索引")
     assert report.backup_path is not None
     assert version_of(path) == SCHEMA_CURRENT
     for table, sql in row_queries.items():
@@ -1823,5 +1854,60 @@ async def test_content_objects_rebuild_rolls_back_on_migration_error(
     ) == original
     assert query(path, "SELECT name FROM sqlite_master WHERE name = 'content_objects_v8'") == []
     assert query(path, "SELECT * FROM user_files") == [(10, 1, 1, "a.bin", 1)]
+    monkeypatch.setattr(upgrade_module, "_execute", run_sql)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == SCHEMA_CURRENT
+
+
+# ---------- (10,0)：pack_jobs 新增签名列与索引 ----------
+
+
+async def test_upgrade_to_10_0_adds_the_signature_column_and_index(tmp_path: Path) -> None:
+    """(9,0) → (10,0)：行逐行保留、列追加在表尾、旧行签名为 NULL、索引到位、重跑无步骤。"""
+    path = await make_current(tmp_path / "v2.db")
+    await make_schema_9(path)
+    assert version_of(path) == (9, 0)
+    assert SIGNATURE_COLUMN not in column_names(path, "pack_jobs")
+    seed_content_rows(path)
+    before = query(path, "SELECT * FROM pack_jobs ORDER BY id")
+    columns_before = column_names(path, "pack_jobs")
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.steps == ("新增打包签名列与索引",)
+    assert version_of(path) == SCHEMA_CURRENT
+    columns_after = column_names(path, "pack_jobs")
+    assert columns_after == [*columns_before, SIGNATURE_COLUMN], "新列必须追加在表尾"
+    after = query(path, "SELECT * FROM pack_jobs ORDER BY id")
+    assert [row[:-1] for row in after] == before
+    assert {row[-1] for row in after} == {None}, "升级前的任务没有签名，不得猜测"
+    assert index_count(path, "pack_jobs", SIGNATURE_INDEX) == 1
+    table_ddl = query(path, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pack_jobs'")
+    assert normalized(table_ddl[0][0]) == normalized(create_table_statement("pack_jobs"))
+    assert query(path, "PRAGMA foreign_key_check") == []
+
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+    assert again.changed is False
+
+
+async def test_pack_signature_step_rolls_back_when_the_index_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """索引语句失败时加列一起回滚：版本、列与索引都保持升级前形态。"""
+    path = await make_current(tmp_path / "v2.db")
+    await make_schema_9(path)
+    run_sql = upgrade_module._execute
+
+    async def fail_at_signature_index(connection, operation, statement, parameters=None):
+        if operation == f"创建打包签名索引 {SIGNATURE_INDEX}":
+            await run_sql(connection, operation, "INVALID SQL")
+            return
+        await run_sql(connection, operation, statement, parameters)
+
+    monkeypatch.setattr(upgrade_module, "_execute", fail_at_signature_index)
+    with pytest.raises(UpgradeRefused, match="创建打包签名索引"):
+        await upgrade_to_current(path, now=FIXED_TIME)
+    assert version_of(path) == (9, 0)
+    assert SIGNATURE_COLUMN not in column_names(path, "pack_jobs")
+    assert index_count(path, "pack_jobs", SIGNATURE_INDEX) == 0
     monkeypatch.setattr(upgrade_module, "_execute", run_sql)
     assert (await upgrade_to_current(path, now=FIXED_TIME)).version == SCHEMA_CURRENT

@@ -186,6 +186,16 @@ async def test_pending_pack_sources_are_detected_per_content(database: SQLiteDat
         )
         assert await repo.has_pending_pack_sources(blocked) is True
         assert await repo.has_pending_pack_sources(free) is False
+        # 终态任务的待清理来源不再占用：两个 DONE 的 delete_source 任务才不会互相卡死。
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'done', output_content_id = :out WHERE id = :id"),
+            {"out": free, "id": pack_id},
+        )
+        assert await repo.has_pending_pack_sources(blocked) is False
+        await repo.remove_user_file(user_id=user_id, file_id=blocked_file)
+        assert await repo.claim_orphan_delete(
+            blocked, now_ms=1, lease_owner="t", lease_ttl_ms=1
+        ), "零引用内容不再被终态任务的来源阻塞"
 
 
 async def test_revoke_shares_only_touches_unrevoked_rows(database: SQLiteDatabase) -> None:

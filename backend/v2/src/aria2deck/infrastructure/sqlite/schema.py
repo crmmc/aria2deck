@@ -23,7 +23,7 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
@@ -408,6 +408,9 @@ pack_jobs = Table(
     Column("created_at_ms", BigInteger, nullable=False),
     Column("updated_at_ms", BigInteger, nullable=False),
     Column("finished_at_ms", BigInteger),
+    # 打包签名（来源内容与包内路径、格式、压缩参数、writer 语义版本的摘要）；升级前的行为 NULL，
+    # 不参与活跃复用与完成后挂接。排在表尾：ALTER TABLE ADD COLUMN 只能追加。
+    Column("signature", Text),
     CheckConstraint("status IN ('pending', 'packing', 'done', 'failed', 'cancelled')", name="ck_pack_status"),
     CheckConstraint("step IS NULL OR step IN ('validating', 'compressing', 'verifying')", name="ck_pack_step"),
     CheckConstraint("step_progress BETWEEN 0 AND 100", name="ck_pack_step_progress"),
@@ -540,6 +543,8 @@ Index(
     pack_jobs.c.next_attempt_at_ms,
     sqlite_where=pack_jobs.c.status.in_(("pending", "packing")),
 )
+# 准入按签名找同用户活跃任务与可挂接的 DONE 输出；旧行签名为 NULL，等值查询天然不命中。
+Index("ix_pack_jobs_signature", pack_jobs.c.signature)
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
 Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
 Index(

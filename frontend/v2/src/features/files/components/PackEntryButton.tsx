@@ -12,10 +12,12 @@ import { collectIssuedLinks } from "../model";
 import { PackRecordsPopover, type PackOperation } from "./PackRecordsPopover";
 
 type PackEntryButtonProps = {
+  /** 最近一次创建成功的任务；属性变化时先登记它的创建时状态，再权威重读。 */
+  createdTask?: PackViewResponse | null;
   onTaskComplete?: () => void;
 };
 
-export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
+export function PackEntryButton({ createdTask = null, onTaskComplete }: PackEntryButtonProps) {
   const { showToast, showConfirm } = useToast();
   const [tasks, setTasks] = useState<PackViewResponse[]>([]);
   const [loading, setLoading] = useState(true);
@@ -70,6 +72,15 @@ export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
       requestIdRef.current += 1;
     };
   }, [loadTasks]);
+
+  useEffect(() => {
+    if (!createdTask) return;
+    // 先登记创建时状态：随后的权威读取只有看到 pending/packing → done 才算完成。
+    taskStatusRef.current.set(createdTask.id, createdTask.status);
+    // 创建响应已是 done（B8 挂接）：产物已在，文件页立即刷新，不等读取。
+    if (createdTask.status === "done") onTaskCompleteRef.current?.();
+    void loadTasks();
+  }, [createdTask, loadTasks]);
 
   const hasActiveTasks = tasks.some((task) => task.status === "pending" || task.status === "packing");
 
