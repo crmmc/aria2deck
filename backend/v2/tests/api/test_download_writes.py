@@ -875,3 +875,30 @@ def test_preflight_rejection_is_per_item_failure_without_history(
             await database.close()
 
     assert client.portal.call(counts) == (0, 0, 0)
+
+
+# --- A4：预览规模在构造响应前受条目上限约束 ---
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_preview_file_limit(client: TestClient, offset: int) -> None:
+    """条目数恰好上限返回完整列表；上限加一在构造响应前拒绝为 422，文案含实际限制。"""
+    from aria2deck.domain.torrents import MAX_TORRENT_FILES
+
+    create_admin(client)
+    login(client)
+    entries = MAX_TORRENT_FILES + offset
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(entries)])
+
+    response = client.post("/api/v2/tasks/torrent/preview", json={"torrent": payload})
+
+    if offset == 0:
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body["files"]) == MAX_TORRENT_FILES
+        assert body["default_selection"] == list(range(1, MAX_TORRENT_FILES + 1))
+        assert body["total_size"] == MAX_TORRENT_FILES
+        return
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_input"
+    assert response.json()["error"]["message"] == f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）"

@@ -10,6 +10,10 @@ from .downloads import bt_v1_resource_key
 from .errors import DomainError, ErrorCode
 
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
+# 条目上限由 tests/tools/torrent_parse_benchmark.py 实测选定（A4 design §8）：
+# 10000 是「预览 JSON ≤ 1 MiB、序列化 ≤ 50 ms、卸载后循环停顿 ≤ 20 ms」全满足的最大候选，
+# 20000 条目的预览 JSON 已达 1.2 MB。
+MAX_TORRENT_FILES = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +147,9 @@ def _files(info: dict[bytes, object], name: str) -> tuple[TorrentFile, ...]:
     raw_files = info.get(b"files")
     if not isinstance(raw_files, list) or not raw_files:
         raise _invalid("种子缺少文件列表")
+    # 在构造任何 TorrentFile 之前拒绝超限种子：10 MiB 字节上限拦不住小字节高条目。
+    if len(raw_files) > MAX_TORRENT_FILES:
+        raise _invalid(f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）")
     files: list[TorrentFile] = []
     for index, raw in enumerate(raw_files, 1):
         if not isinstance(raw, dict) or not isinstance(raw.get(b"path"), list):

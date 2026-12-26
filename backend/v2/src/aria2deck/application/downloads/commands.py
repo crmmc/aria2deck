@@ -31,7 +31,7 @@ from ...domain.downloads import (
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.quota import PhysicalDownload, PhysicalPack, available_machine_bytes
 from ...domain.settings import SystemSettings
-from ...domain.torrents import TorrentMetadata, parse_torrent
+from ...domain.torrents import TorrentMetadata
 from ..library.models import UserFileRecord
 from ..ports import UnitOfWork
 from ..settings.rate_limit import RateLimiter
@@ -48,6 +48,7 @@ from .models import (
     UriDownloadInput,
 )
 from .preflight import HttpPreflight, http_payload_uris, payload_json
+from .torrent_parsing import parse_torrent_offload
 
 logger = logging.getLogger(__name__)
 
@@ -294,14 +295,16 @@ def prepare_torrent_download(
     )
 
 
-def _from_source(source: SourceRecord) -> PreparedDownload:
+async def _from_source(source: SourceRecord) -> PreparedDownload:
     if source.detached_at_ms is not None:
         raise DomainError(ErrorCode.INVALID_STATE, "历史下载载荷已清理，不能重试")
     if source.kind == "torrent":
         payload = source.payload.get("torrent")
         if not isinstance(payload, str):
             raise DomainError(ErrorCode.INVALID_STATE, "种子来源数据无效")
-        return prepare_torrent_download(parse_torrent(payload, source.selected_file_indexes))
+        return prepare_torrent_download(
+            await parse_torrent_offload(payload, source.selected_file_indexes)
+        )
     if source.kind not in {"http", "magnet"}:
         raise DomainError(ErrorCode.INVALID_STATE, "下载来源类型无效")
     if not source.payload:
@@ -649,9 +652,9 @@ class DownloadCommandService:
                 for result in results
             ]
 
-    def preview_torrent(self, *, user_id: int, payload_base64: str) -> TorrentMetadata:
+    async def preview_torrent(self, *, user_id: int, payload_base64: str) -> TorrentMetadata:
         self.rate_limiter.check_create_torrent(user_id=user_id)
-        return parse_torrent(payload_base64)
+        return await parse_torrent_offload(payload_base64)
 
     async def create_torrent(
         self,
@@ -664,7 +667,7 @@ class DownloadCommandService:
     ) -> DownloadWriteResult:
         """`submit=False` 的语义见 `create_uris`。"""
         self.rate_limiter.check_create_torrent(user_id=user_id)
-        metadata = parse_torrent(payload_base64, selected_file_indexes)
+        metadata = await parse_torrent_offload(payload_base64, selected_file_indexes)
         lock = self.submission_lock if submit else nullcontext()
         async with lock:
             registered = await self._register(
@@ -694,7 +697,7 @@ class DownloadCommandService:
             source = await repository.get_source_for_attempt(record.attempt_id)
         # 重试以当前任务名为本用户请求名，并注入本次调用策略（D1/D7）。
         prepared = replace(
-            _from_source(source),
+            await _from_source(source),
             display_name=record.name,
             total_bytes=record.total_bytes,
             allow_rename=allow_rename,

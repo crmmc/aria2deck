@@ -11,6 +11,7 @@ from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import cast
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 
@@ -22,10 +23,12 @@ from aria2deck.application.downloads.models import (
     ManifestEntry,
     ObservedFile,
     TaskProjection,
+    UriDownloadInput,
 )
 from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.rpc_projection import slice_window, tell_status_payload
 from aria2deck.application.system.connectivity import BackendConnectivity
+from aria2deck.bootstrap import create_app
 from aria2deck.domain.content import (
     ContentIdentity,
     ContentKind,
@@ -41,6 +44,7 @@ from aria2deck.domain.downloads import (
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
+from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.observations import InMemoryDownloadObservations
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
@@ -57,6 +61,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     user_files,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.application.test_download_command_edges import _block_torrent_parse
 from tests.download_fakes import FakeSubmissionBackend, make_torrent
 
 from .test_library_services import FakeClock
@@ -2980,3 +2985,72 @@ async def test_ingestion_resumes_the_persisted_generation_path_after_restart(
         assert sorted(
             path.relative_to(state.root).as_posix() for path in (state.root / "objects").iterdir()
         ) == [canonical_storage_path(identity.kind, identity.digest), generation]
+
+
+# --- A4：解析卸载期间生命周期轮询与健康检查仍可推进（A1 集成前的替代验收） ---
+
+
+async def test_parse_offload_polling_reconcile_and_health_live_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """种子重试的解析阻塞在线程里时，同一事件循环内的 reconcile_live 与 /api/health/live 仍返回。"""
+    from tests.application.test_download_command_edges import runtime
+
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        created = await service.create_torrent(
+            user_id=user_id, payload_base64=make_torrent(), selected_file_indexes=None
+        )
+        live = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/live")]
+        )
+        async with service.uow_factory() as uow:
+            from sqlalchemy import update
+
+            from aria2deck.infrastructure.sqlite.schema import download_attempts, task_subscriptions
+
+            repo = DownloadRepository(uow.connection)
+            live_gid = (await repo.get_attempt(live[0].attempt_id)).gid
+            await uow.connection.execute(
+                update(download_attempts).where(download_attempts.c.id == created.attempt_id)
+                .values(status=AttemptStatus.FAILED, finished_at_ms=2)
+            )
+            await uow.connection.execute(
+                update(task_subscriptions).where(task_subscriptions.c.id == created.task_id)
+                .values(status="failed", finished_at_ms=2)
+            )
+
+        lifecycle = service.attempt_broadcast
+        assert isinstance(lifecycle, DownloadLifecycleService)
+        lifecycle_backend = LifecycleBackend()
+        lifecycle_backend.snapshots[live_gid] = observation(gid=live_gid, status="active")
+        lifecycle.backend = lifecycle_backend
+
+        started, release = _block_torrent_parse(monkeypatch)
+        retry = asyncio.create_task(service.retry(user_id=user_id, task_id=created.task_id))
+        await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+
+        # 解析尚未返回：轮询与健康检查必须已经完成，而不是等 release。
+        reconciled = await asyncio.wait_for(lifecycle.reconcile_live(), timeout=3)
+        assert not release.is_set()
+        assert lifecycle_backend.snapshot_calls == [live_gid]
+        assert reconciled is not None
+
+        app = create_app(
+            settings=Settings(
+                database_path=tmp_path / "probe.db",
+                download_directory=tmp_path / "downloads",
+                static_directory=tmp_path / "static",
+                debug=True,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            response = await asyncio.wait_for(http.get("/api/health/live"), timeout=3)
+        assert not release.is_set()
+        assert response.status_code == 200
+        assert response.json()["ok"] is True
+
+        release.set()
+        result = await asyncio.wait_for(retry, timeout=6)
+        assert result.accepted is True

@@ -212,7 +212,7 @@ async def preview_torrent(
     principal: Principal = Depends(required_principal),
     service: DownloadCommandService = Depends(download_commands),
 ) -> TorrentPreviewResponse:
-    metadata = service.preview_torrent(
+    metadata = await service.preview_torrent(
         user_id=principal.user.id, payload_base64=payload.torrent
     )
     return TorrentPreviewResponse(

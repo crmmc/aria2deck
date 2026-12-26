@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Mapping
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 
+import aria2deck.application.downloads.torrent_parsing as torrent_parsing
 from aria2deck.application.accounts.models import Principal
 from aria2deck.application.downloads.commands import (
     DownloadCommandService,
@@ -39,7 +41,7 @@ from aria2deck.domain.downloads import (
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
-from aria2deck.domain.torrents import parse_torrent
+from aria2deck.domain.torrents import TorrentMetadata, parse_torrent
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
@@ -293,7 +295,7 @@ async def test_cancel_stop_failure_fans_out_the_cancelled_frame_through_the_publ
         ]
 
 
-def test_source_retry_rejects_detached_or_corrupt_payloads() -> None:
+async def test_source_retry_rejects_detached_or_corrupt_payloads() -> None:
     base = SourceRecord(
         id=1,
         kind="http",
@@ -306,15 +308,15 @@ def test_source_retry_rejects_detached_or_corrupt_payloads() -> None:
         detached_at_ms=1,
     )
     with pytest.raises(DomainError):
-        _from_source(base)
+        await _from_source(base)
     from dataclasses import replace
 
     with pytest.raises(DomainError):
-        _from_source(replace(base, detached_at_ms=None, kind="torrent", payload={}))
+        await _from_source(replace(base, detached_at_ms=None, kind="torrent", payload={}))
     with pytest.raises(DomainError):
-        _from_source(replace(base, detached_at_ms=None, payload={}))
+        await _from_source(replace(base, detached_at_ms=None, payload={}))
     with pytest.raises(DomainError):
-        _from_source(replace(base, detached_at_ms=None, kind="unknown"))
+        await _from_source(replace(base, detached_at_ms=None, kind="unknown"))
 
 
 async def test_definite_rejection_uses_stable_fallback_code(tmp_path: Path) -> None:
@@ -1620,3 +1622,104 @@ async def test_preflight_carries_user_headers_and_basic_auth(tmp_path: Path) -> 
                 {"x-auth": "t", "Authorization": "Basic " + base64.b64encode(b"alice:pw").decode()},
             )
         ]
+
+
+# --- A4：种子解析在事件循环外执行 ---
+
+
+def _block_torrent_parse(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, threading.Event]:
+    """把线程边界里的真实 parse_torrent 包成「先报已开始、再等放行」：解析未返回时事件循环必须仍能跑。"""
+    real = torrent_parsing.parse_torrent
+    started = threading.Event()
+    release = threading.Event()
+
+    def wrapper(
+        payload_base64: str,
+        selected_file_indexes: list[int] | tuple[int, ...] | None = None,
+    ) -> TorrentMetadata:
+        started.set()
+        assert release.wait(timeout=5), "测试未放行种子解析"
+        return real(payload_base64, selected_file_indexes)
+
+    monkeypatch.setattr(torrent_parsing, "parse_torrent", wrapper)
+    return started, release
+
+
+async def _assert_loop_runs_while_parse_blocked(
+    call: Callable[[], Awaitable[object]], monkeypatch: pytest.MonkeyPatch
+) -> object:
+    """发起 call，等解析线程报已开始后跑探测器；放行前探测器必须已自增。"""
+    started, release = _block_torrent_parse(monkeypatch)
+    ticks = 0
+
+    async def probe() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.001)
+            ticks += 1
+
+    task = asyncio.create_task(call())
+    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+    prober = asyncio.create_task(probe())
+    try:
+        await asyncio.sleep(0.05)
+        assert ticks >= 1, "种子解析未返回时事件循环被阻塞"
+    finally:
+        release.set()
+        prober.cancel()
+    return await asyncio.wait_for(task, timeout=6)
+
+
+async def test_offload_preview_parse_keeps_event_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        metadata = await _assert_loop_runs_while_parse_blocked(
+            lambda: service.preview_torrent(user_id=user_id, payload_base64=make_torrent()),
+            monkeypatch,
+        )
+    assert isinstance(metadata, TorrentMetadata)
+
+
+async def test_offload_create_parse_keeps_event_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        result = await _assert_loop_runs_while_parse_blocked(
+            lambda: service.create_torrent(
+                user_id=user_id,
+                payload_base64=make_torrent(),
+                selected_file_indexes=None,
+            ),
+            monkeypatch,
+        )
+    assert result.accepted is True
+    assert len(backend.submit_calls) == 1
+
+
+async def test_offload_retry_parse_keeps_event_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        created = await service.create_torrent(
+            user_id=user_id, payload_base64=make_torrent(), selected_file_indexes=None
+        )
+        async with service.uow_factory() as uow:
+            from sqlalchemy import update
+
+            from aria2deck.infrastructure.sqlite.schema import download_attempts, task_subscriptions
+
+            attempt = await DownloadRepository(uow.connection).get_attempt(created.attempt_id)
+            await uow.connection.execute(
+                update(download_attempts).where(download_attempts.c.id == attempt.id)
+                .values(status=AttemptStatus.FAILED, finished_at_ms=2)
+            )
+            await uow.connection.execute(
+                update(task_subscriptions).where(task_subscriptions.c.id == created.task_id)
+                .values(status="failed", finished_at_ms=2)
+            )
+        result = await _assert_loop_runs_while_parse_blocked(
+            lambda: service.retry(user_id=user_id, task_id=created.task_id), monkeypatch
+        )
+    assert result.accepted is True
+    assert result.outcome is RegistrationOutcome.CREATED

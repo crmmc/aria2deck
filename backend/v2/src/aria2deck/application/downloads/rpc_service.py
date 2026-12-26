@@ -100,8 +100,7 @@ def _filter_write_options(
 ) -> dict[str, object]:
     """只保留 `allowed` 内的写入选项，其余 aria2 选项丢弃并记录键名。
 
-    已知限制：pause 不做映射——创建后立即暂停与提交管线存在竞态，因此 pause 与
-    其他未知键一样只记键名后丢弃，任务按正常准入流程提交。
+    shortcut: pause 不做映射，与其他未知键一样丢弃。提交管线能安全支持创建后暂停时升级为映射。
     """
     dropped = sorted(key for key in options if key not in allowed)
     if dropped:
