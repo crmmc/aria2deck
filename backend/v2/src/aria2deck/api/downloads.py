@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, Path, Query
 from ..application.accounts.models import Principal
 from ..application.downloads.broadcast import task_message
 from ..application.downloads.commands import DownloadCommandService
+from ..application.downloads.follow import TorrentFollowService
 from ..application.downloads.history import HistoryService
 from ..application.downloads.models import (
     DownloadWriteResult,
@@ -16,6 +17,7 @@ from ..application.downloads.models import (
 )
 from ..application.downloads.queries import DownloadQueryService
 from ..domain.downloads import (
+    DownloadPreferences,
     SubscriptionStatus,
     public_error_code,
 )
@@ -23,6 +25,8 @@ from ..domain.errors import public_error_message
 from ..domain.quota import available_user_bytes
 from .contracts import (
     DiskSpaceResponse,
+    DownloadPreferencesRequest,
+    DownloadPreferencesResponse,
     ErrorBody,
     HistoryItemResponse,
     HistoryListResponse,
@@ -33,6 +37,7 @@ from .contracts import (
     TaskQuotaResponse,
     TaskResponse,
     TaskRetryRequest,
+    TaskSelectionRequest,
     TaskStatsResponse,
     TaskStatusCountsResponse,
     TaskWriteResultResponse,
@@ -43,6 +48,7 @@ from .contracts import (
 )
 from .dependencies import (
     download_commands,
+    download_follow,
     download_history,
     download_queries,
     required_principal,
@@ -80,6 +86,41 @@ def _stats(stats: TaskStats) -> TaskStatsResponse:
             available_bytes=stats.disk.available_bytes,
             limited=stats.disk.limited,
         ),
+    )
+
+
+@router.get(
+    "/tasks/preferences",
+    response_model=DownloadPreferencesResponse,
+    responses=error_responses(401, 429, 500),
+)
+async def get_download_preferences(
+    principal: Principal = Depends(required_principal),
+    service: DownloadCommandService = Depends(download_commands),
+) -> DownloadPreferencesResponse:
+    return DownloadPreferencesResponse.model_validate(
+        await service.preferences(principal.user.id), from_attributes=True
+    )
+
+
+@router.put(
+    "/tasks/preferences",
+    response_model=DownloadPreferencesResponse,
+    responses=error_responses(401, 422, 429, 500),
+)
+async def update_download_preferences(
+    payload: DownloadPreferencesRequest,
+    principal: Principal = Depends(required_principal),
+    service: DownloadCommandService = Depends(download_commands),
+) -> DownloadPreferencesResponse:
+    preferences = DownloadPreferences(
+        auto_follow_bt=payload.auto_follow_bt,
+        select_files_before_follow=payload.select_files_before_follow,
+        keep_follow_source_torrent=payload.keep_follow_source_torrent,
+    )
+    return DownloadPreferencesResponse.model_validate(
+        await service.update_preferences(principal.user.id, preferences),
+        from_attributes=True,
     )
 
 
@@ -260,6 +301,26 @@ async def cancel_tasks(
 ) -> TaskBatchResponse:
     results = await service.cancel(user_id=principal.user.id, task_ids=payload.task_ids)
     return await _batch_response(results, queries, user_id=principal.user.id)
+
+
+@router.post(
+    "/tasks/{task_id}/selection",
+    response_model=TaskWriteResultResponse,
+    responses=error_responses(401, 404, 409, 422, 429, 500),
+)
+async def confirm_task_selection(
+    payload: TaskSelectionRequest,
+    task_id: int = Path(ge=1),
+    principal: Principal = Depends(required_principal),
+    service: TorrentFollowService = Depends(download_follow),
+    queries: DownloadQueryService = Depends(download_queries),
+) -> TaskWriteResultResponse:
+    result = await service.confirm_selection(
+        user_id=principal.user.id,
+        task_id=task_id,
+        selected_file_indexes=payload.selected_file_indexes,
+    )
+    return await _write_result(result, queries, user_id=principal.user.id)
 
 
 @router.post(

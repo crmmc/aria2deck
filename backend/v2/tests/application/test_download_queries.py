@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import TracebackType
 
@@ -15,8 +16,10 @@ from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.queries import DownloadQueryService
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.downloads import (
+    SELECTION_PAUSED,
     SYSTEM_PAUSE_CODES,
     AttemptStatus,
+    FollowState,
     SubscriptionStatus,
     TaskCursor,
     effective_task_status,
@@ -513,3 +516,74 @@ async def test_stats_subtract_download_and_pack_physical_commitments(
         stats = await app.state.download_queries.stats(user_id=view.user.id)
 
     assert stats.disk.available_bytes == 340
+
+
+@pytest.mark.parametrize("view", ["source", "bt", "plain"])
+async def test_follow_link_source_bt_and_plain(
+    tmp_path: Path, view: str
+) -> None:
+    from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
+    from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+    from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+
+    database = SQLiteDatabase(tmp_path / "v2.db")
+    await initialize_database(database)
+    try:
+        async with SQLiteUnitOfWork(database) as uow:
+            user_id = await AccountRepository(uow.connection).create_user(
+                username="admin", password_hash="ab" * 32, is_admin=True,
+                is_initial_password=False, quota_bytes=1000, now_ms=1,
+            )
+            repository = DownloadRepository(uow.connection)
+            task_ids = {}
+            attempt_ids = {}
+            for name, kind in (("source", "http"), ("bt", "torrent"), ("plain", "http")):
+                source_id = await repository.create_source(
+                    kind=kind, resource_key=name + ":key", payload_json="{}",
+                    options_json="{}", selected_file_indexes_json=None,
+                    display_name=name, display_uri=None, now_ms=1,
+                )
+                attempt_ids[name] = await repository.create_attempt(
+                    source_id=source_id, resource_key=name + ":key",
+                    gid="gid-" + name, now_ms=1,
+                )
+                task_ids[name] = await repository.create_subscription(
+                    attempt_id=attempt_ids[name], user_id=user_id, reserved_bytes=0,
+                    display_name=name, display_uri=None, now_ms=1,
+                )
+            await repository.create_follow(
+                source_attempt_id=attempt_ids["source"], user_id=user_id,
+                state=FollowState.FOLLOWED, info_hash="ab" * 20,
+                source_uri="https://example.com/source", file_count=1,
+                bt_task_id=task_ids["bt"], source_content_id=None,
+                requires_selection=False, source_delivered=False,
+                error_code=None, now_ms=1,
+            )
+            record = await repository.get_task(user_id=user_id, task_id=task_ids[view])
+        if view == "source":
+            assert record.follow.state is FollowState.FOLLOWED
+            assert record.follow.bt_task_id == task_ids["bt"]
+        elif view == "bt":
+            assert record.follow.state is FollowState.FOLLOWING
+            assert record.follow.source_task_id == task_ids["source"]
+        else:
+            assert record.follow is None
+    finally:
+        await database.close()
+
+
+def test_selection_paused_projection_hides_code_without_changing_status() -> None:
+    projector = TaskProjector(
+        observations=InMemoryDownloadObservations(), clock_ms=lambda: 100
+    )
+    item = replace(
+        record(1, "pending", SubscriptionStatus.PAUSED),
+        attempt_status=AttemptStatus.PAUSED,
+        error_code=SELECTION_PAUSED,
+    )
+
+    projection = projector.project(item)
+
+    assert projection.status is SubscriptionStatus.PAUSED
+    assert projection.error_code is None

@@ -164,7 +164,7 @@ def _files_payload(projection: TaskProjection) -> list[dict[str, object]]:
     uris = display_uris(projection)
     return [
         {
-            "index": str(position),
+            "index": str(item.index),
             "path": _file_path(basename_of(item.name)),
             "length": str(item.total_bytes),
             "completedLength": str(item.completed_bytes),

@@ -1,0 +1,620 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
+from pathlib import Path
+from typing import Protocol
+
+from ...domain.downloads import (
+    AttemptStatus,
+    DownloadPreferences,
+    FollowAction,
+    FollowState,
+    SubscriptionStatus,
+    bt_v1_resource_key,
+    decide_follow,
+    effective_task_status,
+)
+from ...domain.errors import DomainError, ErrorCode
+from ...domain.torrents import MAX_TORRENT_BYTES, TorrentMetadata
+from ..ports import UnitOfWork
+from .models import (
+    AttemptRecord,
+    CancellationResult,
+    ContentPreparation,
+    DownloadObservation,
+    DownloadRecord,
+    DownloadWriteResult,
+    FollowPlan,
+    FollowPlanItem,
+    FollowRecord,
+    ManifestEntry,
+    SourceRecord,
+)
+from .preflight import payload_json
+from .torrent_parsing import parse_torrent_offload
+
+PENDING_SELECTION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+FOLLOW_CREATE_FAILED = "follow_create_failed"
+
+
+class FollowCommands(Protocol):
+    async def cancel(
+        self, *, user_id: int, task_ids: list[int]
+    ) -> list[DownloadWriteResult]: ...
+
+    async def create_torrent(
+        self,
+        *,
+        user_id: int,
+        payload_base64: str,
+        selected_file_indexes: list[int] | None,
+        allow_rename: bool = True,
+        submit: bool = True,
+        check_rate_limit: bool = True,
+        pause_for_selection: bool = False,
+        inherited_display_name: str | None = None,
+        exclude_task_id: int | None = None,
+    ) -> DownloadWriteResult: ...
+
+
+class FollowRepository(Protocol):
+    async def list_live_subscription_owners(
+        self, attempt_id: int
+    ) -> list[tuple[int, int]]: ...
+
+    async def get_preferences(self, user_id: int) -> DownloadPreferences: ...
+
+    async def get_follow(
+        self, *, source_attempt_id: int, user_id: int
+    ) -> FollowRecord | None: ...
+
+    async def create_follow(
+        self,
+        *,
+        source_attempt_id: int,
+        user_id: int,
+        state: FollowState,
+        info_hash: str | None,
+        source_uri: str | None,
+        file_count: int | None,
+        source_content_id: int | None,
+        requires_selection: bool,
+        source_delivered: bool,
+        error_code: str | None,
+        now_ms: int,
+        expires_at_ms: int | None = None,
+        bt_task_id: int | None = None,
+    ) -> FollowRecord: ...
+
+    async def save_follow(self, follow: FollowRecord) -> None: ...
+
+    async def get_follow_for_task(self, task_id: int) -> FollowRecord | None: ...
+
+    async def list_follows_for_task(self, task_id: int) -> list[FollowRecord]: ...
+
+    async def list_open_follows(self) -> list[FollowRecord]: ...
+
+    async def find_pending_follow(
+        self, *, user_id: int, info_hash: str
+    ) -> FollowRecord | None: ...
+
+    async def get_task(
+        self, *, user_id: int, task_id: int
+    ) -> DownloadRecord: ...
+
+    async def get_attempt(self, attempt_id: int) -> AttemptRecord: ...
+
+    async def get_source_for_attempt(self, attempt_id: int) -> SourceRecord: ...
+
+    async def find_live_attempt(
+        self, resource_keys: Sequence[str]
+    ) -> AttemptRecord | None: ...
+
+    async def find_completed_attempt(
+        self, resource_keys: Sequence[str]
+    ) -> AttemptRecord | None: ...
+
+    async def cancel_subscription(
+        self, *, user_id: int, task_id: int, now_ms: int
+    ) -> CancellationResult: ...
+
+    async def retarget_follow_task(
+        self,
+        old_task_id: int,
+        new_task_id: int,
+        *,
+        state: FollowState,
+        now_ms: int,
+    ) -> None: ...
+
+    async def retarget_pending_selection(
+        self,
+        *,
+        attempt_id: int,
+        source_id: int,
+        new_key: str,
+        selected_json: str,
+    ) -> None: ...
+
+    async def resize_reservation(
+        self, *, attempt_id: int, target_bytes: int, now_ms: int
+    ) -> None: ...
+
+    async def finish_terminal_cleanup(
+        self, attempt_id: int, *, expected_gid: str, now_ms: int
+    ) -> None: ...
+
+
+class FollowBackend(Protocol):
+    async def snapshot(
+        self, *, gid: str, attempt_id: int
+    ) -> DownloadObservation | None: ...
+
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None: ...
+
+    async def unpause(self, *, gid: str) -> None: ...
+
+    async def stop(self, *, gid: str) -> None: ...
+
+
+class FollowContentStore(Protocol):
+    def physical_path(self, storage_path: str) -> Path: ...
+
+    async def cleanup_attempt(self, attempt_id: int) -> None: ...
+
+
+UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
+RepositoryFactory = Callable[[UnitOfWork], FollowRepository]
+
+
+class TorrentFollowService:
+    def __init__(
+        self,
+        *,
+        uow_factory: UowFactory,
+        repository_factory: RepositoryFactory,
+        commands: FollowCommands,
+        content_store: FollowContentStore,
+        backend: FollowBackend,
+        clock_ms: Callable[[], int],
+    ) -> None:
+        self.uow_factory = uow_factory
+        self.repository_factory = repository_factory
+        self.commands = commands
+        self.content_store = content_store
+        self.backend = backend
+        self.clock_ms = clock_ms
+
+    async def _metadata(
+        self, preparation: ContentPreparation, manifest: tuple[ManifestEntry, ...]
+    ) -> TorrentMetadata | None:
+        if len(manifest) != 1 or manifest[0].size > MAX_TORRENT_BYTES:
+            return None
+        payload = await asyncio.to_thread(
+            self.content_store.physical_path(preparation.storage_path).read_bytes
+        )
+        try:
+            return await parse_torrent_offload(base64.b64encode(payload).decode())
+        except DomainError as error:
+            if error.code is ErrorCode.INVALID_INPUT:
+                return None
+            raise
+
+    async def plan(
+        self,
+        attempt: AttemptRecord,
+        source: SourceRecord,
+        preparation: ContentPreparation,
+        manifest: tuple[ManifestEntry, ...],
+    ) -> FollowPlan:
+        if source.kind != "http":
+            return FollowPlan()
+        metadata = await self._metadata(preparation, manifest)
+        torrent_valid = metadata is not None
+        file_count = len(metadata.files) if metadata is not None else 0
+        info_hash = metadata.info_hash if metadata is not None else None
+        async with self.uow_factory() as uow:
+            subscribers = await self.repository_factory(uow).list_live_subscription_owners(
+                attempt.id
+            )
+        items: list[FollowPlanItem] = []
+        for source_task_id, user_id in subscribers:
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                follow = await repository.get_follow(
+                    source_attempt_id=attempt.id, user_id=user_id
+                )
+                if follow is None:
+                    preferences = await repository.get_preferences(user_id)
+                    action = decide_follow(
+                        torrent_valid=torrent_valid,
+                        file_count=file_count,
+                        preferences=preferences,
+                    )
+                    if action is FollowAction.NOT_TORRENT:
+                        state = FollowState.NOT_TORRENT
+                        requires_selection = False
+                        deliver_source = True
+                    elif action is FollowAction.DELIVER_ONLY:
+                        state = FollowState.DELIVER_ONLY
+                        requires_selection = False
+                        deliver_source = True
+                    else:
+                        state = FollowState.CREATING
+                        requires_selection = action is FollowAction.CREATE_PENDING
+                        deliver_source = preferences.keep_follow_source_torrent
+                    follow = await repository.create_follow(
+                        source_attempt_id=attempt.id,
+                        user_id=user_id,
+                        state=state,
+                        info_hash=info_hash,
+                        source_uri=source.display_uri,
+                        file_count=file_count,
+                        source_content_id=attempt.completed_content_id,
+                        requires_selection=requires_selection,
+                        source_delivered=deliver_source,
+                        error_code=None,
+                        now_ms=self.clock_ms(),
+                    )
+                elif follow.bt_task_id is None and follow.state in {
+                    FollowState.NOT_TORRENT,
+                    FollowState.DELIVER_ONLY,
+                    FollowState.FAILED,
+                }:
+                    follow = replace(
+                        follow, source_delivered=True, updated_at_ms=self.clock_ms()
+                    )
+                    await repository.save_follow(follow)
+            if follow.bt_task_id is not None:
+                items.append(
+                    FollowPlanItem(user_id, follow.source_delivered, follow)
+                )
+                continue
+            if follow.state in {
+                FollowState.NOT_TORRENT,
+                FollowState.DELIVER_ONLY,
+                FollowState.FAILED,
+            }:
+                items.append(FollowPlanItem(user_id, True, follow))
+                continue
+            if metadata is None:
+                follow = replace(
+                    follow,
+                    state=FollowState.FAILED,
+                    source_delivered=True,
+                    error_code=FOLLOW_CREATE_FAILED,
+                    updated_at_ms=self.clock_ms(),
+                )
+                async with self.uow_factory() as uow:
+                    await self.repository_factory(uow).save_follow(follow)
+                items.append(FollowPlanItem(user_id, True, follow))
+                continue
+            if follow.requires_selection:
+                async with self.uow_factory() as uow:
+                    repository = self.repository_factory(uow)
+                    shared = await repository.find_pending_follow(
+                        user_id=user_id, info_hash=metadata.info_hash
+                    )
+                if shared is not None and shared.id != follow.id:
+                    follow = replace(
+                        follow,
+                        state=FollowState.PENDING_SELECTION,
+                        bt_task_id=shared.bt_task_id,
+                        expires_at_ms=shared.expires_at_ms,
+                        updated_at_ms=self.clock_ms(),
+                    )
+                    async with self.uow_factory() as uow:
+                        await self.repository_factory(uow).save_follow(follow)
+                    items.append(
+                        FollowPlanItem(user_id, follow.source_delivered, follow)
+                    )
+                    continue
+            try:
+                result = await self.commands.create_torrent(
+                    user_id=user_id,
+                    payload_base64=metadata.payload_base64,
+                    selected_file_indexes=None,
+                    allow_rename=True,
+                    check_rate_limit=False,
+                    pause_for_selection=follow.requires_selection,
+                    inherited_display_name=metadata.name,
+                    exclude_task_id=source_task_id,
+                )
+            except DomainError as error:
+                result = DownloadWriteResult(
+                    accepted=False,
+                    error_code=error.code.value,
+                    message=str(error),
+                )
+            if result.accepted and result.task_id is not None:
+                follow = replace(
+                    follow,
+                    state=(
+                        FollowState.PENDING_SELECTION
+                        if follow.requires_selection
+                        else FollowState.FOLLOWED
+                    ),
+                    bt_task_id=result.task_id,
+                    expires_at_ms=(
+                        self.clock_ms() + PENDING_SELECTION_TTL_MS
+                        if follow.requires_selection
+                        else None
+                    ),
+                    error_code=None,
+                    updated_at_ms=self.clock_ms(),
+                )
+            else:
+                follow = replace(
+                    follow,
+                    state=FollowState.FAILED,
+                    source_delivered=True,
+                    error_code=result.error_code or FOLLOW_CREATE_FAILED,
+                    updated_at_ms=self.clock_ms(),
+                )
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).save_follow(follow)
+            items.append(FollowPlanItem(user_id, follow.source_delivered, follow))
+        return FollowPlan(tuple(items))
+
+    async def confirm_selection(
+        self, *, user_id: int, task_id: int, selected_file_indexes: list[int]
+    ) -> DownloadWriteResult:
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            record = await repository.get_task(user_id=user_id, task_id=task_id)
+            attempt = await repository.get_attempt(record.attempt_id)
+            source = await repository.get_source_for_attempt(attempt.id)
+            follow = await repository.get_follow_for_task(task_id)
+        if (
+            effective_task_status(record.subscription_status, record.attempt_status)
+            is not SubscriptionStatus.PAUSED
+            or attempt.status is not AttemptStatus.PAUSED
+            or attempt.error_code != "selection_paused"
+            or follow is None
+            or follow.state is not FollowState.PENDING_SELECTION
+            or follow.info_hash is None
+            or follow.file_count is None
+        ):
+            raise DomainError(ErrorCode.INVALID_STATE, "文件选择已确认")
+        if (
+            not selected_file_indexes
+            or any(
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or not 1 <= index <= follow.file_count
+                for index in selected_file_indexes
+            )
+            or len(set(selected_file_indexes)) != len(selected_file_indexes)
+        ):
+            raise DomainError(ErrorCode.INVALID_INPUT, "请选择至少一个有效文件")
+        indexes = sorted(selected_file_indexes)
+        snapshot = await self.backend.snapshot(gid=attempt.gid, attempt_id=attempt.id)
+        if snapshot is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "无法读取种子文件清单")
+        sizes = {item.index: item.total_bytes for item in snapshot.files}
+        if any(index not in sizes for index in indexes):
+            raise DomainError(ErrorCode.INVALID_INPUT, "种子文件选择无效")
+        selected_size = sum(sizes[index] for index in indexes)
+        target_key = bt_v1_resource_key(follow.info_hash, indexes)
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            live = await repository.find_live_attempt((target_key,))
+            completed = await repository.find_completed_attempt((target_key,))
+        existing = live or completed
+        if existing is not None:
+            payload = source.payload.get("torrent")
+            if not isinstance(payload, str):
+                raise DomainError(ErrorCode.INVALID_STATE, "种子来源数据无效")
+            result = await self.commands.create_torrent(
+                user_id=user_id,
+                payload_base64=payload,
+                selected_file_indexes=indexes,
+                allow_rename=True,
+                check_rate_limit=False,
+                inherited_display_name=record.name,
+                exclude_task_id=task_id,
+            )
+            if not result.accepted or result.task_id is None:
+                raise DomainError(ErrorCode.INVALID_STATE, "文件选择无法应用")
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                cancellation = await repository.cancel_subscription(
+                    user_id=user_id, task_id=task_id, now_ms=self.clock_ms()
+                )
+                await repository.retarget_follow_task(
+                    task_id,
+                    result.task_id,
+                    state=FollowState.FOLLOWED,
+                    now_ms=self.clock_ms(),
+                )
+            if cancellation.stop_attempt:
+                await self.backend.stop(gid=attempt.gid)
+                await self.content_store.cleanup_attempt(attempt.id)
+                async with self.uow_factory() as uow:
+                    await self.repository_factory(uow).finish_terminal_cleanup(
+                        attempt.id,
+                        expected_gid=attempt.gid,
+                        now_ms=self.clock_ms(),
+                    )
+            return DownloadWriteResult(
+                accepted=True,
+                task_id=result.task_id,
+                attempt_id=result.attempt_id,
+                outcome=result.outcome,
+            )
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            await repository.retarget_pending_selection(
+                attempt_id=attempt.id,
+                source_id=source.id,
+                new_key=target_key,
+                selected_json=payload_json(indexes),
+            )
+            await repository.resize_reservation(
+                attempt_id=attempt.id,
+                target_bytes=selected_size,
+                now_ms=self.clock_ms(),
+            )
+            await repository.retarget_follow_task(
+                task_id,
+                task_id,
+                state=FollowState.APPLYING_SELECTION,
+                now_ms=self.clock_ms(),
+            )
+        await self.backend.change_option(
+            gid=attempt.gid,
+            options={"select-file": ",".join(str(index) for index in indexes)},
+        )
+        await self.backend.unpause(gid=attempt.gid)
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).retarget_follow_task(
+                task_id,
+                task_id,
+                state=FollowState.FOLLOWED,
+                now_ms=self.clock_ms(),
+            )
+        return DownloadWriteResult(
+            accepted=True, task_id=task_id, attempt_id=attempt.id
+        )
+
+    async def recover_incomplete(self) -> None:
+        async with self.uow_factory() as uow:
+            follows = await self.repository_factory(uow).list_open_follows()
+        recovered_tasks: set[int] = set()
+        for follow in follows:
+            if follow.state is FollowState.CREATING:
+                async with self.uow_factory() as uow:
+                    repository = self.repository_factory(uow)
+                    source_attempt = await repository.get_attempt(follow.source_attempt_id)
+                    if source_attempt.status not in {
+                        AttemptStatus.COMPLETED,
+                        AttemptStatus.FAILED,
+                        AttemptStatus.CANCELLED,
+                    }:
+                        continue
+                    await repository.save_follow(
+                        replace(
+                            follow,
+                            state=FollowState.FAILED,
+                            source_delivered=True,
+                            error_code=FOLLOW_CREATE_FAILED,
+                            updated_at_ms=self.clock_ms(),
+                        )
+                    )
+                continue
+            if (
+                follow.state is not FollowState.APPLYING_SELECTION
+                or follow.bt_task_id is None
+                or follow.bt_task_id in recovered_tasks
+            ):
+                continue
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                record = await repository.get_task(
+                    user_id=follow.user_id, task_id=follow.bt_task_id
+                )
+                attempt = await repository.get_attempt(record.attempt_id)
+                source = await repository.get_source_for_attempt(attempt.id)
+            if source.selected_file_indexes is None:
+                continue
+            await self.backend.change_option(
+                gid=attempt.gid,
+                options={
+                    "select-file": ",".join(
+                        str(index) for index in source.selected_file_indexes
+                    )
+                },
+            )
+            await self.backend.unpause(gid=attempt.gid)
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).retarget_follow_task(
+                    follow.bt_task_id,
+                    follow.bt_task_id,
+                    state=FollowState.FOLLOWED,
+                    now_ms=self.clock_ms(),
+                )
+            recovered_tasks.add(follow.bt_task_id)
+
+    async def expire_pending(self, now_ms: int) -> None:
+        async with self.uow_factory() as uow:
+            follows = await self.repository_factory(uow).list_open_follows()
+        expired_tasks: set[int] = set()
+        for follow in follows:
+            if (
+                follow.state is not FollowState.PENDING_SELECTION
+                or follow.bt_task_id is None
+                or follow.expires_at_ms is None
+                or follow.expires_at_ms > now_ms
+                or follow.bt_task_id in expired_tasks
+            ):
+                continue
+            results = await self.commands.cancel(
+                user_id=follow.user_id, task_ids=[follow.bt_task_id]
+            )
+            if not results or not results[0].accepted:
+                continue
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).retarget_follow_task(
+                    follow.bt_task_id,
+                    follow.bt_task_id,
+                    state=FollowState.EXPIRED,
+                    now_ms=now_ms,
+                )
+            expired_tasks.add(follow.bt_task_id)
+
+    async def on_task_cancelled(self, *, user_id: int, task_id: int) -> None:
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            follows = await repository.list_follows_for_task(task_id)
+            for follow in follows:
+                if follow.user_id == user_id and follow.state in {
+                    FollowState.PENDING_SELECTION,
+                    FollowState.APPLYING_SELECTION,
+                    FollowState.FOLLOWED,
+                }:
+                    await repository.save_follow(
+                        replace(
+                            follow,
+                            state=FollowState.CANCELLED,
+                            updated_at_ms=self.clock_ms(),
+                        )
+                    )
+
+    async def retry_requires_selection(self, task_id: int) -> bool:
+        async with self.uow_factory() as uow:
+            follow = await self.repository_factory(uow).get_follow_for_task(task_id)
+        return follow is not None and follow.requires_selection
+
+    async def on_task_retried(
+        self, *, old_task_id: int, new_task_id: int, requires_selection: bool
+    ) -> None:
+        state = (
+            FollowState.PENDING_SELECTION
+            if requires_selection
+            else FollowState.FOLLOWED
+        )
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            await repository.retarget_follow_task(
+                old_task_id,
+                new_task_id,
+                state=state,
+                now_ms=self.clock_ms(),
+            )
+            follows = await repository.list_follows_for_task(new_task_id)
+            for follow in follows:
+                await repository.save_follow(
+                    replace(
+                        follow,
+                        expires_at_ms=(
+                            self.clock_ms() + PENDING_SELECTION_TTL_MS
+                            if requires_selection
+                            else None
+                        ),
+                        updated_at_ms=self.clock_ms(),
+                    )
+                )

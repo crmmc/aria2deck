@@ -9,12 +9,15 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row, RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement, Join, Select
 
 from ....application.downloads.models import (
     AttemptRecord,
     CancellationResult,
     DownloadRecord,
+    FollowLink,
+    FollowRecord,
     HistoryExpiration,
     ManifestEntry,
     SourceRecord,
@@ -30,6 +33,8 @@ from ....domain.downloads import (
     SYSTEM_PAUSE_CODES,
     TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
+    DownloadPreferences,
+    FollowState,
     SubscriptionStatus,
     TaskCursor,
     allocate_download_display_name,
@@ -47,9 +52,11 @@ from ..schema import (
     attempt_manifests,
     content_objects,
     download_attempts,
+    download_preferences,
     download_sources,
     pack_jobs,
     task_subscriptions,
+    torrent_follows,
     user_files,
     users,
 )
@@ -354,6 +361,67 @@ class DownloadRepository:
         ).scalar_one_or_none()
         return None if value is None else int(value)
 
+    async def retarget_pending_selection(
+        self,
+        *,
+        attempt_id: int,
+        source_id: int,
+        new_key: str,
+        selected_json: str,
+    ) -> None:
+        await self.connection.exec_driver_sql("PRAGMA defer_foreign_keys = ON")
+        attempt_update = await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .values(resource_key=new_key, error_code=None)
+        )
+        if attempt_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择任务已变化")
+        source_update = await self.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == source_id)
+            .values(
+                resource_key=new_key,
+                selected_file_indexes_json=selected_json,
+            )
+        )
+        if source_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择来源已变化")
+
+    async def resize_reservation(
+        self, *, attempt_id: int, target_bytes: int, now_ms: int
+    ) -> None:
+        rows = (
+            await self.connection.execute(
+                select(task_subscriptions)
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        quota = QuotaRepository(self.connection)
+        for row in rows:
+            current = int(row.reserved_bytes)
+            user_id = int(row.user_id)
+            if target_bytes > current:
+                await quota.reserve(user_id, target_bytes - current)
+            elif target_bytes < current:
+                await quota.release(user_id, current - target_bytes)
+            await self.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == row.id)
+                .values(reserved_bytes=target_bytes, updated_at_ms=now_ms)
+            )
+        await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .values(
+                total_length=target_bytes,
+                physical_reserved_bytes=target_bytes,
+                updated_at_ms=now_ms,
+            )
+        )
+
     async def create_subscription(
         self,
         *,
@@ -395,6 +463,34 @@ class DownloadRepository:
 
     @classmethod
     def _task_query(cls) -> Select[Any]:
+        source_follow = aliased(torrent_follows)
+        bt_follow = aliased(torrent_follows)
+        source_follow_id = (
+            select(source_follow.c.id)
+            .where(source_follow.c.source_attempt_id == task_subscriptions.c.attempt_id)
+            .where(source_follow.c.user_id == task_subscriptions.c.user_id)
+            .correlate(task_subscriptions)
+            .limit(1)
+            .scalar_subquery()
+        )
+        bt_follow_id = (
+            select(bt_follow.c.id)
+            .where(bt_follow.c.bt_task_id == task_subscriptions.c.id)
+            .correlate(task_subscriptions)
+            .order_by(bt_follow.c.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        follow_id = func.coalesce(source_follow_id, bt_follow_id)
+        source_subscription = aliased(task_subscriptions)
+        follow_source_task_id = (
+            select(source_subscription.c.id)
+            .where(source_subscription.c.attempt_id == torrent_follows.c.source_attempt_id)
+            .where(source_subscription.c.user_id == torrent_follows.c.user_id)
+            .order_by(source_subscription.c.id)
+            .limit(1)
+            .scalar_subquery()
+        )
         return (
             select(
                 task_subscriptions.c.id.label("task_id"),
@@ -414,12 +510,38 @@ class DownloadRepository:
                 func.coalesce(
                     task_subscriptions.c.error_code, download_attempts.c.error_code
                 ).label("error_code"),
+                source_follow_id.label("source_follow_id"),
+                bt_follow_id.label("bt_follow_id"),
+                torrent_follows.c.state.label("follow_state"),
+                torrent_follows.c.info_hash.label("follow_info_hash"),
+                torrent_follows.c.bt_task_id.label("follow_bt_task_id"),
+                torrent_follows.c.source_uri.label("follow_source_uri"),
+                follow_source_task_id.label("follow_source_task_id"),
             )
-            .select_from(cls._task_join())
+            .select_from(
+                cls._task_join().outerjoin(
+                    torrent_follows, torrent_follows.c.id == follow_id
+                )
+            )
         )
 
     @staticmethod
     def _task(row: RowMapping) -> DownloadRecord:
+        follow = None
+        if row["source_follow_id"] is not None:
+            follow = FollowLink(
+                state=FollowState(row["follow_state"]),
+                info_hash=row["follow_info_hash"],
+                bt_task_id=row["follow_bt_task_id"],
+                source_uri=row["follow_source_uri"],
+            )
+        elif row["bt_follow_id"] is not None:
+            follow = FollowLink(
+                state=FollowState.FOLLOWING,
+                info_hash=row["follow_info_hash"],
+                source_task_id=row["follow_source_task_id"],
+                source_uri=row["follow_source_uri"],
+            )
         return DownloadRecord(
             id=int(row["task_id"]),
             attempt_id=int(row["attempt_id"]),
@@ -446,6 +568,7 @@ class DownloadRepository:
                 row["completed_content_id"] is not None
                 and AttemptStatus(row["attempt_status"]) in LIVE_ATTEMPT_STATUSES
             ),
+            follow=follow,
         )
 
     async def list_tasks(
@@ -625,6 +748,192 @@ class DownloadRepository:
         ).all()
         return [(int(row.id), int(row.user_id)) for row in rows]
 
+    @staticmethod
+    def _follow(row: RowMapping) -> FollowRecord:
+        return FollowRecord(
+            id=int(row["id"]),
+            source_attempt_id=int(row["source_attempt_id"]),
+            user_id=int(row["user_id"]),
+            state=FollowState(row["state"]),
+            info_hash=row["info_hash"],
+            source_uri=row["source_uri"],
+            file_count=row["file_count"],
+            bt_task_id=row["bt_task_id"],
+            source_content_id=row["source_content_id"],
+            requires_selection=bool(row["requires_selection"]),
+            source_delivered=bool(row["source_delivered"]),
+            error_code=row["error_code"],
+            created_at_ms=int(row["created_at_ms"]),
+            updated_at_ms=int(row["updated_at_ms"]),
+            expires_at_ms=row["expires_at_ms"],
+        )
+
+    async def create_follow(
+        self,
+        *,
+        source_attempt_id: int,
+        user_id: int,
+        state: FollowState,
+        info_hash: str | None,
+        source_uri: str | None,
+        file_count: int | None,
+        source_content_id: int | None,
+        requires_selection: bool,
+        source_delivered: bool,
+        error_code: str | None,
+        now_ms: int,
+        expires_at_ms: int | None = None,
+        bt_task_id: int | None = None,
+    ) -> FollowRecord:
+        result = await self.connection.execute(
+            sqlite_insert(torrent_follows).values(
+                source_attempt_id=source_attempt_id,
+                user_id=user_id,
+                state=state,
+                info_hash=info_hash,
+                source_uri=source_uri,
+                file_count=file_count,
+                bt_task_id=bt_task_id,
+                source_content_id=source_content_id,
+                requires_selection=requires_selection,
+                source_delivered=source_delivered,
+                error_code=error_code,
+                created_at_ms=now_ms,
+                updated_at_ms=now_ms,
+                expires_at_ms=expires_at_ms,
+            )
+        )
+        return FollowRecord(
+            id=int(result.inserted_primary_key[0]),
+            source_attempt_id=source_attempt_id,
+            user_id=user_id,
+            state=state,
+            info_hash=info_hash,
+            source_uri=source_uri,
+            file_count=file_count,
+            bt_task_id=bt_task_id,
+            source_content_id=source_content_id,
+            requires_selection=requires_selection,
+            source_delivered=source_delivered,
+            error_code=error_code,
+            created_at_ms=now_ms,
+            updated_at_ms=now_ms,
+            expires_at_ms=expires_at_ms,
+        )
+
+    async def save_follow(self, follow: FollowRecord) -> None:
+        await self.connection.execute(
+            update(torrent_follows)
+            .where(torrent_follows.c.id == follow.id)
+            .values(
+                state=follow.state,
+                info_hash=follow.info_hash,
+                source_uri=follow.source_uri,
+                file_count=follow.file_count,
+                bt_task_id=follow.bt_task_id,
+                source_content_id=follow.source_content_id,
+                requires_selection=follow.requires_selection,
+                source_delivered=follow.source_delivered,
+                error_code=follow.error_code,
+                updated_at_ms=follow.updated_at_ms,
+                expires_at_ms=follow.expires_at_ms,
+            )
+        )
+
+    async def get_follow(
+        self, *, source_attempt_id: int, user_id: int
+    ) -> FollowRecord | None:
+        row = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.source_attempt_id == source_attempt_id)
+                .where(torrent_follows.c.user_id == user_id)
+            )
+        ).mappings().first()
+        return None if row is None else self._follow(row)
+
+    async def get_follow_for_task(self, task_id: int) -> FollowRecord | None:
+        row = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.bt_task_id == task_id)
+                .order_by(torrent_follows.c.id)
+                .limit(1)
+            )
+        ).mappings().first()
+        return None if row is None else self._follow(row)
+
+    async def list_follows_for_task(self, task_id: int) -> list[FollowRecord]:
+        rows = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.bt_task_id == task_id)
+                .order_by(torrent_follows.c.id)
+            )
+        ).mappings().all()
+        return [self._follow(row) for row in rows]
+
+    async def find_pending_follow(
+        self, *, user_id: int, info_hash: str
+    ) -> FollowRecord | None:
+        row = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.user_id == user_id)
+                .where(torrent_follows.c.info_hash == info_hash)
+                .where(torrent_follows.c.state == FollowState.PENDING_SELECTION)
+                .where(torrent_follows.c.bt_task_id.is_not(None))
+                .order_by(torrent_follows.c.id)
+                .limit(1)
+            )
+        ).mappings().first()
+        return None if row is None else self._follow(row)
+
+    async def list_open_follows(self) -> list[FollowRecord]:
+        rows = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(
+                    torrent_follows.c.state.in_(
+                        (
+                            FollowState.CREATING,
+                            FollowState.PENDING_SELECTION,
+                            FollowState.APPLYING_SELECTION,
+                        )
+                    )
+                )
+                .order_by(torrent_follows.c.id)
+            )
+        ).mappings().all()
+        return [self._follow(row) for row in rows]
+
+    async def retarget_follow_task(
+        self,
+        old_task_id: int,
+        new_task_id: int,
+        *,
+        state: FollowState,
+        now_ms: int,
+    ) -> None:
+        await self.connection.execute(
+            update(torrent_follows)
+            .where(torrent_follows.c.bt_task_id == old_task_id)
+            .values(bt_task_id=new_task_id, state=state, updated_at_ms=now_ms)
+        )
+
+    async def list_live_subscription_owners(
+        self, attempt_id: int
+    ) -> list[tuple[int, int]]:
+        rows = (
+            await self.connection.execute(
+                select(task_subscriptions.c.id, task_subscriptions.c.user_id)
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        return [(int(row.id), int(row.user_id)) for row in rows]
+
     async def count_live_subscriptions(self, attempt_id: int) -> int:
         result = await self.connection.execute(
             select(func.count(task_subscriptions.c.id))
@@ -720,6 +1029,9 @@ class DownloadRepository:
                 if result.rowcount != 1:
                     raise DomainError(ErrorCode.INVALID_STATE, "下载尝试已变化，请重试清理")
         await self.connection.execute(
+            delete(torrent_follows).where(torrent_follows.c.user_id == user_id)
+        )
+        await self.connection.execute(
             delete(task_subscriptions).where(task_subscriptions.c.user_id == user_id)
         )
         await self.detach_unused_sources(now_ms=now_ms)
@@ -814,6 +1126,36 @@ class DownloadRepository:
             )
         ).first()
         return None if row is None else self._attempt(row)
+
+    async def get_preferences(self, user_id: int) -> DownloadPreferences:
+        row = (
+            await self.connection.execute(
+                select(download_preferences).where(download_preferences.c.user_id == user_id)
+            )
+        ).mappings().first()
+        if row is None:
+            return DownloadPreferences()
+        return DownloadPreferences(
+            auto_follow_bt=bool(row["auto_follow_bt"]),
+            select_files_before_follow=bool(row["select_files_before_follow"]),
+            keep_follow_source_torrent=bool(row["keep_follow_source_torrent"]),
+        )
+
+    async def set_preferences(
+        self, user_id: int, preferences: DownloadPreferences, now_ms: int
+    ) -> None:
+        values = {
+            "user_id": user_id,
+            "auto_follow_bt": preferences.auto_follow_bt,
+            "select_files_before_follow": preferences.select_files_before_follow,
+            "keep_follow_source_torrent": preferences.keep_follow_source_torrent,
+            "updated_at_ms": now_ms,
+        }
+        await self.connection.execute(
+            sqlite_insert(download_preferences)
+            .values(**values)
+            .on_conflict_do_update(index_elements=["user_id"], set_=values)
+        )
 
     async def list_occupied_display_names(
         self, user_id: int, *, exclude_task_id: int | None = None
@@ -1458,7 +1800,12 @@ class DownloadRepository:
             raise DomainError(ErrorCode.STALE_EVENT, "入库目标已变化")
 
     async def finalize_completion(
-        self, attempt_id: int, *, expected_gid: str, now_ms: int
+        self,
+        attempt_id: int,
+        *,
+        expected_gid: str,
+        now_ms: int,
+        non_delivering_user_ids: frozenset[int] = frozenset(),
     ) -> bool:
         attempt = await self.get_attempt(attempt_id)
         require_gid_match(attempt_id, expected=expected_gid, observed=attempt.gid)
@@ -1489,6 +1836,8 @@ class DownloadRepository:
         # 先判超额，让它成为一次可预期的失败（调用方 _fail(cleanup=True) 删半成品），而不是卡死。
         for row in rows:
             user_id = int(row.user_id)
+            if user_id in non_delivering_user_ids:
+                continue
             existing = await content_repository.find_user_file(
                 user_id=user_id, content_id=content_id
             )
@@ -1503,7 +1852,7 @@ class DownloadRepository:
             existing = await content_repository.find_user_file(
                 user_id=user_id, content_id=content_id
             )
-            if existing is None:
+            if user_id not in non_delivering_user_ids and existing is None:
                 await content_repository.add_user_file(
                     user_id=user_id,
                     content_id=content_id,
@@ -1513,8 +1862,14 @@ class DownloadRepository:
             await quota.complete_download(
                 user_id,
                 int(row.reserved_bytes),
-                content_size=content.size,
-                already_owned=existing is not None,
+                content_size=(
+                    0 if user_id in non_delivering_user_ids else content.size
+                ),
+                already_owned=(
+                    True
+                    if user_id in non_delivering_user_ids
+                    else existing is not None
+                ),
             )
             updated = await self.connection.execute(
                 update(task_subscriptions)

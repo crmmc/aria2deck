@@ -18,7 +18,7 @@ from aria2deck.application.packs.cleanup import PackControlPort, PackUserCleanup
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
 from aria2deck.domain.content import ContentDeletionState
-from aria2deck.domain.downloads import AttemptStatus
+from aria2deck.domain.downloads import AttemptStatus, FollowState
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.packs import PackSourceSnapshot, PackStatus
 from aria2deck.domain.settings import SystemSettings
@@ -40,6 +40,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     pack_jobs,
     sessions,
     task_subscriptions,
+    torrent_follows,
     user_files,
     users,
 )
@@ -835,6 +836,46 @@ async def test_cleanup_user_marks_a_stopped_attempt_uncertain_like_cancel_does(
         await DownloadRepository(uow.connection).cleanup_user(user_id=user.user.id, now_ms=2)
 
     assert await _attempt_state(service, attempt) == (AttemptStatus.CANCELLED, expected)
+
+
+async def test_account_cleanup_deletes_follow_rows_before_subscriptions(
+    tmp_path: Path,
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    attempt, _subscriptions = await _seed_submitted_attempt(
+        service, gid="aaaaaaaaaaaaaaaa", subscriber_ids=[user.user.id]
+    )
+    async with service.uow_factory() as uow:
+        await DownloadRepository(uow.connection).create_follow(
+            source_attempt_id=attempt,
+            user_id=user.user.id,
+            state=FollowState.FOLLOWED,
+            info_hash="ab" * 20,
+            source_uri=None,
+            file_count=1,
+            source_content_id=None,
+            requires_selection=False,
+            source_delivered=False,
+            error_code=None,
+            now_ms=1,
+        )
+    await service.delete_user(admin, user_id=user.user.id)
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=1, busy=0, failed=0)
+    async with service.uow_factory() as uow:
+        assert (await uow.connection.execute(select(torrent_follows))).first() is None
+        assert (await uow.connection.execute(select(task_subscriptions))).first() is None
 
 
 class CancelSharedTaskDuringStop(RecordingDownloadControl):

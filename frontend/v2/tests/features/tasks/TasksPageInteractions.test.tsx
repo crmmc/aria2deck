@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { taskCommands } from "@/shared/lib/commands";
+import * as clipboardLib from "@/shared/lib/clipboard";
 import { TasksPage } from "@/features/tasks/TasksPage";
 import type { TaskResponse, TaskStatsResponse, UserResponse } from "@/shared/api/types";
 
@@ -1556,5 +1557,149 @@ describe("任务页：WS 终态版本与 REST 请求序号守卫", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(screen.queryByText("加载任务失败: 迟到失败")).not.toBeInTheDocument();
+  });
+});
+
+
+describe("A1 follow 任务卡片", () => {
+  const followBase = {
+    info_hash: "ab".repeat(20),
+    source_task_id: null,
+    source_uri: "https://example.com/source",
+  };
+
+  it("待选择卡片显示标注并打开选择视图", async () => {
+    await renderWithTasks([task(1, "paused", {
+      follow: { ...followBase, state: "pending_selection", bt_task_id: 1 },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+      ],
+    })]);
+    expect(screen.getByText("待选择文件")).toBeInTheDocument();
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    expect(await screen.findByRole("dialog", { name: "选择种子文件" })).toBeInTheDocument();
+  });
+
+  it("已跟随卡片链接到任务页对应 BT 任务", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: 99 },
+    })]);
+    const link = screen.getByRole("link", { name: "查看 BT 任务" });
+    expect(link).toHaveAttribute("href", "/tasks?task=99");
+  });
+
+  it("未识别种子显示明确标注", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "not_torrent", bt_task_id: null },
+    })]);
+    expect(screen.getByText("未识别为有效种子，未跟随")).toBeInTheDocument();
+  });
+
+  it("普通任务点击仍复制原链接", async () => {
+    const copySpy = jest.spyOn(clipboardLib, "copyText").mockResolvedValue(true);
+    await renderWithTasks([task(1)]);
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    await waitFor(() => expect(copySpy).toHaveBeenCalledWith("https://example.com/1.bin"));
+    copySpy.mockRestore();
+  });
+});
+
+describe("A1 selection dialog", () => {
+  function selectionTask(): TaskResponse {
+    return task(1, "paused", {
+      follow: {
+        state: "pending_selection",
+        info_hash: "ab".repeat(20),
+        bt_task_id: 1,
+        source_task_id: null,
+        source_uri: "https://example.com/source.torrent",
+      },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+      ],
+    });
+  }
+
+  function openSelection() {
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    return screen.findByRole("dialog", { name: "选择种子文件" });
+  }
+
+  function selectionResponse() {
+    return {
+      accepted: true,
+      task: task(1, "queued"),
+      outcome: null,
+      error: null,
+      stop_confirmed: null,
+    };
+  }
+
+  it("selection dialog 空选时禁用确认", async () => {
+    await renderWithTasks([selectionTask()]);
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(screen.getByRole("button", { name: "确认下载" })).toBeDisabled();
+  });
+
+  it("selection dialog 确认只调用 API 一次并关闭", async () => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return selectionResponse();
+      return undefined;
+    });
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+    const calls = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection");
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ selected_file_indexes: [1, 2] });
+  });
+
+  it("selection dialog 重复点击不重复提交", async () => {
+    let resolveSelection: ((value: unknown) => void) | undefined;
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") {
+        return {
+          status: 200,
+          ok: true,
+          json: () => new Promise((resolve) => { resolveSelection = resolve; }),
+        };
+      }
+      return undefined;
+    });
+    await openSelection();
+    const confirmButton = screen.getByRole("button", { name: "确认下载" });
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+    expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection")).toHaveLength(1);
+    await waitFor(() => expect(resolveSelection).toBeDefined());
+    await act(async () => {
+      resolveSelection?.(selectionResponse());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+  });
+
+  it("selection dialog 已确认任务只读且只显示已选文件", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { state: "following", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: 2, source_uri: "https://example.com/source.torrent" },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true },
+        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: false },
+      ],
+    })]);
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    expect(await screen.findByRole("dialog", { name: "查看已选种子文件" })).toBeInTheDocument();
+    expect(screen.getByText("a.bin")).toBeInTheDocument();
+    expect(screen.queryByText("b.bin")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认下载" })).not.toBeInTheDocument();
+  });
+
+  it("selection dialog 头部显示来源 URI", async () => {
+    await renderWithTasks([selectionTask()]);
+    await openSelection();
+    expect(screen.getByText("来源 https://example.com/source.torrent")).toBeInTheDocument();
   });
 });

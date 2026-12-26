@@ -12,10 +12,11 @@ import aiohttp
 import pytest
 
 from aria2deck.application.downloads.models import SourceRecord, Submission
+from aria2deck.domain.downloads import normalize_download_options, normalize_resource
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import _Parser, parse_torrent
-from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient, _RpcRejected
 from tests.download_fakes import bencode, make_torrent
 
 RPC_VALUE = "rpc-" + "value"
@@ -508,6 +509,50 @@ async def test_rpc_transport_protocol_and_rejection_fail_closed(
         with pytest.raises(DomainError) as caught:
             await client.confirm(gid="abc")
         assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+
+
+async def test_change_option_success_uses_aria2_method(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+    calls: list[tuple[object, ...]] = []
+
+    async def fake_call(*args: object) -> object:
+        calls.append(args)
+        return "OK"
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    await client.change_option(gid="gid", options={"select-file": "1,3"})
+    assert calls[0][1] == "aria2.changeOption"
+    assert calls[0][2] == ["gid", {"select-file": "1,3"}]
+
+
+async def test_change_option_rejects_non_ok_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+
+    async def fake_call(*args: object) -> object:
+        return "NO"
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(DomainError) as caught:
+        await client.change_option(gid="gid", options={"select-file": "1"})
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+async def test_change_option_maps_rpc_rejection_to_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+
+    async def fake_call(*args: object) -> object:
+        raise _RpcRejected(1, "rejected")
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(DomainError) as caught:
+        await client.change_option(gid="gid", options={"select-file": "1"})
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
 
 
 # --- 回归：aria2 对方法级错误返回非 200（error.code=1），必须按协议解析为 ---
@@ -1110,6 +1155,37 @@ def test_parse_snapshot_carries_native_error_fields(tmp_path: Path) -> None:
     assert snapshot.error_message.startswith("Stop downloading torrent")
 
 
+def test_parse_snapshot_file_index_survives_path_filtering(tmp_path: Path):
+    client = make_client(tmp_path)
+    prefix = f"{tmp_path}/7/"
+
+    def payload(paths: list[str]) -> dict[str, object]:
+        return {
+            "gid": "g",
+            "status": "paused",
+            "files": [
+                {
+                    "index": str(index),
+                    "path": path,
+                    "length": "1",
+                    "completedLength": "0",
+                    "selected": "true",
+                }
+                for index, path in enumerate(paths, start=1)
+            ],
+        }
+
+    complete = client._parse_snapshot(
+        payload([f"{prefix}a", f"{prefix}b", f"{prefix}c"]), "g", 7
+    )
+    filtered = client._parse_snapshot(
+        payload([f"{prefix}a", "/outside/b", f"{prefix}c"]), "g", 7
+    )
+
+    assert [item.index for item in complete.files] == [1, 2, 3]
+    assert [item.index for item in filtered.files] == [1, 3]
+
+
 # --- A3：HTTP 直连提交 ---
 
 
@@ -1117,6 +1193,31 @@ def http_direct_spec(tmp_path: Path, **options: object) -> dict[str, object]:
     item = submission("http", "0000000000000001")
     item = replace(item, source=replace(item.source, options=options))
     return make_client(tmp_path)._call_spec(item, ())
+
+
+def test_follow_off_http_submission_disables_metalink_and_torrent(tmp_path: Path):
+    _, options = http_direct_spec(tmp_path)["params"]
+
+    assert options["follow-metalink"] == "false"
+    assert options["follow-torrent"] == "false"
+
+
+def test_follow_off_does_not_add_http_only_options_to_torrent(tmp_path: Path):
+    spec = make_client(tmp_path)._call_spec(submission("torrent", "0000000000000001"), ())
+    options = spec["params"][-1]
+
+    assert "follow-metalink" not in options
+    assert "follow-torrent" not in options
+
+
+def test_follow_off_user_options_cannot_reenable_automatic_follow():
+    with pytest.raises(DomainError) as caught:
+        normalize_download_options(
+            normalize_resource("https://example.com/file.torrent"),
+            {"follow-torrent": "true"},
+        )
+
+    assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
 def test_http_direct_passes_final_uris_user_headers_and_credentials(tmp_path: Path) -> None:

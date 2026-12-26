@@ -1,11 +1,12 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { createTorrent } from "@/features/tasks/api";
+import { createTorrent, fetchDownloadPreferences } from "@/features/tasks/api";
 import { TorrentCreateWizard } from "@/features/tasks/components/TorrentCreateWizard";
 import type { TorrentPreviewResponse, TaskResponse } from "@/shared/api/types";
 
 jest.mock("@/features/tasks/api", () => ({
   ...jest.requireActual("@/features/tasks/api"),
   createTorrent: jest.fn(),
+  fetchDownloadPreferences: jest.fn(),
 }));
 
 const createTorrentMock = createTorrent as jest.Mock;
@@ -71,6 +72,17 @@ function renderWizard() {
 }
 
 describe("TorrentCreateWizard", () => {
+  it("HTTP 跟随偏好不影响向导的默认全选", () => {
+    (fetchDownloadPreferences as jest.Mock).mockResolvedValue({
+      auto_follow_bt: true,
+      select_files_before_follow: true,
+      keep_follow_source_torrent: false,
+    });
+    renderWizard();
+    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
+    expect(fetchDownloadPreferences).not.toHaveBeenCalled();
+  });
+
   it("按插入顺序构建文件树并默认全选", () => {
     renderWizard();
     expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");

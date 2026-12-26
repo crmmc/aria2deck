@@ -68,7 +68,50 @@ def parse_task_cursor(value: str) -> TaskCursor:
 ADMISSION_PAUSED = "admission_paused"
 METADATA_ADMISSION_PAUSED = "metadata_admission_paused"
 EXTERNAL_PAUSED = "external_paused"
+SELECTION_PAUSED = "selection_paused"
 SYSTEM_PAUSE_CODES = frozenset({ADMISSION_PAUSED, METADATA_ADMISSION_PAUSED})
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadPreferences:
+    auto_follow_bt: bool = True
+    select_files_before_follow: bool = False
+    keep_follow_source_torrent: bool = False
+
+
+class FollowState(StrEnum):
+    CREATING = "creating"
+    FOLLOWED = "followed"
+    FOLLOWING = "following"
+    PENDING_SELECTION = "pending_selection"
+    APPLYING_SELECTION = "applying_selection"
+    NOT_TORRENT = "not_torrent"
+    DELIVER_ONLY = "deliver_only"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+
+
+class FollowAction(StrEnum):
+    NOT_TORRENT = "not_torrent"
+    DELIVER_ONLY = "deliver_only"
+    CREATE_ALL = "create_all"
+    CREATE_PENDING = "create_pending"
+
+
+def decide_follow(
+    *,
+    torrent_valid: bool,
+    file_count: int,
+    preferences: DownloadPreferences,
+) -> FollowAction:
+    if not torrent_valid:
+        return FollowAction.NOT_TORRENT
+    if not preferences.auto_follow_bt:
+        return FollowAction.DELIVER_ONLY
+    if preferences.select_files_before_follow and file_count > 1:
+        return FollowAction.CREATE_PENDING
+    return FollowAction.CREATE_ALL
 
 LIVE_ATTEMPT_STATUSES = frozenset(
     {
@@ -274,10 +317,13 @@ _TASK_FAILURE_MESSAGES: dict[str, str] = {
     "ingestion_timeout": "下载完成后入库超时",
     "manifest_unavailable": "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理",
     "expired": "任务已过期",
+    "handoff_invalid": "下载交接目标无效",
     # 系统暂停标记：不是失败原因，但会随暂停态显示在任务上。
     "admission_paused": "系统暂停期间任务未提交",
     "metadata_admission_paused": "系统暂停期间元数据未提交",
     "external_paused": "任务被外部暂停",
+    "selection_paused": "等待选择文件",
+    "follow_create_failed": "跟随 BT 下载创建失败",
 }
 
 
@@ -485,6 +531,11 @@ def bt_v1_resource_key(info_hash: str, selected_file_indexes: object) -> str:
         raise DomainError(ErrorCode.INVALID_INPUT, "种子文件选择不能重复")
     selection = ",".join(str(index) for index in sorted(indexes))
     return f"bt:v1:{normalized_hash}:selected:{selection}"
+
+
+def pending_selection_resource_key(info_hash: str, user_id: int) -> str:
+    normalized = bt_v1_resource_key(info_hash, None).removesuffix(":all")
+    return f"{normalized}:pending:{user_id}"
 
 
 def bt_lookup_keys(kind: str, info_hash: str, selected_file_indexes: object) -> tuple[str, ...]:

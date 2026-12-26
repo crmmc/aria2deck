@@ -20,6 +20,7 @@ import {
   updateRpcAccess,
 } from "./api";
 import { InitialPasswordAlert } from "./components/InitialPasswordAlert";
+import { DownloadPreferenceSection } from "./components/DownloadPreferenceSection";
 import {
   NotificationSection,
   type NotificationSettings,
@@ -268,6 +269,7 @@ export function ProfilePage() {
             onConfirmPasswordChange={setConfirmPassword}
             onSubmit={handleChangePassword}
           />
+          <DownloadPreferenceSection />
           <NotificationSection
             supported={notificationSupported}
             settings={notificationSettings}

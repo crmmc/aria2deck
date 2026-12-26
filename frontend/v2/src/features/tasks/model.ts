@@ -4,6 +4,8 @@
  */
 import type {
   TaskResponse,
+  TaskFileResponse,
+  TaskFollow,
   TaskStatus,
   TorrentFilePreviewResponse,
 } from "@/shared/api/types";
@@ -137,6 +139,25 @@ export function recordWsFrameVersion(versions: Map<number, number>, task: TaskRe
   if (recorded === undefined || recorded < task.updated_at_ms) {
     versions.set(task.id, task.updated_at_ms);
   }
+}
+
+export function followBadge(follow: TaskFollow | null | undefined): string {
+  if (follow === null || follow === undefined) return "";
+  const labels: Partial<Record<TaskFollow["state"], string>> = {
+    pending_selection: "待选择文件",
+    followed: "已跟随",
+    not_torrent: "未识别为有效种子，未跟随",
+    failed: "跟随失败",
+  };
+  return labels[follow.state] ?? "";
+}
+
+export function isSelectionPending(task: TaskResponse): boolean {
+  return task.status === "paused" && task.follow?.state === "pending_selection";
+}
+
+export function selectedFilesOf(task: TaskResponse): TaskFileResponse[] {
+  return task.files.filter((file) => file.selected && file.index !== undefined);
 }
 
 /* ============ 种子树（T1：V2 preview 只给平铺 files，树在客户端按插入顺序构建） ============ */

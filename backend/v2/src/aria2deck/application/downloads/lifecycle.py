@@ -19,6 +19,7 @@ from ...domain.downloads import (
     ADMISSION_PAUSED,
     EXTERNAL_PAUSED,
     METADATA_ADMISSION_PAUSED,
+    SELECTION_PAUSED,
     TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
     adopted_display_name,
@@ -33,6 +34,7 @@ from .models import (
     AttemptRecord,
     ContentPreparation,
     DownloadObservation,
+    FollowPlan,
     ManifestEntry,
     SourceRecord,
     TaskProjection,
@@ -110,7 +112,12 @@ class LifecycleRepository(Protocol):
     ) -> None: ...
 
     async def finalize_completion(
-        self, attempt_id: int, *, expected_gid: str, now_ms: int
+        self,
+        attempt_id: int,
+        *,
+        expected_gid: str,
+        now_ms: int,
+        non_delivering_user_ids: frozenset[int] = frozenset(),
     ) -> bool: ...
 
     async def fail_attempt(
@@ -181,11 +188,13 @@ class LifecycleBackend(SubmissionBackend, Protocol):
 
     async def snapshot(self, *, gid: str, attempt_id: int) -> DownloadObservation | None: ...
 
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None: ...
+
     async def unpause(self, *, gid: str) -> None: ...
 
     async def remove_result(self, *, gid: str) -> None: ...
 
-    async def list_live_gids(self) -> list[str]: ...
+    async def list_live_gids(self) -> list[tuple[str, tuple[str, ...]]]: ...
 
     async def listen(self, on_gid: Callable[[str], Awaitable[None]]) -> None: ...
 
@@ -194,6 +203,16 @@ class ObservationSink(Protocol):
     def put(self, observation: DownloadObservation) -> None: ...
 
     def discard(self, gid: str) -> None: ...
+
+
+class FollowPort(Protocol):
+    async def plan(
+        self,
+        attempt: AttemptRecord,
+        source: SourceRecord,
+        preparation: ContentPreparation,
+        manifest: tuple[ManifestEntry, ...],
+    ) -> FollowPlan: ...
 
 
 class ContentStore(Protocol):
@@ -263,6 +282,7 @@ class DownloadLifecycleService:
         broadcast: BroadcastPort | None = None,
         queries: TaskQueryPort | None = None,
         terminal_broadcast_capacity: int = 10_000,
+        follow: FollowPort | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.read_factory = read_factory
@@ -284,6 +304,7 @@ class DownloadLifecycleService:
         self.sleep = sleep
         self.broadcast = broadcast
         self.queries = queries
+        self.follow = follow
         self._locks: dict[int, asyncio.Lock] = {}
         self._lock_refs: dict[int, int] = {}
         self._missing_since: dict[int, int] = {}
@@ -387,6 +408,12 @@ class DownloadLifecycleService:
             )
             return
         if snapshot.followed_by:
+            if source.kind == "http":
+                logger.warning(
+                    "升级前 HTTP 任务仍由 aria2 自动跟随，按兼容路径交接 attempt_id=%s gid=%s",
+                    attempt.id,
+                    snapshot.gid,
+                )
             await self._handoff(attempt, snapshot)
             return
         if snapshot.status in {"error", "removed"}:
@@ -425,6 +452,9 @@ class DownloadLifecycleService:
         if target is AttemptStatus.PAUSED and attempt.error_code is None:
             await self._apply(attempt, snapshot, target, external_pause=True)
             return
+        if target is AttemptStatus.PAUSED and attempt.error_code == SELECTION_PAUSED:
+            await self._apply(attempt, snapshot, target)
+            return
         if target is AttemptStatus.PAUSED and attempt.error_code in {
             ADMISSION_PAUSED,
             METADATA_ADMISSION_PAUSED,
@@ -436,7 +466,9 @@ class DownloadLifecycleService:
             await self._stop_failed(attempt, failure)
             self.observations.put(snapshot)
             return
-        clear_pause = attempt.error_code in {ADMISSION_PAUSED, EXTERNAL_PAUSED}
+        clear_pause = attempt.error_code == ADMISSION_PAUSED or (
+            attempt.error_code == EXTERNAL_PAUSED and target is not AttemptStatus.PAUSED
+        )
         await self._apply(attempt, snapshot, target, clear_pause=clear_pause)
 
     async def _adopt_observed_name(
@@ -537,8 +569,14 @@ class DownloadLifecycleService:
 
     async def _handoff(self, attempt: AttemptRecord, snapshot: DownloadObservation) -> None:
         targets = tuple(dict.fromkeys(snapshot.followed_by))
-        if len(targets) != 1:
-            raise DomainError(ErrorCode.INVALID_STATE, "下载交接目标不唯一")
+        if len(targets) != 1 or targets[0] == snapshot.gid:
+            for target in targets:
+                try:
+                    await self.backend.stop(gid=target)
+                except DomainError:
+                    return
+            await self._fail(attempt, "handoff_invalid", cleanup=True)
+            return
         new_gid = targets[0]
         self._missing_since.pop(attempt.id, None)
         async with self.uow_factory() as uow:
@@ -698,10 +736,22 @@ class DownloadLifecycleService:
                 return
             raise
         await self.content_store.install(attempt.id, preparation, manifest)
+        follow_plan = FollowPlan()
+        if self.follow is not None:
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                current_attempt = await repository.get_attempt(attempt.id)
+                source = await repository.get_source_for_attempt(attempt.id)
+            follow_plan = await self.follow.plan(
+                current_attempt, source, preparation, manifest
+            )
         try:
             async with self.uow_factory() as uow:
                 await self.repository_factory(uow).finalize_completion(
-                    attempt.id, expected_gid=attempt.gid, now_ms=self.clock_ms()
+                    attempt.id,
+                    expected_gid=attempt.gid,
+                    now_ms=self.clock_ms(),
+                    non_delivering_user_ids=follow_plan.non_delivering_user_ids,
                 )
         except DomainError as error:
             if error.code in {ErrorCode.STALE_EVENT, ErrorCode.NOT_FOUND}:
@@ -804,9 +854,13 @@ class DownloadLifecycleService:
                     await self._ingest(current, None)
                     self._missing_since.pop(attempt.id, None)
                     return
-                confirmed = await self.backend.snapshot(
-                    gid=current.gid, attempt_id=current.id
-                )
+                try:
+                    confirmed = await self.backend.snapshot(
+                        gid=current.gid, attempt_id=current.id
+                    )
+                except DomainError:
+                    self.connectivity.record_failure()
+                    raise
                 if confirmed is not None:
                     self._missing_since.pop(attempt.id, None)
                     await self._reconcile(confirmed, current.id)
@@ -826,6 +880,17 @@ class DownloadLifecycleService:
                 snapshot = await self.backend.snapshot(
                     gid=attempt.gid, attempt_id=attempt.id
                 )
+            except Exception as error:  # noqa: BLE001  # 快照 RPC 失败才计入连通性
+                complete = False
+                self.observations.discard(attempt.gid)
+                self.connectivity.record_failure()
+                logger.warning(
+                    "生命周期快照失败 error_type=%s code=%s",
+                    type(error).__name__,
+                    getattr(error, "code", None),
+                )
+                continue
+            try:
                 if snapshot is None:
                     self.observations.discard(attempt.gid)
                     complete = False
@@ -835,7 +900,7 @@ class DownloadLifecycleService:
                     continue
                 self._missing_since.pop(attempt.id, None)
                 await self.reconcile(snapshot)
-            except Exception as error:  # noqa: BLE001  # 单轮单任务故障必须隔离
+            except Exception as error:  # noqa: BLE001  # 入库故障不计入 aria2 连通性
                 complete = False
                 self.observations.discard(attempt.gid)
                 logger.warning(
@@ -928,9 +993,10 @@ class DownloadLifecycleService:
     async def purge_orphans(self) -> None:
         async with self.uow_factory() as uow:
             known = set(await self.repository_factory(uow).list_all_gids())
-        for gid in await self.backend.list_live_gids():
-            if gid not in known:
-                await self.backend.stop(gid=gid)
+        for gid, following in await self.backend.list_live_gids():
+            if gid in known or any(parent in known for parent in following):
+                continue
+            await self.backend.stop(gid=gid)
 
     async def _on_gid(self, gid: str) -> None:
         try:
@@ -941,16 +1007,25 @@ class DownloadLifecycleService:
                 return
             # 观测文件的相对路径需要 attempt 上下文（目录前缀），所以先定位归属再取快照。
             snapshot = await self.backend.snapshot(gid=gid, attempt_id=attempt.id)
-            if snapshot is None:
-                self.observations.discard(gid)
-                return
-            await self.reconcile(snapshot)
-            self.connectivity.record_success()
-        except Exception as error:  # noqa: BLE001  # 单个通知不得中断监听连接
+        except Exception as error:  # noqa: BLE001  # 快照 RPC 失败计入连通性
             self.observations.discard(gid)
             self.connectivity.record_failure()
             logger.warning(
-                "生命周期通知单项失败 error_type=%s code=%s",
+                "生命周期通知快照失败 error_type=%s code=%s",
+                type(error).__name__,
+                getattr(error, "code", None),
+            )
+            return
+        if snapshot is None:
+            self.observations.discard(gid)
+            return
+        try:
+            await self.reconcile(snapshot)
+            self.connectivity.record_success()
+        except Exception as error:  # noqa: BLE001  # 入库异常不计入连通性
+            self.observations.discard(gid)
+            logger.warning(
+                "生命周期通知入库失败 error_type=%s code=%s",
                 type(error).__name__,
                 getattr(error, "code", None),
             )
@@ -989,8 +1064,7 @@ class DownloadLifecycleService:
                     await self._probe_backend()
                 elif ingestions_complete and result is not False:
                     self.connectivity.record_success()
-                else:
-                    self.connectivity.record_failure()
+                # 入库失败只保持待重试；真实快照失败已在调用点计数，这里不重复记失败。
                 await self.cleanup_terminal()
             elif self._probe_overdue():
                 # 慢速模式：无 live 任务、无未清理终态、无待入库时，连通性最多每 60 秒探测一次。

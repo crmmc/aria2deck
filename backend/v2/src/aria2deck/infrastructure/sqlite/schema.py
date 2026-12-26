@@ -23,7 +23,7 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
@@ -288,6 +288,56 @@ content_objects = Table(
     ),
 )
 
+download_preferences = Table(
+    "download_preferences",
+    metadata,
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("auto_follow_bt", Boolean, nullable=False, default=True),
+    Column("select_files_before_follow", Boolean, nullable=False, default=False),
+    Column("keep_follow_source_torrent", Boolean, nullable=False, default=False),
+    Column("updated_at_ms", BigInteger, nullable=False),
+)
+
+torrent_follows = Table(
+    "torrent_follows",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column(
+        "source_attempt_id",
+        Integer,
+        ForeignKey("download_attempts.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False),
+    Column("state", Text, nullable=False),
+    Column("info_hash", Text),
+    Column("source_uri", Text),
+    Column("file_count", Integer),
+    Column(
+        "bt_task_id",
+        Integer,
+        ForeignKey("task_subscriptions.id", ondelete="SET NULL"),
+    ),
+    Column(
+        "source_content_id",
+        Integer,
+        ForeignKey("content_objects.id", ondelete="SET NULL"),
+    ),
+    Column("requires_selection", Boolean, nullable=False, default=False),
+    Column("source_delivered", Boolean, nullable=False, default=False),
+    Column("error_code", Text),
+    Column("created_at_ms", BigInteger, nullable=False),
+    Column("updated_at_ms", BigInteger, nullable=False),
+    Column("expires_at_ms", BigInteger),
+    UniqueConstraint("source_attempt_id", "user_id", name="uq_torrent_follows_source_user"),
+    UniqueConstraint("bt_task_id", "source_attempt_id", name="uq_torrent_follows_bt_source"),
+    CheckConstraint(
+        "state IN ('creating', 'followed', 'pending_selection', 'applying_selection', "
+        "'not_torrent', 'deliver_only', 'failed', 'cancelled', 'expired')",
+        name="ck_torrent_follows_state",
+    ),
+)
+
 content_entries = Table(
     "content_entries",
     metadata,
@@ -493,6 +543,14 @@ Index(
     task_subscriptions.c.updated_at_ms,
 )
 Index("ix_task_subscriptions_attempt", task_subscriptions.c.attempt_id, task_subscriptions.c.status)
+Index(
+    "ix_torrent_follows_open",
+    torrent_follows.c.state,
+    torrent_follows.c.expires_at_ms,
+    sqlite_where=torrent_follows.c.state.in_(
+        ("creating", "pending_selection", "applying_selection")
+    ),
+)
 Index(
     "uq_task_subscriptions_live_user_attempt",
     task_subscriptions.c.user_id,

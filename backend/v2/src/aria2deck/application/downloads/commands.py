@@ -12,6 +12,8 @@ from ...domain.downloads import (
     ADMISSION_PAUSED,
     LIVE_ATTEMPT_STATUSES,
     METADATA_ADMISSION_PAUSED,
+    SELECTION_PAUSED,
+    DownloadPreferences,
     NormalizedResource,
     RegistrationOutcome,
     SubscriptionStatus,
@@ -25,6 +27,7 @@ from ...domain.downloads import (
     normalize_download_options,
     normalize_resource,
     parse_allow_rename_policy,
+    pending_selection_resource_key,
     require_retryable,
     resource_display_name,
 )
@@ -55,12 +58,27 @@ logger = logging.getLogger(__name__)
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
+class FollowLifecycle(Protocol):
+    async def on_task_cancelled(self, *, user_id: int, task_id: int) -> None: ...
+
+    async def retry_requires_selection(self, task_id: int) -> bool: ...
+
+    async def on_task_retried(
+        self, *, old_task_id: int, new_task_id: int, requires_selection: bool
+    ) -> None: ...
+
+
 class ContentView(Protocol):
     @property
     def size(self) -> int: ...
 
 
 class CommandRepository(Protocol):
+    async def get_preferences(self, user_id: int) -> DownloadPreferences: ...
+
+    async def set_preferences(
+        self, user_id: int, preferences: DownloadPreferences, now_ms: int
+    ) -> None: ...
     async def find_latest_subscription(
         self, *, resource_keys: Sequence[str], user_id: int
     ) -> DownloadRecord | None: ...
@@ -347,6 +365,7 @@ class DownloadCommandService:
         attempt_broadcast: AttemptBroadcast,
         preflight: HttpPreflight,
         submission_lock: asyncio.Lock | None = None,
+        follow: FollowLifecycle | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
@@ -362,9 +381,39 @@ class DownloadCommandService:
         self.planned_gid = planned_gid
         self.attempt_broadcast = attempt_broadcast
         self.preflight = preflight
+        self.follow = follow
         self.submission_lock = submission_lock or asyncio.Lock()
 
-    async def _register(self, *, user_id: int, prepared: PreparedDownload) -> RegistrationResult:
+    async def preferences(self, user_id: int) -> DownloadPreferences:
+        async with self.uow_factory() as uow:
+            return await self.repository_factory(uow).get_preferences(user_id)
+
+    async def update_preferences(
+        self, user_id: int, preferences: DownloadPreferences
+    ) -> DownloadPreferences:
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).set_preferences(
+                user_id, preferences, self.clock_ms()
+            )
+        return preferences
+
+    async def _register(
+        self,
+        *,
+        user_id: int,
+        prepared: PreparedDownload,
+        pause_for_selection: bool = False,
+        inherited_display_name: str | None = None,
+        exclude_task_id: int | None = None,
+    ) -> RegistrationResult:
+        if inherited_display_name is not None:
+            prepared = replace(prepared, display_name=inherited_display_name)
+        if pause_for_selection:
+            info_hash = (prepared.display_uri or "").removeprefix("torrent:")
+            pending_key = pending_selection_resource_key(info_hash, user_id)
+            prepared = replace(
+                prepared, resource_key=pending_key, lookup_keys=(pending_key,)
+            )
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
@@ -398,7 +447,9 @@ class DownloadCommandService:
                 return RegistrationResult(
                     existing_task.id, existing_task.attempt_id, existing_task.gid, decision.outcome, False
                 )
-            occupied_names = await repository.list_occupied_display_names(user_id)
+            occupied_names = await repository.list_occupied_display_names(
+                user_id, exclude_task_id=exclude_task_id
+            )
             if decision.outcome is RegistrationOutcome.ATTACHED_COMPLETED:
                 completed_attempt = cast(AttemptRecord, completed)
                 content_id = cast(int, completed_attempt.completed_content_id)
@@ -528,9 +579,13 @@ class DownloadCommandService:
                 total_length=prepared.total_bytes,
                 physical_reserved_bytes=reserved,
                 error_code=(
-                    METADATA_ADMISSION_PAUSED
-                    if prepared.kind == "magnet"
-                    else ADMISSION_PAUSED
+                    SELECTION_PAUSED
+                    if pause_for_selection
+                    else (
+                        METADATA_ADMISSION_PAUSED
+                        if prepared.kind == "magnet"
+                        else ADMISSION_PAUSED
+                    )
                 ),
             )
             gid = self.planned_gid(attempt_id)
@@ -664,15 +719,23 @@ class DownloadCommandService:
         selected_file_indexes: list[int] | None,
         allow_rename: bool = True,
         submit: bool = True,
+        check_rate_limit: bool = True,
+        pause_for_selection: bool = False,
+        inherited_display_name: str | None = None,
+        exclude_task_id: int | None = None,
     ) -> DownloadWriteResult:
         """`submit=False` 的语义见 `create_uris`。"""
-        self.rate_limiter.check_create_torrent(user_id=user_id)
+        if check_rate_limit:
+            self.rate_limiter.check_create_torrent(user_id=user_id)
         metadata = await parse_torrent_offload(payload_base64, selected_file_indexes)
         lock = self.submission_lock if submit else nullcontext()
         async with lock:
             registered = await self._register(
                 user_id=user_id,
                 prepared=prepare_torrent_download(metadata, allow_rename=allow_rename),
+                pause_for_selection=pause_for_selection,
+                inherited_display_name=inherited_display_name,
+                exclude_task_id=exclude_task_id,
             )
             result = DownloadWriteResult(
                 accepted=True,
@@ -695,6 +758,11 @@ class DownloadCommandService:
             record = await repository.get_task(user_id=user_id, task_id=task_id)
             require_retryable(effective_task_status(record.subscription_status, record.attempt_status))
             source = await repository.get_source_for_attempt(record.attempt_id)
+        requires_selection = (
+            await self.follow.retry_requires_selection(task_id)
+            if self.follow is not None
+            else False
+        )
         # 重试以当前任务名为本用户请求名，并注入本次调用策略（D1/D7）。
         prepared = replace(
             await _from_source(source),
@@ -706,7 +774,11 @@ class DownloadCommandService:
             # 升级前的 HTTP 来源：重提前预检并改写共享来源的载荷，否则 aria2 直连拿不到预检后的最终地址。
             prepared = await self._preflight_legacy_http(source, prepared)
         async with self.submission_lock:
-            registered = await self._register(user_id=user_id, prepared=prepared)
+            registered = await self._register(
+                user_id=user_id,
+                prepared=prepared,
+                pause_for_selection=requires_selection,
+            )
             result = DownloadWriteResult(
                 accepted=True,
                 task_id=registered.task_id,
@@ -716,7 +788,13 @@ class DownloadCommandService:
             if registered.should_submit:
                 pending = {registered.attempt_id: result}
                 await self._submit_locked(pending)
-                return pending[registered.attempt_id]
+                result = pending[registered.attempt_id]
+            if self.follow is not None:
+                await self.follow.on_task_retried(
+                    old_task_id=task_id,
+                    new_task_id=registered.task_id,
+                    requires_selection=requires_selection,
+                )
             return result
 
     async def _preflight_legacy_http(
@@ -766,6 +844,10 @@ class DownloadCommandService:
                         message=str(error),
                     )
                     continue
+                if self.follow is not None:
+                    await self.follow.on_task_cancelled(
+                        user_id=user_id, task_id=task_id
+                    )
                 if cancellation.stop_attempt:
                     pending_stops.append((index, cancellation))
                 else:

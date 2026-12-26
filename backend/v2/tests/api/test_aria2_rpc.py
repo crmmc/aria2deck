@@ -245,6 +245,7 @@ def test_completed_single_file_is_projected_after_observation_is_empty(
             completed_bytes=577,
             selected=True,
             relpath="completed.bin",
+            index=1,
         ),
     )
 
@@ -306,9 +307,9 @@ def test_completed_directory_projects_sorted_real_files_and_safe_rpc_basenames(
         raise RuntimeError("TestClient portal 未启动")
     projection = rpc_client.portal.call(load_projection)
     assert projection.files == (
-        ObservedFile("folder/a-first.bin", 4, 4, True, "folder/a-first.bin"),
-        ObservedFile("folder/nested/b.bin", 2, 2, True, "folder/nested/b.bin"),
-        ObservedFile("z-last.bin", 5, 5, True, "z-last.bin"),
+        ObservedFile("folder/a-first.bin", 4, 4, True, "folder/a-first.bin", 1),
+        ObservedFile("folder/nested/b.bin", 2, 2, True, "folder/nested/b.bin", 2),
+        ObservedFile("z-last.bin", 5, 5, True, "z-last.bin", 3),
     )
 
 
@@ -333,6 +334,7 @@ def test_completed_files_prefer_nonempty_live_observation(
                     completed_bytes=300,
                     selected=False,
                     relpath="live/current.bin",
+                    index=1,
                 ),
             ),
         )
