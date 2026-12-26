@@ -257,10 +257,13 @@ def test_infrastructure_does_not_import_outer_layers_or_use_case_services() -> N
 
 
 def test_standalone_verification_starts_aria2_and_sets_internal_base_url() -> None:
-    script = (BACKEND_ROOT.parents[1] / "scripts" / "verify-v2-standalone.sh").read_text(
-        encoding="utf-8"
-    )
-    assert "aria2/start.sh" in script
-    assert "aria2.getVersion" in script
-    assert "ARIA2DECK_ARIA2_RPC_URL" in script
-    assert "ARIA2DECK_INTERNAL_BASE_URL" in script
+    # B2 后独立验收改为 Compose 完整部署：aria2 与网关的内部地址由 docker-compose.yml 配置，
+    # 脚本只负责起停与清理，不再直接调用 aria2/start.sh 或设置环境变量。
+    repo_root = BACKEND_ROOT.parents[1]
+    script = (repo_root / "scripts" / "verify-v2-standalone.sh").read_text(encoding="utf-8")
+    compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "docker compose -p" in script
+    assert "COMPOSE_PROJECT_NAME" in script
+    assert "down -v" in script
+    assert "http://aria2:6800/jsonrpc" in compose
+    assert "ARIA2DECK_INTERNAL_BASE_URL=http://gateway:8001" in compose
