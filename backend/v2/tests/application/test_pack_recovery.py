@@ -400,7 +400,7 @@ async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.PENDING
     assert job.retry_count == 1
-    assert job.prepared == prepared, "暂态重排本身保留登记，但无归属物理输出必须按 ownership 回收"
+    assert job.prepared is None, "part 已删：登记随重排同事务清空，一次失败只计一次"
     canonical = root / "objects" / f"file-{prepared.digest}"
     assert not canonical.exists(), "complete 失败后不得留下本次新建且无内容对象的 canonical"
     assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
@@ -408,14 +408,9 @@ async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp
     clock.advance(RETRY_DELAYS[0])
     await dispatcher.step_once()
     job = await get_job(database, pack_id)
-    assert job.status is PackStatus.PENDING and job.retry_count == 2
-    assert job.prepared is None, "part 与 canonical 均缺失后清登记，下一轮重新压缩"
-    assert writer.calls == [], "双缺失恢复先重排，不直接写新归档"
-
-    clock.advance(RETRY_DELAYS[1])
-    await dispatcher.step_once()
-    assert (await get_job(database, pack_id)).status is PackStatus.DONE
-    assert len(writer.calls) == 1, "无可用 part/canonical 时才重新压缩一次"
+    assert job.status is PackStatus.DONE
+    assert job.retry_count == 1, "下一轮直接重新压缩完成，不再因双缺失多排一次"
+    assert len(writer.calls) == 1, "恢复安装失败一次、下一轮重压一次"
 
 
 async def test_recovery_completion_failure_reclaims_the_canonical_created_by_this_attempt(

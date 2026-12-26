@@ -76,6 +76,7 @@ def make_control(
         quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
         stop_writer=writer_control.stop_and_wait,
         clear_writer=writer_control.clear,
+        cancel_unsettled=writer_control.cancel_unsettled,
         prepared_store=store,
         clock_ms=clock,
         lease_owner=OWNER_LEASE[0],
@@ -441,6 +442,112 @@ async def test_v42_cancel_settles_when_the_quota_reservation_is_under_recorded(
     assert "配额账目已损坏" in caplog.text
 
 
+@pytest.mark.parametrize("entry", ["api", "dispatcher"])
+async def test_cancel_rebuilds_a_missing_quota_account(tmp_path: Path, entry: str) -> None:
+    """B10：账目行缺失时先按权威口径 rebuild 再释放，API 取消与调度器接管两条入口都收敛。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("DELETE FROM quota_accounts WHERE user_id = :id"), {"id": user_id}
+        )
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+
+    if entry == "api":
+        await make_control(database, clock, store, control).cancel(user_id, pack_id)
+    else:
+        await control.stop_and_wait(pack_id)  # 取消请求早于 claim。
+        await make_dispatcher(database, clock, store, control=control).step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.CANCELLED
+    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(user_id)
+    assert quota == rebuilt == Quota(100 * 1024 * 1024, 10, 0), "账目由 rebuild 重建且无预留"
+    assert control.allows_resume(pack_id) is True
+
+
+async def test_cancel_rolls_back_when_mark_cancelled_does_not_land(tmp_path: Path) -> None:
+    """B10：终态 UPDATE 未命中时预留释放随事务回滚，控制记录保留待重试，不发帧。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    frozen = await get_job(database, pack_id)
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text(
+                "CREATE TRIGGER test_ignore_cancel BEFORE UPDATE OF status ON pack_jobs "
+                "WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(IGNORE); END"
+            )
+        )
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+    events = RecordingEvents()
+
+    with pytest.raises(DomainError) as caught:
+        await make_control(database, clock, store, control, events=events).cancel(user_id, pack_id)
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PENDING and job.reserved_bytes == frozen.reserved_bytes
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert quota.reserved_bytes == frozen.reserved_bytes, "预留释放必须随终态一起回滚"
+    assert control.allows_resume(pack_id) is False, "取消请求保留待重试"
+    assert events.frames == []
+
+
+async def test_stale_cancel_takeover_does_not_touch_a_reused_pack_id(tmp_path: Path) -> None:
+    """B10：账户清理清掉控制记录后，同 ID 的新任务不被迟到的调度器结算触碰。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    old_user = await create_pack_user(database, "old")
+    new_user = await create_pack_user(database, "new")
+    _, old_source = await seed_pack_file(database, root, old_user, 1, payload=b"a" * 10)
+    _, new_source = await seed_pack_file(database, root, new_user, 2, payload=b"b" * 20)
+    store = DownloadContentStore(root)
+    control = PackWriterControl(stop_timeout_seconds=1.0)
+    lock = asyncio.Lock()
+    service = make_control(database, clock, store, control, lock=lock)
+    old_id = await create_pack(
+        database, clock, store, old_user, [old_source], output_name="old.zip"
+    )
+    await control.stop_and_wait(old_id)  # 取消请求黏住，结算尚未发生。
+    cleanup = PackUserCleanup(
+        uow_factory=lambda: SQLiteUnitOfWork(database),
+        repository_factory=lambda uow: PackRepository(uow.connection),
+        control=control,
+        prepared_store=store,
+        clock_ms=clock,
+        lock=lock,
+    )
+    await cleanup.cleanup_user(old_user)
+
+    new_id = await create_pack(
+        database, clock, store, new_user, [new_source], output_name="new.zip"
+    )
+    assert new_id == old_id, "SQLite 复用同一 rowid"
+    new_part = root / "packs" / f"prepared-{new_id}.part"
+    new_part.parent.mkdir(parents=True, exist_ok=True)
+    new_part.write_bytes(b"new part")
+    frozen = await get_job(database, new_id)
+
+    await service.settle_stopped(new_id)
+
+    reused = await get_job(database, new_id)
+    assert reused.owner_id == new_user
+    assert reused.status is PackStatus.PENDING and reused.reserved_bytes == frozen.reserved_bytes
+    assert new_part.read_bytes() == b"new part", "不得删除复用 ID 新任务的 part"
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(new_user)
+    assert quota.reserved_bytes == frozen.reserved_bytes
+
+
 async def test_cancel_after_completion_clears_stale_writer_state(tmp_path: Path) -> None:
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
@@ -488,6 +595,7 @@ async def test_cancel_does_not_swallow_unexpected_quota_errors(tmp_path: Path) -
         quota_repository_factory=lambda uow: ExplodingQuotaRepository(uow.connection),
         stop_writer=control.stop_and_wait,
         clear_writer=control.clear,
+        cancel_unsettled=control.cancel_unsettled,
         prepared_store=store,
         clock_ms=clock,
         lease_owner=OWNER_LEASE[0],
