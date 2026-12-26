@@ -273,11 +273,13 @@ export function TasksPage() {
   const targetTask = targetTaskId === null
     ? undefined
     : tasks.find((task) => task.id === targetTaskId);
+  // 依赖写稳定标量：WS 帧逐帧换新任务对象，不能让它们重新拉回滚动。
+  const targetTaskVisible = targetTaskId !== null && filteredTasks.some((task) => task.id === targetTaskId);
 
   useEffect(() => {
-    if (targetTask === undefined) return;
-    document.getElementById(`task-${targetTask.id}`)?.scrollIntoView?.({ block: "center" });
-  }, [targetTask]);
+    if (targetTaskId === null || !targetTaskVisible) return;
+    document.getElementById(`task-${targetTaskId}`)?.scrollIntoView?.({ block: "center" });
+  }, [targetTaskId, targetTaskVisible]);
 
   const createTask = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
