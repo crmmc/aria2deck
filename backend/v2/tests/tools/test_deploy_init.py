@@ -343,12 +343,15 @@ def test_inaccessible_data_directory_delivers_password_in_container(
         return Mock(stdout=password)
 
     monkeypatch.setattr(subprocess, "run", run)
-    if delivered:
-        compose.main("up", [])
-    else:
-        with pytest.raises(SystemExit, match="不匹配"):
+    try:
+        if delivered:
             compose.main("up", [])
-    compose.PENDING.parent.chmod(0o700)
+        else:
+            with pytest.raises(SystemExit, match="不匹配"):
+                compose.main("up", [])
+    finally:
+        # 用例失败时也恢复权限，否则 pytest 清不掉临时目录
+        compose.PENDING.parent.chmod(0o700)
     output = capsys.readouterr().out
     assert (password in output) is delivered
     assert any("rm" in c for c in commands) is delivered
