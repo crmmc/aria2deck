@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlalchemy.sql import Select
+from sqlalchemy.sql import ColumnElement, Select
 
 from ....application.shares.models import ShareMemberView, ShareRecord
 from ....domain.errors import DomainError, ErrorCode
@@ -18,6 +18,53 @@ from ....domain.shares import (
     share_status,
 )
 from ..schema import content_objects, share_links, share_members, user_files
+
+
+def _status_expression(now_ms: int) -> ColumnElement[str]:
+    """`domain.shares.share_status` 的 SQL 等价实现，优先级相同：不可用 → 已撤销 → 已过期 → 已用尽。
+
+    不可用按 B5 语义：引用行消失或内容不是 `active`（不只 pending_delete）；文件组看是否有
+    活跃成员。`IS NOT` 对 NULL 的处理让外连接落空的一侧也算不可用。差分测试对比它与领域函数。
+    """
+    group_unavailable = not_(
+        select(share_members.c.member_id)
+        .select_from(share_members.join(user_files).join(content_objects))
+        .where(share_members.c.share_id == share_links.c.id)
+        .where(user_files.c.user_id == share_links.c.owner_id)
+        .where(content_objects.c.kind == "file", content_objects.c.deletion_state == "active")
+        .correlate(share_links)
+        .exists()
+    )
+    file_unavailable = or_(
+        user_files.c.id.is_(None), content_objects.c.deletion_state.is_not("active")
+    )
+    return case(
+        (
+            case((share_links.c.file_kind == "group", group_unavailable), else_=file_unavailable),
+            ShareStatus.UNAVAILABLE.value,
+        ),
+        (share_links.c.revoked_at_ms.is_not(None), ShareStatus.REVOKED.value),
+        (
+            and_(
+                share_links.c.expires_at_ms.is_not(None),
+                share_links.c.expires_at_ms <= now_ms,
+            ),
+            ShareStatus.EXPIRED.value,
+        ),
+        (
+            and_(
+                share_links.c.max_downloads.is_not(None),
+                share_links.c.download_count >= share_links.c.max_downloads,
+            ),
+            ShareStatus.EXHAUSTED.value,
+        ),
+        else_=ShareStatus.ACTIVE.value,
+    )
+
+
+def _literal_substring(needle: str) -> ColumnElement[bool]:
+    """关键词字面子串匹配：casefold 与 Python 同语义，`%` 与 `_` 不是通配符。"""
+    return func.instr(func.casefold(share_links.c.file_name), needle) > 0
 
 
 class ShareRepository:
@@ -227,20 +274,41 @@ class ShareRepository:
         offset: int = 0,
         limit: int | None = None,
     ) -> tuple[list[ShareRecord], int]:
-        """Owner listing with status/search filter; mapping happens only through share_status."""
-        records = await self.list_shares(owner_id)
-        if term:
-            needle = term.strip().casefold()
-            records = [record for record in records if needle in record.file_name.casefold()]
+        """Owner listing with every filter pushed into SQL.
+
+        total 与分页共用同一组谓词；先按 id 筛出当页，再只为这一页构造关联子查询与 ShareRecord，
+        所以标量子查询的成本只随页大小增长，不随分享总数增长。
+        """
+        filters: list[ColumnElement[bool]] = [share_links.c.owner_id == owner_id]
+        needle = (term or "").strip().casefold()
+        if needle:
+            filters.append(_literal_substring(needle))
         if status is not None:
-            records = [
-                record
-                for record in records
-                if share_status(record.as_domain(), now_ms) is status
-            ]
-        total = len(records)
-        window = records[offset : offset + limit] if limit is not None else records[offset:]
-        return window, total
+            filters.append(_status_expression(now_ms) == status.value)
+        sources = (
+            share_links.outerjoin(user_files, user_files.c.id == share_links.c.user_file_id)
+            .outerjoin(content_objects, content_objects.c.id == user_files.c.content_id)
+        )
+        total = int(
+            (
+                await self.connection.execute(
+                    select(func.count()).select_from(sources).where(*filters)
+                )
+            ).scalar_one()
+        )
+        offset = min(offset, total)
+        page_query = (
+            select(share_links.c.id).select_from(sources).where(*filters).order_by(share_links.c.id)
+        )
+        if limit is not None:
+            page_query = page_query.limit(limit)
+        page_ids = (await self.connection.execute(page_query.offset(offset))).scalars().all()
+        if not page_ids:
+            return [], total
+        rows = await self.connection.execute(
+            self._shares().where(share_links.c.id.in_(page_ids)).order_by(share_links.c.id)
+        )
+        return [self._record(row) for row in rows], total
 
     async def find_share_by_code(self, code: str) -> ShareRecord | None:
         row = (await self.connection.execute(self._shares().where(share_links.c.code == code))).first()
