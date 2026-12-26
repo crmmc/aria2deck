@@ -2496,7 +2496,9 @@ async def test_publish_failure_does_not_change_the_terminal_state(tmp_path: Path
     assert job.status is PackStatus.DONE
     assert job.output_content_id is not None
     assert job.error_code is None
-    displaced = await create_pack(database, clock, store, user_id, [first], output_name="fail.zip")
+    # 多带一个来源让签名不同于已完成任务：B8 不再允许同用户对同来源再建活动任务。
+    _, second = await seed_pack_file(database, root, user_id, 2, payload=b"y" * 25)
+    displaced = await create_pack(database, clock, store, user_id, [first, second], output_name="fail.zip")
     async with SQLiteUnitOfWork(database) as uow:
         await ContentRepository(uow.connection).rename_user_file(
             user_id=user_id, file_id=first, new_name="renamed.bin"

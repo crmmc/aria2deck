@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 
+from aria2deck.application.packs.models import ReusablePackOutput
 from aria2deck.domain import packs as pack_domain
 from aria2deck.domain.content import ContentDeletionState
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -984,3 +986,224 @@ async def test_claim_next_pending_picks_the_oldest_due_id(database) -> None:
             )
         # 全部到期：id 最小者胜出，哪怕它不是最先到期的。
         assert await repo.claim_next_pending(now_ms=1_000) == job_ids[0]
+
+
+# ---------- B8：签名查找与完成后挂接 ----------
+
+SIGNATURE_A = "a" * 64
+SIGNATURE_B = "b" * 64
+
+
+async def _seed_done_job(
+    database: SQLiteDatabase, owner: int, *, signature: str | None, output_name: str = "out.zip"
+) -> tuple[int, int]:
+    """造一条带输出的 DONE 记录：输出内容对象真实存在，供挂接查找命中。
+
+    产物摘要取输出名的 SHA-256：同一次测试里的输出名各异，产物身份互不相同。
+    """
+    digest = hashlib.sha256(output_name.encode()).hexdigest()
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        output_id = await content.create_object(
+            kind="file", digest=digest, size=8, storage_path=f"objects/file-{digest}", now_ms=1
+        )
+        repo = PackRepository(uow.connection)
+        pack_id = await repo.create_job(
+            owner_id=owner, output_name=output_name, pack_format="zip", source_size=8,
+            reserved_bytes=8, physical_reserved_bytes=8, delete_source=False, now_ms=1,
+            signature=signature,
+        )
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'done', step_progress = 100, output_content_id = :out, "
+                 "reserved_bytes = 0, physical_reserved_bytes = 0, finished_at_ms = 2 WHERE id = :id"),
+            {"out": output_id, "id": pack_id},
+        )
+    return pack_id, output_id
+
+
+async def test_find_active_job_id_by_signature_matches_only_live_jobs_of_the_owner(
+    database,
+) -> None:
+    owner = await _seed_user(database)
+    other = await _seed_user(database, "other")
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+
+        async def job(user: int, signature: str | None, name: str) -> int:
+            return await repo.create_job(
+                owner_id=user, output_name=name, pack_format="zip", source_size=1,
+                reserved_bytes=1, physical_reserved_bytes=1, delete_source=False, now_ms=1,
+                signature=signature,
+            )
+
+        pending = await job(owner, SIGNATURE_A, "pending.zip")
+        packing = await job(owner, SIGNATURE_A, "packing.zip")
+        failed = await job(owner, SIGNATURE_A, "failed.zip")
+        cancelled = await job(owner, SIGNATURE_A, "cancelled.zip")
+        unsigned = await job(owner, None, "legacy.zip")
+        foreign = await job(other, SIGNATURE_A, "foreign.zip")
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'packing' WHERE id = :id"), {"id": packing}
+        )
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'failed' WHERE id = :failed"),
+            {"failed": failed},
+        )
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'cancelled' WHERE id = :cancelled"),
+            {"cancelled": cancelled},
+        )
+
+        assert await repo.find_active_job_id_by_signature(owner_id=owner, signature=SIGNATURE_A) == pending
+        assert await repo.find_active_job_id_by_signature(owner_id=other, signature=SIGNATURE_A) == foreign
+        assert await repo.find_active_job_id_by_signature(owner_id=owner, signature=SIGNATURE_B) is None
+        await uow.connection.execute(text("UPDATE pack_jobs SET status = 'cancelled' WHERE id = :id"), {"id": pending})
+        assert await repo.find_active_job_id_by_signature(owner_id=owner, signature=SIGNATURE_A) == packing
+        # 旧记录没有签名：不猜测、不挂接。
+        assert (await repo.get_job(unsigned)).signature is None
+        assert (await repo.get_job(packing)).signature == SIGNATURE_A
+
+
+async def test_find_reusable_output_skips_retired_outputs_and_unsigned_jobs(database) -> None:
+    owner = await _seed_user(database)
+    _, retired_output = await _seed_done_job(database, owner, signature=SIGNATURE_A, output_name="retired.zip")
+    _, active_output = await _seed_done_job(database, owner, signature=SIGNATURE_A, output_name="active.zip")
+    await _seed_done_job(database, owner, signature=None, output_name="legacy.zip")
+    await _seed_done_job(database, owner, signature=SIGNATURE_B, output_name="other.zip")
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+        assert await ContentRepository(uow.connection).claim_orphan_delete(
+            retired_output, now_ms=3, lease_owner="t", lease_ttl_ms=1
+        ), "第一个输出的引用要先删掉才能标记删除"
+
+        assert await repo.find_reusable_output(SIGNATURE_A) == ReusablePackOutput(active_output, 8)
+        assert await repo.find_reusable_output(SIGNATURE_B) is not None
+        assert await repo.find_reusable_output("") is None
+        assert await repo.find_active_job_id_by_signature(owner_id=owner, signature=SIGNATURE_A) is None, "DONE 不算活跃"
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'failed' WHERE output_content_id = :out"),
+            {"out": active_output},
+        )
+        assert await repo.find_reusable_output(SIGNATURE_A) is None
+
+
+async def test_attach_completed_job_shapes_the_record_sources_reference_and_quota(database) -> None:
+    owner = await _seed_user(database)
+    other = await _seed_user(database, "other")
+    _, source_file = await _seed_file(database, owner, 1, size=10)
+    _, taken_file = await _seed_file(database, other, 2, size=3)
+    _, output_id = await _seed_done_job(database, owner, signature=SIGNATURE_A, output_name="first.zip")
+    snapshot = PackSourceSnapshot(source_file, 1, "file:" + f"{1:064x}", "src-1", 5, 10)
+    foreign_snapshot = PackSourceSnapshot(taken_file, 2, "file:" + f"{2:064x}", "src-2", 5, 3)
+
+    async def attach(user: int, name: str, *, delete_source: bool, sources: list[PackSourceSnapshot], now_ms: int) -> int:
+        async with SQLiteUnitOfWork(database) as uow:
+            return await PackRepository(uow.connection).attach_completed_job(
+                owner_id=user, output_name=name, pack_format="zip", signature=SIGNATURE_A,
+                delete_source=delete_source, source_size=sum(s.size for s in sources), sources=sources,
+                output=ReusablePackOutput(output_id, 8), now_ms=now_ms,
+            )
+
+    attached = await attach(owner, "again.zip", delete_source=True, sources=[snapshot], now_ms=10)
+    async with SQLiteUnitOfWork(database) as uow:
+        job = await PackRepository(uow.connection).get_job(attached)
+        sources = await PackRepository(uow.connection).list_sources(attached)
+        quota = await QuotaRepository(uow.connection).get(owner)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(owner)
+        output_names = (
+            await uow.connection.execute(
+                text("SELECT display_name FROM user_files WHERE user_id = :u AND content_id = :c"),
+                {"u": owner, "c": output_id},
+            )
+        ).scalars().all()
+    assert (job.status, job.step, job.step_progress, job.finished_at_ms) == (PackStatus.DONE, None, 100, 10)
+    assert (job.reserved_bytes, job.physical_reserved_bytes, job.output_content_id) == (0, 0, output_id)
+    assert (job.cleanup_pending, job.delete_source, job.signature, job.output_name) == (True, True, SIGNATURE_A, "again.zip")
+    assert [(s.snapshot, s.cleanup_status) for s in sources] == [(snapshot, "pending")]
+    assert output_names == ["again.zip"], "请求者此前不拥有输出：按本次请求名建立引用"
+    assert quota == rebuilt == Quota(10_000, 18, 0), "来源 10 + 本次挂接的输出 8"
+
+    # 已拥有同内容：不新建引用、不重复计费；记录里的输出名仍是本次请求名。
+    again = await attach(owner, "third.zip", delete_source=False, sources=[snapshot], now_ms=11)
+    async with SQLiteUnitOfWork(database) as uow:
+        job = await PackRepository(uow.connection).get_job(again)
+        quota = await QuotaRepository(uow.connection).get(owner)
+        output_names = (
+            await uow.connection.execute(
+                text("SELECT display_name FROM user_files WHERE user_id = :u AND content_id = :c"),
+                {"u": owner, "c": output_id},
+            )
+        ).scalars().all()
+    assert (job.output_name, job.cleanup_pending) == ("third.zip", False)
+    assert output_names == ["again.zip"]
+    assert quota == Quota(10_000, 18, 0)
+
+    # 另一个用户：独立的引用、输出名与配额；delete_source 按自己的记录决定。
+    foreign = await attach(other, "theirs.zip", delete_source=False, sources=[foreign_snapshot], now_ms=12)
+    async with SQLiteUnitOfWork(database) as uow:
+        job = await PackRepository(uow.connection).get_job(foreign)
+        quota = await QuotaRepository(uow.connection).get(other)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(other)
+        foreign_sources = await PackRepository(uow.connection).list_sources(foreign)
+    assert (job.cleanup_pending, job.delete_source, job.owner_id) == (False, False, other)
+    assert [source.cleanup_status for source in foreign_sources] == ["kept"], (
+        "不删源的挂接与 complete_job 一致：来源不得停在 pending 永久占用文件删除"
+    )
+    assert quota == rebuilt == Quota(10_000, 11, 0), "自己的来源 3 + 本次挂接的输出 8"
+
+    # 请求者已有同名文件且尚未拥有该内容：按现有输出名规则在挂接事务内失败，不留半条记录。
+    third = await _seed_user(database, "third")
+    _, third_source = await _seed_file(database, third, 3, size=4)
+    with pytest.raises(DomainError) as caught:
+        await attach(
+            third, "src-3", delete_source=False,
+            sources=[PackSourceSnapshot(third_source, 3, "file:" + f"{3:064x}", "src-3", 5, 4)],
+            now_ms=13,
+        )
+    assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+    async with SQLiteUnitOfWork(database) as uow:
+        count = (await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))).scalar_one()
+        quota = await QuotaRepository(uow.connection).get(third)
+    assert count == 4, "冲突的挂接整体回滚：首条 DONE、两次本人挂接、一次他人挂接"
+    assert quota == Quota(10_000, 4, 0)
+
+
+async def test_attach_completed_job_requires_quota_headroom(database) -> None:
+    owner = await _seed_user(database, quota=12)
+    _, source_file = await _seed_file(database, owner, 1, size=10)
+    _, output_id = await _seed_done_job(database, owner, signature=SIGNATURE_A)
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(text("DELETE FROM user_files WHERE content_id = :c"), {"c": output_id})
+        await QuotaRepository(uow.connection).rebuild(owner)
+    async with SQLiteUnitOfWork(database) as uow:
+        with pytest.raises(DomainError) as caught:
+            await PackRepository(uow.connection).attach_completed_job(
+                owner_id=owner, output_name="tight.zip", pack_format="zip", signature=SIGNATURE_A,
+                delete_source=False, source_size=10,
+                sources=[PackSourceSnapshot(source_file, 1, "file:" + f"{1:064x}", "src-1", 5, 10)],
+                output=ReusablePackOutput(output_id, 8), now_ms=10,
+            )
+        assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
+        count = (await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))).scalar_one()
+    assert count == 1, "配额不足时整体回滚，不留半条记录"
+
+
+async def test_signature_lookups_use_the_signature_index(database: SQLiteDatabase) -> None:
+    """两条签名查找都走 `ix_pack_jobs_signature`，不整表扫描。"""
+    owner = await _seed_user(database)
+    await _seed_done_job(database, owner, signature=SIGNATURE_A)
+    await _seed_scaled_pack_jobs(database, packing=False)
+
+    async def lookups() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            repo = PackRepository(uow.connection)
+            await repo.find_active_job_id_by_signature(owner_id=owner, signature=SIGNATURE_A)
+            await repo.find_reusable_output(SIGNATURE_A)
+
+    statements = matching(await capture(database, lookups), "pack_jobs")
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+    assert len(plans) == 2, [plan[0] for plan in plans]
+    for plan in plans:
+        assert any("ix_pack_jobs_signature" in line for line in plan), plan
+        assert full_scans(plan) == [], plan

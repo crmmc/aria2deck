@@ -24,6 +24,7 @@ from ....application.packs.models import (
     PackAdmissionSource,
     PackJobRecord,
     PackSourceRecord,
+    ReusablePackOutput,
 )
 from ....domain.content import (
     ContentDeletionState,
@@ -107,6 +108,7 @@ class PackRepository:
         physical_reserved_bytes: int,
         delete_source: bool,
         now_ms: int,
+        signature: str | None = None,
     ) -> int:
         name = validate_display_name(output_name)
         if min(source_size, reserved_bytes, physical_reserved_bytes) < 0:
@@ -129,6 +131,7 @@ class PackRepository:
                 reserved_bytes=reserved_bytes,
                 physical_reserved_bytes=physical_reserved_bytes,
                 delete_source=delete_source,
+                signature=signature,
                 created_at_ms=now_ms,
                 updated_at_ms=now_ms,
             )
@@ -162,6 +165,7 @@ class PackRepository:
                 None if row.output_content_id is None else int(row.output_content_id)
             ),
             output_content_key=row.content_key,
+            signature=row.signature,
             created_at_ms=int(row.created_at_ms),
             updated_at_ms=int(row.updated_at_ms),
             finished_at_ms=None if row.finished_at_ms is None else int(row.finished_at_ms),
@@ -257,6 +261,99 @@ class PackRepository:
             )
             for row in rows
         ]
+
+    async def find_active_job_id_by_signature(
+        self, *, owner_id: int, signature: str
+    ) -> int | None:
+        """同用户同签名且仍在排队或执行的任务：重复提交直接返回它，不新建任务。"""
+        value = (
+            await self.connection.execute(
+                select(pack_jobs.c.id)
+                .where(pack_jobs.c.owner_id == owner_id)
+                .where(pack_jobs.c.signature == signature)
+                .where(pack_jobs.c.status.in_([PackStatus.PENDING, PackStatus.PACKING]))
+                .order_by(pack_jobs.c.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return None if value is None else int(value)
+
+    async def find_reusable_output(self, signature: str) -> ReusablePackOutput | None:
+        """同签名 DONE 任务中输出仍为 ACTIVE 的最早产物；待删除输出不承接新引用（B5）。"""
+        row = (
+            await self.connection.execute(
+                select(pack_jobs.c.output_content_id, content_objects.c.size)
+                .select_from(
+                    pack_jobs.join(
+                        content_objects,
+                        content_objects.c.id == pack_jobs.c.output_content_id,
+                    )
+                )
+                .where(pack_jobs.c.signature == signature)
+                .where(pack_jobs.c.status == PackStatus.DONE)
+                .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
+                .order_by(pack_jobs.c.id)
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            return None
+        return ReusablePackOutput(content_id=int(row.output_content_id), size=int(row.size))
+
+    async def attach_completed_job(
+        self,
+        *,
+        owner_id: int,
+        output_name: str,
+        pack_format: str,
+        signature: str,
+        delete_source: bool,
+        source_size: int,
+        sources: list[PackSourceSnapshot],
+        output: ReusablePackOutput,
+        now_ms: int,
+    ) -> int:
+        """为请求者新建一条 DONE 记录挂接既有产物：不压缩、不预留，配额按本次引用结算。"""
+        name = validate_display_name(output_name)
+        content = ContentRepository(self.connection)
+        already_owned = (
+            await content.find_user_file(user_id=owner_id, content_id=output.content_id) is not None
+        )
+        if not already_owned:
+            await content.add_user_file(
+                user_id=owner_id, content_id=output.content_id, display_name=name, now_ms=now_ms
+            )
+        await QuotaRepository(self.connection).complete_download(
+            owner_id, 0, content_size=output.size, already_owned=already_owned
+        )
+        pack_id = int(
+            (
+                await self.connection.execute(
+                    pack_jobs.insert().values(
+                        owner_id=owner_id,
+                        status=PackStatus.DONE,
+                        step_progress=100,
+                        pack_format=pack_format,
+                        output_name=name,
+                        source_size=source_size,
+                        reserved_bytes=0,
+                        physical_reserved_bytes=0,
+                        output_content_id=output.content_id,
+                        delete_source=delete_source,
+                        cleanup_pending=delete_source,
+                        signature=signature,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                        finished_at_ms=now_ms,
+                    )
+                )
+            ).inserted_primary_key[0]
+        )
+        for snapshot in sources:
+            await self.add_source(pack_id, snapshot)
+        if not delete_source:
+            await self.mark_sources_kept(pack_id)
+        return pack_id
 
     async def list_content_summaries(
         self, *, content_ids: list[int]

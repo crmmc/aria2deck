@@ -65,6 +65,8 @@ _SCHEMA_META = "schema_meta"
 _SCHEMA_MINOR_COLUMN = "schema_minor"
 _APP_SETTINGS = "app_settings"
 _PACK_COMPRESSION_THREADS_COLUMN = "pack_compression_threads"
+_PACK_JOBS_SIGNATURE_COLUMN = "signature"
+_PACK_JOBS_SIGNATURE_INDEX = "ix_pack_jobs_signature"
 # zlib 的 deflate 等级上限：旧契约允许 zip 存到 22，升级时钳到这个值。
 _MAX_ZIP_COMPRESSION_LEVEL = 9
 _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
@@ -272,6 +274,21 @@ async def _revoke_legacy_password_shares(connection: AsyncConnection) -> None:
     )
 
 
+async def _add_pack_signature_column(connection: AsyncConnection) -> None:
+    if not await _column_exists(connection, "pack_jobs", _PACK_JOBS_SIGNATURE_COLUMN):
+        # 可空列无 DEFAULT，追加在表尾；DDL 文本与 CreateTable 渲染一致，结构校验才能通过。
+        await _execute(
+            connection,
+            f"为 pack_jobs 增加 {_PACK_JOBS_SIGNATURE_COLUMN} 列",
+            "ALTER TABLE pack_jobs ADD COLUMN signature TEXT",
+        )
+    await _execute(
+        connection,
+        f"创建打包签名索引 {_PACK_JOBS_SIGNATURE_INDEX}",
+        index_statement_if_not_exists(_PACK_JOBS_SIGNATURE_INDEX),
+    )
+
+
 async def _rebuild_content_objects_active_key(connection: AsyncConnection) -> None:
     """把表级 `UNIQUE(content_key)` 换成只约束 ACTIVE 行的部分唯一索引。
 
@@ -320,6 +337,7 @@ STEPS: tuple[Step, ...] = (
         _rebuild_content_objects_active_key,
         rebuilds_referenced_table=True,
     ),
+    Step((10, 0), "新增打包签名列与索引", _add_pack_signature_column),
 )
 
 

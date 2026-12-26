@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -311,6 +313,38 @@ class PackSourceSnapshot:
     display_name: str
     created_at_ms: int
     size: int
+
+
+PACK_SIGNATURE_VERSION = 1
+# archive_writer 改变归档字节语义（条目排序、tar 元数据、zip 时间戳处理、输出格式）时递增，
+# 否则旧产物会被当成等价结果挂接给新请求。
+ARCHIVE_WRITER_SEMANTICS = "1"
+
+
+def compute_pack_signature(
+    snapshots: Iterable[PackSourceSnapshot],
+    *,
+    pack_format: str,
+    compression_level: int,
+    compression_threads: int,
+) -> str:
+    """同一组来源、格式与压缩参数得到同一签名；输出名、delete_source 与 user_file_id 不进入签名。
+
+    来源按 (包内路径, 内容键) 排序后再序列化：writer 按 arcname 排序条目，归档内容由集合决定，
+    与提交顺序无关。线程数取调度器实际传给 writer 的解析值。
+    """
+    if compression_level < 0 or compression_threads < 1:
+        raise DomainError(ErrorCode.INVALID_INPUT, "打包压缩参数无效")
+    payload = {
+        "signature": PACK_SIGNATURE_VERSION,
+        "writer": ARCHIVE_WRITER_SEMANTICS,
+        "format": pack_format,
+        "level": compression_level,
+        "threads": compression_threads,
+        "sources": sorted((snapshot.display_name, snapshot.content_key) for snapshot in snapshots),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class SourceCleanupDecision(StrEnum):
