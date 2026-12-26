@@ -207,8 +207,8 @@ describe("LoginPage", () => {
     // 重入（连续回车）不会发出第二笔登录请求。
     fireEvent.submit(document.querySelector("form") as HTMLFormElement);
     fireEvent.submit(document.querySelector("form") as HTMLFormElement);
-    await act(async () => {});
-    expect(loginCalls()).toHaveLength(1);
+    // POST 要等客户端密码慢哈希完成后才发出，慢机器上不能假设 act 一次 flush 内完成。
+    await waitFor(() => expect(loginCalls()).toHaveLength(1), { timeout: 5000 });
 
     await act(async () => {
       release(json(401, err()));
