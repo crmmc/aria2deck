@@ -29,6 +29,7 @@ from .test_pack_dispatcher import (
     RecordingWriter,
     _pack_then_claim_output_for_deletion,
     create_pack,
+    force_output_name_conflict,
     get_job,
     make_dispatcher,
 )
@@ -421,6 +422,7 @@ async def test_recovery_completion_failure_reclaims_the_canonical_created_by_thi
     await seed_pack_file(database, root, user_id, 2, payload=b"c" * 5, name="bundle.zip")
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
 
     await make_dispatcher(database, clock, store).step_once()  # 重启恢复：安装后完成失败。
@@ -445,6 +447,7 @@ async def test_canonical_only_recovery_failure_keeps_the_existing_canonical(tmp_
     await seed_pack_file(database, root, user_id, 2, payload=b"c" * 5, name="bundle.zip")
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
     canonical = root / "objects" / f"file-{prepared.digest}"
     await store.install_prepared(prepared.path, prepared.digest)  # part 已不在：只能走 canonical 补登记。
