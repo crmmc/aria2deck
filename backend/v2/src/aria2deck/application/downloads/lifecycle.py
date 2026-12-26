@@ -194,7 +194,7 @@ class LifecycleBackend(SubmissionBackend, Protocol):
 
     async def remove_result(self, *, gid: str) -> None: ...
 
-    async def list_live_gids(self) -> list[str]: ...
+    async def list_live_gids(self) -> list[tuple[str, tuple[str, ...]]]: ...
 
     async def listen(self, on_gid: Callable[[str], Awaitable[None]]) -> None: ...
 
@@ -567,8 +567,14 @@ class DownloadLifecycleService:
 
     async def _handoff(self, attempt: AttemptRecord, snapshot: DownloadObservation) -> None:
         targets = tuple(dict.fromkeys(snapshot.followed_by))
-        if len(targets) != 1:
-            raise DomainError(ErrorCode.INVALID_STATE, "下载交接目标不唯一")
+        if len(targets) != 1 or targets[0] == snapshot.gid:
+            for target in targets:
+                try:
+                    await self.backend.stop(gid=target)
+                except DomainError:
+                    return
+            await self._fail(attempt, "handoff_invalid", cleanup=True)
+            return
         new_gid = targets[0]
         self._missing_since.pop(attempt.id, None)
         async with self.uow_factory() as uow:
@@ -970,9 +976,10 @@ class DownloadLifecycleService:
     async def purge_orphans(self) -> None:
         async with self.uow_factory() as uow:
             known = set(await self.repository_factory(uow).list_all_gids())
-        for gid in await self.backend.list_live_gids():
-            if gid not in known:
-                await self.backend.stop(gid=gid)
+        for gid, following in await self.backend.list_live_gids():
+            if gid in known or any(parent in known for parent in following):
+                continue
+            await self.backend.stop(gid=gid)
 
     async def _on_gid(self, gid: str) -> None:
         try:

@@ -550,34 +550,42 @@ class Aria2SubmissionClient:
             raise self._unavailable()
 
     @staticmethod
-    def _live_gid(item: object) -> str:
-        """枚举在跑 GID 只认 gid 本身：文件路径必须绑定 attempt 才有相对路径，这里不解析文件。"""
+    def _live_entry(item: object) -> tuple[str, tuple[str, ...]]:
+        """枚举只保留 gid 与 following 父关系，不解析需要 attempt 上下文的文件路径。"""
         if not isinstance(item, dict) or not isinstance(item.get("gid"), str):
             raise Aria2SubmissionClient._unavailable()
-        return str(item["gid"])
+        following_value = item.get("following")
+        following: tuple[str, ...]
+        if isinstance(following_value, str):
+            following = (following_value,) if following_value else ()
+        else:
+            following = Aria2SubmissionClient._gids(following_value)
+        return str(item["gid"]), following
 
-    async def list_live_gids(self) -> list[str]:
-        """列出 aria2 正在跑/待跑的 GID。
-
-        只读 gid 一个字段：完整观测需要 attempt 上下文（目录前缀），枚举场景没有。
-        """
+    async def list_live_gids(self) -> list[tuple[str, tuple[str, ...]]]:
+        """列出 aria2 正在跑/待跑的 GID 及其 following 父 GID。"""
         active = await self._lifecycle_call("aria2.tellActive", [])
         if not isinstance(active, list):
             raise self._unavailable()
-        gids = [self._live_gid(item) for item in active if isinstance(item, dict)]
-        if len(gids) != len(active):
+        entries = [self._live_entry(item) for item in active if isinstance(item, dict)]
+        if len(entries) != len(active):
             raise self._unavailable()
         offset = 0
         while True:
             waiting = await self._lifecycle_call("aria2.tellWaiting", [offset, 1000])
             if not isinstance(waiting, list):
                 raise self._unavailable()
-            parsed = [self._live_gid(item) for item in waiting if isinstance(item, dict)]
+            parsed = [self._live_entry(item) for item in waiting if isinstance(item, dict)]
             if len(parsed) != len(waiting):
                 raise self._unavailable()
-            gids.extend(parsed)
+            entries.extend(parsed)
             if len(waiting) < 1000:
-                return list(dict.fromkeys(gids))
+                relationships: dict[str, tuple[str, ...]] = {}
+                for gid, following in entries:
+                    relationships[gid] = tuple(
+                        dict.fromkeys((*relationships.get(gid, ()), *following))
+                    )
+                return list(relationships.items())
             offset += len(waiting)
 
     async def listen(self, on_gid: Callable[[str], Awaitable[None]]) -> None:

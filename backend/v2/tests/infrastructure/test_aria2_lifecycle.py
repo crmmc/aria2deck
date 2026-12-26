@@ -235,7 +235,7 @@ async def test_live_gid_enumeration_combines_active_waiting_and_pages(
     ) -> object:
         calls.append((method, params))
         if method == "aria2.tellActive":
-            return [{"gid": GID, "status": "active"}]
+            return [{"gid": GID, "status": "active", "following": "parent-gid"}]
         nonlocal waiting_pages
         waiting_pages += 1
         if waiting_pages == 1:
@@ -243,7 +243,7 @@ async def test_live_gid_enumeration_combines_active_waiting_and_pages(
         return [{"gid": "fedcba0987654321", "status": "paused"}]
 
     monkeypatch.setattr(adapter, "_call", call)
-    assert await adapter.list_live_gids() == [GID, "fedcba0987654321"]
+    assert await adapter.list_live_gids() == [(GID, ("parent-gid",)), ("fedcba0987654321", ())]
     assert calls[1:] == [("aria2.tellWaiting", [0, 1000]), ("aria2.tellWaiting", [1000, 1000])]
 
 

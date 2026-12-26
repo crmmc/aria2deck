@@ -102,6 +102,7 @@ class LifecycleBackend(FakeSubmissionBackend):
         self.remove_calls: list[str] = []
         self.remove_error: DomainError | None = None
         self.live_gids: list[str] = []
+        self.live_following: dict[str, tuple[str, ...]] = {}
         self.listen_error: DomainError | None = None
         self.listen_returns = False
         self.resume_status = "active"
@@ -158,8 +159,8 @@ class LifecycleBackend(FakeSubmissionBackend):
         if self.remove_error is not None:
             raise self.remove_error
 
-    async def list_live_gids(self) -> list[str]:
-        return list(self.live_gids)
+    async def list_live_gids(self) -> list[tuple[str, tuple[str, ...]]]:
+        return [(gid, self.live_following.get(gid, ())) for gid in self.live_gids]
 
     async def listen(self, on_gid: Callable[[str], Awaitable[None]]) -> None:
         if self.listen_returns:
@@ -1391,18 +1392,82 @@ async def test_handoff_transport_failure_keeps_recoverable_payload_intent(tmp_pa
         assert state.observations.get(PAYLOAD_GID) is None
 
 
-async def test_invalid_handoff_and_metadata_without_payload_do_not_ingest(tmp_path: Path) -> None:
-    async with runtime(tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED) as state:
-        with pytest.raises(DomainError) as caught:
-            await state.lifecycle.reconcile(
-                observation(status="complete", total=0, followed_by=(PAYLOAD_GID, "another"))
-            )
-        assert caught.value.code is ErrorCode.INVALID_STATE
-        attempt, _, _ = await read(state)
-        assert attempt.gid == GID
+@pytest.mark.parametrize("targets", [(PAYLOAD_GID, "another"), (GID,)])
+async def test_invalid_handoff_stops_all_candidates_then_fails(
+    tmp_path: Path, targets: tuple[str, ...]
+) -> None:
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        await state.lifecycle.reconcile(
+            observation(status="complete", total=0, followed_by=targets)
+        )
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == "handoff_invalid"
+        assert task.error_code == "handoff_invalid"
+        assert state.backend.stop_calls == list(targets)
 
+        await state.lifecycle.reconcile(
+            observation(status="complete", total=0, followed_by=targets)
+        )
+        assert state.backend.stop_calls == list(targets)
+
+
+async def test_duplicate_single_handoff_target_is_normalized_and_accepted(
+    tmp_path: Path,
+) -> None:
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        state.backend.snapshots[PAYLOAD_GID] = observation(PAYLOAD_GID, "paused")
+        await state.lifecycle.reconcile(
+            observation(
+                status="complete", total=0,
+                followed_by=(PAYLOAD_GID, PAYLOAD_GID),
+            )
+        )
+        attempt, _task, _quota = await read(state)
+        assert attempt.gid == PAYLOAD_GID
+        assert state.backend.stop_calls == []
+        assert state.backend.remove_calls == [GID]
+
+
+async def test_invalid_handoff_stop_failure_retries_next_round(tmp_path: Path) -> None:
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        state.backend.stop_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        await state.lifecycle.reconcile(
+            observation(
+                status="complete", total=0,
+                followed_by=(PAYLOAD_GID, "another"),
+            )
+        )
+        attempt, _task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.QUEUED
+        assert attempt.error_code == METADATA_ADMISSION_PAUSED
+        assert state.backend.stop_calls == [PAYLOAD_GID]
+
+        state.backend.stop_error = None
+        await state.lifecycle.reconcile(
+            observation(
+                status="complete", total=0,
+                followed_by=(PAYLOAD_GID, "another"),
+            )
+        )
+        attempt, _task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == "handoff_invalid"
+        assert state.backend.stop_calls == [PAYLOAD_GID, PAYLOAD_GID, "another"]
+
+
+async def test_metadata_without_followed_by_does_not_ingest(tmp_path: Path) -> None:
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
         await state.lifecycle.reconcile(observation(status="complete", total=0))
-        attempt, _, _ = await read(state)
+        attempt, _task, _quota = await read(state)
         assert attempt.status is AttemptStatus.QUEUED
         assert attempt.completed_content_id is None
 
@@ -1459,9 +1524,16 @@ async def test_poll_isolates_item_failure_and_orphan_cleanup_only_stops_unknown_
             second = await DownloadRepository(uow.connection).get_attempt(second_id)
             assert second.status is AttemptStatus.ACTIVE
 
-        state.backend.live_gids = [GID, "orphan"]
+        state.backend.live_gids = [GID, "child", "orphan"]
+        state.backend.live_following = {"child": (GID,)}
         await state.lifecycle.purge_orphans()
         assert state.backend.stop_calls == ["orphan"]
+
+        state.backend.live_gids = [GID, "child"]
+        state.backend.live_following = {"child": ("unknown-parent",)}
+        state.backend.stop_calls.clear()
+        await state.lifecycle.purge_orphans()
+        assert state.backend.stop_calls == ["child"]
 
 
 async def test_listener_reconnects_with_backoff_and_polling_worker_is_cancellable(
