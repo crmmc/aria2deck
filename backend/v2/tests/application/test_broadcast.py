@@ -90,6 +90,7 @@ def test_task_message_matches_rest_shape() -> None:
     assert payload["files"] == [
         {
             "name": file.name,
+            "index": file.index,
             "total_bytes": file.total_bytes,
             "completed_bytes": file.completed_bytes,
             "selected": file.selected,
@@ -101,7 +102,7 @@ def test_task_message_matches_rest_shape() -> None:
         "total_bytes", "completed_bytes", "download_speed", "upload_speed",
         "peer_count", "connection_count", "files", "observation_fresh",
         "reserved_bytes", "error_code", "error_message", "retryable",
-        "created_at_ms", "updated_at_ms", "finished_at_ms",
+        "created_at_ms", "updated_at_ms", "finished_at_ms", "follow",
     }
 
 
