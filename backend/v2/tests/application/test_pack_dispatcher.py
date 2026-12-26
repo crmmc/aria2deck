@@ -2565,7 +2565,7 @@ class CountingQuotaRepository(QuotaRepository):
 
 
 class UnclaimedFailJobRepository(PackRepository):
-    """fail_job 没打到任何行（写谓词不满足），用来验证发帧以 rowcount 为门。"""
+    """fail_job 没打到任何行（写谓词不满足），用来验证预留随终态一起回滚。"""
 
     async def fail_job(self, pack_id: int, *, error_code: str, now_ms: int) -> bool:
         return False
@@ -2767,16 +2767,17 @@ async def test_handle_failure_does_not_touch_a_row_removed_during_part_cleanup(
     assert caught.value.code is ErrorCode.NOT_FOUND
 
 
-async def test_handle_failure_publishes_only_when_the_terminal_update_lands(
+async def test_handle_failure_rolls_back_when_the_terminal_update_does_not_land(
     tmp_path: Path,
 ) -> None:
-    """终态 UPDATE 没打到任何行时不发 failed 帧：发帧以落库成功为门。"""
+    """终态 UPDATE 没打到任何行：预留释放随事务回滚并抛 INVALID_STATE，不发 failed 帧。"""
 
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
     store = DownloadContentStore(root)
     pack_id = await _packing_job(database, clock, store, user_id, first)
+    frozen = await get_job(database, pack_id)
     events = RecordingEvents()
     dispatcher = make_dispatcher(
         database,
@@ -2786,10 +2787,17 @@ async def test_handle_failure_publishes_only_when_the_terminal_update_lands(
         repository_factory=lambda uow: UnclaimedFailJobRepository(uow.connection),
     )
 
-    await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+    with pytest.raises(DomainError) as caught:
+        await dispatcher._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
 
+    assert caught.value.code is ErrorCode.INVALID_STATE
     assert events.frames == []
-    assert (await get_job(database, pack_id)).status is PackStatus.PACKING
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.PACKING
+    assert job.reserved_bytes == frozen.reserved_bytes
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert quota.reserved_bytes == frozen.reserved_bytes, "预留释放必须随终态一起回滚"
 
 
 async def test_handle_failure_lets_an_unexpected_release_error_escape(tmp_path: Path) -> None:

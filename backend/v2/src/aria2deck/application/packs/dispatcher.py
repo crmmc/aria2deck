@@ -755,5 +755,8 @@ class PackDispatcher:
             failed = await self.repository_factory(uow).fail_job(
                 pack_id, error_code=error_code, now_ms=self.clock_ms()
             )
-        if failed:
-            self._publish(fresh, PackStatus.FAILED, step=None, step_progress=0)
+            if not failed:
+                # 预留释放与终态同事务：没落到终态就一起回滚，与取消结算口径一致，
+                # 否则账目已释放而任务仍是 packing，后续结算会再释放一次。
+                raise DomainError(ErrorCode.INVALID_STATE, "打包任务已变化，失败未落库")
+        self._publish(fresh, PackStatus.FAILED, step=None, step_progress=0)
