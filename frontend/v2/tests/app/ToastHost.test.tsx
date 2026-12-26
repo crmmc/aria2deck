@@ -355,7 +355,7 @@ describe("providers 初始化错误分支", () => {
     });
   });
 
-  it("refresh 遇 401 清空用户，遇其他错误也清空用户", async () => {
+  it("refresh 遇 401 清空用户", async () => {
     let auth: ReturnType<typeof useAuth> | null = null;
     function Probe() {
       auth = useAuth();
@@ -375,7 +375,7 @@ describe("providers 初始化错误分支", () => {
     expect(auth!.user).toBeNull();
   });
 
-  it("refresh 遇服务器 500 清空用户", async () => {
+  it("refresh 遇服务器 500 保留登录用户", async () => {
     let auth: ReturnType<typeof useAuth> | null = null;
     function Probe() {
       auth = useAuth();
@@ -387,12 +387,13 @@ describe("providers 初始化错误分支", () => {
       </AppProviders>,
     );
     await waitFor(() => expect(auth!.user).not.toBeNull());
+    const before = auth!.user;
 
     mockFetch.mockResolvedValueOnce(json(500, { error: { code: "internal", message: "服务器错误" } }));
     await act(async () => {
       await auth!.refresh();
     });
-    expect(auth!.user).toBeNull();
+    expect(auth!.user).toEqual(before);
   });
 
   it("logout 请求失败时仍然清空本地用户", async () => {
