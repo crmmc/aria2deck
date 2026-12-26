@@ -202,3 +202,66 @@ def test_start_and_stop_are_idempotent() -> None:
     queue.stop()
     queue.stop()
     assert queue.running is False
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda queue, path: queue.mark_done(path, content_id=1, now_ms=9),
+        lambda queue, path: queue.mark_failed(
+            path, code=ErrorCode.INVALID_STATE.value, message="x", now_ms=9
+        ),
+        lambda queue, path: queue.release(path),
+    ],
+    ids=["mark_done", "mark_failed", "release"],
+)
+def test_state_writes_ignore_removed_entries(write) -> None:
+    """条目在校验期间被删除收尾或淘汰移除后，worker 的收尾写入不得以 KeyError 退出。"""
+    queue = DiskAdmissionQueue()
+    queue.enqueue([make_entry("objects/file-a")])
+    assert queue.remove("objects/file-a") is not None
+
+    write(queue, "objects/file-a")
+
+    assert queue.get("objects/file-a") is None
+    assert queue.snapshot().items == ()
+
+
+def test_finished_entries_are_bounded_and_oldest_go_first() -> None:
+    """DONE/FAILED 合计超过上限时淘汰 finished_at_ms 最旧的终态；排队中与处理中永不淘汰。"""
+    queue = DiskAdmissionQueue(max_finished=3)
+    queue.start()
+    for index in range(7):
+        queue.enqueue([make_entry(f"objects/file-{index}")])
+    # 0 号保持 RUNNING；1 号保持 QUEUED；其余四个进入终态。
+    running = queue.claim_next(now_ms=1)
+    assert running is not None and running.storage_path == "objects/file-0"
+    queue.mark_done("objects/file-2", content_id=2, now_ms=20)
+    queue.mark_failed("objects/file-3", code="x", message="m", now_ms=30)
+    queue.mark_done("objects/file-4", content_id=4, now_ms=40)
+    assert {entry.storage_path for entry in queue.snapshot().items} == {
+        f"objects/file-{index}" for index in range(7)
+    }
+
+    queue.mark_failed("objects/file-5", code="y", message="m", now_ms=50)  # 第 4 个终态：淘汰 2 号
+
+    snapshot = queue.snapshot()
+    assert [item.storage_path for item in snapshot.items] == [
+        "objects/file-0",
+        "objects/file-1",
+        "objects/file-6",
+        "objects/file-5",
+        "objects/file-4",
+        "objects/file-3",
+    ], "处理中 → 排队中（按入队顺序）→ 终态按完成时间倒序；最旧的 2 号已淘汰"
+    assert (snapshot.done_count, snapshot.failed_count) == (1, 2)
+
+    # 同一 finished_at_ms 按 storage_path 定序，结果可预测：6 号与 3 号同为 30，淘汰的是 3 号。
+    queue.mark_failed("objects/file-6", code="y", message="m", now_ms=30)
+    assert [
+        item.storage_path
+        for item in queue.snapshot().items
+        if item.state is QueueState.FAILED
+    ] == ["objects/file-5", "objects/file-6"]
+    assert queue.get("objects/file-3") is None
+    assert queue.get("objects/file-0") is not None and queue.get("objects/file-1") is not None
