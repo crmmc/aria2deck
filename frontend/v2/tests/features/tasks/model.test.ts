@@ -63,17 +63,18 @@ describe("A1 follow 模型", () => {
     expect(isSelectionPending(task({ id: 3, status: "paused" }))).toBe(false);
   });
 
-  it("已选文件视图只保留 selected 且带 index 的项", () => {
+  it("已选文件视图只保留 selected 的项", () => {
     const item = task({
       id: 1,
       files: [
         { name: "a", index: 1, total_bytes: 10, completed_bytes: 10, selected: true },
         { name: "b", index: 2, total_bytes: 20, completed_bytes: 0, selected: false },
-        { name: "c", total_bytes: 30, completed_bytes: 30, selected: true },
+        { name: "c", index: 3, total_bytes: 30, completed_bytes: 30, selected: true },
       ],
     });
     expect(selectedFilesOf(item)).toEqual([
       { name: "a", index: 1, total_bytes: 10, completed_bytes: 10, selected: true },
+      { name: "c", index: 3, total_bytes: 30, completed_bytes: 30, selected: true },
     ]);
   });
 });

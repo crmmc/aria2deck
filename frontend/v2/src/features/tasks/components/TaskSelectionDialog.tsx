@@ -22,13 +22,11 @@ export function TaskSelectionDialog({
   const readonly = !isSelectionPending(task);
   const files = useMemo<TorrentFilePreviewResponse[]>(
     () =>
-      (readonly ? selectedFilesOf(task) : task.files)
-        .filter((file) => file.index !== undefined)
-        .map((file) => ({
-          index: file.index as number,
-          path: file.name,
-          size: file.total_bytes,
-        })),
+      (readonly ? selectedFilesOf(task) : task.files).map((file) => ({
+        index: file.index,
+        path: file.name,
+        size: file.total_bytes,
+      })),
     [task, readonly],
   );
   const [selectedIndexes, setSelectedIndexes] = useState<Set<number>>(

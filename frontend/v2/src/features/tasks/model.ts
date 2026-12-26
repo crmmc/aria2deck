@@ -157,7 +157,7 @@ export function isSelectionPending(task: TaskResponse): boolean {
 }
 
 export function selectedFilesOf(task: TaskResponse): TaskFileResponse[] {
-  return task.files.filter((file) => file.selected && file.index !== undefined);
+  return task.files.filter((file) => file.selected);
 }
 
 /* ============ 种子树（T1：V2 preview 只给平铺 files，树在客户端按插入顺序构建） ============ */
