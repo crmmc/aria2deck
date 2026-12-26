@@ -3761,3 +3761,41 @@ async def test_unknown_length_known_total_completed_over_total_still_fails(tmp_p
                 observation(status="active", total=3, completed=4)
             )
         assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+async def test_external_pause_consecutive_observations_keep_reason(tmp_path: Path) -> None:
+    async with runtime(tmp_path, pause_code=None) as state:
+        await state.lifecycle.reconcile(observation(status="paused"))
+        await state.lifecycle.reconcile(observation(status="paused"))
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.PAUSED
+        assert attempt.error_code == EXTERNAL_PAUSED
+        assert task.subscription_status is SubscriptionStatus.PAUSED
+        assert state.backend.unpause_calls == []
+
+
+async def test_external_pause_waiting_resume_clears_reason(tmp_path: Path) -> None:
+    async with runtime(tmp_path, pause_code=None) as state:
+        await state.lifecycle.reconcile(observation(status="paused"))
+        await state.lifecycle.reconcile(observation(status="waiting"))
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.WAITING
+        assert attempt.error_code is None
+        assert task.subscription_status is SubscriptionStatus.WAITING
+        assert state.backend.unpause_calls == []
+
+
+async def test_admission_failure_keeps_pause_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        async def fail_admit(attempt, snapshot) -> DomainError:
+            return DomainError(ErrorCode.QUOTA_EXCEEDED, "配额不足")
+
+        monkeypatch.setattr(state.lifecycle, "_admit", fail_admit)
+        await state.lifecycle.reconcile(observation(status="active"))
+        attempt, task, _quota = await read(state)
+        assert attempt.error_code == ADMISSION_PAUSED
+        assert state.backend.unpause_calls == []
+        assert state.backend.stop_calls == [GID]
+        assert task.subscription_status is SubscriptionStatus.QUEUED

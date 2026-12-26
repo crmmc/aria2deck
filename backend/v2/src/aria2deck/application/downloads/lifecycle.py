@@ -466,7 +466,9 @@ class DownloadLifecycleService:
             await self._stop_failed(attempt, failure)
             self.observations.put(snapshot)
             return
-        clear_pause = attempt.error_code in {ADMISSION_PAUSED, EXTERNAL_PAUSED}
+        clear_pause = attempt.error_code == ADMISSION_PAUSED or (
+            attempt.error_code == EXTERNAL_PAUSED and target is not AttemptStatus.PAUSED
+        )
         await self._apply(attempt, snapshot, target, clear_pause=clear_pause)
 
     async def _adopt_observed_name(
