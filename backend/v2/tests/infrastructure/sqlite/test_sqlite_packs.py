@@ -1190,6 +1190,40 @@ async def test_attach_completed_job_requires_quota_headroom(database) -> None:
     assert count == 1, "配额不足时整体回滚，不留半条记录"
 
 
+async def test_attach_completed_job_rejects_pending_delete_owner_and_missing_user(database) -> None:
+    """挂接是第二条创建路径：与 create_job 同口径拒绝正在删除或不存在的账号，不留引用与配额变动。"""
+    owner = await _seed_user(database)
+    _, source_file = await _seed_file(database, owner, 1, size=10)
+    _, output_id = await _seed_done_job(database, owner, signature=SIGNATURE_A)
+    async with SQLiteUnitOfWork(database) as uow:
+        await AccountRepository(uow.connection).mark_pending_delete(user_id=owner, now_ms=2)
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+        with pytest.raises(DomainError) as caught:
+            await repo.attach_completed_job(
+                owner_id=owner, output_name="late.zip", pack_format="zip", signature=SIGNATURE_A,
+                delete_source=False, source_size=10,
+                sources=[PackSourceSnapshot(source_file, 1, "file:" + f"{1:064x}", "src-1", 5, 10)],
+                output=ReusablePackOutput(output_id, 8), now_ms=10, occupied_names=set(),
+            )
+        assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
+        with pytest.raises(DomainError) as caught:
+            await repo.attach_completed_job(
+                owner_id=999, output_name="ghost.zip", pack_format="zip", signature=SIGNATURE_A,
+                delete_source=False, source_size=10,
+                sources=[PackSourceSnapshot(source_file, 1, "file:" + f"{1:064x}", "src-1", 5, 10)],
+                output=ReusablePackOutput(output_id, 8), now_ms=10, occupied_names=set(),
+            )
+        assert caught.value.code is ErrorCode.NOT_FOUND
+        count = (await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))).scalar_one()
+        references = (
+            await uow.connection.execute(
+                text("SELECT COUNT(*) FROM user_files WHERE content_id = :c"), {"c": output_id}
+            )
+        ).scalar_one()
+    assert (count, references) == (1, 0), "被拒的挂接不新增记录与引用"
+
+
 async def test_signature_lookups_use_the_signature_index(database: SQLiteDatabase) -> None:
     """两条签名查找都走 `ix_pack_jobs_signature`，不整表扫描。"""
     owner = await _seed_user(database)

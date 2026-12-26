@@ -1100,6 +1100,36 @@ async def test_attach_requires_quota_headroom(tmp_path: Path) -> None:
     assert (await get_job_rows(database, done_id)).output_content_id == output_id
 
 
+async def test_attach_rejects_pending_delete_owner_without_leaving_rows(tmp_path: Path) -> None:
+    """挂接与新建同口径：账号正在删除时拒绝，不新增 user_files 引用与 DONE 记录。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    done_id, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="done.zip"
+    )
+    await drop_output_reference(database, user_id, output_id)
+    async with SQLiteUnitOfWork(database) as uow:
+        await AccountRepository(uow.connection).mark_pending_delete(user_id=user_id, now_ms=5)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    with pytest.raises(DomainError) as caught:
+        await service.create(
+            user_id, user_file_ids=[source], output_name="again.zip", delete_source=False
+        )
+
+    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
+    assert await count_jobs(database) == 1
+    async with SQLiteUnitOfWork(database) as uow:
+        assert (
+            await ContentRepository(uow.connection).find_user_file(
+                user_id=user_id, content_id=output_id
+            )
+            is None
+        )
+
+
 # --- B4：准入分配最终输出名 ---
 
 
