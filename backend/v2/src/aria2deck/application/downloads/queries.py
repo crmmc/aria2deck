@@ -6,7 +6,8 @@ from dataclasses import replace
 from typing import Protocol
 
 from ...domain.content import ContentKind
-from ...domain.downloads import SubscriptionStatus
+from ...domain.downloads import SubscriptionStatus, TaskCursor, parse_task_cursor
+from ...domain.errors import DomainError, ErrorCode
 from ...domain.quota import (
     PhysicalDownload,
     PhysicalPack,
@@ -39,7 +40,8 @@ class DownloadReadRepository(Protocol):
         order: str,
         page: int,
         page_size: int,
-    ) -> tuple[list[DownloadRecord], int]: ...
+        cursor: TaskCursor | None = None,
+    ) -> tuple[list[DownloadRecord], int, bool]: ...
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord: ...
 
@@ -71,6 +73,18 @@ ContentRepositoryFactory = Callable[[UnitOfWork], ContentReadRepository]
 PackRepositoryFactory = Callable[[UnitOfWork], PackReadRepository]
 AccountRepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
+
+
+def _next_task_cursor(
+    last: DownloadRecord | TaskProjection | None,
+    *,
+    sort: str,
+    order: str,
+    has_more: bool,
+) -> str | None:
+    if last is None or not has_more or (sort != "created_at" or order != "desc"):
+        return None
+    return TaskCursor(last.created_at_ms, last.id).encode()
 
 
 class DownloadQueryService:
@@ -105,7 +119,11 @@ class DownloadQueryService:
         page_size: int,
         sort: str = "created_at",
         order: str = "desc",
+        cursor: str | None = None,
     ) -> TaskPage:
+        task_cursor = parse_task_cursor(cursor) if cursor is not None else None
+        if task_cursor is not None and (sort != "created_at" or order != "desc"):
+            raise DomainError(ErrorCode.INVALID_INPUT, "任务游标无效")
         statuses: tuple[SubscriptionStatus, ...] | None
         if status is None:
             statuses = None
@@ -115,19 +133,26 @@ class DownloadQueryService:
             statuses = tuple(status)
         if not search.strip().casefold():
             async with self.uow_factory() as uow:
-                records, total = await self.repository_factory(uow).page_tasks(
+                records, total, has_more = await self.repository_factory(uow).page_tasks(
                     user_id=user_id,
                     statuses=statuses,
                     sort=sort,
                     order=order,
                     page=page,
                     page_size=page_size,
+                    cursor=task_cursor,
                 )
             return TaskPage(
                 items=[self.projector.project(record) for record in records],
                 total=total,
                 page=page,
                 page_size=page_size,
+                next_cursor=_next_task_cursor(
+                    records[-1] if records else None,
+                    sort=sort,
+                    order=order,
+                    has_more=has_more,
+                ),
             )
         # 搜索保持服务层精确语义（Unicode casefold 无法下推到 SQLite LIKE）。
         async with self.uow_factory() as uow:
@@ -147,12 +172,29 @@ class DownloadQueryService:
                 and keyword in task.display_uri.casefold()
             )
         ]
+        total = len(tasks)
+        if task_cursor is not None:
+            tasks = [
+                task
+                for task in tasks
+                if (task.created_at_ms, task.id) < (task_cursor.created_at_ms, task_cursor.id)
+            ]
         start = (page - 1) * page_size
+        if task_cursor is not None:
+            start = 0
+        end = start + page_size
+        page_items = tasks[start:end]
         return TaskPage(
-            items=tasks[start : start + page_size],
-            total=len(tasks),
+            items=page_items,
+            total=total,
             page=page,
             page_size=page_size,
+            next_cursor=_next_task_cursor(
+                page_items[-1] if page_items else None,
+                sort=sort,
+                order=order,
+                has_more=end < len(tasks),
+            )
         )
 
     async def get_task(self, *, user_id: int, task_id: int) -> TaskProjection:

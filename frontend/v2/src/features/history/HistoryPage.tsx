@@ -14,7 +14,7 @@ import { useClipboard } from "@/shared/hooks/useClipboard";
 import { useSelection } from "@/shared/hooks/useSelection";
 
 import { deleteHistory, fetchHistory, retryFromHistory } from "./api";
-import { sortHistoryRecords, toHistoryRecordView, type HistoryRecordView } from "./model";
+import { toHistoryRecordView, type HistoryRecordView } from "./model";
 import { HistoryCard } from "./components/HistoryCard";
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -65,14 +65,15 @@ export function HistoryPage() {
         pageSize,
       );
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      setRecords(sortHistoryRecords(result.items.map(toHistoryRecordView)));
+      setRecords(result.items.map(toHistoryRecordView));
       // 新一页/新条件的结果成为当前数据时，清空残留选中，避免工具栏显示旧页计数、批量操作命中空列表
       setSelectedRecords(new Set());
       setTotal(result.total);
     } catch (err) {
+      if (requestId !== requestIdRef.current) return;
       // 归档参考语义：401 等加载失败即使随后守卫跳转卸载本页也要提示（ToastHost 在路由外）。
       showToast("加载历史失败: " + ((err as Error)?.message ?? ""), "error");
-      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      if (!mountedRef.current) return;
     } finally {
       if (mountedRef.current && requestId === requestIdRef.current) setLoading(false);
     }

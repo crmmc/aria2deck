@@ -18,6 +18,7 @@ from aria2deck.domain.downloads import (
     SYSTEM_PAUSE_CODES,
     AttemptStatus,
     SubscriptionStatus,
+    TaskCursor,
     effective_task_status,
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -74,7 +75,8 @@ class ReadRepository:
         order: str,
         page: int,
         page_size: int,
-    ) -> tuple[list[DownloadRecord], int]:
+        cursor: TaskCursor | None = None,
+    ) -> tuple[list[DownloadRecord], int, bool]:
         """假件内复刻仓储契约：按复合有效态过滤 + 排序 + 分页，语义同 SQL 版。"""
         assert user_id == 7
         self.sort_calls.append((sort, order))
@@ -96,7 +98,12 @@ class ReadRepository:
                 for r in rows
                 if effective_task_status(r.subscription_status, r.attempt_status) in wanted
             ]
-        start = (page - 1) * page_size
+        if cursor is not None:
+            rows = [
+                r for r in rows
+                if (r.created_at_ms, r.id) < (cursor.created_at_ms, cursor.id)
+            ]
+        start = 0 if cursor is not None else (page - 1) * page_size
         self.page_calls.append(
             (
                 tuple(s.value for s in statuses) if statuses is not None else None,
@@ -106,7 +113,7 @@ class ReadRepository:
                 page_size,
             )
         )
-        return rows[start : start + page_size], len(rows)
+        return rows[start : start + page_size], len(rows), start + page_size < len(rows)
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord:
         assert user_id == 7
@@ -259,6 +266,70 @@ async def test_query_service_owns_filter_search_and_page_boundaries() -> None:
         user_id=7, status=None, search="missing", page=1, page_size=20
     )
     assert missing.items == []
+
+
+async def test_query_service_cursor_search_and_rejects_invalid_combinations() -> None:
+    records = [
+        record(4, "Alpha 4", SubscriptionStatus.ACTIVE),
+        record(3, "Alpha 3", SubscriptionStatus.ACTIVE),
+        record(2, "Alpha 2", SubscriptionStatus.ACTIVE),
+        record(1, "Alpha 1", SubscriptionStatus.ACTIVE),
+    ]
+    queries = service(records)
+
+    first = await queries.list_tasks(
+        user_id=7, status=None, search="alpha", page=1, page_size=2
+    )
+    assert [task.id for task in first.items] == [4, 3]
+    assert first.total == 4
+    assert first.next_cursor == "3:3"
+
+    records.insert(0, record(5, "Alpha 5", SubscriptionStatus.ACTIVE))
+    second = await queries.list_tasks(
+        user_id=7,
+        status=None,
+        search="alpha",
+        page=2,
+        page_size=2,
+        cursor=first.next_cursor,
+    )
+    assert [task.id for task in second.items] == [2, 1]
+    assert second.total == 5
+    assert second.next_cursor is None
+
+    with pytest.raises(DomainError) as caught:
+        await queries.list_tasks(
+            user_id=7, status=None, search="", page=1, page_size=2, cursor="invalid"
+        )
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    with pytest.raises(DomainError):
+        await queries.list_tasks(
+            user_id=7,
+            status=None,
+            search="",
+            page=1,
+            page_size=2,
+            sort="name",
+            cursor="4:4",
+        )
+
+
+async def test_query_service_non_default_sort_does_not_return_cursor() -> None:
+    queries = service(
+        [
+            record(1, "Alpha", SubscriptionStatus.ACTIVE),
+            record(2, "Beta", SubscriptionStatus.ACTIVE),
+            record(3, "Gamma", SubscriptionStatus.ACTIVE),
+        ]
+    )
+
+    page = await queries.list_tasks(
+        user_id=7, status=None, search="", page=1, page_size=2, sort="name", order="asc"
+    )
+
+    assert [task.id for task in page.items] == [1, 2]
+    assert page.total == 3
+    assert page.next_cursor is None
 
 
 async def test_query_service_passes_sort_order_and_defaults_to_repository() -> None:

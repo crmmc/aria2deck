@@ -15,8 +15,8 @@ import { CURRENT_LOAD_STATUSES } from "./model";
  * 任务页单段式：终态任务不在任务页显示，只在历史页查看。
  */
 export async function fetchTasksAll(): Promise<TaskResponse[]> {
-  return fetchAllPages((page) =>
-    fetchTasksList([...CURRENT_LOAD_STATUSES], page, 100),
+  return fetchAllPages((page, cursor) =>
+    fetchTasksList([...CURRENT_LOAD_STATUSES], page, 100, cursor),
   );
 }
 
@@ -24,11 +24,13 @@ async function fetchTasksList(
   statuses: string[],
   page: number,
   pageSize: number,
+  cursor?: string,
 ): Promise<TaskListResponse> {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
   });
+  if (cursor !== undefined) params.set("cursor", cursor);
   for (const status of statuses) params.append("status", status);
   return api.get<TaskListResponse>(`/api/v2/tasks?${params.toString()}`);
 }

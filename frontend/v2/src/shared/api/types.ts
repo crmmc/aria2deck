@@ -77,6 +77,7 @@ export interface TaskListResponse {
   total: number;
   page: number;
   page_size: number;
+  next_cursor: string | null;
 }
 
 export interface HistoryItemResponse extends Omit<
@@ -85,7 +86,7 @@ export interface HistoryItemResponse extends Omit<
   user_file_id: number | null;
 }
 
-export interface HistoryListResponse extends Omit<TaskListResponse, "items"> {
+export interface HistoryListResponse extends Omit<TaskListResponse, "items" | "next_cursor"> {
   items: HistoryItemResponse[];
 }
 

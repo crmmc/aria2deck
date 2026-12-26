@@ -64,7 +64,7 @@ function json(status: number, body: unknown): unknown {
 }
 
 function tasksEnvelope(items: TaskResponse[]): unknown {
-  return { items, total: items.length, page: 1, page_size: 100 };
+  return { items, total: items.length, page: 1, page_size: 100, next_cursor: null };
 }
 
 type Handler = (url: string, init?: { method?: string; body?: string }) => unknown;
@@ -1093,7 +1093,7 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     let snapshot: TaskResponse[] = [task(1, "active", { download_speed: 0 })];
     await renderWithTasks([], (url) => {
       if (url.startsWith("/api/v2/tasks?")) {
-        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100, next_cursor: null };
       }
       return undefined;
     });
@@ -1236,7 +1236,7 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     ];
     await renderWithTasks([], (url) => {
       if (url.startsWith("/api/v2/tasks?")) {
-        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100, next_cursor: null };
       }
       return undefined;
     });
@@ -1257,7 +1257,7 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     let snapshot: TaskResponse[] = [task(1, "active", { download_speed: 0, updated_at_ms: 10 })];
     await renderWithTasks([], (url) => {
       if (url.startsWith("/api/v2/tasks?")) {
-        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100, next_cursor: null };
       }
       return undefined;
     });

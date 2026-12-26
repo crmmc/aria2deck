@@ -149,6 +149,110 @@ def test_history_filters_paginates_and_deletes_only_terminal_tasks(
     assert retry.status_code == 200, retry.text
 
 
+def test_history_created_at_sort_across_pages_and_search(client: TestClient, settings: Settings) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    _, alpha = seed_task(
+        settings, user_id=user_id, name="Item A", created_at_ms=base,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, beta = seed_task(
+        settings, user_id=user_id, name="Item B", created_at_ms=base + 30,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, gamma = seed_task(
+        settings, user_id=user_id, name="Item C", created_at_ms=base + 30,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, delta = seed_task(
+        settings, user_id=user_id, name="Item D", created_at_ms=base + 20,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, other = seed_task(
+        settings, user_id=user_id, name="other", created_at_ms=base - 1,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    updated = {alpha: base + 40, beta: base + 20, gamma: base + 30, delta: base + 10}
+
+    async def write_updated() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                for task_id, timestamp in updated.items():
+                    await uow.connection.execute(
+                        update(task_subscriptions)
+                        .where(task_subscriptions.c.id == task_id)
+                        .values(updated_at_ms=timestamp)
+                    )
+        finally:
+            await database.close()
+
+    asyncio.run(write_updated())
+
+    default = client.get("/api/v2/history", params={"page_size": 2}).json()
+    assert [item["id"] for item in default["items"]] == [alpha, gamma]
+    assert default["total"] == 5
+    first = client.get(
+        "/api/v2/history", params={"sort": "created_at", "order": "desc", "page_size": 2}
+    ).json()
+    assert [item["id"] for item in first["items"]] == [gamma, beta]
+    second = client.get(
+        "/api/v2/history",
+        params={"sort": "created_at", "order": "desc", "page": 2, "page_size": 2},
+    ).json()
+    assert [item["id"] for item in second["items"]] == [delta, alpha]
+    ascending = client.get(
+        "/api/v2/history", params={"sort": "created_at", "order": "asc", "page_size": 20}
+    ).json()
+    assert [item["id"] for item in ascending["items"]] == [other, alpha, delta, beta, gamma]
+    searched = client.get(
+        "/api/v2/history",
+        params={"q": " ITEM ", "sort": "created_at", "order": "desc", "page_size": 2},
+    ).json()
+    assert [item["id"] for item in searched["items"]] == [gamma, beta]
+    assert searched["total"] == 4
+
+
+def test_history_name_size_sort_and_rejects_unknown_values(client: TestClient, settings: Settings) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    _, beta = seed_task(
+        settings, user_id=user_id, name="beta", created_at_ms=base, total_bytes=100,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, alpha = seed_task(
+        settings, user_id=user_id, name="alpha", created_at_ms=base + 1, total_bytes=300,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, gamma = seed_task(
+        settings, user_id=user_id, name="gamma", created_at_ms=base + 2, total_bytes=200,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+
+    def ids(**params: str) -> list[int]:
+        response = client.get("/api/v2/history", params=params)
+        assert response.status_code == 200
+        return [item["id"] for item in response.json()["items"]]
+
+    assert ids(sort="name", order="asc") == [alpha, beta, gamma]
+    assert ids(sort="name", order="desc") == [gamma, beta, alpha]
+    assert ids(sort="size", order="asc") == [beta, gamma, alpha]
+    assert ids(sort="size", order="desc") == [alpha, gamma, beta]
+    assert client.get("/api/v2/history", params={"sort": "finished_at"}).status_code == 422
+    assert client.get("/api/v2/history", params={"order": "descending"}).status_code == 422
+    parameters = {
+        parameter["name"]: parameter
+        for parameter in client.app.openapi()["paths"]["/api/v2/history"]["get"]["parameters"]
+    }
+    assert parameters["sort"]["schema"]["default"] == "updated_at"
+    assert parameters["sort"]["schema"]["enum"] == ["created_at", "updated_at", "name", "size"]
+    assert parameters["order"]["schema"]["default"] == "desc"
+
+
 def test_history_failed_filter_includes_expired_tasks(
     client: TestClient, settings: Settings
 ) -> None:

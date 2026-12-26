@@ -19,7 +19,13 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
 class HistoryRepository(Protocol):
-    async def list_tasks(self, *, user_id: int) -> list[DownloadRecord]: ...
+    async def list_tasks(
+        self,
+        *,
+        user_id: int,
+        sort: str = "updated_at",
+        order: str = "desc",
+    ) -> list[DownloadRecord]: ...
 
     async def page_tasks(
         self,
@@ -30,7 +36,7 @@ class HistoryRepository(Protocol):
         order: str,
         page: int,
         page_size: int,
-    ) -> tuple[list[DownloadRecord], int]: ...
+    ) -> tuple[list[DownloadRecord], int, bool]: ...
 
     async def user_file_ids_for_contents(
         self, *, user_id: int, content_ids: set[int]
@@ -65,8 +71,10 @@ async def _search_history(
     keyword: str,
     page: int,
     page_size: int,
-) -> tuple[list[DownloadRecord], int]:
-    records = await repository.list_tasks(user_id=user_id)
+    sort: str,
+    order: str,
+) -> tuple[list[DownloadRecord], int, bool]:
+    records = await repository.list_tasks(user_id=user_id, sort=sort, order=order)
     matches = [
         record
         for record in records
@@ -77,7 +85,8 @@ async def _search_history(
         )
     ]
     start = (page - 1) * page_size
-    return matches[start : start + page_size], len(matches)
+    end = start + page_size
+    return matches[start:end], len(matches), end < len(matches)
 
 
 class HistoryService:
@@ -104,6 +113,8 @@ class HistoryService:
         search: str,
         page: int,
         page_size: int,
+        sort: str = "updated_at",
+        order: str = "desc",
     ) -> HistoryPage:
         if status is not None and status not in TERMINAL_SUBSCRIPTION_STATUSES:
             raise DomainError(ErrorCode.INVALID_INPUT, "历史状态筛选无效")
@@ -111,17 +122,18 @@ class HistoryService:
         keyword = search.strip().casefold()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
-            records, total = (
+            records, total, _has_more = (
                 await _search_history(
                     repository, user_id=user_id, statuses=statuses,
                     keyword=keyword, page=page, page_size=page_size,
+                    sort=sort, order=order,
                 )
                 if keyword
                 else await repository.page_tasks(
                     user_id=user_id,
                     statuses=statuses,
-                    sort="updated_at",
-                    order="desc",
+                    sort=sort,
+                    order=order,
                     page=page,
                     page_size=page_size,
                 )

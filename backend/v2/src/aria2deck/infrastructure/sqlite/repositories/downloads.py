@@ -30,6 +30,7 @@ from ....domain.downloads import (
     TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
     SubscriptionStatus,
+    TaskCursor,
     effective_task_status,
     plan_cancellation,
     reconciled_total_length,
@@ -531,7 +532,8 @@ class DownloadRepository:
         order: str,
         page: int,
         page_size: int,
-    ) -> tuple[list[DownloadRecord], int]:
+        cursor: TaskCursor | None = None,
+    ) -> tuple[list[DownloadRecord], int, bool]:
         """无搜索条件的单页查询：复合状态筛选、排序、分页与 COUNT 全部下推到 SQL。
 
         语义与全量投影后过滤一致（_EFFECTIVE_TASK_STATUS 即 effective_task_status
@@ -557,15 +559,27 @@ class DownloadRepository:
                 )
             ).scalar_one()
         )
+        if cursor is not None:
+            where.append(
+                or_(
+                    column < cursor.created_at_ms,
+                    and_(
+                        column == cursor.created_at_ms,
+                        task_subscriptions.c.id < cursor.id,
+                    ),
+                )
+            )
         start = (page - 1) * page_size
         result = await self.connection.execute(
             self._task_query()
             .where(*where)
             .order_by(column.asc() if ascending else column.desc(), tie)
-            .limit(page_size)
-            .offset(min(start, total))
+            .limit(page_size + 1)
+            .offset(min(start, total) if cursor is None else 0)
         )
-        return [self._task(row) for row in result.mappings().all()], total
+        rows = [self._task(row) for row in result.mappings().all()]
+        has_more = len(rows) > page_size
+        return rows[:page_size], total, has_more
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord:
         row = (

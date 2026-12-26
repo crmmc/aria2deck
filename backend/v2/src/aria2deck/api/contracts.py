@@ -301,6 +301,7 @@ class TaskListResponse(BaseModel):
     total: int
     page: int
     page_size: int
+    next_cursor: str | None = Field(description="默认 created_at desc 的下一页游标；末页或非默认排序为 null")
 
 
 class HistoryItemResponse(TaskSummaryResponse):

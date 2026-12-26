@@ -11,6 +11,7 @@ from aria2deck.domain.downloads import (
     LIVE_ATTEMPT_STATUSES,
     AttemptStatus,
     SubscriptionStatus,
+    TaskCursor,
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.quota import PhysicalDownload, Quota
@@ -902,17 +903,19 @@ async def _seed_page_task(
     attempt_status: AttemptStatus,
     name: str | None = None,
     uri: str | None = None,
+    created_at_ms: int | None = None,
 ) -> int:
+    timestamp = index if created_at_ms is None else created_at_ms
     async with SQLiteUnitOfWork(database) as uow:
         repo = DownloadRepository(uow.connection)
         key = f"http:page:{index}"
         source_id = await repo.create_source(
             kind="http", resource_key=key, payload_json="{}", options_json="{}",
             selected_file_indexes_json=None,
-            display_name=name or f"task-{index:02d}", display_uri=uri, now_ms=index,
+            display_name=name or f"task-{index:02d}", display_uri=uri, now_ms=timestamp,
         )
         attempt_id = await repo.create_attempt(
-            source_id=source_id, resource_key=key, gid=f"{index:016x}", now_ms=index,
+            source_id=source_id, resource_key=key, gid=f"{index:016x}", now_ms=timestamp,
         )
         await uow.connection.execute(
             update(download_attempts).where(download_attempts.c.id == attempt_id).values(
@@ -921,7 +924,7 @@ async def _seed_page_task(
         )
         return await repo.create_subscription(
             attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
-            display_name=name or f"task-{index:02d}", display_uri=uri, now_ms=index,
+            display_name=name or f"task-{index:02d}", display_uri=uri, now_ms=timestamp,
             status=subscription_status,
         )
 
@@ -947,26 +950,26 @@ async def test_page_tasks_matches_effective_status_semantics(database: SQLiteDat
     )
     async with SQLiteUnitOfWork(database) as uow:
         repo = DownloadRepository(uow.connection)
-        failed_page, failed_total = await repo.page_tasks(
+        failed_page, failed_total, _ = await repo.page_tasks(
             user_id=user_id, statuses=(SubscriptionStatus.FAILED,),
             sort="created_at", order="desc", page=1, page_size=10,
         )
         assert failed_total == 1
         assert [r.id for r in failed_page] == [attempt_failed]
-        expired_page, expired_total = await repo.page_tasks(
+        expired_page, expired_total, _ = await repo.page_tasks(
             user_id=user_id, statuses=(SubscriptionStatus.EXPIRED,),
             sort="created_at", order="desc", page=1, page_size=10,
         )
         assert expired_total == 1
         assert [r.id for r in expired_page] == [expired]
-        multi, multi_total = await repo.page_tasks(
+        multi, multi_total, _ = await repo.page_tasks(
             user_id=user_id,
             statuses=(SubscriptionStatus.COMPLETED, SubscriptionStatus.FAILED, SubscriptionStatus.EXPIRED),
             sort="created_at", order="desc", page=1, page_size=10,
         )
         assert multi_total == 3
         assert [r.id for r in multi] == [completed, attempt_failed, expired]
-        everything, everything_total = await repo.page_tasks(
+        everything, everything_total, _ = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="created_at", order="asc", page=1, page_size=10,
         )
@@ -984,34 +987,38 @@ async def test_page_tasks_sort_ties_and_page_boundaries(database: SQLiteDatabase
         )
     async with SQLiteUnitOfWork(database) as uow:
         repo = DownloadRepository(uow.connection)
-        first, total = await repo.page_tasks(
+        first, total, has_more = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="created_at", order="desc", page=1, page_size=2,
         )
         assert total == 5
+        assert has_more is True
         assert [r.id for r in first] == [5, 4]
-        second, _ = await repo.page_tasks(
+        second, _, second_has_more = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="created_at", order="desc", page=2, page_size=2,
         )
         assert [r.id for r in second] == [3, 2]
-        last, _ = await repo.page_tasks(
+        assert second_has_more is True
+        last, _, last_has_more = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="created_at", order="desc", page=3, page_size=2,
         )
         assert [r.id for r in last] == [1]
-        beyond, beyond_total = await repo.page_tasks(
+        assert last_has_more is False
+        beyond, beyond_total, beyond_has_more = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="created_at", order="desc", page=4, page_size=2,
         )
         assert beyond == [] and beyond_total == 5
+        assert beyond_has_more is False
         # 同名排序 ties 以 id 同向收尾；asc 时整体升序。
-        tied, _ = await repo.page_tasks(
+        tied, _, _ = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="name", order="asc", page=1, page_size=10,
         )
         assert [r.id for r in tied] == [1, 2, 3, 4, 5]
-        tied_desc, _ = await repo.page_tasks(
+        tied_desc, _, _ = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="name", order="desc", page=1, page_size=10,
         )
@@ -1028,12 +1035,63 @@ async def test_page_tasks_huge_page_returns_empty_with_total(database: SQLiteDat
         )
     async with SQLiteUnitOfWork(database) as uow:
         repo = DownloadRepository(uow.connection)
-        page, total = await repo.page_tasks(
+        page, total, has_more = await repo.page_tasks(
             user_id=user_id, statuses=None,
             sort="created_at", order="desc", page=2**62, page_size=100,
         )
         assert page == []
         assert total == 3
+        assert has_more is False
+
+
+async def test_page_tasks_cursor_handles_ties_and_user_isolation(database: SQLiteDatabase) -> None:
+    user_id = await create_user(database)
+    other_user_id = await create_user(database, "other", admin=False)
+    for index in range(1, 6):
+        await _seed_page_task(
+            database, user_id, index, created_at_ms=100,
+            subscription_status=SubscriptionStatus.ACTIVE, attempt_status=AttemptStatus.ACTIVE,
+        )
+    other_task_id = await _seed_page_task(
+        database, other_user_id, 6, created_at_ms=50,
+        subscription_status=SubscriptionStatus.ACTIVE, attempt_status=AttemptStatus.ACTIVE,
+    )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        first, total, has_more = await repo.page_tasks(
+            user_id=user_id, statuses=None, sort="created_at", order="desc", page=1, page_size=2,
+        )
+        assert total == 5
+        assert has_more is True
+        assert [r.id for r in first] == [5, 4]
+
+        second, _, second_has_more = await repo.page_tasks(
+            user_id=user_id, statuses=None, sort="created_at", order="desc", page=2, page_size=2,
+            cursor=TaskCursor(first[-1].created_at_ms, first[-1].id),
+        )
+        assert [r.id for r in second] == [3, 2]
+        assert second_has_more is True
+        last, _, last_has_more = await repo.page_tasks(
+            user_id=user_id, statuses=None, sort="created_at", order="desc", page=3, page_size=2,
+            cursor=TaskCursor(second[-1].created_at_ms, second[-1].id),
+        )
+        assert [r.id for r in last] == [1]
+        assert last_has_more is False
+        beyond, beyond_total, beyond_has_more = await repo.page_tasks(
+            user_id=user_id, statuses=None, sort="created_at", order="desc", page=4, page_size=2,
+            cursor=TaskCursor(last[-1].created_at_ms, last[-1].id),
+        )
+        assert beyond == []
+        assert beyond_total == 5
+        assert beyond_has_more is False
+        other, other_total, other_has_more = await repo.page_tasks(
+            user_id=other_user_id, statuses=None, sort="created_at", order="desc", page=1, page_size=2,
+            cursor=TaskCursor(first[-1].created_at_ms, first[-1].id),
+        )
+        assert [r.id for r in other] == [other_task_id]
+        assert other_total == 1
+        assert other_has_more is False
 
 
 # --- R4/R5：完成结算按实测大小对账，超额在终态迁移前判失败 ---

@@ -64,13 +64,6 @@ export function isRetryBlocked(view: HistoryRecordView): boolean {
   return view.retryable === false;
 }
 
-/** 归档参考 历史列表排序：created_at_ms 降序、id 降序（归档参考 user_tasks 查询口径）。 */
-export function sortHistoryRecords(records: HistoryRecordView[]): HistoryRecordView[] {
-  return [...records].sort(
-    (a, b) => b.createdAtMs - a.createdAtMs || b.id - a.id,
-  );
-}
-
 /** 完成时间展示：归档参考 用 toLocaleString；无完成时间为空串。 */
 export function formatFinishedAt(finishedAtMs: number | null): string {
   if (finishedAtMs === null) return "";

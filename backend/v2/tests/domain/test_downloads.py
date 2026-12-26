@@ -9,9 +9,11 @@ from aria2deck.domain.downloads import (
     AttemptStatus,
     RegistrationOutcome,
     SubscriptionStatus,
+    TaskCursor,
     decide_registration,
     derive_planned_gid,
     normalize_resource,
+    parse_task_cursor,
     plan_cancellation,
     reconciled_total_length,
     require_gid_match,
@@ -517,3 +519,37 @@ def test_http_non_default_port_is_distinct_identity() -> None:
     default_port = normalize_resource("http://example.com/a.zip")
     assert custom_port.resource_key != default_port.resource_key
     assert custom_port.canonical_uri == "http://example.com:8080/a.zip"
+
+
+def test_task_cursor_round_trip() -> None:
+    cursor = TaskCursor(created_at_ms=0, id=7)
+    assert cursor.encode() == "0:7"
+    assert parse_task_cursor("0:7") == cursor
+    assert parse_task_cursor("9223372036854775807:1") == TaskCursor(
+        created_at_ms=2**63 - 1, id=1
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "1",
+        ":1",
+        "1:",
+        "1:2:3",
+        "-1:2",
+        "1:0",
+        "1:-2",
+        " 1:2",
+        "１:2",
+        "9223372036854775808:1",
+        "1:9223372036854775808",
+        "9" * 5000 + ":1",
+    ],
+)
+def test_task_cursor_rejects_invalid_values(raw: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        parse_task_cursor(raw)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == "任务游标无效"
