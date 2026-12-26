@@ -584,7 +584,7 @@ async def test_page_shares_scales_to_all_expired_shares(database: SQLiteDatabase
         tail, tail_total = await shares.page_shares(owner, now_ms=NOW_MS, status=ShareStatus.EXPIRED, offset=85_990, limit=20)
         active, active_total = await shares.page_shares(owner, now_ms=NOW_MS, status=ShareStatus.ACTIVE)
         foreign, foreign_total = await shares.page_shares(other, now_ms=NOW_MS, status=ShareStatus.EXPIRED, limit=10)
-        beyond, beyond_total = await shares.page_shares(owner, now_ms=NOW_MS, offset=10**15, limit=20)
+        beyond, beyond_total = await shares.page_shares(owner, now_ms=NOW_MS, offset=2**63, limit=20)
         named, named_total = await shares.page_shares(owner, now_ms=NOW_MS, term="expired-8599", limit=500)
     assert (len(first), total) == (20, 86_000)
     assert [record.code for record in first] == [f"exp-{index}" for index in range(1, 21)]
