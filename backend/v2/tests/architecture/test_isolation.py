@@ -342,7 +342,8 @@ def test_monitor_log_rotation_does_not_need_dev_log() -> None:
 
     rotate = (REPO_ROOT / "deploy" / "nginx" / "logrotate.conf").read_text(encoding="utf-8")
     block = rotate.split("/var/log/monitoring/nginx/current {", 1)[1]
-    for directive in ("size 10M", "start 0", "rotate 2", "copytruncate", "missingok"):
+    # rotate 3 的稳态是 current.0、current.1、current.2 三份归档，与 monitoring_logs._filenames 对 nginx 源的枚举一致
+    for directive in ("size 10M", "start 0", "rotate 3", "copytruncate", "missingok"):
         assert f"    {directive}\n" in block, directive
 
     entrypoint = (REPO_ROOT / "deploy" / "nginx" / "40-aria2deck-gateway.sh").read_text(
