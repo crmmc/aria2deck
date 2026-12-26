@@ -1211,6 +1211,17 @@ describe("HistoryCard 交互分支", () => {
     expect(screen.getByRole("link", { name: "查看 BT 任务" })).toHaveAttribute("href", "/tasks?task=99");
   });
 
+  it("A1 followed 但 BT 任务记录已删除时只显示标注不渲染链接", async () => {
+    setup(() => listEnvelope([
+      historyItem(1, "completed", {
+        follow: { state: "followed", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: null, source_uri: null },
+      }),
+    ]));
+    renderPage();
+    expect(await screen.findByText("已跟随")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看 BT 任务" })).toBeNull();
+  });
+
   it("A1 未识别种子的历史项显示未跟随标注", async () => {
     setup(() => listEnvelope([
       historyItem(1, "completed", {

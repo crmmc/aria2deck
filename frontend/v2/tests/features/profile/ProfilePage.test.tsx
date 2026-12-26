@@ -1231,4 +1231,15 @@ describe("A1 下载偏好", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
     await waitFor(() => expect(keep).not.toBeChecked());
   });
+
+  it("加载失败显示后端错误且不渲染开关", async () => {
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") return json(500, { error: { code: "internal", message: "偏好服务不可用" } });
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("偏好服务不可用");
+    expect(screen.queryByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeNull();
+  });
 });
