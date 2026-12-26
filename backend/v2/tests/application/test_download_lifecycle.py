@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import time
@@ -16,6 +17,8 @@ import pytest
 from sqlalchemy import select, text
 
 from aria2deck.application.downloads.broadcast import TaskBroadcast
+from aria2deck.application.downloads.commands import DownloadCommandService
+from aria2deck.application.downloads.follow import TorrentFollowService
 from aria2deck.application.downloads.lifecycle import DownloadLifecycleService
 from aria2deck.application.downloads.models import (
     ContentPreparation,
@@ -25,10 +28,12 @@ from aria2deck.application.downloads.models import (
     TaskProjection,
     UriDownloadInput,
 )
+from aria2deck.application.downloads.preflight import HttpPreflight
 from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.rpc_projection import slice_window, tell_status_payload
 from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.deletion import ContentDeletionWorker
+from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.application.system.connectivity import BackendConnectivity
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.content import (
@@ -41,8 +46,12 @@ from aria2deck.domain.downloads import (
     ADMISSION_PAUSED,
     EXTERNAL_PAUSED,
     METADATA_ADMISSION_PAUSED,
+    SELECTION_PAUSED,
     AttemptStatus,
+    DownloadPreferences,
+    FollowState,
     SubscriptionStatus,
+    derive_planned_gid,
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
@@ -55,6 +64,7 @@ from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import (
     content_entries,
@@ -65,7 +75,12 @@ from aria2deck.infrastructure.sqlite.schema import (
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.application.test_download_command_edges import _block_torrent_parse
-from tests.download_fakes import FakeSubmissionBackend, make_torrent
+from tests.download_fakes import (
+    FakePreflightClient,
+    FakeSubmissionBackend,
+    FakeTrackers,
+    make_torrent,
+)
 
 from .test_library_services import FakeClock
 
@@ -80,6 +95,9 @@ class LifecycleBackend(FakeSubmissionBackend):
         self.snapshot_errors: dict[str, DomainError] = {}
         self.snapshot_calls: list[str] = []
         self.unpause_calls: list[str] = []
+        self.change_option_calls: list[tuple[str, dict[str, str]]] = []
+        self.change_option_error: DomainError | None = None
+        self.selection_operations: list[str] = []
         self.unpause_error: DomainError | None = None
         self.remove_calls: list[str] = []
         self.remove_error: DomainError | None = None
@@ -108,8 +126,15 @@ class LifecycleBackend(FakeSubmissionBackend):
             raise self.snapshot_errors[gid]
         return self.snapshots.get(gid)
 
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None:
+        self.change_option_calls.append((gid, options))
+        self.selection_operations.append("change_option")
+        if self.change_option_error is not None:
+            raise self.change_option_error
+
     async def unpause(self, *, gid: str) -> None:
         self.unpause_calls.append(gid)
+        self.selection_operations.append("unpause")
         if self.unpause_error is not None:
             raise self.unpause_error
         current = self.snapshots.get(gid)
@@ -173,7 +198,8 @@ def observation(
 def manifest_files(*entries: tuple[str, int]) -> tuple[ObservedFile, ...]:
     """构造 aria2 完成报告的 files：relpath 是 attempt 内相对路径，name 取 basename。"""
     return tuple(
-        ObservedFile(path.rsplit("/", 1)[-1], size, size, True, path) for path, size in entries
+        ObservedFile(path.rsplit("/", 1)[-1], size, size, True, path, index)
+        for index, (path, size) in enumerate(entries, start=1)
     )
 
 
@@ -207,6 +233,166 @@ def make_lifecycle(
         clock_ms=clock_ms or (lambda: 100),
         jitter=lambda: 0.5,
     )
+
+
+class RecordingFollowCommands:
+    def __init__(self, inner: DownloadCommandService) -> None:
+        self.inner = inner
+        self.calls: list[dict[str, object]] = []
+        self.results: list[object] = []
+        self.error: DomainError | None = None
+        self.before_create: Callable[[], Awaitable[None]] | None = None
+
+    async def create_torrent(self, **kwargs: object):
+        self.calls.append(kwargs)
+        if self.before_create is not None:
+            await self.before_create()
+        if self.error is not None:
+            raise self.error
+        result = await self.inner.create_torrent(**kwargs)
+        self.results.append(result)
+        return result
+
+
+class RecordingFollow:
+    def __init__(self, inner: TorrentFollowService, commands: RecordingFollowCommands) -> None:
+        self.inner = inner
+        self.commands = commands
+        self.args: tuple[object, ...] = ()
+
+    async def plan(self, *args: object):
+        self.args = args
+        return await self.inner.plan(*args)
+
+
+def enable_follow(state: Runtime) -> RecordingFollow:
+    def settings() -> SystemSettings:
+        return SystemSettings(min_free_disk=0)
+    commands = DownloadCommandService(
+        uow_factory=lambda: SQLiteUnitOfWork(state.database),
+        repository_factory=lambda uow: DownloadRepository(uow.connection),
+        content_repository_factory=lambda uow: ContentRepository(uow.connection),
+        quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
+        pack_repository_factory=lambda uow: PackRepository(uow.connection),
+        backend=state.backend,
+        trackers=FakeTrackers(),
+        rate_limiter=RateLimiter(settings=settings, clock_ms=lambda: 100),
+        machine_space=state.store,
+        settings=settings,
+        clock_ms=lambda: 100,
+        planned_gid=lambda attempt_id: derive_planned_gid(attempt_id, pepper="follow-test"),
+        attempt_broadcast=state.lifecycle,
+        preflight=HttpPreflight(client=FakePreflightClient()),
+    )
+    recording_commands = RecordingFollowCommands(commands)
+    follow = RecordingFollow(
+        TorrentFollowService(
+            uow_factory=lambda: SQLiteUnitOfWork(state.database),
+            repository_factory=lambda uow: DownloadRepository(uow.connection),
+            commands=recording_commands,
+            content_store=state.store,
+            backend=state.backend,
+            clock_ms=lambda: 100,
+        ),
+        recording_commands,
+    )
+    state.lifecycle.follow = follow
+    return follow
+
+
+async def set_preferences(state: Runtime, user_id: int, preferences: DownloadPreferences) -> None:
+    async with SQLiteUnitOfWork(state.database) as uow:
+        await DownloadRepository(uow.connection).set_preferences(
+            user_id, preferences, 100
+        )
+
+
+async def read_follow(state: Runtime, user_id: int | None = None):
+    async with SQLiteUnitOfWork(state.database) as uow:
+        return await DownloadRepository(uow.connection).get_follow(
+            source_attempt_id=state.attempt_id,
+            user_id=state.user_id if user_id is None else user_id,
+        )
+
+
+async def complete_torrent_http(state: Runtime, payload: str) -> None:
+    content = base64.b64decode(payload)
+    put_download(state, content)
+    await state.lifecycle.reconcile(
+        observation(
+            status="complete",
+            completed=len(content),
+            files=manifest_files(("file.bin", len(content))),
+        )
+    )
+
+
+async def add_subscriber(state: Runtime, *, username: str = "other") -> int:
+    async with SQLiteUnitOfWork(state.database) as uow:
+        user_id = await AccountRepository(uow.connection).create_user(
+            username=username,
+            password_hash="cd" * 32,
+            is_admin=False,
+            is_initial_password=False,
+            quota_bytes=10_000,
+            now_ms=1,
+        )
+        await DownloadRepository(uow.connection).create_subscription(
+            attempt_id=state.attempt_id,
+            user_id=user_id,
+            reserved_bytes=0,
+            display_name="other-file.bin",
+            display_uri=None,
+            now_ms=1,
+        )
+        return user_id
+
+
+async def prepare_http_attempt(
+    state: Runtime, payload: str, display_name: str
+):
+    content = base64.b64decode(payload)
+    manifest = (ManifestEntry("file.bin", len(content)),)
+    async with SQLiteUnitOfWork(state.database) as uow:
+        downloads = DownloadRepository(uow.connection)
+        resource_key = "http:follow:" + display_name
+        source_id = await downloads.create_source(
+            kind="http",
+            resource_key=resource_key,
+            payload_json="{}",
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name=display_name,
+            display_uri="https://example.com/" + display_name,
+            now_ms=1,
+        )
+        attempt_id = await downloads.create_attempt(
+            source_id=source_id,
+            resource_key=resource_key,
+            gid="follow-" + display_name,
+            total_length=len(content),
+            now_ms=1,
+        )
+        await downloads.create_subscription(
+            attempt_id=attempt_id,
+            user_id=state.user_id,
+            reserved_bytes=0,
+            display_name=display_name,
+            display_uri="https://example.com/" + display_name,
+            now_ms=1,
+        )
+    directory = state.root / str(attempt_id)
+    directory.mkdir()
+    (directory / "file.bin").write_bytes(content)
+    async with SQLiteUnitOfWork(state.database) as uow:
+        attempt = await DownloadRepository(uow.connection).get_attempt(attempt_id)
+    preparation = await state.lifecycle._prepare_content(attempt, manifest)
+    await state.store.install(attempt_id, preparation, manifest)
+    async with SQLiteUnitOfWork(state.database) as uow:
+        downloads = DownloadRepository(uow.connection)
+        current = await downloads.get_attempt(attempt_id)
+        source = await downloads.get_source_for_attempt(attempt_id)
+    return current, source, preparation, manifest
 
 
 @asynccontextmanager
@@ -478,7 +664,7 @@ async def test_completion_persists_manifest_in_the_same_transaction_as_the_inten
             observation(
                 status="complete",
                 completed=3,
-                files=(ObservedFile("file.bin", 3, 3, True, "file.bin"),),
+                files=(ObservedFile("file.bin", 3, 3, True, "file.bin", 1),),
             )
         )
 
@@ -506,8 +692,8 @@ async def test_bt_multi_file_completion_persists_relative_paths_for_subdirectori
                 total=5,
                 completed=5,
                 files=(
-                    ObservedFile("a.bin", 3, 3, True, "bundle/sub/a.bin"),
-                    ObservedFile("b.bin", 2, 2, True, "bundle/b.bin"),
+                    ObservedFile("a.bin", 3, 3, True, "bundle/sub/a.bin", 1),
+                    ObservedFile("b.bin", 2, 2, True, "bundle/b.bin", 2),
                 ),
             )
         )
@@ -533,8 +719,8 @@ async def test_manifest_keeps_only_selected_files(tmp_path: Path) -> None:
                 total=3,
                 completed=3,
                 files=(
-                    ObservedFile("picked.bin", 3, 3, True, "bundle/picked.bin"),
-                    ObservedFile("skipped.bin", 1, 0, False, "bundle/skipped.bin"),
+                    ObservedFile("picked.bin", 3, 3, True, "bundle/picked.bin", 1),
+                    ObservedFile("skipped.bin", 1, 0, False, "bundle/skipped.bin", 2),
                 ),
             )
         )
@@ -548,7 +734,7 @@ async def test_manifest_keeps_only_selected_files(tmp_path: Path) -> None:
     "files",
     [
         (),
-        (ObservedFile("file.bin", 3, 3, False, "file.bin"),),
+        (ObservedFile("file.bin", 3, 3, False, "file.bin", 1),),
     ],
     ids=["no-files", "all-unselected"],
 )
@@ -816,7 +1002,7 @@ async def test_manifest_write_failure_rolls_back_the_completion_intent(
                 observation(
                     status="complete",
                     completed=3,
-                    files=(ObservedFile("file.bin", 3, 3, True, "file.bin"),),
+                    files=(ObservedFile("file.bin", 3, 3, True, "file.bin", 1),),
                 )
             )
 
@@ -2106,8 +2292,9 @@ async def test_polling_recovers_pending_ingestion_before_sleeping(tmp_path: Path
     ],
 )
 async def test_followed_by_handoff_completes_actual_payload(
-    tmp_path: Path, kind: str, pause_code: str
+    tmp_path: Path, kind: str, pause_code: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING)
     async with runtime(tmp_path, kind=kind, total=None, pause_code=pause_code) as state:
         state.backend.snapshots[PAYLOAD_GID] = observation(PAYLOAD_GID, "paused")
         await state.lifecycle.reconcile(
@@ -2133,6 +2320,7 @@ async def test_followed_by_handoff_completes_actual_payload(
                 attempt.completed_content_id
             )
             assert content.digest == hashlib.sha256(b"abc").hexdigest()
+        assert ("升级前 HTTP 任务仍由 aria2 自动跟随" in caplog.text) is (kind == "http")
 
 
 async def test_missing_gid_recheck_uses_a_valid_second_snapshot(tmp_path: Path) -> None:
@@ -3185,3 +3373,250 @@ async def test_third_user_download_after_two_users_retire_every_reference(
 
         assert await content_rows_by_digest(state, identity.digest) == [(generation, "active")]
         assert state.store.download_used_bytes() == 3, "旧代际 finalize 后只剩新代际一份"
+
+@pytest.mark.parametrize(
+    "payload,preferences,expected_state,expected_calls,deliver_source",
+    [
+        (base64.b64encode(b"not a torrent").decode(), DownloadPreferences(), FollowState.NOT_TORRENT, 0, True),
+        (make_torrent([("a.bin", 3)]), DownloadPreferences(auto_follow_bt=False), FollowState.DELIVER_ONLY, 0, True),
+        (make_torrent([("a.bin", 3)]), DownloadPreferences(), FollowState.FOLLOWED, 1, False),
+        (make_torrent([("a.bin", 3), ("b.bin", 5)]), DownloadPreferences(), FollowState.FOLLOWED, 1, False),
+        (make_torrent([("a.bin", 3), ("b.bin", 5)]), DownloadPreferences(select_files_before_follow=True), FollowState.PENDING_SELECTION, 1, False),
+        (make_torrent([("a.bin", 3)]), DownloadPreferences(keep_follow_source_torrent=True), FollowState.FOLLOWED, 1, True),
+    ],
+)
+async def test_follow_plan_actions_and_source_delivery(
+    tmp_path: Path,
+    payload: str,
+    preferences: DownloadPreferences,
+    expected_state: FollowState,
+    expected_calls: int,
+    deliver_source: bool,
+) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        await set_preferences(state, state.user_id, preferences)
+        await complete_torrent_http(state, payload)
+        record = await read_follow(state)
+        assert record is not None
+        assert record.state is expected_state
+        assert record.source_delivered is deliver_source
+        assert len(follow.commands.calls) == expected_calls
+        assert (record.bt_task_id is not None) is (expected_calls == 1)
+        async with SQLiteUnitOfWork(state.database) as uow:
+            attempt = await DownloadRepository(uow.connection).get_attempt(state.attempt_id)
+            contents = ContentRepository(uow.connection)
+            file_id = await contents.find_user_file(
+                user_id=state.user_id, content_id=attempt.completed_content_id
+            )
+            content = await contents.get_object(attempt.completed_content_id)
+        assert (file_id is not None) is deliver_source
+        assert content.deletion_state.value == ("active" if deliver_source else "pending_delete")
+
+
+async def test_follow_plan_first_install_reads_bytes_after_install(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        async with SQLiteUnitOfWork(state.database) as uow:
+            assert (await uow.connection.execute(select(content_objects))).first() is None
+        await complete_torrent_http(state, make_torrent([("a.bin", 3)]))
+        assert len(follow.commands.calls) == 1
+        record = await read_follow(state)
+        assert record is not None and record.state is FollowState.FOLLOWED
+
+
+async def test_follow_plan_domain_error_delivers_source(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        follow.commands.error = DomainError(ErrorCode.QUOTA_EXCEEDED, "配额不足")
+        await complete_torrent_http(state, make_torrent())
+        record = await read_follow(state)
+        assert record is not None
+        assert record.state is FollowState.FAILED
+        assert record.error_code == ErrorCode.QUOTA_EXCEEDED.value
+        assert record.source_delivered is True
+
+
+async def test_follow_plan_rejected_submission_delivers_source(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        enable_follow(state)
+        state.backend.reject_indexes = {0}
+        await complete_torrent_http(state, make_torrent())
+        record = await read_follow(state)
+        assert record is not None
+        assert record.state is FollowState.FAILED
+        assert record.error_code == "aria2_1"
+        assert record.source_delivered is True
+
+
+async def test_follow_plan_reentry_reuses_bt_task(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        await complete_torrent_http(state, make_torrent())
+        first = await read_follow(state)
+        await follow.inner.plan(*follow.args)
+        second = await read_follow(state)
+        assert len(follow.commands.calls) == 1
+        assert first is not None and second is not None
+        assert second.bt_task_id == first.bt_task_id
+
+
+async def test_follow_plan_ignores_subscription_cancelled_during_ingest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        original_install = state.store.install
+
+        async def install_and_cancel(attempt_id: int, expected, manifest) -> None:
+            await original_install(attempt_id, expected, manifest)
+            async with SQLiteUnitOfWork(state.database) as uow:
+                await DownloadRepository(uow.connection).cancel_subscription(
+                    user_id=state.user_id, task_id=state.task_id, now_ms=100
+                )
+
+        monkeypatch.setattr(state.store, "install", install_and_cancel)
+        await complete_torrent_http(state, make_torrent())
+        assert follow.commands.calls == []
+        assert await read_follow(state) is None
+
+
+async def test_follow_plan_dual_source_pending_serial_reuses_task(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        await set_preferences(state, state.user_id, DownloadPreferences(select_files_before_follow=True))
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)])
+        first_args = await prepare_http_attempt(state, payload, "first")
+        second_args = await prepare_http_attempt(state, payload, "second")
+        await follow.inner.plan(*first_args)
+        await follow.inner.plan(*second_args)
+        async with SQLiteUnitOfWork(state.database) as uow:
+            repository = DownloadRepository(uow.connection)
+            first = await repository.get_follow(source_attempt_id=first_args[0].id, user_id=state.user_id)
+            second = await repository.get_follow(source_attempt_id=second_args[0].id, user_id=state.user_id)
+        assert len(follow.commands.calls) == 1
+        assert first is not None and second is not None
+        assert first.bt_task_id == second.bt_task_id
+
+
+async def test_follow_plan_dual_source_pending_interleaved_uses_duplicate(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        follow = enable_follow(state)
+        await set_preferences(state, state.user_id, DownloadPreferences(select_files_before_follow=True))
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)])
+        first_args = await prepare_http_attempt(state, payload, "first")
+        second_args = await prepare_http_attempt(state, payload, "second")
+        entered = 0
+        both_entered = asyncio.Event()
+
+        async def coordinate() -> None:
+            nonlocal entered
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+            await both_entered.wait()
+
+        follow.commands.before_create = coordinate
+        await asyncio.gather(follow.inner.plan(*first_args), follow.inner.plan(*second_args))
+        assert len(follow.commands.calls) == 2
+        assert follow.commands.results[1].outcome.value == "duplicate"
+        async with SQLiteUnitOfWork(state.database) as uow:
+            repository = DownloadRepository(uow.connection)
+            first = await repository.get_follow(source_attempt_id=first_args[0].id, user_id=state.user_id)
+            second = await repository.get_follow(source_attempt_id=second_args[0].id, user_id=state.user_id)
+        assert first is not None and second is not None
+        assert first.bt_task_id == second.bt_task_id
+
+
+async def test_follow_source_cleanup_default_marks_orphan_pending_delete(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        enable_follow(state)
+        await complete_torrent_http(state, make_torrent())
+        async with SQLiteUnitOfWork(state.database) as uow:
+            attempt = await DownloadRepository(uow.connection).get_attempt(state.attempt_id)
+            content = await ContentRepository(uow.connection).get_object(
+                attempt.completed_content_id
+            )
+        assert content.deletion_state.value == "pending_delete"
+
+
+async def test_follow_source_cleanup_keep_preference_preserves_file(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        enable_follow(state)
+        await set_preferences(
+            state,
+            state.user_id,
+            DownloadPreferences(keep_follow_source_torrent=True),
+        )
+        await complete_torrent_http(state, make_torrent())
+        async with SQLiteUnitOfWork(state.database) as uow:
+            attempt = await DownloadRepository(uow.connection).get_attempt(state.attempt_id)
+            contents = ContentRepository(uow.connection)
+            content = await contents.get_object(attempt.completed_content_id)
+            file_id = await contents.find_user_file(
+                user_id=state.user_id, content_id=attempt.completed_content_id
+            )
+        assert content.deletion_state.value == "active"
+        assert file_id is not None
+
+
+async def test_follow_source_cleanup_one_retainer_preserves_shared_content(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as state:
+        enable_follow(state)
+        other_id = await add_subscriber(state)
+        await set_preferences(
+            state,
+            other_id,
+            DownloadPreferences(keep_follow_source_torrent=True),
+        )
+        await complete_torrent_http(state, make_torrent())
+        async with SQLiteUnitOfWork(state.database) as uow:
+            attempt = await DownloadRepository(uow.connection).get_attempt(state.attempt_id)
+            contents = ContentRepository(uow.connection)
+            content = await contents.get_object(attempt.completed_content_id)
+            owner_file = await contents.find_user_file(
+                user_id=state.user_id, content_id=attempt.completed_content_id
+            )
+            other_file = await contents.find_user_file(
+                user_id=other_id, content_id=attempt.completed_content_id
+            )
+        assert content.deletion_state.value == "active"
+        assert owner_file is None
+        assert other_file is not None
+
+
+async def test_selection_paused_never_auto_resumes(tmp_path: Path) -> None:
+    async with runtime(tmp_path, kind="torrent", pause_code=SELECTION_PAUSED) as state:
+        await state.lifecycle.reconcile(observation(status="paused"))
+        attempt, _task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.PAUSED
+        assert attempt.error_code == SELECTION_PAUSED
+        assert state.backend.unpause_calls == []
+
+
+async def test_selection_paused_subscription_stays_paused_and_hides_code(tmp_path: Path) -> None:
+    async with runtime(tmp_path, kind="torrent", pause_code=SELECTION_PAUSED) as state:
+        await state.lifecycle.reconcile(observation(status="paused"))
+        _attempt, task, _quota = await read(state)
+        projection = TaskProjector(
+            observations=state.observations, clock_ms=lambda: 100
+        ).project(task)
+        assert projection.status is SubscriptionStatus.PAUSED
+        assert projection.error_code is None
+
+
+async def test_selection_paused_observation_keeps_aria2_file_indexes(tmp_path: Path) -> None:
+    async with runtime(tmp_path, kind="torrent", pause_code=SELECTION_PAUSED) as state:
+        await state.lifecycle.reconcile(
+            observation(
+                status="paused",
+                files=manifest_files(("a.bin", 3), ("b.bin", 2)),
+            )
+        )
+        _attempt, task, _quota = await read(state)
+        projection = TaskProjector(
+            observations=state.observations, clock_ms=lambda: 100
+        ).project(task)
+        assert [item.index for item in projection.files] == [1, 2]

@@ -20,7 +20,9 @@ from aria2deck.application.downloads.commands import (
 )
 from aria2deck.application.downloads.models import (
     BackendSubmissionResult,
+    DownloadObservation,
     DownloadWriteResult,
+    ObservedFile,
     RegistrationResult,
     SourceRecord,
     UriDownloadInput,
@@ -36,6 +38,7 @@ from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
 from aria2deck.domain.downloads import (
     AttemptStatus,
+    FollowState,
     RegistrationOutcome,
     legacy_http_resource_key,
 )
@@ -51,6 +54,29 @@ from tests.download_fakes import (
     install_offline_preflight,
     make_torrent,
 )
+
+
+class SelectionBackend(FakeSubmissionBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.snapshots: dict[str, DownloadObservation] = {}
+        self.change_option_calls: list[tuple[str, dict[str, str]]] = []
+        self.unpause_calls: list[str] = []
+        self.selection_operations: list[str] = []
+        self.change_option_error: DomainError | None = None
+
+    async def snapshot(self, *, gid: str, attempt_id: int) -> DownloadObservation | None:
+        return self.snapshots.get(gid)
+
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None:
+        self.change_option_calls.append((gid, options))
+        self.selection_operations.append("change_option")
+        if self.change_option_error is not None:
+            raise self.change_option_error
+
+    async def unpause(self, *, gid: str) -> None:
+        self.unpause_calls.append(gid)
+        self.selection_operations.append("unpause")
 
 
 class FixedMachineSpace:
@@ -82,8 +108,10 @@ async def runtime(tmp_path: Path) -> AsyncIterator[tuple[DownloadCommandService,
             quota_bytes=None,
         )
         principal = Principal(view.user, CredentialKind.SESSION, "session")
-        backend = FakeSubmissionBackend()
+        backend = SelectionBackend()
         app.state.download_commands.backend = backend
+        app.state.download_lifecycle.backend = backend
+        app.state.download_follow.backend = backend
         install_offline_preflight(app.state.download_commands.preflight)
         yield app.state.download_commands, view.user.id, principal, backend
 
@@ -129,6 +157,113 @@ async def seed_recovery_candidate(
         async with commands.uow_factory() as uow:
             await DownloadRepository(uow.connection).mark_uncertain(registered.attempt_id)
     return registered
+
+
+async def pending_selection(
+    service: DownloadCommandService, user_id: int, backend: SelectionBackend
+):
+    from sqlalchemy import update
+
+    from aria2deck.infrastructure.sqlite.schema import download_attempts, task_subscriptions
+
+    payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+    source = await service.create_uris(
+        user_id=user_id,
+        items=[UriDownloadInput("https://example.com/source")],
+    )
+    pending = await service.create_torrent(
+        user_id=user_id,
+        payload_base64=payload,
+        selected_file_indexes=None,
+        pause_for_selection=True,
+    )
+    assert pending.task_id is not None and pending.attempt_id is not None
+    metadata = parse_torrent(payload)
+    async with service.uow_factory() as uow:
+        repository = DownloadRepository(uow.connection)
+        attempt = await repository.get_attempt(pending.attempt_id)
+        await repository.create_follow(
+            source_attempt_id=source[0].attempt_id,
+            user_id=user_id,
+            state=FollowState.PENDING_SELECTION,
+            info_hash=metadata.info_hash,
+            source_uri="https://example.com/source",
+            file_count=2,
+            bt_task_id=pending.task_id,
+            source_content_id=None,
+            requires_selection=True,
+            source_delivered=False,
+            error_code=None,
+            now_ms=1,
+            expires_at_ms=1000,
+        )
+        await uow.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt.id)
+            .values(status=AttemptStatus.PAUSED)
+        )
+        await uow.connection.execute(
+            update(task_subscriptions)
+            .where(task_subscriptions.c.id == pending.task_id)
+            .values(status="paused")
+        )
+    backend.snapshots[attempt.gid] = DownloadObservation(
+        gid=attempt.gid,
+        observed_at_ms=1,
+        status="paused",
+        download_speed=0,
+        upload_speed=0,
+        peer_count=0,
+        connection_count=0,
+        total_length=8,
+        files=(
+            ObservedFile("a.bin", 3, 0, True, "bundle/a.bin", 1),
+            ObservedFile("b.bin", 5, 0, True, "bundle/b.bin", 2),
+        ),
+    )
+    follow = service.attempt_broadcast.follow
+    assert follow is not None
+    return pending, follow, attempt, payload
+
+
+async def complete_selected_target(
+    service: DownloadCommandService, user_id: int, target, *, owned: bool
+) -> int:
+    from sqlalchemy import update
+
+    from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+    from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+    from aria2deck.infrastructure.sqlite.schema import task_subscriptions
+
+    async with service.uow_factory() as uow:
+        repository = DownloadRepository(uow.connection)
+        contents = ContentRepository(uow.connection)
+        quota = QuotaRepository(uow.connection)
+        content_id = await contents.create_object(
+            kind="file",
+            digest="ef" * 32,
+            size=3,
+            storage_path="objects/selected-target",
+            now_ms=2,
+        )
+        await repository.complete_attempt(target.attempt_id, content_id=content_id, now_ms=2)
+        await quota.release(user_id, 3)
+        await uow.connection.execute(
+            update(task_subscriptions)
+            .where(task_subscriptions.c.id == target.task_id)
+            .values(reserved_bytes=0)
+        )
+        if owned:
+            await contents.add_user_file(
+                user_id=user_id,
+                content_id=content_id,
+                display_name="bundle",
+                now_ms=2,
+            )
+            await quota.complete_download(
+                user_id, 0, content_size=3, already_owned=False
+            )
+    return content_id
 
 
 class CoordinatedSubmissionBackend(FakeSubmissionBackend):
@@ -1822,3 +1957,357 @@ def test_pack_occupancy_pack_first_packing(tmp_path: Path) -> None:
 
 def test_pack_occupancy_shared_download_subscribers(tmp_path: Path) -> None:
     asyncio.run(_pack_occupancy_shared_download_subscribers(tmp_path))
+
+async def test_follow_cancel_or_retry_pending_cancel_marks_cancelled(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, _follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        result = await service.cancel(user_id=user_id, task_ids=[pending.task_id])
+        assert result[0].accepted is True
+        assert backend.stop_calls == [attempt.gid]
+        async with service.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.CANCELLED
+
+
+async def test_follow_cancel_or_retry_confirmed_bt_cancel_marks_cancelled(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+        await service.cancel(user_id=user_id, task_ids=[pending.task_id])
+        async with service.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.CANCELLED
+        assert backend.stop_calls == [attempt.gid]
+
+
+async def test_follow_cancel_or_retry_pending_retry_creates_new_pending(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, _follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        await service.cancel(user_id=user_id, task_ids=[pending.task_id])
+        retried = await service.retry(user_id=user_id, task_id=pending.task_id)
+        assert retried.accepted is True
+        assert retried.task_id != pending.task_id
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(retried.task_id)
+            attempt = await repository.get_attempt(retried.attempt_id)
+        assert record.state is FollowState.PENDING_SELECTION
+        assert record.bt_task_id == retried.task_id
+        assert attempt.error_code == "selection_paused"
+
+
+async def test_follow_cancel_or_retry_failed_bt_retry_updates_link(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        payload = make_torrent([("a.bin", 3)], name="bundle")
+        target = await service.create_torrent(
+            user_id=user_id, payload_base64=payload, selected_file_indexes=None
+        )
+        metadata = parse_torrent(payload)
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            await repository.create_follow(
+                source_attempt_id=target.attempt_id,
+                user_id=user_id,
+                state=FollowState.FOLLOWED,
+                info_hash=metadata.info_hash,
+                source_uri=None,
+                file_count=1,
+                bt_task_id=target.task_id,
+                source_content_id=None,
+                requires_selection=False,
+                source_delivered=False,
+                error_code=None,
+                now_ms=1,
+            )
+            await repository.fail_attempt(
+                target.attempt_id, error_code="aria2_error", now_ms=2
+            )
+        retried = await service.retry(user_id=user_id, task_id=target.task_id)
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(retried.task_id)
+            attempt = await repository.get_attempt(retried.attempt_id)
+        assert record.state is FollowState.FOLLOWED
+        assert record.bt_task_id == retried.task_id
+        assert attempt.error_code == "admission_paused"
+
+
+async def test_confirm_selection_rejects_empty(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[]
+            )
+        assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize("indexes", [[0], [3], [1, 1]])
+async def test_confirm_selection_rejects_invalid_indexes(
+    tmp_path: Path, indexes: list[int]
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=indexes
+            )
+        assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+async def test_confirm_selection_rejects_non_pending_task(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        task = await service.create_torrent(
+            user_id=user_id, payload_base64=make_torrent(), selected_file_indexes=None
+        )
+        follow = service.attempt_broadcast.follow
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=task.task_id, selected_file_indexes=[1]
+            )
+        assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+async def test_confirm_selection_unmatched_applies_options_then_rejects_repeat(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+        assert result.accepted is True
+        assert backend.selection_operations == ["change_option", "unpause"]
+        assert backend.change_option_calls == [
+            (attempt.gid, {"select-file": "1"})
+        ]
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            changed = await repository.get_attempt(attempt.id)
+            source = await repository.get_source_for_attempt(attempt.id)
+            record = await repository.get_follow_for_task(pending.task_id)
+            task = await repository.get_task(user_id=user_id, task_id=pending.task_id)
+        assert changed.resource_key.endswith(":selected:1")
+        assert source.selected_file_indexes == (1,)
+        assert record.state is FollowState.FOLLOWED
+        assert task.reserved_bytes == 3
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+async def test_confirm_selection_live_match_attaches_and_stops_pending(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        target = await service.create_torrent(
+            user_id=other_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+        assert result.outcome is RegistrationOutcome.JOINED_LIVE
+        assert result.attempt_id == target.attempt_id
+        assert result.task_id != pending.task_id
+        assert backend.stop_calls == [attempt.gid]
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(result.task_id)
+            old = await repository.get_task(user_id=user_id, task_id=pending.task_id)
+        assert record.state is FollowState.FOLLOWED
+        assert old.subscription_status.value == "cancelled"
+
+
+async def test_confirm_selection_completed_first_ownership_charges_content(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        target = await service.create_torrent(
+            user_id=user_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        await complete_selected_target(service, user_id, target, owned=False)
+        pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+        assert result.outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        async with service.uow_factory() as uow:
+            from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+            quota = await QuotaRepository(uow.connection).get(user_id)
+            source = await DownloadRepository(uow.connection).get_source_for_attempt(
+                pending.attempt_id
+            )
+        assert quota.used_bytes == 3
+        assert ":pending:" in source.resource_key
+
+
+async def test_confirm_selection_completed_existing_ownership_does_not_charge_twice(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        target = await service.create_torrent(
+            user_id=user_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        await complete_selected_target(service, user_id, target, owned=True)
+        pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+        assert result.outcome is RegistrationOutcome.DUPLICATE
+        async with service.uow_factory() as uow:
+            from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+            quota = await QuotaRepository(uow.connection).get(user_id)
+        assert quota.used_bytes == 3
+
+
+async def test_confirm_selection_quota_failure_leaves_pending_unchanged(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from sqlalchemy import update
+
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+        from aria2deck.infrastructure.sqlite.schema import quota_accounts, users
+
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        await service.create_torrent(
+            user_id=other_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        async with service.uow_factory() as uow:
+            await uow.connection.execute(
+                update(users).where(users.c.id == user_id).values(quota_bytes=4)
+            )
+            await uow.connection.execute(
+                update(quota_accounts)
+                .where(quota_accounts.c.user_id == user_id)
+                .values(used_bytes=2)
+            )
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            task = await repository.get_task(user_id=user_id, task_id=pending.task_id)
+            record = await repository.get_follow_for_task(pending.task_id)
+        assert task.subscription_status.value == "paused"
+        assert record.state is FollowState.PENDING_SELECTION
+
+
+async def test_confirm_selection_change_option_failure_stays_applying(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+        assert backend.unpause_calls == []
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(pending.task_id)
+            changed = await repository.get_attempt(attempt.id)
+        assert record.state is FollowState.APPLYING_SELECTION
+        assert changed.resource_key.endswith(":selected:1")
+
+
+async def test_inherited_name_excludes_source_http_subscription(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        source = await service.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("https://example.com/bundle")],
+        )
+        created = await service.create_torrent(
+            user_id=user_id,
+            payload_base64=make_torrent([("a.bin", 3)], name="bundle"),
+            selected_file_indexes=None,
+            inherited_display_name="bundle",
+            exclude_task_id=source[0].task_id,
+        )
+        async with service.uow_factory() as uow:
+            task = await DownloadRepository(uow.connection).get_task(
+                user_id=user_id, task_id=created.task_id
+            )
+        assert task.name == "bundle"
+
+
+async def test_inherited_name_other_content_still_gets_suffix(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        await service.create_torrent(
+            user_id=user_id,
+            payload_base64=make_torrent([("other.bin", 4)], name="bundle"),
+            selected_file_indexes=None,
+        )
+        source = await service.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("https://example.com/bundle")],
+        )
+        created = await service.create_torrent(
+            user_id=user_id,
+            payload_base64=make_torrent([("new.bin", 3)], name="bundle"),
+            selected_file_indexes=None,
+            inherited_display_name="bundle",
+            exclude_task_id=source[0].task_id,
+        )
+        async with service.uow_factory() as uow:
+            task = await DownloadRepository(uow.connection).get_task(
+                user_id=user_id, task_id=created.task_id
+            )
+        assert task.name == "bundle (2)"
+
+
+async def test_inherited_name_strict_conflict_is_rejected(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        await service.create_torrent(
+            user_id=user_id,
+            payload_base64=make_torrent([("other.bin", 4)], name="bundle"),
+            selected_file_indexes=None,
+        )
+        with pytest.raises(DomainError) as caught:
+            await service.create_torrent(
+                user_id=user_id,
+                payload_base64=make_torrent([("new.bin", 3)], name="bundle"),
+                selected_file_indexes=None,
+                allow_rename=False,
+                inherited_display_name="bundle",
+            )
+        assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE

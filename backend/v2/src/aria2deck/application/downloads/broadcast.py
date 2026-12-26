@@ -60,6 +60,7 @@ def task_message(projection: TaskProjection) -> BroadcastMessage:
             "files": [
                 {
                     "name": file.name,
+                    "index": file.index,
                     "total_bytes": file.total_bytes,
                     "completed_bytes": file.completed_bytes,
                     "selected": file.selected,
@@ -75,6 +76,17 @@ def task_message(projection: TaskProjection) -> BroadcastMessage:
             "created_at_ms": projection.created_at_ms,
             "updated_at_ms": projection.updated_at_ms,
             "finished_at_ms": projection.finished_at_ms,
+            "follow": (
+                None
+                if projection.follow is None
+                else {
+                    "state": projection.follow.state.value,
+                    "info_hash": projection.follow.info_hash,
+                    "bt_task_id": projection.follow.bt_task_id,
+                    "source_task_id": projection.follow.source_task_id,
+                    "source_uri": projection.follow.source_uri,
+                }
+            ),
         },
     )
 

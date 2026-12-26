@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useSearchParams } from "react-router-dom";
 
 import { ApiRequestError } from "@/shared/api/client";
 import type { TaskResponse, TorrentPreviewResponse } from "@/shared/api/types";
@@ -19,6 +20,7 @@ import { requestModalClose } from "@/shared/ui/modalClose";
 
 import {
   cancelTasks,
+  confirmTaskSelection,
   createTasks,
   fetchTasksAll,
   previewTorrent,
@@ -40,6 +42,7 @@ import { BatchAddTasksDialog, type BatchFeedback } from "./components/BatchAddTa
 import { TaskToolbar } from "./components/TaskToolbar";
 import { TaskList } from "./components/TaskList";
 import { TorrentCreateWizard } from "./components/TorrentCreateWizard";
+import { TaskSelectionDialog } from "./components/TaskSelectionDialog";
 
 function upsertTaskById(tasks: TaskResponse[], task: TaskResponse): TaskResponse[] {
   const existingIndex = tasks.findIndex((item) => item.id === task.id);
@@ -66,7 +69,9 @@ const NO_BATCH_FAILURES: { uri: string; reason: string }[] = [];
 
 export function TasksPage() {
   const { showToast, showConfirm } = useToast();
+  const [searchParams] = useSearchParams();
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
+  const [hasLoadedTasks, setHasLoadedTasks] = useState(false);
   const [uri, setUri] = useState("");
   const [error, setError] = useState<string | null>(null);
   const copyUri = useClipboard();
@@ -105,6 +110,7 @@ export function TasksPage() {
   const [cancelFailures, setCancelFailures] = useState<BatchFailure[]>([]);
   const [batchUris, setBatchUris] = useState("");
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback | null>(null);
+  const [selectionTask, setSelectionTask] = useState<TaskResponse | null>(null);
   const [torrentWizard, setTorrentWizard] = useState<{
     torrentBase64: string;
     preview: TorrentPreviewResponse;
@@ -177,6 +183,7 @@ export function TasksPage() {
     }
     if (isStale()) return false;
     setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds, wsVersions));
+    setHasLoadedTasks(true);
     return true;
   }, [deletedTaskIds, wsVersions]);
 
@@ -251,6 +258,26 @@ export function TasksPage() {
       showToast("任务已提交，但列表刷新失败，请手动刷新", "warning");
     }
   }, [refreshTasks, showToast]);
+
+  const handleConfirmSelection = useCallback(async (indexes: number[]) => {
+    if (selectionTask === null) return;
+    await confirmTaskSelection(selectionTask.id, indexes);
+    setSelectionTask(null);
+    await refreshAfterSubmit();
+  }, [selectionTask, refreshAfterSubmit]);
+
+  const rawTargetTask = searchParams.get("task");
+  const targetTaskId = rawTargetTask !== null && /^[1-9]\d*$/.test(rawTargetTask)
+    ? Number(rawTargetTask)
+    : null;
+  const targetTask = targetTaskId === null
+    ? undefined
+    : tasks.find((task) => task.id === targetTaskId);
+
+  useEffect(() => {
+    if (targetTask === undefined) return;
+    document.getElementById(`task-${targetTask.id}`)?.scrollIntoView?.({ block: "center" });
+  }, [targetTask]);
 
   const createTask = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -571,9 +598,12 @@ export function TasksPage() {
     <>
       <div
         className="glass-frame full-height animate-in"
-        aria-hidden={torrentWizard ? "true" : undefined}
+        aria-hidden={torrentWizard || selectionTask ? "true" : undefined}
       >
         <PageHeader title="任务" description="管理您的下载" />
+        {targetTaskId !== null && hasLoadedTasks && targetTask === undefined && (
+          <div className="card muted" role="status">BT 任务已结束</div>
+        )}
 
         <StatsWidget />
 
@@ -616,6 +646,8 @@ export function TasksPage() {
             onCancel={cancelTask}
             onCopyUri={copyUri}
             onRetry={handleRetryTask}
+            onOpenSelection={setSelectionTask}
+            focusedTaskId={targetTaskId}
           />
         </section>
       </div>
@@ -643,6 +675,14 @@ export function TasksPage() {
             document.body,
           )
         : null}
+      {selectionTask && (
+        <TaskSelectionDialog
+          key={selectionTask.id}
+          task={selectionTask}
+          onClose={() => setSelectionTask(null)}
+          onConfirmed={handleConfirmSelection}
+        />
+      )}
       <BatchFailureDialog failures={cancelFailures} onClose={() => setCancelFailures([])} />
     </>
   );

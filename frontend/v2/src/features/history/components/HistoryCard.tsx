@@ -78,6 +78,9 @@ export const HistoryCard = memo(function HistoryCard({
           <h3 className="task-name-heading" title={record.taskName}>{record.taskName}</h3>
           <div className="task-meta muted tabular-nums text-sm">
             <span>{formatBytes(record.totalLength)}</span>
+            {record.follow?.state === "followed" && <span>已跟随</span>}
+            {record.follow?.state === "not_torrent" && <span>未识别为有效种子，未跟随</span>}
+            {record.follow?.state === "failed" && <span>跟随失败</span>}
             {reasonText && (
               <span
                 className={`task-status-reason error-code ${record.result === "failed" ? "text-danger" : "muted"}`}
@@ -95,6 +98,11 @@ export const HistoryCard = memo(function HistoryCard({
       </span>
       <span className="record-time" suppressHydrationWarning>{formatFinishedAt(record.finishedAtMs)}</span>
       <div className="task-footer-right record-actions">
+        {record.follow?.state === "followed" && record.follow.bt_task_id !== null && (
+          <Link className="button secondary btn-sm whitespace-nowrap" to={`/tasks?task=${record.follow.bt_task_id}`}>
+            查看 BT 任务
+          </Link>
+        )}
         {record.result === "completed" && (
           record.userFileId === null ? (
             <span className="muted text-sm whitespace-nowrap">文件已移除</span>

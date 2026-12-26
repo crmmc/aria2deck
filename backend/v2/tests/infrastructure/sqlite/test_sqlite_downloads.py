@@ -1334,6 +1334,33 @@ async def test_finalize_completion_allows_already_owned_content_over_free_bytes(
     assert isinstance(owned, int)
 
 
+async def test_non_delivering_user_releases_reservation_without_file(
+    database: SQLiteDatabase,
+) -> None:
+    user_id, attempt_id, content_id = await _prepare_completion(
+        database, quota=100, used=5, reserved=10, content_size=15
+    )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        assert await repository.finalize_completion(
+            attempt_id,
+            expected_gid=GID,
+            now_ms=3,
+            non_delivering_user_ids=frozenset({user_id}),
+        )
+        attempt = await repository.get_attempt(attempt_id)
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        owned = await ContentRepository(uow.connection).find_user_file(
+            user_id=user_id, content_id=content_id
+        )
+
+    assert attempt.status is AttemptStatus.COMPLETED
+    assert quota.used_bytes == 5
+    assert quota.reserved_bytes == 0
+    assert owned is None
+
+
 async def test_finalize_completion_rejects_over_quota_without_partial_writes(
     database: SQLiteDatabase,
 ) -> None:
@@ -1544,6 +1571,79 @@ async def test_occupied_pack_done_reference_keeps_name(database: SQLiteDatabase)
             user_id=user_id, file_id=await content.find_user_file(user_id=user_id, content_id=content_id)
         )
         assert await repo.list_occupied_display_names(user_id) == set()
+
+
+async def _prepare_retarget(database: SQLiteDatabase) -> tuple[int, int, int, int]:
+    user_id = await create_user(database, quota=100)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        key = "bt:v1:" + "ab" * 20 + ":pending:1"
+        source_id = await repository.create_source(
+            kind="torrent", resource_key=key, payload_json="{}", options_json="{}",
+            selected_file_indexes_json=None, display_name="bundle",
+            display_uri="torrent:" + "ab" * 20, now_ms=1,
+        )
+        await QuotaRepository(uow.connection).reserve(user_id, 10)
+        attempt_id = await repository.create_attempt(
+            source_id=source_id, resource_key=key, gid=GID, total_length=10,
+            physical_reserved_bytes=10, now_ms=1,
+        )
+        task_id = await repository.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=10,
+            display_name="bundle", display_uri="torrent:" + "ab" * 20, now_ms=1,
+        )
+    return user_id, attempt_id, source_id, task_id
+
+
+async def test_retarget_pending_selection_preserves_composite_foreign_key(
+    database: SQLiteDatabase,
+) -> None:
+    _user_id, attempt_id, source_id, _task_id = await _prepare_retarget(database)
+    new_key = "bt:v1:" + "ab" * 20 + ":selected:1,3"
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        await repository.retarget_pending_selection(
+            attempt_id=attempt_id, source_id=source_id, new_key=new_key, selected_json="[1, 3]",
+        )
+        broken = (await uow.connection.exec_driver_sql("PRAGMA foreign_key_check")).all()
+        attempt = await repository.get_attempt(attempt_id)
+        source = await repository.get_source(source_id)
+    assert broken == []
+    assert attempt.resource_key == new_key
+    assert attempt.error_code is None
+    assert source.resource_key == new_key
+    assert source.selected_file_indexes == (1, 3)
+
+
+async def test_retarget_resize_down_releases_exact_reservation(
+    database: SQLiteDatabase,
+) -> None:
+    user_id, attempt_id, _source_id, task_id = await _prepare_retarget(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        await repository.resize_reservation(attempt_id=attempt_id, target_bytes=4, now_ms=2)
+        task = await repository.get_task(user_id=user_id, task_id=task_id)
+        attempt = await repository.get_attempt(attempt_id)
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert task.reserved_bytes == 4
+    assert attempt.total_length == 4
+    assert attempt.physical_reserved_bytes == 4
+    assert quota.reserved_bytes == 4
+
+
+async def test_retarget_resize_up_reserves_only_the_difference(
+    database: SQLiteDatabase,
+) -> None:
+    user_id, attempt_id, _source_id, task_id = await _prepare_retarget(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        await repository.resize_reservation(attempt_id=attempt_id, target_bytes=4, now_ms=2)
+        await repository.resize_reservation(attempt_id=attempt_id, target_bytes=6, now_ms=3)
+        task = await repository.get_task(user_id=user_id, task_id=task_id)
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    assert task.reserved_bytes == 6
+    assert quota.used_bytes == 0
+    assert quota.reserved_bytes == 6
 
 
 async def test_occupied_release_after_failed_cancelled_and_reference_deleted(

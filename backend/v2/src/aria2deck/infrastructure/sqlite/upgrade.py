@@ -324,6 +324,19 @@ async def _rebuild_content_objects_active_key(connection: AsyncConnection) -> No
         await _execute(connection, operation, statement)
 
 
+async def _add_follow_tables(connection: AsyncConnection) -> None:
+    for table in ("download_preferences", "torrent_follows"):
+        statement = create_table_statement(table).replace(
+            "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1
+        )
+        await _execute(connection, f"创建 {table} 表", statement)
+    await _execute(
+        connection,
+        "创建应用托管跟随开放状态索引",
+        index_statement_if_not_exists("ix_torrent_follows_open"),
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -338,6 +351,7 @@ STEPS: tuple[Step, ...] = (
         rebuilds_referenced_table=True,
     ),
     Step((10, 0), "新增打包签名列与索引", _add_pack_signature_column),
+    Step((11, 0), "新增下载偏好与应用托管跟随表", _add_follow_tables),
 )
 
 

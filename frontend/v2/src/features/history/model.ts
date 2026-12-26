@@ -17,6 +17,7 @@ export interface HistoryRecordView {
   retryable: boolean;
   uri: string | null;
   userFileId: number | null;
+  follow: HistoryItemResponse["follow"];
 }
 
 /** C13：expired 归到失败展示（归档参考 无 expired 枚举）。 */
@@ -39,6 +40,7 @@ export function toHistoryRecordView(item: HistoryItemResponse): HistoryRecordVie
     retryable: item.retryable,
     uri: item.uri,
     userFileId: item.user_file_id,
+    follow: item.follow,
   };
 }
 

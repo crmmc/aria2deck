@@ -38,7 +38,7 @@ TASK = TaskProjection(
     upload_speed=16,
     peer_count=3,
     connection_count=5,
-    files=(ObservedFile("folder/movie.mkv", 1000, 400, True, "folder/movie.mkv"),),
+    files=(ObservedFile("folder/movie.mkv", 1000, 400, True, "folder/movie.mkv", 1),),
     observation_fresh=True,
     reserved_bytes=0,
     error_code=None,
@@ -516,9 +516,9 @@ def test_task_info_hash_derivation(uri: str | None, expected: str) -> None:
 MULTI_FILE_TASK = dataclasses.replace(
     TASK,
     files=(
-        ObservedFile("a/one.bin", 10, 10, True, "a/one.bin"),
-        ObservedFile("a/two.bin", 5, 0, False, "a/two.bin"),
-        ObservedFile("b/three.bin", 7, 7, True, "b/three.bin"),
+        ObservedFile("a/one.bin", 10, 10, True, "a/one.bin", 1),
+        ObservedFile("a/two.bin", 5, 0, False, "a/two.bin", 2),
+        ObservedFile("b/three.bin", 7, 7, True, "b/three.bin", 3),
     ),
 )
 
@@ -570,8 +570,8 @@ def test_client_sparse_lookup_never_null(projection: TaskProjection) -> None:
         dataclasses.replace(
             TASK,
             files=(
-                ObservedFile("x/a", 1, 0, True, "x/a"),
-                ObservedFile("x/b.bin", 2, 0, True, "x/b.bin"),
+                ObservedFile("x/a", 1, 0, True, "x/a", 1),
+                ObservedFile("x/b.bin", 2, 0, True, "x/b.bin", 2),
             ),
         ),
     ],
@@ -625,8 +625,8 @@ def test_only_first_file_carries_display_uri() -> None:
     projection = dataclasses.replace(
         TASK,
         files=(
-            ObservedFile("a/one.bin", 10, 10, True, "a/one.bin"),
-            ObservedFile("a/two.bin", 5, 0, False, "a/two.bin"),
+            ObservedFile("a/one.bin", 10, 10, True, "a/one.bin", 1),
+            ObservedFile("a/two.bin", 5, 0, False, "a/two.bin", 2),
         ),
     )
     files = tell_status_payload(projection, "g")["files"]

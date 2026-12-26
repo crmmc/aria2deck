@@ -32,6 +32,12 @@ class RecoveryReport:
     failed: int = 0
 
 
+class FollowRecovery(Protocol):
+    async def recover_incomplete(self) -> None: ...
+
+    async def expire_pending(self, now_ms: int) -> None: ...
+
+
 class RecoveryRepository(Protocol):
     async def list_recovery_submissions(self) -> list[Submission]: ...
 
@@ -84,6 +90,7 @@ class DownloadRecoveryService:
         trackers: TrackerProvider,
         clock_ms: Callable[[], int],
         lifecycle: DownloadLifecycleService | None = None,
+        follow: FollowRecovery | None = None,
         settings: Callable[[], SystemSettings],
         preflight: HttpPreflight,
         quota_repository_factory: QuotaRepositoryFactory | None = None,
@@ -99,6 +106,7 @@ class DownloadRecoveryService:
         self.trackers = trackers
         self.clock_ms = clock_ms
         self.lifecycle = lifecycle
+        self.follow = follow
         self.settings = settings
         self.preflight = preflight
         self.quota_repository_factory = quota_repository_factory
@@ -248,6 +256,9 @@ class DownloadRecoveryService:
                 candidates_complete = False
             if await self.lifecycle.reconcile_live() is False:
                 candidates_complete = False
+        if self.follow is not None:
+            await self.follow.recover_incomplete()
+            await self.follow.expire_pending(self.clock_ms())
         if self.quota_repository_factory is not None:
             async with self.uow_factory() as uow:
                 user_ids = await self.repository_factory(uow).list_quota_user_ids()
@@ -267,4 +278,7 @@ class DownloadRecoveryService:
     async def run_worker(self) -> None:
         while True:
             await self.recover_pending()
+            if self.follow is not None:
+                await self.follow.recover_incomplete()
+                await self.follow.expire_pending(self.clock_ms())
             await self.sleep(self.poll_interval_seconds)

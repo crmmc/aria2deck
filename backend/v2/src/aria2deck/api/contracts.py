@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from ..application.library.models import StorageReclaimStatus
 from ..domain.accounts import AccountStatus
-from ..domain.downloads import SubscriptionStatus
+from ..domain.downloads import FollowState, SubscriptionStatus
 
 
 class ErrorBody(BaseModel):
@@ -263,11 +263,31 @@ class LogPageResponse(BaseModel):
     dropped: int
 
 
+class DownloadPreferencesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_follow_bt: StrictBool
+    select_files_before_follow: StrictBool
+    keep_follow_source_torrent: StrictBool
+
+
+class DownloadPreferencesRequest(DownloadPreferencesResponse):
+    pass
+
+
 class TaskFileResponse(BaseModel):
     name: str
+    index: int
     total_bytes: int
     completed_bytes: int
     selected: bool
+
+
+class TaskFollowResponse(BaseModel):
+    state: FollowState
+    info_hash: str | None
+    bt_task_id: int | None
+    source_task_id: int | None
+    source_uri: str | None
 
 
 class TaskSummaryResponse(BaseModel):
@@ -287,6 +307,7 @@ class TaskSummaryResponse(BaseModel):
     created_at_ms: int
     updated_at_ms: int
     finished_at_ms: int | None
+    follow: TaskFollowResponse | None = None
 
 
 class TaskResponse(TaskSummaryResponse):
@@ -397,6 +418,11 @@ class TaskBatchResponse(BaseModel):
     items: list[TaskWriteResultResponse]
     accepted_count: int
     rejected_count: int
+
+
+class TaskSelectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selected_file_indexes: list[int] = Field(min_length=1, max_length=10000)
 
 
 class TaskActionRequest(BaseModel):

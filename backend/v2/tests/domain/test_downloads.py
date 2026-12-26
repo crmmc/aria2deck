@@ -7,12 +7,17 @@ import pytest
 
 from aria2deck.domain.downloads import (
     GENERIC_TASK_FAILURE_MESSAGE,
+    SELECTION_PAUSED,
+    SYSTEM_PAUSE_CODES,
     AttemptStatus,
+    DownloadPreferences,
+    FollowAction,
     RegistrationOutcome,
     SubscriptionStatus,
     TaskCursor,
     bt_lookup_keys,
     bt_v1_resource_key,
+    decide_follow,
     decide_registration,
     derive_planned_gid,
     http_resource_key,
@@ -20,6 +25,7 @@ from aria2deck.domain.downloads import (
     normalize_download_options,
     normalize_resource,
     parse_task_cursor,
+    pending_selection_resource_key,
     plan_cancellation,
     reconciled_total_length,
     require_gid_match,
@@ -526,6 +532,64 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
 
 
 @pytest.mark.parametrize(
+    "torrent_valid,file_count,preferences,expected",
+    [
+        (False, 0, DownloadPreferences(), FollowAction.NOT_TORRENT),
+        (
+            True,
+            1,
+            DownloadPreferences(auto_follow_bt=False),
+            FollowAction.DELIVER_ONLY,
+        ),
+        (True, 1, DownloadPreferences(), FollowAction.CREATE_ALL),
+        (True, 2, DownloadPreferences(), FollowAction.CREATE_ALL),
+        (
+            True,
+            2,
+            DownloadPreferences(select_files_before_follow=True),
+            FollowAction.CREATE_PENDING,
+        ),
+        (
+            True,
+            1,
+            DownloadPreferences(select_files_before_follow=True),
+            FollowAction.CREATE_ALL,
+        ),
+    ],
+)
+def test_follow_decision_covers_validity_preferences_and_file_count(
+    torrent_valid: bool,
+    file_count: int,
+    preferences: DownloadPreferences,
+    expected: FollowAction,
+) -> None:
+    assert (
+        decide_follow(
+            torrent_valid=torrent_valid,
+            file_count=file_count,
+            preferences=preferences,
+        )
+        is expected
+    )
+
+
+def test_follow_pending_selection_resource_key() -> None:
+    assert pending_selection_resource_key("A" * 40, 7) == f"bt:v1:{'a' * 40}:pending:7"
+
+
+def test_follow_preferences_default_to_automatic_full_download_without_source() -> None:
+    assert DownloadPreferences() == DownloadPreferences(
+        auto_follow_bt=True,
+        select_files_before_follow=False,
+        keep_follow_source_torrent=False,
+    )
+
+
+def test_follow_selection_pause_is_not_a_system_pause() -> None:
+    assert SELECTION_PAUSED not in SYSTEM_PAUSE_CODES
+
+
+@pytest.mark.parametrize(
     "code,expected",
     [
         # 会写到下载任务上的 DomainError 码。
@@ -554,6 +618,8 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
         ("admission_paused", "系统暂停期间任务未提交"),
         ("metadata_admission_paused", "系统暂停期间元数据未提交"),
         ("external_paused", "任务被外部暂停"),
+        ("selection_paused", "等待选择文件"),
+        ("follow_create_failed", "跟随 BT 下载创建失败"),
         # aria2 相关内部码一律泛化，后端技术细节不上屏。
         ("aria2_1", "服务器后端失败"),
         ("aria2_24", "服务器后端失败"),

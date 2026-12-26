@@ -216,6 +216,7 @@ class DownloadQueryService:
                         completed_bytes=content.size,
                         selected=True,
                         relpath=projection.name,
+                        index=1,
                     ),
                 )
             else:
@@ -226,8 +227,11 @@ class DownloadQueryService:
                         completed_bytes=entry.size,
                         selected=True,
                         relpath=entry.path,
+                        index=index,
                     )
-                    for entry in await contents.list_files(content.id)
+                    for index, entry in enumerate(
+                        await contents.list_files(content.id), start=1
+                    )
                 )
         return replace(projection, files=files)
 

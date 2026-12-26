@@ -838,6 +838,27 @@
         }
       }
     },
+    "/api/v2/tasks/preferences": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": "DownloadPreferencesResponse",
+          "401": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      },
+      "put": {
+        "parameters": [],
+        "responses": {
+          "200": "DownloadPreferencesResponse",
+          "401": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
+        }
+      }
+    },
     "/api/v2/tasks/stats": {
       "get": {
         "parameters": [],
@@ -889,6 +910,22 @@
           "429": "ErrorResponse",
           "500": "ErrorResponse",
           "502": "ErrorResponse"
+        }
+      }
+    },
+    "/api/v2/tasks/{task_id}/selection": {
+      "post": {
+        "parameters": [
+          "task_id"
+        ],
+        "responses": {
+          "200": "TaskWriteResultResponse",
+          "401": "ErrorResponse",
+          "404": "ErrorResponse",
+          "409": "ErrorResponse",
+          "422": "ErrorResponse",
+          "429": "ErrorResponse",
+          "500": "ErrorResponse"
         }
       }
     },
@@ -1150,6 +1187,30 @@
       ],
       "required": []
     },
+    "DownloadPreferencesRequest": {
+      "fields": [
+        "auto_follow_bt",
+        "keep_follow_source_torrent",
+        "select_files_before_follow"
+      ],
+      "required": [
+        "auto_follow_bt",
+        "keep_follow_source_torrent",
+        "select_files_before_follow"
+      ]
+    },
+    "DownloadPreferencesResponse": {
+      "fields": [
+        "auto_follow_bt",
+        "keep_follow_source_torrent",
+        "select_files_before_follow"
+      ],
+      "required": [
+        "auto_follow_bt",
+        "keep_follow_source_torrent",
+        "select_files_before_follow"
+      ]
+    },
     "ErrorBody": {
       "fields": [
         "code",
@@ -1295,6 +1356,10 @@
         "truncated"
       ]
     },
+    "FollowState": {
+      "fields": [],
+      "required": []
+    },
     "HistoryItemResponse": {
       "fields": [
         "completed_bytes",
@@ -1303,6 +1368,7 @@
         "error_code",
         "error_message",
         "finished_at_ms",
+        "follow",
         "id",
         "name",
         "reserved_bytes",
@@ -2193,15 +2259,33 @@
     "TaskFileResponse": {
       "fields": [
         "completed_bytes",
+        "index",
         "name",
         "selected",
         "total_bytes"
       ],
       "required": [
         "completed_bytes",
+        "index",
         "name",
         "selected",
         "total_bytes"
+      ]
+    },
+    "TaskFollowResponse": {
+      "fields": [
+        "bt_task_id",
+        "info_hash",
+        "source_task_id",
+        "source_uri",
+        "state"
+      ],
+      "required": [
+        "bt_task_id",
+        "info_hash",
+        "source_task_id",
+        "source_uri",
+        "state"
       ]
     },
     "TaskListResponse": {
@@ -2246,6 +2330,7 @@
         "error_message",
         "files",
         "finished_at_ms",
+        "follow",
         "id",
         "name",
         "observation_fresh",
@@ -2287,6 +2372,14 @@
         "allow_rename"
       ],
       "required": []
+    },
+    "TaskSelectionRequest": {
+      "fields": [
+        "selected_file_indexes"
+      ],
+      "required": [
+        "selected_file_indexes"
+      ]
     },
     "TaskStatsResponse": {
       "fields": [

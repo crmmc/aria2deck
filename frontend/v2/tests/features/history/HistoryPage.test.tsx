@@ -1194,6 +1194,33 @@ describe("HistoryCard 交互分支", () => {
     expect(writeText).not.toHaveBeenCalled();
   });
 
+  it("A1 followed 历史项显示标注和 BT 任务链接", async () => {
+    setup(() => listEnvelope([
+      historyItem(1, "completed", {
+        follow: {
+          state: "followed",
+          info_hash: "ab".repeat(20),
+          bt_task_id: 99,
+          source_task_id: null,
+          source_uri: "https://example.com/source",
+        },
+      }),
+    ]));
+    renderPage();
+    expect(await screen.findByText("已跟随")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看 BT 任务" })).toHaveAttribute("href", "/tasks?task=99");
+  });
+
+  it("A1 未识别种子的历史项显示未跟随标注", async () => {
+    setup(() => listEnvelope([
+      historyItem(1, "completed", {
+        follow: { state: "not_torrent", info_hash: null, bt_task_id: null, source_task_id: null, source_uri: null },
+      }),
+    ]));
+    renderPage();
+    expect(await screen.findByText("未识别为有效种子，未跟随")).toBeInTheDocument();
+  });
+
   it("按 Enter 与空格复制链接，其他键不触发", async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });

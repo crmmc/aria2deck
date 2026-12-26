@@ -88,6 +88,16 @@ function setup(
   });
 }
 
+function renderPageAt(initialEntry = "/tasks") {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <TasksPage />
+      </AppProviders>
+    </MemoryRouter>,
+  );
+}
+
 function renderPage() {
   return render(
     <MemoryRouter initialEntries={["/tasks"]}>
@@ -332,4 +342,39 @@ describe("TasksPage（V1 任务页）", () => {
     expect(listCalls()).toBe(before);
   });
 
+});
+
+
+describe("A1 task query", () => {
+  beforeEach(() => {
+    pageSockets = [];
+    (global as unknown as { WebSocket: unknown }).WebSocket = ControlledWebSocket;
+  });
+
+  afterEach(() => {
+    delete (global as unknown as { WebSocket?: unknown }).WebSocket;
+  });
+
+  it("task query 命中当前任务时高亮并滚动", async () => {
+    const scroll = jest.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+    setup([task(7)]);
+    renderPageAt("/tasks?task=7");
+    await waitFor(() => expect(document.getElementById("task-7")).toHaveClass("follow-target"));
+    expect(scroll).toHaveBeenCalled();
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  });
+
+  it("task query 未命中时提示 BT 任务已结束", async () => {
+    setup([]);
+    renderPageAt("/tasks?task=99");
+    expect(await screen.findByText("BT 任务已结束")).toBeInTheDocument();
+  });
+
+  it("无 task query 时不渲染提示", async () => {
+    setup([task(1)]);
+    renderPage();
+    await screen.findByText("task-1.bin");
+    expect(screen.queryByText("BT 任务已结束")).not.toBeInTheDocument();
+  });
 });

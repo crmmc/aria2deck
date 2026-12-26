@@ -19,6 +19,7 @@ from ...domain.downloads import (
     ADMISSION_PAUSED,
     EXTERNAL_PAUSED,
     METADATA_ADMISSION_PAUSED,
+    SELECTION_PAUSED,
     TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
     adopted_display_name,
@@ -33,6 +34,7 @@ from .models import (
     AttemptRecord,
     ContentPreparation,
     DownloadObservation,
+    FollowPlan,
     ManifestEntry,
     SourceRecord,
     TaskProjection,
@@ -110,7 +112,12 @@ class LifecycleRepository(Protocol):
     ) -> None: ...
 
     async def finalize_completion(
-        self, attempt_id: int, *, expected_gid: str, now_ms: int
+        self,
+        attempt_id: int,
+        *,
+        expected_gid: str,
+        now_ms: int,
+        non_delivering_user_ids: frozenset[int] = frozenset(),
     ) -> bool: ...
 
     async def fail_attempt(
@@ -181,6 +188,8 @@ class LifecycleBackend(SubmissionBackend, Protocol):
 
     async def snapshot(self, *, gid: str, attempt_id: int) -> DownloadObservation | None: ...
 
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None: ...
+
     async def unpause(self, *, gid: str) -> None: ...
 
     async def remove_result(self, *, gid: str) -> None: ...
@@ -194,6 +203,16 @@ class ObservationSink(Protocol):
     def put(self, observation: DownloadObservation) -> None: ...
 
     def discard(self, gid: str) -> None: ...
+
+
+class FollowPort(Protocol):
+    async def plan(
+        self,
+        attempt: AttemptRecord,
+        source: SourceRecord,
+        preparation: ContentPreparation,
+        manifest: tuple[ManifestEntry, ...],
+    ) -> FollowPlan: ...
 
 
 class ContentStore(Protocol):
@@ -263,6 +282,7 @@ class DownloadLifecycleService:
         broadcast: BroadcastPort | None = None,
         queries: TaskQueryPort | None = None,
         terminal_broadcast_capacity: int = 10_000,
+        follow: FollowPort | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.read_factory = read_factory
@@ -284,6 +304,7 @@ class DownloadLifecycleService:
         self.sleep = sleep
         self.broadcast = broadcast
         self.queries = queries
+        self.follow = follow
         self._locks: dict[int, asyncio.Lock] = {}
         self._lock_refs: dict[int, int] = {}
         self._missing_since: dict[int, int] = {}
@@ -387,6 +408,12 @@ class DownloadLifecycleService:
             )
             return
         if snapshot.followed_by:
+            if source.kind == "http":
+                logger.warning(
+                    "升级前 HTTP 任务仍由 aria2 自动跟随，按兼容路径交接 attempt_id=%s gid=%s",
+                    attempt.id,
+                    snapshot.gid,
+                )
             await self._handoff(attempt, snapshot)
             return
         if snapshot.status in {"error", "removed"}:
@@ -424,6 +451,9 @@ class DownloadLifecycleService:
             return
         if target is AttemptStatus.PAUSED and attempt.error_code is None:
             await self._apply(attempt, snapshot, target, external_pause=True)
+            return
+        if target is AttemptStatus.PAUSED and attempt.error_code == SELECTION_PAUSED:
+            await self._apply(attempt, snapshot, target)
             return
         if target is AttemptStatus.PAUSED and attempt.error_code in {
             ADMISSION_PAUSED,
@@ -698,10 +728,22 @@ class DownloadLifecycleService:
                 return
             raise
         await self.content_store.install(attempt.id, preparation, manifest)
+        follow_plan = FollowPlan()
+        if self.follow is not None:
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                current_attempt = await repository.get_attempt(attempt.id)
+                source = await repository.get_source_for_attempt(attempt.id)
+            follow_plan = await self.follow.plan(
+                current_attempt, source, preparation, manifest
+            )
         try:
             async with self.uow_factory() as uow:
                 await self.repository_factory(uow).finalize_completion(
-                    attempt.id, expected_gid=attempt.gid, now_ms=self.clock_ms()
+                    attempt.id,
+                    expected_gid=attempt.gid,
+                    now_ms=self.clock_ms(),
+                    non_delivering_user_ids=follow_plan.non_delivering_user_ids,
                 )
         except DomainError as error:
             if error.code in {ErrorCode.STALE_EVENT, ErrorCode.NOT_FOUND}:

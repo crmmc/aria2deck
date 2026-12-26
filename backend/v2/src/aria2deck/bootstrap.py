@@ -36,6 +36,7 @@ from .application.accounts.service import AccountService
 from .application.downloads.broadcast import TaskBroadcast
 from .application.downloads.cleanup import DownloadUserCleanup
 from .application.downloads.commands import DownloadCommandService
+from .application.downloads.follow import TorrentFollowService
 from .application.downloads.history import HistoryService
 from .application.downloads.lifecycle import (
     POLL_INTERVAL_SECONDS as download_lifecycle_poll_default,
@@ -282,6 +283,16 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         preflight=http_preflight,
         submission_lock=submission_lock,
     )
+    download_follow = TorrentFollowService(
+        uow_factory=uow_factory,
+        repository_factory=download_repository,
+        commands=download_commands,
+        content_store=content_store,
+        backend=submission_backend,
+        clock_ms=_clock_ms,
+    )
+    download_lifecycle.follow = download_follow
+    download_commands.follow = download_follow
     download_history = HistoryService(
         uow_factory=uow_factory,
         repository_factory=download_repository,
@@ -297,6 +308,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         trackers=tracker_service,
         clock_ms=_clock_ms,
         lifecycle=download_lifecycle,
+        follow=download_follow,
         settings=settings_service.current,
         preflight=http_preflight,
         quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
@@ -525,6 +537,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.download_commands = download_commands
     app.state.download_history = download_history
     app.state.download_recovery = download_recovery
+    app.state.download_follow = download_follow
     app.state.download_lifecycle = download_lifecycle
     app.state.library_queries = library_queries
     app.state.library_commands = library_commands

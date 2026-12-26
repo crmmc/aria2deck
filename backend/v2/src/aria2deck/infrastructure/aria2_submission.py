@@ -203,6 +203,8 @@ class Aria2SubmissionClient:
             # 预检后的最终 URL 直接交给 aria2：连接、Range、重试与写盘由 aria2 管理，
             # 用户请求头与认证随直连发往原站（跨源重定向不再由应用逐跳清头，已接受的风险）。
             params = [list(raw_uris), options]
+            options["follow-metalink"] = "false"
+            options["follow-torrent"] = "false"
             options["out"] = source.display_name
             raw_headers = source.options.get("headers", {})
             if isinstance(raw_headers, dict) and raw_headers:
@@ -423,7 +425,7 @@ class Aria2SubmissionClient:
             raise self._unavailable()
         prefix = f"{self._download_prefix}{attempt_id}/"
         files: list[ObservedFile] = []
-        for item in raw_files:
+        for position, item in enumerate(raw_files, start=1):
             if not isinstance(item, dict):
                 raise self._unavailable()
             raw_path = item.get("path", "")
@@ -434,6 +436,9 @@ class Aria2SubmissionClient:
                 raise self._unavailable()
             total_bytes = self._number(item.get("length", "0"))
             completed_bytes = self._number(item.get("completedLength", "0"))
+            index = self._number(item.get("index", position))
+            if index < 1:
+                raise self._unavailable()
             # dir 是平台设的，路径不在本次尝试目录下只可能是 aria2 报告异常或任务串了：
             # 不猜、不转换，整条剔除（清单宁缺勿错，缺文件会在入库校验时暴露）。
             normalized = raw_path.replace("\\", "/")
@@ -453,6 +458,7 @@ class Aria2SubmissionClient:
                     completed_bytes=completed_bytes,
                     selected=selected in {"true", True},
                     relpath=relpath,
+                    index=index,
                 )
             )
         following_value = result.get("following")
@@ -526,6 +532,10 @@ class Aria2SubmissionClient:
         if result is _MISSING:
             return None
         return self._parse_snapshot(result, gid, attempt_id)
+
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None:
+        if await self._lifecycle_call("aria2.changeOption", [gid, options]) != "OK":
+            raise self._unavailable()
 
     async def unpause(self, *, gid: str) -> None:
         if await self._lifecycle_call("aria2.unpause", [gid]) != gid:

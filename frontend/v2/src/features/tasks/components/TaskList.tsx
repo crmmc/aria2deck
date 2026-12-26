@@ -14,6 +14,8 @@ type TaskListProps = {
   onCancel: (id: number) => void;
   onCopyUri: (uri: string) => void;
   onRetry: (task: TaskResponse) => void;
+  onOpenSelection?: (task: TaskResponse) => void;
+  focusedTaskId?: number | null;
 };
 
 export function TaskList({
@@ -26,6 +28,8 @@ export function TaskList({
   onCancel,
   onCopyUri,
   onRetry,
+  onOpenSelection,
+  focusedTaskId = null,
 }: TaskListProps) {
   const selectAllRef = useRef<HTMLInputElement>(null);
   const someSelected = filteredTasks.some((task) => selectedTasks.has(task.id));
@@ -71,6 +75,8 @@ export function TaskList({
               onCancel={onCancel}
               onCopyUri={onCopyUri}
               onRetry={onRetry}
+              onOpenSelection={onOpenSelection}
+              isFocused={task.id === focusedTaskId}
             />
           ))}
         </div>

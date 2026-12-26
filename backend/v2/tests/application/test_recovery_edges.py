@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,13 +20,19 @@ from aria2deck.application.downloads.models import (
 )
 from aria2deck.application.downloads.preflight import HttpPreflight
 from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
-from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
+from aria2deck.domain.downloads import AttemptStatus, FollowState, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.schema import content_objects, user_files
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.application.test_download_command_edges import (
+    pending_selection,
+)
+from tests.application.test_download_command_edges import (
+    runtime as command_runtime,
+)
 from tests.application.test_download_lifecycle import (
     make_lifecycle,
     manifest_files,
@@ -62,6 +69,21 @@ def legacy_http_submission(
         2,
         gid,
         SourceRecord(2, "http", "http:legacy", payload, {"headers": {"x-auth": "secret"}}, None, "file.bin", None, None),
+    )
+
+
+def follow_recovery(commands, backend, clock_ms: Callable[[], int]) -> DownloadRecoveryService:
+    return DownloadRecoveryService(
+        uow_factory=commands.uow_factory,
+        read_factory=commands.uow_factory,
+        repository_factory=commands.repository_factory,
+        backend=backend,
+        trackers=commands.trackers,
+        clock_ms=clock_ms,
+        lifecycle=None,
+        follow=commands.attempt_broadcast.follow,
+        settings=commands.settings,
+        preflight=commands.preflight,
     )
 
 
@@ -180,6 +202,93 @@ class UoW:
 
     async def __aexit__(self, *args: object) -> None:
         return None
+
+
+async def test_follow_recover_applying_selection_replays_options(tmp_path: Path) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, _attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        backend.change_option_error = None
+        backend.selection_operations.clear()
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        assert backend.selection_operations == ["change_option", "unpause"]
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.FOLLOWED
+
+
+async def test_follow_recover_creating_with_terminal_source_marks_failed(
+    tmp_path: Path,
+) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        from aria2deck.application.downloads.models import UriDownloadInput
+
+        source = await commands.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("https://example.com/source")],
+        )
+        async with commands.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            await repository.create_follow(
+                source_attempt_id=source[0].attempt_id,
+                user_id=user_id,
+                state=FollowState.CREATING,
+                info_hash="ab" * 20,
+                source_uri=None,
+                file_count=1,
+                source_content_id=None,
+                requires_selection=False,
+                source_delivered=False,
+                error_code=None,
+                now_ms=1,
+            )
+            await repository.fail_attempt(
+                source[0].attempt_id, error_code="aria2_error", now_ms=2
+            )
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow(
+                source_attempt_id=source[0].attempt_id, user_id=user_id
+            )
+        assert record.state is FollowState.FAILED
+
+
+async def test_follow_recover_expired_pending_cancels_and_stops(tmp_path: Path) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, _follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+
+        await follow_recovery(commands, backend, lambda: 2000).recover()
+
+        assert backend.stop_calls == [attempt.gid]
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.EXPIRED
+
+
+async def test_follow_recover_unexpired_pending_is_untouched(tmp_path: Path) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, _follow, _attempt, _payload = await pending_selection(commands, user_id, backend)
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        assert backend.stop_calls == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.PENDING_SELECTION
 
 
 async def test_empty_recovery_is_a_noop() -> None:

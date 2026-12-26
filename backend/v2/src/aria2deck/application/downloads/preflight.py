@@ -84,6 +84,8 @@ class HttpPreflightResult:
 def http_payload_uris(payload: Mapping[str, object]) -> tuple[str, ...]:
     """校验并取出 HTTP 来源载荷里的地址列表（与 aria2 提交侧同口径）。"""
     raw_uris = payload.get("uris")
+    if raw_uris is None and isinstance(payload.get("uri"), str):
+        raw_uris = [payload["uri"]]
     if not isinstance(raw_uris, list) or not raw_uris or not all(
         isinstance(uri, str) for uri in raw_uris
     ):

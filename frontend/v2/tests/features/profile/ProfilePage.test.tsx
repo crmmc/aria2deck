@@ -33,6 +33,12 @@ const RPC_OFF: RpcAccessResponse = { enabled: false, secret: null };
 
 const RPC_URL = `${window.location.origin}/aria2/jsonrpc`;
 
+const DOWNLOAD_PREFERENCES = {
+  auto_follow_bt: true,
+  select_files_before_follow: false,
+  keep_follow_source_torrent: false,
+};
+
 function json(status: number, body: unknown): unknown {
   return { status, ok: status >= 200 && status < 300, json: () => Promise.resolve(body) };
 }
@@ -53,6 +59,9 @@ function setup(
       });
     }
     const result = handler(url, init);
+    if (result === undefined && url === "/api/v2/tasks/preferences" && (!init?.method || init.method === "GET")) {
+      return json(200, DOWNLOAD_PREFERENCES);
+    }
     if (
       typeof result === "object" &&
       result !== null &&
@@ -1060,6 +1069,7 @@ describe("ProfilePage 外部访问", () => {
     });
     let reads = 0;
     setup((_url, init) => {
+      if (_url === "/api/v2/tasks/preferences") return DOWNLOAD_PREFERENCES;
       if (init?.method === "PUT") return RPC_ON;
       reads += 1;
       return reads === 1 ? json(500, { error: { code: "internal", message: "后端错误" } }) : pending;
@@ -1089,6 +1099,7 @@ describe("ProfilePage 外部访问", () => {
   it("重试再次失败仍显示状态未知与本次错误，可再次重试并在成功后恢复", async () => {
     let reads = 0;
     setup((_url, init) => {
+      if (_url === "/api/v2/tasks/preferences") return DOWNLOAD_PREFERENCES;
       if (init?.method === "PUT") return RPC_ON;
       reads += 1;
       if (reads === 1) return json(500, { error: { code: "internal", message: "后端错误" } });
@@ -1169,5 +1180,55 @@ describe("ProfilePage 外部访问", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+
+describe("A1 下载偏好", () => {
+  function preferenceSetup(put: (body: typeof DOWNLOAD_PREFERENCES) => unknown) {
+    return (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      if (url === "/api/v2/tasks/preferences" && init?.method === "PUT") {
+        return put(JSON.parse(String(init.body)) as typeof DOWNLOAD_PREFERENCES);
+      }
+      return undefined;
+    };
+  }
+
+  it("加载并显示当前下载偏好", async () => {
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") {
+        return { auto_follow_bt: false, select_files_before_follow: true, keep_follow_source_torrent: true };
+      }
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("checkbox", { name: "自动跟随 BT 下载" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "跟随前选择文件" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "保留源种子" })).toBeChecked();
+  });
+
+  it("切换偏好只发送一次 PUT", async () => {
+    const putSpy = jest.fn((body: typeof DOWNLOAD_PREFERENCES) => body);
+    setup(preferenceSetup(putSpy));
+    renderPage();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "自动跟随 BT 下载" }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    expect(putSpy).toHaveBeenCalledWith({
+      auto_follow_bt: false,
+      select_files_before_follow: false,
+      keep_follow_source_torrent: false,
+    });
+  });
+
+  it("保存失败显示错误并让开关回弹", async () => {
+    const putSpy = jest.fn(() => json(500, { error: { code: "internal", message: "保存失败" } }));
+    setup(preferenceSetup(putSpy));
+    renderPage();
+    const keep = await screen.findByRole("checkbox", { name: "保留源种子" });
+    fireEvent.click(keep);
+    expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
+    await waitFor(() => expect(keep).not.toBeChecked());
   });
 });
