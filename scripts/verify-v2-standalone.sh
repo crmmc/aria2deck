@@ -13,9 +13,10 @@ done
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aria2deck-v2-standalone.XXXXXX")"
 COMPOSE_PROJECT="aria2deck-standalone-verify"
+# host 覆盖文件只改网络与地址，必须叠在 docker-compose.yml 上，单独作为 -f 时 Compose 判定 aria2 无镜像与构建上下文。
 COMPOSE_FILES=()
 if [[ "${ARIA2DECK_VERIFY_HOST_NETWORK:-0}" == "1" ]]; then
-    COMPOSE_FILES+=(-f deploy/nginx/host-network.compose.yaml)
+    COMPOSE_FILES+=(-f docker-compose.yml -f deploy/nginx/host-network.compose.yaml)
 fi
 COMPOSE_STARTED=""
 

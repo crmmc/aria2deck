@@ -49,8 +49,13 @@ def test_automatic_credentials_survive_concurrent_up_and_restart(
                 assert password not in str(env) and password not in str(command)
                 compose.DATABASE.touch()
             return Mock()
-        assert "exec" in command
-        return Mock(stdout="verified ok" if compose.PENDING.exists() else "existing ok")
+        if command[-1] == "aria2deck.infrastructure.deployment_check":
+            return Mock(stdout="verified ok" if compose.PENDING.exists() else "existing ok")
+        if "rm" in command:
+            compose.PENDING.unlink()
+            return Mock()
+        assert command[-1] == compose.CONTAINER_PENDING
+        return Mock(stdout=compose.PENDING.read_text() if compose.PENDING.exists() else "")
 
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(compose, "configured_values", lambda args: {})
@@ -75,13 +80,21 @@ def test_interruption_before_delivery_preserves_password_and_keys(
 ) -> None:
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(compose, "configured_values", lambda args: {})
-    run = Mock(
-        side_effect=[
-            subprocess.CalledProcessError(1, "compose"),
-            None, Mock(stdout="existing ok"),
-            None, Mock(stdout="verified ok"),
-        ]
-    )
+    probe = ["existing"]
+
+    def run(command: list[str], *, env: dict[str, str], **kwargs: object) -> object:
+        if "up" in command:
+            if not compose.DATABASE.exists():
+                raise subprocess.CalledProcessError(1, "compose")
+            return None
+        if command[-1] == "aria2deck.infrastructure.deployment_check":
+            return Mock(stdout=f"{probe[0]} ok")
+        if "rm" in command:
+            compose.PENDING.unlink()
+            return None
+        assert command[-1] == compose.CONTAINER_PENDING
+        return Mock(stdout=compose.PENDING.read_text() if compose.PENDING.exists() else "")
+
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(subprocess.CalledProcessError):
         compose.main("up", [])
@@ -94,6 +107,7 @@ def test_interruption_before_delivery_preserves_password_and_keys(
     assert compose.PENDING.read_text() == password
     with pytest.raises(SystemExit, match="尚未交付"):
         compose.prepare("up", {compose.PASSWORD: "manual" * 4})
+    probe[0] = "verified"
     compose.main("up", [])
     assert capsys.readouterr().out.count(password) == 1
     assert not compose.PENDING.exists()
@@ -164,11 +178,13 @@ def test_compose_env_files_and_manual_override_are_not_persisted(
         "ARIA2DECK_HTTPS_PORT": "8443",
     }
     config = json.dumps({"services": {"variables": {"environment": manual}}})
-    run = Mock(side_effect=[Mock(stdout=config), None, Mock(stdout="existing ok")])
+    run = Mock(
+        side_effect=[Mock(stdout=config), None, Mock(stdout="existing ok"), Mock(stdout="")]
+    )
     monkeypatch.setattr(subprocess, "run", run)
     args = ["--env-file", "first", "--env-file=second", "-f", "docker-compose.yml"]
     compose.main("up", args)
-    config_call, up_call, _ = run.call_args_list
+    config_call, up_call = run.call_args_list[:2]
     assert config_call.args[0][2:6] == ["--env-file", "first", "--env-file", "second"]
     assert up_call.args[0] == ["docker", "compose", *args, "up", "--build", "-d", "--wait"]
     env = up_call.kwargs["env"]
@@ -286,11 +302,60 @@ def test_failed_probe_reports_only_the_category(
     compose.DATABASE.touch()
     configured = {key: key * 2 for key in compose.KEYS}
     monkeypatch.setattr(compose, "configured_values", lambda args: configured)
-    run = Mock(side_effect=[None, Mock(stdout=f"existing {status}")])
+    run = Mock(side_effect=[None, Mock(stdout=f"existing {status}"), Mock(stdout="")])
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(SystemExit, match=message) as error:
         compose.main("up", [])
     assert all(value not in str(error.value) for value in configured.values())
+
+
+@pytest.mark.parametrize("delivery, delivered", [("verified", True), ("existing", False)])
+def test_inaccessible_data_directory_delivers_password_in_container(
+    delivery: str,
+    delivered: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """aria2-init 把 data/app 递归迁移为 1000:1000 且保持 0700，宿主 uid 非 1000 时进不去。
+
+    测试机不能切换 uid，用 chmod 000 等价模拟宿主无权进入；待交付密码只能由容器内读取与删除。
+    """
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    password = "a" * 32
+    compose.save_private(compose.PENDING, password)
+    compose.DATABASE.touch()
+    compose.PENDING.parent.chmod(0o000)
+    configured = {key: key * 2 for key in compose.KEYS}
+    monkeypatch.setattr(compose, "configured_values", lambda args: configured)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], *, env: dict[str, str], **kwargs: object) -> Mock:
+        commands.append(command)
+        if "up" in command:
+            return Mock()
+        if command[-1] == "aria2deck.infrastructure.deployment_check":
+            return Mock(stdout=f"{delivery} ok")
+        if "rm" in command:
+            compose.PENDING.parent.chmod(0o700)
+            compose.PENDING.unlink()
+            return Mock()
+        assert command[-1] == compose.CONTAINER_PENDING
+        return Mock(stdout=password)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    try:
+        if delivered:
+            compose.main("up", [])
+        else:
+            with pytest.raises(SystemExit, match="不匹配"):
+                compose.main("up", [])
+    finally:
+        # 用例失败时也恢复权限，否则 pytest 清不掉临时目录
+        compose.PENDING.parent.chmod(0o700)
+    output = capsys.readouterr().out
+    assert (password in output) is delivered
+    assert any("rm" in c for c in commands) is delivered
+    assert compose.PENDING.exists() is not delivered
 
 
 def test_missing_or_invalid_password_file_and_manual_precedence(tmp_path: Path) -> None:
