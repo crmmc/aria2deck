@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 from ...domain.content import ContentDeletionState, ContentKind
+from ...domain.downloads import allocate_download_display_name
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.packs import (
     ArchiveBudget,
@@ -36,6 +37,8 @@ MAX_PACK_SOURCES = 100
 
 class DownloadRepositoryPort(Protocol):
     async def list_active_physical(self) -> list[PhysicalDownload]: ...
+
+    async def list_occupied_display_names(self, user_id: int) -> set[str]: ...
 
 
 class PackRepositoryPort(Protocol):
@@ -83,6 +86,7 @@ class PackRepositoryPort(Protocol):
         sources: list[PackSourceSnapshot],
         output: ReusablePackOutput,
         now_ms: int,
+        occupied_names: Collection[str],
     ) -> int: ...
 
 
@@ -211,6 +215,9 @@ class PackAdmissionService:
             )
             if active_id is not None:
                 return active_id
+            # 下载注册与打包准入共用同一份占用定义（含活跃下载、用户文件与活跃打包输出名），
+            # 新建与挂接在本事务内各分配一次名，后注册的一方看到后注册前的占用。
+            occupied = await self.download_repository_factory(uow).list_occupied_display_names(user_id)
             reusable = await repository.find_reusable_output(signature)
             if reusable is not None:
                 return await repository.attach_completed_job(
@@ -223,6 +230,7 @@ class PackAdmissionService:
                     sources=[source.snapshot() for source in sources],
                     output=reusable,
                     now_ms=now_ms,
+                    occupied_names=occupied,
                 )
             reserved = budget.reserved_bytes
             machine_available = await self._machine_available(uow)
@@ -230,7 +238,7 @@ class PackAdmissionService:
                 raise DomainError(ErrorCode.PHYSICAL_SPACE_EXCEEDED, "机器可用空间不足")
             pack_id = await repository.create_job(
                 owner_id=user_id,
-                output_name=resolved_name,
+                output_name=allocate_download_display_name(resolved_name, occupied),
                 pack_format=pack_format,
                 source_size=sum(source.size for source in sources),
                 reserved_bytes=reserved,

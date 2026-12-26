@@ -1723,3 +1723,102 @@ async def test_offload_retry_parse_keeps_event_loop_responsive(
         )
     assert result.accepted is True
     assert result.outcome is RegistrationOutcome.CREATED
+
+
+# --- B4：活跃打包输出名计入下载注册的占用定义（pack-first 与共享下载多订阅者） ---
+
+
+async def _pack_occupancy_pack_first_pending(tmp_path: Path) -> None:
+    """pack-first：PENDING 打包 archive.zip 占名，新下载同 basename 得到 archive (2).zip。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        async with service.uow_factory() as uow:
+            await PackRepository(uow.connection).create_job(
+                owner_id=user_id, output_name="archive.zip", pack_format="zip",
+                source_size=1, reserved_bytes=1, physical_reserved_bytes=1,
+                delete_source=False, now_ms=1, signature="pack-sig-pending",
+            )
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/archive.zip")]
+        )
+        assert created[0].task_id is not None
+        async with service.uow_factory() as uow:
+            task = await DownloadRepository(uow.connection).get_task(user_id=user_id, task_id=created[0].task_id)
+            assert task.name == "archive (2).zip"
+
+
+async def _pack_occupancy_pack_first_packing(tmp_path: Path) -> None:
+    """pack-first：PACKING 打包 archive.zip 同样占名（不只 PENDING）。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        from sqlalchemy import update
+
+        from aria2deck.infrastructure.sqlite.schema import pack_jobs
+
+        async with service.uow_factory() as uow:
+            pack_id = await PackRepository(uow.connection).create_job(
+                owner_id=user_id, output_name="archive.zip", pack_format="zip",
+                source_size=1, reserved_bytes=1, physical_reserved_bytes=1,
+                delete_source=False, now_ms=1, signature=None,
+            )
+            await uow.connection.execute(
+                update(pack_jobs).where(pack_jobs.c.id == pack_id).values(status="packing")
+            )
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/archive.zip")]
+        )
+        assert created[0].task_id is not None
+        async with service.uow_factory() as uow:
+            task = await DownloadRepository(uow.connection).get_task(user_id=user_id, task_id=created[0].task_id)
+            assert task.name == "archive (2).zip"
+
+
+async def _pack_occupancy_shared_download_subscribers(tmp_path: Path) -> None:
+    """共享下载多订阅者：A 已完成 report.pdf，B 新订阅不占 A 的名，两边同名互不影响。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+        from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/report.pdf")]
+        )
+        async with service.uow_factory() as uow:
+            downloads = DownloadRepository(uow.connection)
+            content = ContentRepository(uow.connection)
+            content_id = await content.create_object(
+                kind="file", digest="ab" * 32, size=8, storage_path="objects/report", now_ms=2,
+            )
+            await downloads.complete_attempt(created[0].attempt_id, content_id=content_id, now_ms=2)
+            await content.add_user_file(
+                user_id=user_id, content_id=content_id, display_name="report.pdf", now_ms=2
+            )
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        attached = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("https://example.com/report.pdf")]
+        )
+        assert attached[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert attached[0].task_id is not None
+        async with service.uow_factory() as uow:
+            task = await DownloadRepository(uow.connection).get_task(user_id=other_id, task_id=attached[0].task_id)
+            assert task.name == "report.pdf"
+        # A 的 user_file 与订阅不受影响，B 的引用独立建立。
+        async with service.uow_factory() as uow:
+            content = ContentRepository(uow.connection)
+            a_file = await content.find_user_file(user_id=user_id, content_id=content_id)
+            b_file = await content.find_user_file(user_id=other_id, content_id=content_id)
+            assert a_file is not None and b_file is not None and a_file != b_file
+            assert (await content.get_user_file(user_id=user_id, file_id=a_file)).display_name == "report.pdf"
+            assert (await content.get_user_file(user_id=other_id, file_id=b_file)).display_name == "report.pdf"
+
+
+def test_pack_occupancy_pack_first_pending(tmp_path: Path) -> None:
+    asyncio.run(_pack_occupancy_pack_first_pending(tmp_path))
+
+
+def test_pack_occupancy_pack_first_packing(tmp_path: Path) -> None:
+    asyncio.run(_pack_occupancy_pack_first_packing(tmp_path))
+
+
+def test_pack_occupancy_shared_download_subscribers(tmp_path: Path) -> None:
+    asyncio.run(_pack_occupancy_shared_download_subscribers(tmp_path))

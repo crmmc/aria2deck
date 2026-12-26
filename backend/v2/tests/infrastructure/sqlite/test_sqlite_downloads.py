@@ -20,11 +20,13 @@ from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
+from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import (
     attempt_manifests,
     content_objects,
     download_attempts,
+    pack_jobs,
     quota_accounts,
     task_subscriptions,
     user_files,
@@ -1439,3 +1441,125 @@ async def test_reservation_growth_fails_subscription_for_overdraft_user(
     assert subscription["status"] == SubscriptionStatus.FAILED.value
     assert subscription["reserved_bytes"] == 0
     assert subscription["error_code"] == "quota_exceeded"
+
+
+# --- B4：活跃打包输出名计入占用定义 ---
+
+
+async def _pack(
+    database: SQLiteDatabase,
+    user_id: int,
+    output_name: str,
+    *,
+    status: str = "pending",
+    signature: str | None = "sig",
+) -> int:
+    async with SQLiteUnitOfWork(database) as uow:
+        pack_id = await PackRepository(uow.connection).create_job(
+            owner_id=user_id,
+            output_name=output_name,
+            pack_format="zip",
+            source_size=10,
+            reserved_bytes=10,
+            physical_reserved_bytes=10,
+            delete_source=False,
+            now_ms=1,
+            signature=signature,
+        )
+        await uow.connection.execute(
+            update(pack_jobs).where(pack_jobs.c.id == pack_id).values(status=status)
+        )
+    return pack_id
+
+
+async def _done_pack_with_reference(
+    database: SQLiteDatabase, user_id: int, output_name: str
+) -> None:
+    """DONE 且保留输出：输出 content 与用户文件引用都保留，user_files 继续占名。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        content_id = await content.create_object(
+            kind="file", digest="ab" * 32, size=8, storage_path="objects/done", now_ms=1
+        )
+        pack_id = await PackRepository(uow.connection).create_job(
+            owner_id=user_id,
+            output_name=output_name,
+            pack_format="zip",
+            source_size=8,
+            reserved_bytes=8,
+            physical_reserved_bytes=8,
+            delete_source=False,
+            now_ms=1,
+            signature="sig-done",
+        )
+        await content.add_user_file(
+            user_id=user_id, content_id=content_id, display_name=output_name, now_ms=1
+        )
+        await uow.connection.execute(
+            update(pack_jobs)
+            .where(pack_jobs.c.id == pack_id)
+            .values(status="done", output_content_id=content_id, finished_at_ms=2)
+        )
+
+
+async def test_occupied_pack_pending_and_packing_count(database: SQLiteDatabase) -> None:
+    user_id = await create_user(database)
+    await _pack(database, user_id, "pending.zip", status="pending")
+    await _pack(database, user_id, "packing.zip", status="packing")
+    async with SQLiteUnitOfWork(database) as uow:
+        occupied = await DownloadRepository(uow.connection).list_occupied_display_names(user_id)
+    assert occupied == {"pending.zip", "packing.zip"}
+
+
+async def test_occupied_pack_legacy_null_signature_counts(database: SQLiteDatabase) -> None:
+    """升级前活跃打包（signature 为 NULL 的 PENDING/PACKING 行）按 output_name 计入占用。"""
+    user_id = await create_user(database)
+    await _pack(database, user_id, "legacy-pending.zip", status="pending", signature=None)
+    await _pack(database, user_id, "legacy-packing.zip", status="packing", signature=None)
+    async with SQLiteUnitOfWork(database) as uow:
+        occupied = await DownloadRepository(uow.connection).list_occupied_display_names(user_id)
+    assert occupied == {"legacy-pending.zip", "legacy-packing.zip"}
+
+
+async def test_occupied_pack_terminal_states_do_not_count(database: SQLiteDatabase) -> None:
+    """已取消、已失败的终态打包不占名；DONE 行本身不占名（保留输出由 user_files 占用）。"""
+    user_id = await create_user(database)
+    await _pack(database, user_id, "failed.zip", status="failed")
+    await _pack(database, user_id, "cancelled.zip", status="cancelled")
+    async with SQLiteUnitOfWork(database) as uow:
+        occupied = await DownloadRepository(uow.connection).list_occupied_display_names(user_id)
+    assert occupied == set()
+
+
+async def test_occupied_pack_done_reference_keeps_name(database: SQLiteDatabase) -> None:
+    """保留输出的完成打包通过 user_files 继续占用；输出引用删除后名称可重新使用。"""
+    user_id = await create_user(database)
+    await _done_pack_with_reference(database, user_id, "done.zip")
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        assert await repo.list_occupied_display_names(user_id) == {"done.zip"}
+        content = ContentRepository(uow.connection)
+        content_id = (await uow.connection.execute(select(content_objects.c.id))).scalar_one()
+        await content.remove_user_file(
+            user_id=user_id, file_id=await content.find_user_file(user_id=user_id, content_id=content_id)
+        )
+        assert await repo.list_occupied_display_names(user_id) == set()
+
+
+async def test_occupied_release_after_failed_cancelled_and_reference_deleted(
+    database: SQLiteDatabase,
+) -> None:
+    """打包失败、取消或输出引用删除后名称可重新使用；保留输出的名称仍被占用。"""
+    user_id = await create_user(database)
+    await _pack(database, user_id, "failed.zip", status="failed")
+    await _pack(database, user_id, "cancelled.zip", status="cancelled")
+    await _done_pack_with_reference(database, user_id, "done.zip")
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        assert await repo.list_occupied_display_names(user_id) == {"done.zip"}
+        content = ContentRepository(uow.connection)
+        content_id = (await uow.connection.execute(select(content_objects.c.id))).scalar_one()
+        await content.remove_user_file(
+            user_id=user_id, file_id=await content.find_user_file(user_id=user_id, content_id=content_id)
+        )
+        assert await repo.list_occupied_display_names(user_id) == set()

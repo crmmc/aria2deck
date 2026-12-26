@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from sqlalchemy import (
@@ -34,6 +35,7 @@ from ....domain.content import (
     pack_generation,
     validate_display_name,
 )
+from ....domain.downloads import allocate_download_display_name
 from ....domain.errors import DomainError, ErrorCode
 from ....domain.packs import (
     ArchiveEntrySummary,
@@ -312,14 +314,24 @@ class PackRepository:
         sources: list[PackSourceSnapshot],
         output: ReusablePackOutput,
         now_ms: int,
+        occupied_names: Collection[str],
     ) -> int:
-        """为请求者新建一条 DONE 记录挂接既有产物：不压缩、不预留，配额按本次引用结算。"""
-        name = validate_display_name(output_name)
+        """为请求者新建一条 DONE 记录挂接既有产物：不压缩、不预留，配额按本次引用结算。
+
+        该用户已有同 content 的 user_files 行时沿用该文件的显示名、不再 add_user_file；
+        尚无此内容时按下载注册同一份占用定义分配名后新增引用，不再迟到撞唯一约束。
+        """
         content = ContentRepository(self.connection)
-        already_owned = (
-            await content.find_user_file(user_id=owner_id, content_id=output.content_id) is not None
+        existing_file_id = await content.find_user_file(
+            user_id=owner_id, content_id=output.content_id
         )
-        if not already_owned:
+        already_owned = existing_file_id is not None
+        if existing_file_id is not None:
+            name = (
+                await content.get_user_file(user_id=owner_id, file_id=existing_file_id)
+            ).display_name
+        else:
+            name = allocate_download_display_name(output_name, occupied_names)
             await content.add_user_file(
                 user_id=owner_id, content_id=output.content_id, display_name=name, now_ms=now_ms
             )
