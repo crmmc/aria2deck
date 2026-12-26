@@ -516,3 +516,39 @@ def test_create_returns_done_when_a_completed_output_is_reused(
     assert [item["id"] for item in listing] == [view["id"]]
     names = {item["display_name"] for item in client.get("/api/v2/files").json()["items"]}
     assert names == {"file-62", "user.zip"}
+
+
+@pytest.mark.background_workers
+def test_consecutive_default_pack_creates_increase_output_names(
+    client: TestClient, app: FastAPI, settings
+) -> None:
+    """B4：连续默认打包（不同来源）——第一次 archive.zip，第二次 archive (2).zip，均完成且内容可读。"""
+    _, user_id = _setup_two_users(client)
+    first = seed_file(settings, user_id=user_id, index=1, payload=b"a" * 10)
+    second = seed_file(settings, user_id=user_id, index=2, payload=b"b" * 5)
+    pack1 = client.post(
+        "/api/v2/packs",
+        json={"items": [first[1]], "output_name": "", "delete_source": False},
+    ).json()["id"]
+    view1 = _wait_pack_then_verify_api(client, settings, pack1, ("done",))
+    assert view1["output_name"] == "archive.zip"
+
+    pack2 = client.post(
+        "/api/v2/packs",
+        json={"items": [second[1]], "output_name": "", "delete_source": False},
+    ).json()["id"]
+    view2 = _wait_pack_then_verify_api(client, settings, pack2, ("done",))
+    assert view2["output_name"] == "archive (2).zip"
+
+    import zipfile
+
+    archives = sorted(
+        candidate
+        for candidate in (settings.download_directory / "objects").glob("file-*")
+        if zipfile.is_zipfile(candidate)
+    )
+    assert len(archives) == 2
+    with zipfile.ZipFile(archives[0]) as archive:
+        assert archive.read("file-1") == b"a" * 10
+    with zipfile.ZipFile(archives[1]) as archive:
+        assert archive.read("file-2") == b"b" * 5

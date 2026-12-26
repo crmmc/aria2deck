@@ -41,12 +41,14 @@ from ....domain.downloads import (
     transition_subscription,
 )
 from ....domain.errors import DomainError, ErrorCode
+from ....domain.packs import PackStatus
 from ....domain.quota import PhysicalDownload, available_machine_bytes
 from ..schema import (
     attempt_manifests,
     content_objects,
     download_attempts,
     download_sources,
+    pack_jobs,
     task_subscriptions,
     user_files,
     users,
@@ -195,6 +197,20 @@ class DownloadRepository:
                 display_uri=display_uri,
                 detached_at_ms=None,
             )
+        )
+        if result.rowcount != 1:
+            raise DomainError(ErrorCode.INVALID_STATE, "下载来源已变化，请重试")
+
+    async def rewrite_http_payload(self, source_id: int, payload_json: str) -> None:
+        """升级前的 HTTP 来源在预检后改写载荷（最终 URI、original_uris、preflighted、declared_size）。
+
+        不改 resource_key：attempt 通过复合外键引用 source 行，两表换键没有合法的中间态。
+        """
+        result = await self.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == source_id)
+            .where(download_sources.c.kind == "http")
+            .values(payload_json=payload_json)
         )
         if result.rowcount != 1:
             raise DomainError(ErrorCode.INVALID_STATE, "下载来源已变化，请重试")
@@ -802,8 +818,10 @@ class DownloadRepository:
     async def list_occupied_display_names(
         self, user_id: int, *, exclude_task_id: int | None = None
     ) -> set[str]:
-        """同用户已占用的显示名：全部用户文件 + 所有 live 任务订阅（注册 UoW 内调用）。
+        """同用户已占用的显示名：全部用户文件 + 所有 live 任务订阅 + 活跃打包输出名（注册 UoW 内调用）。
 
+        下载注册与打包准入共用这一份占用定义；PENDING/PACKING 之外的打包不占名，
+        保留输出的完成打包由 user_files 继续占用。
         exclude_task_id 把指定订阅自己的名字排除在占用集之外，供名称交接使用；
         用户文件与其他订阅的占用不受影响。
         """
@@ -820,7 +838,16 @@ class DownloadRepository:
         if exclude_task_id is not None:
             live = live.where(task_subscriptions.c.id != exclude_task_id)
         live_names = (await self.connection.execute(live)).scalars().all()
-        return {str(name) for name in [*file_names, *live_names]}
+        # 活跃打包的输出名同样占用：下载先建与打包先建两种顺序都据此裁决。
+        # signature 为 NULL 的升级前活跃打包照样计入，不要求经过新准入。
+        pack_names = (
+            await self.connection.execute(
+                select(pack_jobs.c.output_name)
+                .where(pack_jobs.c.owner_id == user_id)
+                .where(pack_jobs.c.status.in_((PackStatus.PENDING, PackStatus.PACKING)))
+            )
+        ).scalars().all()
+        return {str(name) for name in [*file_names, *live_names, *pack_names]}
 
     async def set_planned_gid(self, attempt_id: int, gid: str) -> None:
         result = await self.connection.execute(
@@ -862,6 +889,35 @@ class DownloadRepository:
             )
         ).scalars().all()
         return [str(gid) for gid in rows]
+
+    async def list_submitted_http(self) -> list[Submission]:
+        """已提交到 aria2 的 HTTP 候选：升级前指向内部 fetch 端点，启动时停止后预检重提。"""
+        rows = (
+            await self.connection.execute(
+                select(download_attempts.c.id)
+                .join(
+                    download_sources,
+                    download_sources.c.id == download_attempts.c.source_id,
+                )
+                .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+                .where(download_attempts.c.submission_state == "submitted")
+                .where(download_sources.c.kind == "http")
+                .order_by(download_attempts.c.id)
+            )
+        ).scalars().all()
+        return [await self.get_submission(int(attempt_id)) for attempt_id in rows]
+
+    async def mark_planned(self, attempt_id: int) -> None:
+        """已提交的 attempt 停止后回到 planned，gid 不变，等待预检后同 gid 重提续传。"""
+        result = await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+            .where(download_attempts.c.submission_state == "submitted")
+            .values(submission_state="planned")
+        )
+        if result.rowcount != 1:
+            raise DomainError(ErrorCode.INVALID_STATE, "重排队目标已变化")
 
     async def mark_submitted(self, attempt_id: int) -> None:
         await self.connection.execute(

@@ -16,6 +16,7 @@ from aria2deck.domain.quota import PhysicalPack, Quota
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
@@ -1098,10 +1099,11 @@ async def test_attach_completed_job_shapes_the_record_sources_reference_and_quot
 
     async def attach(user: int, name: str, *, delete_source: bool, sources: list[PackSourceSnapshot], now_ms: int) -> int:
         async with SQLiteUnitOfWork(database) as uow:
+            occupied = await DownloadRepository(uow.connection).list_occupied_display_names(user)
             return await PackRepository(uow.connection).attach_completed_job(
                 owner_id=user, output_name=name, pack_format="zip", signature=SIGNATURE_A,
                 delete_source=delete_source, source_size=sum(s.size for s in sources), sources=sources,
-                output=ReusablePackOutput(output_id, 8), now_ms=now_ms,
+                output=ReusablePackOutput(output_id, 8), now_ms=now_ms, occupied_names=occupied,
             )
 
     attached = await attach(owner, "again.zip", delete_source=True, sources=[snapshot], now_ms=10)
@@ -1123,7 +1125,7 @@ async def test_attach_completed_job_shapes_the_record_sources_reference_and_quot
     assert output_names == ["again.zip"], "请求者此前不拥有输出：按本次请求名建立引用"
     assert quota == rebuilt == Quota(10_000, 18, 0), "来源 10 + 本次挂接的输出 8"
 
-    # 已拥有同内容：不新建引用、不重复计费；记录里的输出名仍是本次请求名。
+    # 已拥有同内容：不新建引用、不重复计费；记录里的输出名沿用既有引用名。
     again = await attach(owner, "third.zip", delete_source=False, sources=[snapshot], now_ms=11)
     async with SQLiteUnitOfWork(database) as uow:
         job = await PackRepository(uow.connection).get_job(again)
@@ -1134,7 +1136,7 @@ async def test_attach_completed_job_shapes_the_record_sources_reference_and_quot
                 {"u": owner, "c": output_id},
             )
         ).scalars().all()
-    assert (job.output_name, job.cleanup_pending) == ("third.zip", False)
+    assert (job.output_name, job.cleanup_pending) == ("again.zip", False)
     assert output_names == ["again.zip"]
     assert quota == Quota(10_000, 18, 0)
 
@@ -1151,21 +1153,21 @@ async def test_attach_completed_job_shapes_the_record_sources_reference_and_quot
     )
     assert quota == rebuilt == Quota(10_000, 11, 0), "自己的来源 3 + 本次挂接的输出 8"
 
-    # 请求者已有同名文件且尚未拥有该内容：按现有输出名规则在挂接事务内失败，不留半条记录。
+    # 请求者已有同名文件且尚未拥有该内容：分配 src-3 (2) 并完成挂接，不再迟到失败。
     third = await _seed_user(database, "third")
     _, third_source = await _seed_file(database, third, 3, size=4)
-    with pytest.raises(DomainError) as caught:
-        await attach(
-            third, "src-3", delete_source=False,
-            sources=[PackSourceSnapshot(third_source, 3, "file:" + f"{3:064x}", "src-3", 5, 4)],
-            now_ms=13,
-        )
-    assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+    conflicted = await attach(
+        third, "src-3", delete_source=False,
+        sources=[PackSourceSnapshot(third_source, 3, "file:" + f"{3:064x}", "src-3", 5, 4)],
+        now_ms=13,
+    )
     async with SQLiteUnitOfWork(database) as uow:
+        job = await PackRepository(uow.connection).get_job(conflicted)
         count = (await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))).scalar_one()
         quota = await QuotaRepository(uow.connection).get(third)
-    assert count == 4, "冲突的挂接整体回滚：首条 DONE、两次本人挂接、一次他人挂接"
-    assert quota == Quota(10_000, 4, 0)
+    assert (job.output_name, job.status) == ("src-3 (2)", PackStatus.DONE)
+    assert count == 5, "首条 DONE、两次本人挂接、一次他人挂接、一次冲突分配挂接"
+    assert quota == Quota(10_000, 12, 0), "来源 4 + 挂接输出 8"
 
 
 async def test_attach_completed_job_requires_quota_headroom(database) -> None:
@@ -1181,7 +1183,7 @@ async def test_attach_completed_job_requires_quota_headroom(database) -> None:
                 owner_id=owner, output_name="tight.zip", pack_format="zip", signature=SIGNATURE_A,
                 delete_source=False, source_size=10,
                 sources=[PackSourceSnapshot(source_file, 1, "file:" + f"{1:064x}", "src-1", 5, 10)],
-                output=ReusablePackOutput(output_id, 8), now_ms=10,
+                output=ReusablePackOutput(output_id, 8), now_ms=10, occupied_names=set(),
             )
         assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
         count = (await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))).scalar_one()

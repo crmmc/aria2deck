@@ -237,7 +237,6 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_DOWNLOAD_DIR` | 下载文件存放目录 | `<数据根目录>/downloads` |
 | `ARIA2DECK_STATIC_DIR` | 前端静态文件目录 | `static` |
 | `ARIA2DECK_NGINX_LOCATIONS_FILE` | Nginx 下载 location 配置文件，应用保存下载连接限制时原子替换并热重载；非调试模式必填，Compose 自动注入 | - |
-| `ARIA2DECK_INTERNAL_BASE_URL` | 交给 aria2 的内部回源地址前缀，HTTP 下载经此网关做校验 | `http://127.0.0.1:8001` |
 | `ARIA2DECK_BIND_ADDRESS` | Nginx 对外发布地址，host 网络模式下不起作用 | `0.0.0.0` |
 | `ARIA2DECK_HTTP_PORT` | 未开启 TLS 时的对外 HTTP 端口 | `80` |
 | `ARIA2DECK_TLS_ENABLED` | 是否由 Nginx 提供 HTTPS，只接受 `true` 或 `false` | `false` |

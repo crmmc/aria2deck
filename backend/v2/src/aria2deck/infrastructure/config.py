@@ -4,7 +4,6 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
@@ -31,7 +30,6 @@ class Settings:
     static_directory: Path
     debug: bool
     aria2_rpc_url: str = "http://127.0.0.1:6800/jsonrpc"
-    internal_base_url: str = "http://127.0.0.1:8001"
     nginx_locations_file: Path | None = None
     aria2_rpc_secret: str | None = field(default=None, repr=False)
     credential_pepper: str | None = field(default=None, repr=False)
@@ -88,23 +86,6 @@ class Settings:
             "ARIA2DECK_ARIA2_RPC_URL", "http://127.0.0.1:6800/jsonrpc"
         )
         aria2_rpc_secret = env.get("ARIA2DECK_ARIA2_RPC_SECRET")
-        internal_base_url = env.get(
-            "ARIA2DECK_INTERNAL_BASE_URL", "http://127.0.0.1:8001"
-        ).rstrip("/")
-        try:
-            internal = urlsplit(internal_base_url)
-            _ = internal.port
-        except ValueError:
-            raise DomainError(ErrorCode.CONFIGURATION_INVALID, "内部网关地址无效") from None
-        if (
-            internal.scheme not in {"http", "https"}
-            or not internal.hostname
-            or internal.username is not None
-            or internal.password is not None
-            or internal.query
-            or internal.fragment
-        ):
-            raise DomainError(ErrorCode.CONFIGURATION_INVALID, "内部网关地址无效")
         try:
             SystemSettings(
                 aria2_rpc_url=aria2_rpc_url, aria2_rpc_secret=aria2_rpc_secret
@@ -125,7 +106,6 @@ class Settings:
             static_directory=Path(static_value if static_value is not None else "static"),
             debug=debug,
             aria2_rpc_url=aria2_rpc_url,
-            internal_base_url=internal_base_url,
             nginx_locations_file=Path(nginx_locations).expanduser() if nginx_locations else None,
             aria2_rpc_secret=aria2_rpc_secret,
             credential_pepper=pepper,

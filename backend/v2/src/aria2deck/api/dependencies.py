@@ -8,7 +8,6 @@ from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBea
 from ..application.accounts.models import Principal
 from ..application.accounts.service import AccountService
 from ..application.downloads.commands import DownloadCommandService
-from ..application.downloads.gateway import DownloadGatewayService
 from ..application.downloads.history import HistoryService
 from ..application.downloads.queries import DownloadQueryService
 from ..application.library.commands import LibraryCommandService
@@ -56,10 +55,6 @@ def download_commands(request: Request) -> DownloadCommandService:
 
 def download_history(request: Request) -> HistoryService:
     return cast(HistoryService, request.app.state.download_history)
-
-
-def download_gateway(request: Request) -> DownloadGatewayService:
-    return cast(DownloadGatewayService, request.app.state.download_gateway)
 
 
 def library_queries(request: Request) -> LibraryQueryService:

@@ -17,10 +17,9 @@ from ..application.downloads.models import (
     ObservedFile,
     Submission,
 )
-from ..domain.downloads import FETCH_CAPABILITY_HEADER, submission_pause_options
+from ..domain.downloads import submission_pause_options
 from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
-from .security import CredentialManager
 
 logger = logging.getLogger(__name__)
 
@@ -60,15 +59,11 @@ class Aria2SubmissionClient:
         self,
         *,
         settings: Callable[[], SystemSettings],
-        credentials: CredentialManager,
-        internal_base_url: str,
         download_directory: Path,
         timeout_seconds: float = 10.0,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         self.settings = settings
-        self.credentials = credentials
-        self.internal_base_url = internal_base_url.rstrip("/")
         self.download_directory = download_directory
         # aria2 的 `files[].path` 是 `dir + "/" + 名字`，dir 由平台设为 `{下载根}/{attempt_id}`；
         # 统一成 posix 分隔符后按此前缀裁出清单用的相对路径（Windows 下两侧都可能带反斜杠）。
@@ -180,9 +175,6 @@ class Aria2SubmissionClient:
             raise _uncertain("aria2 响应缺少结果")
         return payload["result"]
 
-    def _internal_uri(self, *, attempt_id: int, source_index: int) -> str:
-        return f"{self.internal_base_url}/api/v2/internal/fetch/{attempt_id}/{source_index}"
-
     def _call_spec(self, submission: Submission, trackers: tuple[str, ...]) -> dict[str, object]:
         source = submission.source
         options: dict[str, object] = dict(submission_pause_options(source.kind))
@@ -200,25 +192,28 @@ class Aria2SubmissionClient:
             options["bt-remove-unselected-file"] = "true"
         params: list[object]
         if source.kind == "http":
+            if source.payload.get("preflighted") is not True:
+                # 旧载荷的地址未经预检：直连会把违规来源交给 aria2，拒绝提交让其回到预检路径。
+                raise DomainError(ErrorCode.INVALID_STATE, "HTTP 下载来源未经预检")
             raw_uris = source.payload.get("uris")
             if not isinstance(raw_uris, list) or not raw_uris or not all(
                 isinstance(uri, str) for uri in raw_uris
             ):
                 raise DomainError(ErrorCode.INVALID_STATE, "HTTP 下载来源数据无效")
-            uris = [
-                self._internal_uri(attempt_id=submission.attempt_id, source_index=index)
-                for index in range(len(raw_uris))
-            ]
+            # 预检后的最终 URL 直接交给 aria2：连接、Range、重试与写盘由 aria2 管理，
+            # 用户请求头与认证随直连发往原站（跨源重定向不再由应用逐跳清头，已接受的风险）。
+            params = [list(raw_uris), options]
             options["out"] = source.display_name
+            raw_headers = source.options.get("headers", {})
+            if isinstance(raw_headers, dict) and raw_headers:
+                options["header"] = [f"{name}: {value}" for name, value in raw_headers.items()]
+            for key in ("http-user", "http-passwd"):
+                if isinstance(source.options.get(key), str):
+                    options[key] = source.options[key]
             if isinstance(source.options.get("max-connection-per-server"), int):
                 options["max-connection-per-server"] = str(
                     source.options["max-connection-per-server"]
                 )
-            capability = self.credentials.sign_download_fetch(
-                attempt_id=submission.attempt_id, source_index=0
-            )
-            options["header"] = [f"{FETCH_CAPABILITY_HEADER}: {capability}"]
-            params = [uris, options]
             method = "aria2.addUri"
         elif source.kind == "magnet":
             uri = source.payload.get("uri")

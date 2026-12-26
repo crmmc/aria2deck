@@ -16,7 +16,6 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import _Parser, parse_torrent
 from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
-from aria2deck.infrastructure.security import CredentialManager
 from tests.download_fakes import bencode, make_torrent
 
 RPC_VALUE = "rpc-" + "value"
@@ -25,15 +24,17 @@ RPC_VALUE = "rpc-" + "value"
 def make_client(tmp_path: Path) -> Aria2SubmissionClient:
     return Aria2SubmissionClient(
         settings=SystemSettings,
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001/",
         download_directory=tmp_path,
     )
 
 
 def submission(kind: str, gid: str) -> Submission:
     payloads = {
-        "http": {"uris": ["https://origin.example/private", "https://mirror.example/private"]},
+        # 预检后的最终地址与标记：aria2 直连拿到的就是这份列表。
+        "http": {
+            "uris": ["https://origin.example/private", "https://mirror.example/private"],
+            "preflighted": True,
+        },
         "magnet": {"uri": "magnet:?xt=urn:btih:" + "ab" * 20},
         "torrent": {"torrent": make_torrent()},
     }
@@ -283,13 +284,15 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
     assert http["pause-metadata"] == "true"
     assert http["max-connection-per-server"] == "16"
     assert "bt-tracker" not in http
-    assert http["header"][0].startswith("X-Mjiz-Fetch-Capability:")
+    # HTTP 直连：预检后的最终地址原样交给 aria2，用户请求头随行，无内部网关与 capability。
     assert nested[0]["params"][0] == [
-        "http://app:8001/api/v2/internal/fetch/7/0",
-        "http://app:8001/api/v2/internal/fetch/7/1",
+        "https://origin.example/private",
+        "https://mirror.example/private",
     ]
-    assert "origin.example" not in repr(calls)
-    assert "secret" not in repr(calls)
+    assert http["header"] == ["authorization: secret"]
+    assert nested[0]["methodName"] == "aria2.addUri"
+    assert "X-Mjiz-Fetch-Capability" not in repr(calls)
+    assert "internal/fetch" not in repr(calls)
     magnet = nested[1]["params"][1]
     assert magnet["pause-metadata"] == "true"
     assert magnet["bt-tracker"] == "udp://tracker.example:80"
@@ -306,8 +309,6 @@ async def test_bt_stop_timeout_is_a_string_for_bt_submissions_only(
 ) -> None:
     client = Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_bt_stop_timeout_seconds=17),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
     )
     captured: list[object] = []
@@ -721,6 +722,7 @@ async def test_stop_validates_result_and_accepts_terminal_after_rejection(
         ("http", {}),
         ("http", {"uris": []}),
         ("http", {"uris": [1]}),
+        ("http", {"uris": ["https://origin.example/a"]}),  # 未经预检的旧载荷
         ("magnet", {"uri": 1}),
         ("torrent", {"torrent": 1}),
     ],
@@ -761,8 +763,6 @@ async def test_rpc_secret_is_inserted_for_authenticated_calls(
     monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
     client = Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_rpc_secret=RPC_VALUE),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
     )
     assert await client.confirm(gid="abc") is True
@@ -833,8 +833,6 @@ async def test_stop_accepts_missing_gid_reported_by_tell_status(
 def test_nested_submission_uses_engine_rpc_secret(tmp_path: Path) -> None:
     client = Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_rpc_secret=RPC_VALUE),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
     )
     spec = client._call_spec(submission("magnet", "0000000000000001"), ())
@@ -1110,3 +1108,84 @@ def test_parse_snapshot_carries_native_error_fields(tmp_path: Path) -> None:
     )
     assert snapshot.error_code == "7"
     assert snapshot.error_message.startswith("Stop downloading torrent")
+
+
+# --- A3：HTTP 直连提交 ---
+
+
+def http_direct_spec(tmp_path: Path, **options: object) -> dict[str, object]:
+    item = submission("http", "0000000000000001")
+    item = replace(item, source=replace(item.source, options=options))
+    return make_client(tmp_path)._call_spec(item, ())
+
+
+def test_http_direct_passes_final_uris_user_headers_and_credentials(tmp_path: Path) -> None:
+    """aria2 收到预检后的最终 URI、用户请求头与认证，没有内部网关与 capability。"""
+    spec = http_direct_spec(
+        tmp_path,
+        headers={"x-auth": "token", "referer": "https://example.com/page"},
+        mirrors=[],
+        **{"http-user": "alice", "http-passwd": "s3cret", "max-connection-per-server": 8},
+    )
+    assert spec["methodName"] == "aria2.addUri"
+    uris, options = spec["params"]
+    assert uris == ["https://origin.example/private", "https://mirror.example/private"]
+    assert options["header"] == ["x-auth: token", "referer: https://example.com/page"]
+    assert (options["http-user"], options["http-passwd"]) == ("alice", "s3cret")
+    assert options["max-connection-per-server"] == "8"
+    assert options["out"] == "file.iso"
+    assert (options["pause"], options["pause-metadata"]) == ("true", "true")
+    assert not any("capability" in str(value).lower() for value in options.values())
+    assert "internal/fetch" not in repr(spec)
+
+
+def test_http_direct_without_user_headers_sends_no_header_option(tmp_path: Path) -> None:
+    _, options = http_direct_spec(tmp_path, headers={}, mirrors=[])["params"]
+    assert "header" not in options
+    assert "http-user" not in options
+    assert "http-passwd" not in options
+
+
+def test_http_direct_rejects_payload_without_preflight_mark(tmp_path: Path) -> None:
+    """旧载荷（无 preflighted）绕过预检直连会把违规来源交给 aria2，提交侧 fail closed。"""
+    item = submission("http", "0000000000000001")
+    legacy = replace(
+        item,
+        source=replace(
+            item.source,
+            payload={"uris": ["http://127.0.0.1/private"]},
+        ),
+    )
+    with pytest.raises(DomainError) as caught:
+        make_client(tmp_path)._call_spec(legacy, ())
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert str(caught.value) == "HTTP 下载来源未经预检"
+
+
+def test_http_direct_ignores_non_string_credentials(tmp_path: Path) -> None:
+    """畸形认证值（非字符串）不交给 aria2，避免把 repr 发往原站。"""
+    _, options = http_direct_spec(
+        tmp_path, headers={}, mirrors=[], **{"http-user": 123, "http-passwd": None}
+    )["params"]
+    assert "http-user" not in options
+    assert "http-passwd" not in options
+
+
+async def test_http_direct_submission_reaches_aria2_in_multicall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    async def fake_call(
+        settings: object, method: str, params: list[object], *, authenticate: bool = True
+    ) -> object:
+        calls.append({"method": method, "params": params})
+        return [["0000000000000001"]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    replies = await client.submit_many([submission("http", "0000000000000001")], trackers=())
+    assert [reply.accepted for reply in replies] == [True]
+    nested = calls[0]["params"][0]
+    assert nested[0]["methodName"] == "aria2.addUri"
+    assert nested[0]["params"][0][0] == "https://origin.example/private"

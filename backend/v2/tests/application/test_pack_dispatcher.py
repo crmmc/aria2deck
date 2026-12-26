@@ -585,6 +585,7 @@ async def test_output_name_conflict_fails_deterministically(tmp_path: Path) -> N
     _, clash = await seed_pack_file(database, root, user_id, 2, payload=b"c" * 5, name="bundle.zip")
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     dispatcher = make_dispatcher(database, clock, store)
     await dispatcher.step_once()
     job = await get_job(database, pack_id)
@@ -616,6 +617,21 @@ async def seed_output_name_clash(
     await seed_pack_file(database, root, user_id, 2, payload=b"c" * 5, name="bundle.zip")
 
 
+async def force_output_name_conflict(
+    database: SQLiteDatabase, pack_id: int, output_name: str = "bundle.zip"
+) -> None:
+    """把输出名强制改回冲突名：模拟并发竞态绕过准入分配后的现场。
+
+    B4 起准入把 bundle.zip 分配为 bundle (2).zip，正常路径完成时不再撞名。
+    这些用例测的是 complete_job 唯一约束的最终防线，须绕过准入分配制造冲突。
+    """
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET output_name = :name WHERE id = :id"),
+            {"name": output_name, "id": pack_id},
+        )
+
+
 async def test_output_name_conflict_reclaims_the_canonical_created_by_this_attempt(
     tmp_path: Path,
 ) -> None:
@@ -625,6 +641,7 @@ async def test_output_name_conflict_reclaims_the_canonical_created_by_this_attem
     await seed_output_name_clash(database, root, user_id)
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
 
     await make_dispatcher(database, clock, store).step_once()
 
@@ -689,6 +706,7 @@ async def test_reused_canonical_is_preserved_when_completion_conflicts(tmp_path:
     await seed_output_name_clash(database, root, user_id)
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     other_user, content_id, other_file, digest, canonical = await prepare_with_shared_content(
         database, clock, store, user_id, pack_id, first, canonical_installed=True
     )
@@ -715,6 +733,7 @@ async def test_created_canonical_with_an_existing_content_row_is_preserved(tmp_p
     await seed_output_name_clash(database, root, user_id)
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     other_user, content_id, other_file, digest, canonical = await prepare_with_shared_content(
         database, clock, store, user_id, pack_id, first, canonical_installed=False
     )
@@ -770,6 +789,7 @@ async def test_reclaim_failures_do_not_mask_the_completion_error(
     await seed_output_name_clash(database, root, user_id)
     store = PhysicalDeleteFailingStore(root) if failing == "delete" else DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     caplog.set_level(logging.WARNING)
     repository_factory = (
         (lambda uow: ContentLookupFailingRepository(uow.connection))

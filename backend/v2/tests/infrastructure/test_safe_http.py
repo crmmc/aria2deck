@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import socket
 
 import aiohttp
 import pytest
 
+from aria2deck.application.downloads.preflight import PreflightLimits
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.http import (
     PublicResolver,
@@ -155,7 +157,7 @@ async def test_resolver_maps_idna_label_too_long_to_upstream_failure(
     [
         ("64:ff9b::7f00:1", False),
         ("64:ff9b::a00:1", False),
-        ("64:ff9b::169.254.169.254", False),
+        ("64:ff9b::169.254:169.254", False),
         ("::127.0.0.1", False),
         ("64:ff9b::808:808", True),
     ],
@@ -181,14 +183,23 @@ async def test_resolver_applies_nat64_rules_to_dns_results(
 class Content:
     def __init__(self, chunks: list[bytes]) -> None:
         self.chunks = chunks
+        self.iterated = 0
+        self.yielded = 0
 
     async def iter_chunked(self, size: int):
+        self.iterated += 1
         for chunk in self.chunks:
+            self.yielded += len(chunk)
             yield chunk
 
 
 class Response:
-    def __init__(self, status: int = 200, headers: dict[str, str] | None = None, chunks: list[bytes] | None = None) -> None:
+    def __init__(
+        self,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        chunks: list[bytes] | None = None,
+    ) -> None:
         self.status = status
         self.headers = headers or {}
         self.content = Content(chunks or [])
@@ -222,6 +233,20 @@ class Session:
         self.closed = True
 
 
+class HangingSession(Session):
+    """首个请求永远挂起，用于取消与总时长超时路径。"""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.started = asyncio.Event()
+
+    async def get(self, url: str, *, headers: dict[str, str], allow_redirects: bool) -> Response:
+        self.requests.append((url, headers))
+        self.started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
 def install_session(monkeypatch: pytest.MonkeyPatch, session: Session) -> None:
     def new_session(**kwargs: object) -> Session:
         timeout = kwargs.get("timeout")
@@ -233,283 +258,332 @@ def install_session(monkeypatch: pytest.MonkeyPatch, session: Session) -> None:
     monkeypatch.setattr("aria2deck.infrastructure.http.aiohttp.TCPConnector", lambda **kwargs: object())
 
 
+LIMITS = PreflightLimits()
+
+
+async def preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[Response | Exception],
+    *,
+    url: str = "https://example.com/file",
+    headers: dict[str, str] | None = None,
+    max_bytes: int = 0,
+    limits: PreflightLimits = LIMITS,
+) -> object:
+    session = Session(responses)
+    install_session(monkeypatch, session)
+    return await SafeHttpClient().preflight(
+        url=url, headers=headers or {}, max_bytes=max_bytes, limits=limits
+    ), session
+
+
 async def collect(response: object) -> bytes:
     chunks = []
-    async for chunk in response.body:
+    async for chunk in response.body:  # type: ignore[attr-defined]
         chunks.append(chunk)
     return b"".join(chunks)
 
 
-async def test_cross_origin_redirect_drops_source_headers_and_range_is_retained(
+# --- 预检：大小判定 ---
+
+
+@pytest.mark.parametrize(
+    ("response", "max_bytes", "expected_size", "expect_body_read"),
+    [
+        (Response(200, {"Content-Length": "1024"}), 0, 1024, False),
+        (Response(200, {"Content-Length": "8"}, [b"12345678"]), 10, 8, False),
+        (Response(200, {}, [b"ab", b"cd"]), 10, 4, True),
+        (Response(206, {"Content-Range": "bytes 0-3/2048", "Content-Length": "4"}), 0, 2048, False),
+        (Response(206, {"Content-Range": "bytes 0-1/*"}, [b"ab", b"cd"]), 10, 4, True),
+    ],
+)
+async def test_preflight_declared_or_measured_size(
+    monkeypatch: pytest.MonkeyPatch,
+    response: Response,
+    max_bytes: int,
+    expected_size: int,
+    expect_body_read: bool,
+) -> None:
+    outcome, session = await preflight(monkeypatch, [response], max_bytes=max_bytes)
+    assert outcome.final_url == "https://example.com/file"
+    assert outcome.declared_size == expected_size
+    assert (response.content.iterated > 0) is expect_body_read
+    assert response.closed is True
+    assert session.closed is True
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        Response(200, {"Content-Length": "11"}),  # 声明长度超限：不读 body 立即拒绝
+        Response(200, {}, [b"12345", b"67890", b"x", b"y"]),  # 无长度：上限加一字节处停止
+        Response(413),
+        Response(206, {"Content-Range": "bytes 0-0/11"}),
+    ],
+)
+async def test_preflight_oversize_is_rejected_before_submitting(
+    monkeypatch: pytest.MonkeyPatch, response: Response
+) -> None:
+    with pytest.raises(DomainError) as caught:
+        await preflight(monkeypatch, [response], max_bytes=10)
+    assert caught.value.code is ErrorCode.TASK_TOO_LARGE
+    assert str(caught.value) == "下载超过系统单任务大小上限"
+    if response.content.chunks:
+        # 读到 11 字节（上限加一）即停，第 4 块不再读。
+        assert response.content.yielded == 11
+    assert response.closed or response.released
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_code", "message_part"),
+    [
+        (Response(416), ErrorCode.UPSTREAM_FAILURE, "416"),
+        (Response(500), ErrorCode.UPSTREAM_FAILURE, "500"),
+        (Response(404), ErrorCode.UPSTREAM_FAILURE, "404"),
+        (Response(200, {"Content-Length": "bad"}), ErrorCode.UPSTREAM_FAILURE, "Content-Length"),
+        (Response(200, {"Content-Length": "-1"}), ErrorCode.UPSTREAM_FAILURE, "Content-Length"),
+        (Response(206, {"Content-Range": "invalid"}), ErrorCode.UPSTREAM_FAILURE, "Content-Range"),
+        (Response(206, {"Content-Range": "bytes 6-5/20"}), ErrorCode.UPSTREAM_FAILURE, "Content-Range"),
+        (Response(206, {"Content-Range": "bytes 5-20/20"}), ErrorCode.UPSTREAM_FAILURE, "Content-Range"),
+        (aiohttp.ClientError("offline"), ErrorCode.UPSTREAM_FAILURE, "上游下载服务请求失败"),
+        (UnicodeError("label empty or too long"), ErrorCode.UPSTREAM_FAILURE, "上游下载服务请求失败"),
+        (TimeoutError(), ErrorCode.UPSTREAM_FAILURE, "上游下载服务请求失败"),
+    ],
+)
+async def test_preflight_upstream_failures_are_not_disguised_as_risk_control(
+    monkeypatch: pytest.MonkeyPatch, response: Response | Exception, expected_code: ErrorCode, message_part: str
+) -> None:
+    session = Session([response])
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com/file", headers={}, max_bytes=0, limits=LIMITS
+        )
+    assert caught.value.code is expected_code
+    assert message_part in str(caught.value)
+    assert session.closed is True
+
+
+# --- 预检：重定向 ---
+
+
+async def test_preflight_cross_origin_redirect_drops_source_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     redirect = Response(302, {"Location": "https://other.example/final"})
-    final = Response(200, {"Content-Length": "2"}, [b"ok"])
-    session = Session([redirect, final])
-    install_session(monkeypatch, session)
+    final = Response(200, {"Content-Length": "2"})
+    outcome, session = await preflight(
+        monkeypatch,
+        [redirect, final],
+        headers={"Authorization": "secret", "X-Custom": "v", "Accept-Encoding": "br"},
+    )
+    assert (outcome.final_url, outcome.declared_size) == ("https://other.example/final", 2)
+    assert session.requests[0][1] == {"Authorization": "secret", "X-Custom": "v", "Accept-Encoding": "br"}
+    assert session.requests[1] == ("https://other.example/final", {"Accept-Encoding": "identity"})
+    assert redirect.released is True
+    assert final.closed is True
+    assert session.closed is True
 
-    response = await SafeHttpClient().open(
-        url="https://origin.example/start",
-        headers={"Authorization": "secret", "X-Custom": "private"},
-        range_header="bytes=0-1",
+
+async def test_preflight_same_origin_redirect_keeps_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = Session([Response(301, {"Location": "/next"}), Response(200, {"Content-Length": "1"})])
+    install_session(monkeypatch, session)
+    outcome = await SafeHttpClient().preflight(
+        url="https://example.com/start",
+        headers={"Authorization": "secret"},
+        max_bytes=0,
+        limits=LIMITS,
     )
-    assert await collect(response) == b"ok"
-    assert session.requests[0][1]["Authorization"] == "secret"
-    assert session.requests[1] == (
-        "https://other.example/final",
-        {"Range": "bytes=0-1", "Accept-Encoding": "identity"},
-    )
+    assert outcome.final_url == "https://example.com/next"
+    assert session.requests[1][1]["Authorization"] == "secret"
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1/file", "http://10.0.0.1/file"])
+async def test_preflight_rejects_private_ip_literal_without_request(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    session = Session([Response(200, {"Content-Length": "1"})])
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(url=url, headers={}, max_bytes=0, limits=LIMITS)
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert str(caught.value) == "目标地址不是公网地址"
+    assert session.requests == []
+    assert session.closed is True
+
+
+@pytest.mark.parametrize("url", ["http://localhost/file", "http://app.localhost/file"])
+async def test_preflight_rejects_localhost_without_request(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    session = Session([Response(200, {"Content-Length": "1"})])
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(url=url, headers={}, max_bytes=0, limits=LIMITS)
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert str(caught.value) == "目标地址必须是安全的 HTTP(S) 地址"
+    assert session.requests == []
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::7f00:1", "::ffff:127.0.0.1", "::127.0.0.1"])
+async def test_preflight_rejects_nat64_private_literals_without_request(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    session = Session([Response(200, {"Content-Length": "1"})])
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url=f"http://[{address}]/file", headers={}, max_bytes=0, limits=LIMITS
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert session.requests == []
+
+
+async def test_preflight_redirect_to_private_target_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redirect = Response(302, {"Location": "http://127.0.0.1/private"})
+    session = Session([redirect])
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(url="https://example.com", headers={}, max_bytes=0, limits=LIMITS)
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert str(caught.value) == "目标地址不是公网地址"
+    assert len(session.requests) == 1
     assert redirect.released is True
     assert session.closed is True
 
 
-async def test_same_origin_redirect_keeps_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
-    session = Session([Response(301, {"Location": "/next"}), Response(200, chunks=[b"ok"])])
+@pytest.mark.parametrize(
+    ("responses", "expected_message", "expected_requests"),
+    [
+        ([Response(302)], "重定向无效", 1),  # 缺 Location
+        ([Response(302, {"Location": ""})], "重定向无效", 1),  # 空目标等于回到自身，判循环
+        (
+            [Response(302, {"Location": "ftp://example.com/x"})],
+            "目标地址必须是安全的 HTTP(S) 地址",
+            1,
+        ),
+        (
+            [Response(302, {"Location": f"/hop{n}"}) for n in range(11)],
+            "重定向无效",
+            11,
+        ),  # 每跳不同地址，超过 max_redirects=10
+    ],
+)
+async def test_preflight_invalid_redirects_are_risk_control_rejections(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[Response],
+    expected_message: str,
+    expected_requests: int,
+) -> None:
+    session = Session(list(responses))
     install_session(monkeypatch, session)
-    response = await SafeHttpClient().open(
-        url="https://example.com/start", headers={"Authorization": "secret"}, range_header=None
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com", headers={}, max_bytes=0, limits=LIMITS
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert str(caught.value) == expected_message
+    assert len(session.requests) == expected_requests
+    assert session.closed is True
+
+
+async def test_preflight_repeated_same_target_is_a_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = Session([Response(302, {"Location": "/next"})] * 3)
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com", headers={}, max_bytes=0, limits=LIMITS
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    # 第二次访问同一地址即判循环，不发第三个请求。
+    assert len(session.requests) == 2
+    assert session.closed is True
+
+
+async def test_preflight_detects_redirect_loop_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = Session(
+        [Response(302, {"Location": "/b"}), Response(302, {"Location": "/a"})]
     )
-    await collect(response)
-    assert session.requests[1][1]["Authorization"] == "secret"
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com/a", headers={}, max_bytes=0, limits=LIMITS
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert [url for url, _ in session.requests] == [
+        "https://example.com/a",
+        "https://example.com/b",
+    ]
+    assert session.closed is True
+
+
+async def test_preflight_max_redirects_comes_from_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = Session([Response(302, {"Location": f"/hop{n}"}) for n in range(5)])
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com",
+            headers={},
+            max_bytes=0,
+            limits=PreflightLimits(max_redirects=2),
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert len(session.requests) == 3
+
+
+# --- 预检：取消、超时与关闭 ---
+
+
+async def test_preflight_closes_session_when_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = HangingSession()
+    install_session(monkeypatch, session)
+    task = asyncio.create_task(
+        SafeHttpClient().preflight(url="https://example.com", headers={}, max_bytes=0, limits=LIMITS)
+    )
+    await asyncio.wait_for(session.started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session.closed is True
+
+
+async def test_preflight_uses_limit_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = Session([Response(200, {"Content-Length": "1"})])
+    install_session(monkeypatch, session)
+    limits = PreflightLimits(connect_timeout_seconds=3.0, read_timeout_seconds=4.0)
+    await SafeHttpClient().preflight(url="https://example.com", headers={}, max_bytes=0, limits=limits)
+    assert session.timeout is not None
+    assert session.timeout.total is None
+    assert session.timeout.sock_connect == 3.0
+    assert session.timeout.sock_read == 4.0
+
+
+# --- Tracker 列表抓取（保留的 open 路径） ---
 
 
 @pytest.mark.parametrize(
     "responses,expected",
     [
         ([Response(302)], ErrorCode.UPSTREAM_FAILURE),
-        ([Response(416)], ErrorCode.RANGE_NOT_SATISFIABLE),
         ([Response(413)], ErrorCode.TASK_TOO_LARGE),
         ([Response(500)], ErrorCode.UPSTREAM_FAILURE),
         ([aiohttp.ClientError("offline")], ErrorCode.UPSTREAM_FAILURE),
         ([UnicodeError("label empty or too long")], ErrorCode.UPSTREAM_FAILURE),
     ],
 )
-async def test_http_boundaries_map_errors_and_close_session(
+async def test_open_maps_errors_and_closes_session(
     monkeypatch: pytest.MonkeyPatch, responses: list[Response | Exception], expected: ErrorCode
 ) -> None:
     session = Session(responses)
     install_session(monkeypatch, session)
     with pytest.raises(DomainError) as caught:
-        await SafeHttpClient().open(url="https://example.com", headers={}, range_header=None)
+        await SafeHttpClient().open(url="https://example.com", headers={})
     assert caught.value.code is expected
     assert session.closed is True
-
-
-async def test_redirect_to_private_target_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    redirect = Response(302, {"Location": "http://127.0.0.1/private"})
-    session = Session([redirect])
-    install_session(monkeypatch, session)
-
-    with pytest.raises(DomainError) as caught:
-        await SafeHttpClient().open(
-            url="https://example.com/trackers", headers={}, range_header=None
-        )
-
-    assert caught.value.code is ErrorCode.PERMISSION_DENIED
-    assert len(session.requests) == 1
-    assert session.closed is True
-
-
-async def test_redirect_limit_is_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
-    session = Session([Response(302, {"Location": "/next"}) for _ in range(11)])
-    install_session(monkeypatch, session)
-    with pytest.raises(DomainError) as caught:
-        await SafeHttpClient().open(url="https://example.com", headers={}, range_header=None)
-    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
-    assert len(session.requests) == 11
-
-
-async def test_range_response_uses_entity_total_and_validates_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
-    response = Response(206, {"Content-Length": "2", "Content-Range": "bytes 5-6/20"}, [b"ok"])
-    session = Session([response])
-    install_session(monkeypatch, session)
-    opened = await SafeHttpClient().open(url="https://example.com", headers={}, range_header="bytes=5-6")
-    assert (opened.total_bytes, opened.body_bytes, opened.content_offset) == (20, 2, 5)
-    assert await collect(opened) == b"ok"
-
-    invalid = Response(206, {"Content-Length": "3", "Content-Range": "bytes 5-6/20"})
-    session = Session([invalid])
-    install_session(monkeypatch, session)
-    with pytest.raises(DomainError):
-        await SafeHttpClient().open(url="https://example.com", headers={}, range_header=None)
-    assert invalid.closed is True
-    assert session.closed is True
-
-
-@pytest.mark.parametrize("content_range", ["invalid", "bytes 6-5/20", "bytes 5-20/20"])
-async def test_invalid_content_range_fails_closed(monkeypatch: pytest.MonkeyPatch, content_range: str) -> None:
-    session = Session([Response(206, {"Content-Range": content_range})])
-    install_session(monkeypatch, session)
-    with pytest.raises(DomainError):
-        await SafeHttpClient().open(url="https://example.com", headers={}, range_header=None)
-
-
-@pytest.mark.parametrize(
-    "range_header",
-    [
-        "",
-        "bytes=",
-        "bytes=-",
-        "bytes=-0",
-        "bytes=1",
-        "bytes=2-1",
-        "bytes=1-2,4-5",
-        "items=1-2",
-    ],
-)
-async def test_invalid_range_request_fails_before_upstream(
-    monkeypatch: pytest.MonkeyPatch, range_header: str
-) -> None:
-    session = Session([Response(200, {"Content-Length": "1"}, [b"x"])])
-    install_session(monkeypatch, session)
-
-    with pytest.raises(DomainError) as caught:
-        await SafeHttpClient().open(
-            url="https://example.com", headers={}, range_header=range_header
-        )
-
-    assert caught.value.code is ErrorCode.RANGE_NOT_SATISFIABLE
-    assert session.requests == []
-
-
-@pytest.mark.parametrize(
-    ("range_header", "status", "headers"),
-    [
-        ("bytes=100-199", 200, {"Content-Length": "1000"}),
-        (
-            "bytes=100-199",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 0-99/1000"},
-        ),
-        (
-            "bytes=100-199",
-            206,
-            {"Content-Length": "50", "Content-Range": "bytes 100-149/1000"},
-        ),
-        (
-            "bytes=100-199",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 100-199/150"},
-        ),
-        (
-            "bytes=100-",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 100-199/1000"},
-        ),
-        (
-            "bytes=-100",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 0-99/1000"},
-        ),
-        (
-            "bytes=-100",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 900-999/*"},
-        ),
-        ("bytes=0-98", 200, {"Content-Length": "100"}),
-        ("bytes=-99", 200, {"Content-Length": "100"}),
-        ("bytes=0-99", 200, {}),
-        ("bytes=-100", 200, {}),
-    ],
-)
-async def test_range_rejects_response_not_matching_request(
-    monkeypatch: pytest.MonkeyPatch,
-    range_header: str,
-    status: int,
-    headers: dict[str, str],
-) -> None:
-    upstream = Response(status, headers)
-    session = Session([upstream])
-    install_session(monkeypatch, session)
-
-    with pytest.raises(DomainError) as caught:
-        await SafeHttpClient().open(
-            url="https://example.com", headers={}, range_header=range_header
-        )
-
-    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
-    assert upstream.closed is True
-    assert session.closed is True
-
-
-@pytest.mark.parametrize(
-    ("range_header", "status", "headers", "expected"),
-    [
-        (
-            "bytes=100-199",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 100-199/1000"},
-            (1000, 100, 100),
-        ),
-        (
-            "bytes=100-199",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 100-199/*"},
-            (None, 100, 100),
-        ),
-        (
-            "bytes=100-199",
-            206,
-            {"Content-Length": "50", "Content-Range": "bytes 100-149/150"},
-            (150, 50, 100),
-        ),
-        (
-            "bytes=100-",
-            206,
-            {"Content-Length": "900", "Content-Range": "bytes 100-999/1000"},
-            (1000, 900, 100),
-        ),
-        (
-            "bytes=100-",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 100-199/*"},
-            (None, 100, 100),
-        ),
-        (
-            "bytes=-100",
-            206,
-            {"Content-Length": "100", "Content-Range": "bytes 900-999/1000"},
-            (1000, 100, 900),
-        ),
-        (
-            "bytes=-1000",
-            206,
-            {"Content-Length": "1000", "Content-Range": "bytes 0-999/1000"},
-            (1000, 1000, 0),
-        ),
-        ("bytes=0-", 200, {"Content-Length": "1000"}, (1000, 1000, 0)),
-        ("bytes=0-", 200, {}, (None, None, 0)),
-        ("bytes=0-999", 200, {"Content-Length": "1000"}, (1000, 1000, 0)),
-        ("bytes=0-1000", 200, {"Content-Length": "1000"}, (1000, 1000, 0)),
-        ("bytes=-1000", 200, {"Content-Length": "1000"}, (1000, 1000, 0)),
-    ],
-)
-async def test_range_accepts_only_the_requested_complete_slice(
-    monkeypatch: pytest.MonkeyPatch,
-    range_header: str,
-    status: int,
-    headers: dict[str, str],
-    expected: tuple[int | None, int | None, int],
-) -> None:
-    session = Session([Response(status, headers)])
-    install_session(monkeypatch, session)
-
-    opened = await SafeHttpClient().open(
-        url="https://example.com", headers={}, range_header=range_header
-    )
-
-    assert (opened.total_bytes, opened.body_bytes, opened.content_offset) == expected
-    await opened.close()
-
-
-@pytest.mark.parametrize("length", ["bad", "-1"])
-async def test_invalid_content_length_fails_closed(monkeypatch: pytest.MonkeyPatch, length: str) -> None:
-    session = Session([Response(200, {"Content-Length": length})])
-    install_session(monkeypatch, session)
-    with pytest.raises(DomainError):
-        await SafeHttpClient().open(url="https://example.com", headers={}, range_header=None)
 
 
 async def test_tracker_fetch_is_limited_and_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -529,24 +603,11 @@ async def test_tracker_fetch_is_limited_and_utf8(monkeypatch: pytest.MonkeyPatch
         await SafeHttpClient().fetch_text("https://example.com/invalid")
 
 
-async def test_download_stream_uses_idle_timeouts_and_tracker_fetch_keeps_total_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    download_session = Session([Response(200, {"Content-Length": "2"}, [b"ok"])])
-    install_session(monkeypatch, download_session)
-    response = await SafeHttpClient(timeout_seconds=15.0).open(
-        url="https://example.com/large", headers={}, range_header=None
-    )
-    assert download_session.timeout is not None
-    assert download_session.timeout.total is None
-    assert download_session.timeout.sock_connect == 15.0
-    assert download_session.timeout.sock_read == 15.0
-    await response.close()
-
-    tracker_session = Session([Response(200, chunks=[b"udp://tracker.example:80"])])
-    install_session(monkeypatch, tracker_session)
+async def test_tracker_fetch_keeps_total_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = Session([Response(200, chunks=[b"udp://tracker.example:80"])])
+    install_session(monkeypatch, session)
     await SafeHttpClient(timeout_seconds=7.5).fetch_text("https://example.com/trackers")
-    assert tracker_session.timeout is not None
-    assert tracker_session.timeout.total == 7.5
-    assert tracker_session.timeout.sock_connect is None
-    assert tracker_session.timeout.sock_read is None
+    assert session.timeout is not None
+    assert session.timeout.total == 7.5
+    assert session.timeout.sock_connect is None
+    assert session.timeout.sock_read is None

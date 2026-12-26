@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from aria2deck.application.accounts.models import CleanupReport, Principal
 from aria2deck.application.accounts.service import AccountService
 from aria2deck.application.downloads.cleanup import DownloadControlPort, DownloadUserCleanup
+from aria2deck.application.downloads.preflight import HttpPreflight
 from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
 from aria2deck.application.packs.cleanup import PackControlPort, PackUserCleanup
 from aria2deck.bootstrap import create_app
@@ -43,7 +44,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     users,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
+from tests.download_fakes import FakePreflightClient, FakeSubmissionBackend, FakeTrackers
 from tests.infrastructure.test_external_cleanup import (
     NOT_FOUND,
     UNAUTHORIZED,
@@ -899,6 +900,8 @@ async def test_account_cleanup_interleaved_with_another_subscriber_cancel_still_
         backend=backend,
         trackers=FakeTrackers(),
         clock_ms=service.clock_ms,
+        settings=SystemSettings,
+        preflight=HttpPreflight(client=FakePreflightClient()),
     )
 
     assert await recovery.recover_pending() == RecoveryReport(

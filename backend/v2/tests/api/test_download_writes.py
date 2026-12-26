@@ -36,7 +36,7 @@ from tests.api.conftest import (
     fetch_task,
     login,
 )
-from tests.download_fakes import FakeSubmissionBackend, bencode, make_torrent
+from tests.download_fakes import FakePreflightClient, FakeSubmissionBackend, bencode, make_torrent
 
 
 def install_backend(client: TestClient) -> FakeSubmissionBackend:
@@ -540,11 +540,12 @@ def test_create_task_accepts_new_option_whitelist_without_echoing_credentials(
     detail = str(fetch_task(client, accepted_task["id"]))
     assert "alice" not in detail and "s3cret-passwd" not in detail
 
-    # aria2 提交载荷不含凭据（HTTP 走内部网关，凭据只留在来源数据里）。
+    # aria2 提交载荷保留凭据：A3 后 HTTP 直连原站，认证随 aria2 发出，不再经应用网关。
     assert backend.submit_calls
     submission = backend.submit_calls[-1][-1]
     call = submission  # Submission 数据类
-    assert call.source.options["http-user"] == "alice"  # 来源侧保留用于网关
+    assert call.source.options["http-user"] == "alice"
+    assert call.source.payload["preflighted"] is True
 
 
 # --- 回归（D1/D7）：批内同名分配用户级名称，共享 source 不保存最终名与策略 ---
@@ -806,3 +807,98 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_unchanged(
     assert root[b"announce"] == bad.encode()
     assert root[b"announce-list"] == [[good.encode(), bad.encode()]]
     assert long_label.encode() in submitted
+
+
+# --- A3：添加前 GET 预检的风控拒绝走逐项业务失败契约 ---
+
+
+@pytest.mark.parametrize(
+    ("uri", "code", "message"),
+    [
+        (
+            "http://127.0.0.1/private",
+            "permission_denied",
+            "被风控拒绝添加的任务：目标地址不是公网地址（主地址）",
+        ),
+        (
+            "https://example.com/toolarge.bin",
+            "task_too_large",
+            "被风控拒绝添加的任务：下载超过系统单任务大小上限（主地址）",
+        ),
+    ],
+)
+def test_preflight_rejection_is_per_item_failure_without_history(
+    client: TestClient, settings: Settings, uri: str, code: str, message: str
+) -> None:
+    """预检拒绝：HTTP 200、逐项 accepted=false、无任务、无 aria2 提交、无来源/尝试/订阅行。"""
+    from sqlalchemy import func, select
+
+    from aria2deck.infrastructure.sqlite.schema import (
+        download_attempts,
+        download_sources,
+        task_subscriptions,
+    )
+
+    create_admin(client)
+    login(client)
+    backend = install_backend(client)
+    preflight = client.app.state.download_commands.preflight.client
+    assert isinstance(preflight, FakePreflightClient)
+    preflight.errors = {
+        uri: DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址")
+        if code == "permission_denied"
+        else DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限")
+    }
+
+    response = client.post("/api/v2/tasks", json={"tasks": [{"uri": uri}]})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["accepted_count"], body["rejected_count"]) == (0, 1)
+    item = body["items"][0]
+    assert item["accepted"] is False
+    assert item["task"] is None
+    assert item["error"]["code"] == code
+    assert item["error"]["message"] == message
+    assert backend.submit_calls == []
+
+    async def counts() -> tuple[int, int, int]:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as connection:
+                return (
+                    int((await connection.execute(select(func.count()).select_from(download_sources))).scalar()),
+                    int((await connection.execute(select(func.count()).select_from(download_attempts))).scalar()),
+                    int((await connection.execute(select(func.count()).select_from(task_subscriptions))).scalar()),
+                )
+        finally:
+            await database.close()
+
+    assert client.portal.call(counts) == (0, 0, 0)
+
+
+# --- A4：预览规模在构造响应前受条目上限约束 ---
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_preview_file_limit(client: TestClient, offset: int) -> None:
+    """条目数恰好上限返回完整列表；上限加一在构造响应前拒绝为 422，文案含实际限制。"""
+    from aria2deck.domain.torrents import MAX_TORRENT_FILES
+
+    create_admin(client)
+    login(client)
+    entries = MAX_TORRENT_FILES + offset
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(entries)])
+
+    response = client.post("/api/v2/tasks/torrent/preview", json={"torrent": payload})
+
+    if offset == 0:
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body["files"]) == MAX_TORRENT_FILES
+        assert body["default_selection"] == list(range(1, MAX_TORRENT_FILES + 1))
+        assert body["total_size"] == MAX_TORRENT_FILES
+        return
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_input"
+    assert response.json()["error"]["message"] == f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）"

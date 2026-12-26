@@ -4,8 +4,8 @@ import base64
 
 import pytest
 
-from aria2deck.domain.errors import DomainError
-from aria2deck.domain.torrents import _Parser, parse_torrent
+from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.torrents import MAX_TORRENT_BYTES, MAX_TORRENT_FILES, _Parser, parse_torrent
 from tests.download_fakes import bencode, make_torrent
 
 
@@ -174,3 +174,36 @@ def test_payload_is_returned_byte_for_byte_without_changing_info_identity() -> N
     assert reparsed.files == metadata.files
     assert reparsed.selected_file_indexes == (1,)
     assert reparsed.selected_size == metadata.selected_size
+
+
+# --- A4：文件条目上限 ---
+
+
+def test_file_limit_exact_limit_is_accepted() -> None:
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(MAX_TORRENT_FILES)])
+    metadata = parse_torrent(payload)
+    assert len(metadata.files) == MAX_TORRENT_FILES
+    assert metadata.files[-1].path == f"bundle/f{MAX_TORRENT_FILES - 1}.bin"
+
+
+def test_file_limit_one_over_is_rejected_with_limit_in_message() -> None:
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(MAX_TORRENT_FILES + 1)])
+    with pytest.raises(DomainError) as caught:
+        parse_torrent(payload)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）"
+
+
+def test_file_limit_cannot_be_bypassed_by_zero_length_files() -> None:
+    """小字节高条目种子（每条 length=0、单段路径）在字节上限之下，仍按条目数拒绝。"""
+    payload = make_torrent([("a", 0)] * (MAX_TORRENT_FILES + 1))
+    assert len(base64.b64decode(payload)) < MAX_TORRENT_BYTES
+    with pytest.raises(DomainError) as caught:
+        parse_torrent(payload)
+    assert "种子文件条目超过上限" in str(caught.value)
+
+
+def test_file_limit_does_not_affect_single_file_torrents() -> None:
+    """单文件形态只有 info.length，恒计 1 条，不走多文件分支的上限判定。"""
+    metadata = parse_torrent(make_torrent([("only.bin", 7)]))
+    assert [(file.index, file.path, file.size) for file in metadata.files] == [(1, "bundle", 7)]

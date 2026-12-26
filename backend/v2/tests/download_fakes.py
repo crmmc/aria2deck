@@ -1,11 +1,57 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 
 from aria2deck.application.downloads.models import (
     BackendSubmissionResult,
     Submission,
 )
+from aria2deck.application.downloads.preflight import (
+    HttpPreflight,
+    PreflightLimits,
+    PreflightOutcome,
+)
+from aria2deck.domain.errors import DomainError, ErrorCode
+
+
+def install_offline_preflight(preflight: HttpPreflight) -> FakePreflightClient:
+    """把共享的预检客户端换成离线替身：HTTP 任务创建不得触网。
+
+    恢复服务与命令服务共享同一个 HttpPreflight 实例，换一次两处生效。
+    返回替身供用例按 URL 注入最终地址、可信大小或失败。
+    """
+    client = FakePreflightClient()
+    preflight.client = client
+    return client
+
+
+class FakePreflightClient:
+    """预检客户端替身：不跟随重定向，原样返回来源；可按 URL 注入失败、最终地址与可信大小。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, str]]] = []
+        self.final_urls: dict[str, str] = {}
+        self.sizes: dict[str, int | None] = {}
+        self.errors: dict[str, DomainError] = {}
+
+    async def preflight(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        max_bytes: int,
+        limits: PreflightLimits,
+    ) -> PreflightOutcome:
+        self.calls.append((url, dict(headers)))
+        if url in self.errors:
+            raise self.errors[url]
+        size = self.sizes.get(url)
+        if size is not None and max_bytes > 0 and size > max_bytes:
+            raise DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限")
+        return PreflightOutcome(
+            final_url=self.final_urls.get(url, url), declared_size=size
+        )
 
 
 def bencode(value: object) -> bytes:

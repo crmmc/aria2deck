@@ -15,6 +15,7 @@ from aria2deck.bootstrap import create_app
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.download_fakes import install_offline_preflight
 
 PASSWORD = "ab" * 32
 OTHER_PASSWORD = "cd" * 32
@@ -74,6 +75,15 @@ def _offline_tracker_fetcher(app: FastAPI) -> None:
             return ""
 
     app.state.tracker_service.fetcher = OfflineFetcher()
+
+
+@pytest.fixture(autouse=True)
+def _offline_http_preflight(app: FastAPI) -> None:
+    """HTTP 任务添加前的 GET 预检会真连原站，API 测试不能出网。
+
+    需要控制预检结果的测试自己注入替身（见 `FakePreflightClient`）。
+    """
+    install_offline_preflight(app.state.download_commands.preflight)
 
 
 @pytest.fixture

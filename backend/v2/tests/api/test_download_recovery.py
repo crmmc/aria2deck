@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
@@ -18,11 +20,29 @@ from aria2deck.infrastructure.sqlite.schema import download_attempts
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import create_admin, login
 from tests.api.test_download_writes import install_backend
-from tests.download_fakes import FakeSubmissionBackend
+from tests.download_fakes import FakeSubmissionBackend, install_offline_preflight
 
 PLANNED_GID = "0000000000000001"
 EXISTING_GID = "0000000000000002"
 STOP_GID = "0000000000000003"
+
+
+@pytest.fixture(autouse=True)
+def _offline_preflight_for_local_apps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文件大量自建 `create_app` 绕过 conftest 的 app 夹具：包装 create_app 统一注入离线预检。
+
+    恢复路径会对升级前登记的 HTTP 候选做真实预检，测试环境不能出网。
+    """
+    real_create_app = create_app
+
+    def create_app_with_offline_preflight(
+        *, static_dir: Path | None = None, settings: Settings | None = None
+    ) -> FastAPI:
+        app = real_create_app(static_dir=static_dir, settings=settings)
+        install_offline_preflight(app.state.download_commands.preflight)
+        return app
+
+    monkeypatch.setitem(globals(), "create_app", create_app_with_offline_preflight)
 
 
 def prepare_database(settings: Settings, *, mode: str) -> int:

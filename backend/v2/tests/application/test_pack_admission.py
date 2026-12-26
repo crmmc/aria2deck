@@ -772,6 +772,14 @@ async def get_job_rows(database: SQLiteDatabase, pack_id: int):
         return await PackRepository(uow.connection).get_job(pack_id)
 
 
+async def all_job_rows(database: SQLiteDatabase) -> list:
+    """按 id 升序列出全部 pack_jobs 记录。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+        ids = (await uow.connection.execute(text("SELECT id FROM pack_jobs ORDER BY id"))).scalars().all()
+        return [await repo.get_job(int(pack_id)) for pack_id in ids]
+
+
 async def quota_of(database: SQLiteDatabase, user_id: int) -> Quota:
     async with SQLiteUnitOfWork(database) as uow:
         return await QuotaRepository(uow.connection).get(user_id)
@@ -960,7 +968,8 @@ async def test_create_attaches_for_the_same_owner_when_no_job_is_live(tmp_path: 
 
     job = await get_job_rows(database, attached)
     assert attached != done_id and job.status is PackStatus.DONE
-    assert (job.output_name, job.cleanup_pending) == ("second.zip", False)
+    # B4：已拥有同内容的 user_files 时沿用既有引用名 first.zip，显式名不再改名。
+    assert (job.output_name, job.cleanup_pending) == ("first.zip", False)
     assert await quota_of(database, user_id) == quota_before, "已拥有同内容：不新建引用、不重复计费"
 
 
@@ -1040,7 +1049,8 @@ async def test_cross_owner_active_duplicates_still_compress_separately(tmp_path:
     assert first.signature == second.signature, "同签名只保证完成后可复用，不合并活动任务"
 
 
-async def test_attach_rejects_a_conflicting_output_name_without_leaving_rows(tmp_path: Path) -> None:
+async def test_attach_allocates_a_unique_output_name_instead_of_failing_late(tmp_path: Path) -> None:
+    """B4：挂接路径该用户尚无此内容但有同名其他文件——分配 taken (2).zip 并完成挂接，不再迟到失败。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
@@ -1052,13 +1062,21 @@ async def test_attach_rejects_a_conflicting_output_name_without_leaving_rows(tmp
     await drop_output_reference(database, user_id, output_id)
     service = make_admission(database, clock, DownloadContentStore(root))
 
-    with pytest.raises(DomainError) as caught:
-        await service.create(
-            user_id, user_file_ids=[source], output_name="taken.zip", delete_source=False
-        )
+    pack_id = await service.create(
+        user_id, user_file_ids=[source], output_name="taken.zip", delete_source=False
+    )
 
-    assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
-    assert await count_jobs(database) == 1, "冲突的挂接整体回滚，不留半条记录"
+    row = await get_job_rows(database, pack_id)
+    assert row.output_name == "taken (2).zip"
+    assert row.status is PackStatus.DONE
+    assert row.output_content_id == output_id
+    # 既有 taken.zip（不同 content）保持不变，新引用是分配名，不留半条记录。
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        assert (
+            await content.get_user_file(user_id=user_id, file_id=source)
+        ).display_name == "src-1"
+    assert await count_jobs(database) == 2
 
 
 async def test_attach_requires_quota_headroom(tmp_path: Path) -> None:
@@ -1080,3 +1098,153 @@ async def test_attach_requires_quota_headroom(tmp_path: Path) -> None:
     assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
     assert await count_jobs(database) == 1
     assert (await get_job_rows(database, done_id)).output_content_id == output_id
+
+
+# --- B4：准入分配最终输出名 ---
+
+
+async def _live_download(database: SQLiteDatabase, user_id: int, display_name: str) -> None:
+    """seed 一条该用户的活跃下载订阅（live 订阅占名）。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        source_id = await repo.create_source(
+            kind="http",
+            resource_key=f"http:{display_name}",
+            payload_json='{"uris":["https://example.com/x"]}',
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name=display_name,
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt_id = await repo.create_attempt(
+            source_id=source_id, resource_key=f"http:{display_name}", gid="0123456789abcdef", now_ms=1
+        )
+        await repo.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+            display_name=display_name, display_uri=None, now_ms=1,
+        )
+
+
+async def test_name_allocation_default_archive_increments(tmp_path: Path) -> None:
+    """连续默认打包：第一次 archive.zip，第二次 archive (2).zip，两次都完成。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source1 = await seed_pack_file(database, root, user_id, 1)
+    _, source2 = await seed_pack_file(database, root, user_id, 2)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    first = await service.create(user_id, user_file_ids=[source1], output_name="", delete_source=False)
+    second = await service.create(user_id, user_file_ids=[source2], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["archive.zip", "archive (2).zip"]
+    assert first != second
+    assert await count_jobs(database) == 2
+
+
+async def test_name_allocation_existing_user_file_triggers_suffix(tmp_path: Path) -> None:
+    """该用户已有 archive.zip（不同 content）：默认打包得到 archive (2).zip，既有文件不变。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    await seed_pack_file(database, root, user_id, 1, name="archive.zip")
+    _, source = await seed_pack_file(database, root, user_id, 2)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["archive (2).zip"]
+
+
+async def test_name_allocation_active_download_triggers_suffix(tmp_path: Path) -> None:
+    """活跃下载 photos.zip 进行中时创建同名打包：得到 photos (2).zip。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    await _live_download(database, user_id, "photos.zip")
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    await service.create(user_id, user_file_ids=[source], output_name="photos.zip", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["photos (2).zip"]
+
+
+async def test_name_allocation_pending_and_packing_packs_trigger_suffix(tmp_path: Path) -> None:
+    """PENDING 打包 archive.zip 与 PACKING 打包 archive (2).zip 都在占用集：新默认打包得 archive (3).zip。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        packs = PackRepository(uow.connection)
+        pending_id = await packs.create_job(
+            owner_id=user_id, output_name="archive.zip", pack_format="zip",
+            source_size=1, reserved_bytes=1, physical_reserved_bytes=1,
+            delete_source=False, now_ms=1, signature=None,
+        )
+        packing_id = await packs.create_job(
+            owner_id=user_id, output_name="archive (2).zip", pack_format="zip",
+            source_size=1, reserved_bytes=1, physical_reserved_bytes=1,
+            delete_source=False, now_ms=1, signature=None,
+        )
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'packing' WHERE id = :id"), {"id": packing_id}
+        )
+        assert pending_id != packing_id
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert sorted(row.output_name for row in rows) == [
+        "archive (2).zip", "archive (3).zip", "archive.zip",
+    ]
+
+
+async def test_name_allocation_multiple_users_do_not_share_occupancy(tmp_path: Path) -> None:
+    """不同用户同名互不影响：另一用户默认打包仍得 archive.zip。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    async with SQLiteUnitOfWork(database) as uow:
+        other_id = await AccountRepository(uow.connection).create_user(
+            username="other", password_hash="cd" * 32, is_admin=False,
+            is_initial_password=False, quota_bytes=None, now_ms=1,
+        )
+    service = make_admission(database, clock, DownloadContentStore(root))
+    await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
+    _, other_source = await seed_pack_file(database, root, other_id, 2)
+    await service.create(other_id, user_file_ids=[other_source], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["archive.zip", "archive.zip"]
+
+
+async def test_attach_keeps_existing_name_when_already_owned(tmp_path: Path) -> None:
+    """该用户已有同 content 的 user_files：沿用既有文件名、不再 add_user_file，配额不重复计已用。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    done_id, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="kept.zip"
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        before = await QuotaRepository(uow.connection).get(user_id)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[source], output_name="other-name.zip", delete_source=False
+    )
+
+    row = await get_job_rows(database, pack_id)
+    assert row.output_name == "kept.zip"
+    assert row.status is PackStatus.DONE
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        assert await content.find_user_file(user_id=user_id, content_id=output_id) is not None
+        after = await QuotaRepository(uow.connection).get(user_id)
+    # already_owned=True：不重复计已用，只新增这条 DONE 历史。
+    assert after.used_bytes == before.used_bytes
+    assert pack_id != done_id

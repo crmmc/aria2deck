@@ -13,6 +13,7 @@ from sqlalchemy import event, insert, select, text
 
 from aria2deck.application.accounts.models import CleanupReport
 from aria2deck.application.accounts.service import AccountService
+from aria2deck.application.downloads.preflight import HttpPreflight
 from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
 from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.packs.dispatcher import PackDispatcher
@@ -37,7 +38,7 @@ from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import content_objects, pack_jobs, users
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
+from tests.download_fakes import FakePreflightClient, FakeSubmissionBackend, FakeTrackers
 from tests.pack_fakes import RecordingEvents
 
 from .test_download_lifecycle import leave_no_tasks, make_lifecycle, runtime
@@ -152,6 +153,8 @@ def recovery_service(
         backend=backend or FakeSubmissionBackend(),
         trackers=FakeTrackers(),
         clock_ms=clock,
+        settings=SystemSettings,
+        preflight=HttpPreflight(client=FakePreflightClient()),
     )
 
 
@@ -591,6 +594,8 @@ async def test_workers_never_hold_a_read_session_while_opening_a_write_transacti
         backend=FakeSubmissionBackend(),
         trackers=FakeTrackers(),
         clock_ms=clock,
+        settings=SystemSettings,
+        preflight=HttpPreflight(client=FakePreflightClient()),
     )
 
     results = await asyncio.gather(

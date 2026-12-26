@@ -5,27 +5,38 @@ import pytest
 from aria2deck.domain.downloads import (
     NormalizedResource,
     adopted_display_name,
+    http_resource_key,
+    legacy_http_resource_key,
     magnet_missing_name_fallback,
     normalize_download_options,
     normalize_resource,
     resource_display_name,
     submission_pause_options,
 )
-from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.errors import DomainError
 from aria2deck.domain.settings import merge_trackers, parse_tracker_text
 
 
 def test_http_identity_includes_headers_and_mirrors_but_display_is_safe() -> None:
+    """HTTP 身份分两代键：新键以预检后的最终 URL 列表为准，旧键以原始 URI 加原始镜像为准。
+
+    两代键都含 headers 与凭据；normalize_download_options 对 HTTP 只返回占位，不再内联算键。
+    """
     resource = normalize_resource("https://example.com/file.iso?password=secret")
-    first, first_key = normalize_download_options(
+    first, placeholder = normalize_download_options(
         resource,
         {"headers": {"X-Auth": "one"}, "mirrors": ["https://mirror.example/file.iso", "https://mirror.example/file.iso"]},
     )
-    second, second_key = normalize_download_options(
+    second, second_placeholder = normalize_download_options(
         resource, {"headers": {"X-Auth": "two"}}
     )
     assert first == {"headers": {"x-auth": "one"}, "mirrors": ["https://mirror.example/file.iso"]}
-    assert first_key != second_key != resource.resource_key
+    assert placeholder == second_placeholder == resource.resource_key
+    finals = ["https://cdn.example/file.iso", "https://mirror.example/file.iso"]
+    assert http_resource_key(finals, first) != http_resource_key(finals, second)
+    assert legacy_http_resource_key(resource.canonical_uri, first) != legacy_http_resource_key(
+        resource.canonical_uri, second
+    )
     assert resource_display_name(resource, resource.canonical_uri) == "file.iso"
     assert resource_display_name(normalize_resource("https://example.com/"), "https://example.com/") == "download"
     magnet = normalize_resource("magnet:?xt=urn:btih:" + "ab" * 20 + "&dn=My+File")
@@ -127,7 +138,7 @@ def test_write_options_accept_v1_parity_whitelist_and_key_identity_rules() -> No
     """A9：out / http-user / http-passwd / max-connection-per-server 进入白名单。
 
     身份口径与旧版一致：凭据参与资源身份（同 URI 不同凭据是不同下载），
-    out 与连接数不参与（换名/换连接数仍是同一资源）。
+    out 与连接数不参与（换名/换连接数仍是同一资源）。新键与旧键都遵守这一口径。
     """
     resource = normalize_resource("https://example.com/file.iso")
     base, base_key = normalize_download_options(resource, {})
@@ -143,14 +154,25 @@ def test_write_options_accept_v1_parity_whitelist_and_key_identity_rules() -> No
     assert with_credentials["http-user"] == "alice"
     assert with_credentials["http-passwd"] == "secret"
     assert with_connections["max-connection-per-server"] == 4
-    assert out_key == base_key == connections_key
-    assert credential_key != base_key
+    assert base_key == out_key == connections_key == credential_key  # HTTP 占位，不再内联算键
+    final = "https://cdn.example/file.iso"
+    legacy_uri = resource.canonical_uri
+    for key, identity in (
+        (http_resource_key, (final,)),
+        (legacy_http_resource_key, legacy_uri),
+    ):
+        assert key(identity, with_out) == key(identity, base) == key(identity, with_connections)
+        assert key(identity, with_credentials) != key(identity, base)
     # 凭据任意变化（含仅用户名）都会改变身份；缺失与空串也不同。
-    _, half_key = normalize_download_options(resource, {"http-user": "alice"})
-    _, empty_password_key = normalize_download_options(
+    half, _ = normalize_download_options(resource, {"http-user": "alice"})
+    empty_password, _ = normalize_download_options(
         resource, {"http-user": "alice", "http-passwd": ""}
     )
-    assert half_key != credential_key != empty_password_key
+    for key, identity in (
+        (http_resource_key, (final,)),
+        (legacy_http_resource_key, legacy_uri),
+    ):
+        assert key(identity, half) != key(identity, with_credentials) != key(identity, empty_password)
 
 
 @pytest.mark.parametrize(
@@ -194,13 +216,13 @@ def test_magnet_accepts_out_and_connections_but_rejects_credentials() -> None:
     "header_name",
     ["X-Mjiz-Fetch-Capability", "x-mjiz-fetch-capability", "X-MJIZ-FETCH-CAPABILITY"],
 )
-def test_fetch_capability_header_is_forbidden_in_any_case(header_name: str) -> None:
-    with pytest.raises(DomainError) as caught:
-        normalize_download_options(
-            normalize_resource("https://example.com/a.zip"),
-            {"headers": {header_name: "forged"}},
-        )
-    assert caught.value.code is ErrorCode.INVALID_INPUT
+def test_fetch_capability_header_is_now_an_ordinary_custom_header(header_name: str) -> None:
+    """A3 删除了内部网关与 capability 签名：这个头名不再被禁用，只是普通自定义头随直连发出。"""
+    normalized, _ = normalize_download_options(
+        normalize_resource("https://example.com/a.zip"),
+        {"headers": {header_name: "value"}},
+    )
+    assert normalized["headers"] == {"x-mjiz-fetch-capability": "value"}
 
 
 def test_authorization_header_remains_allowed() -> None:
