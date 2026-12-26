@@ -59,6 +59,8 @@ function RenameControls({
   compact?: boolean;
 }) {
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    // 输入法合成期的回车是确认候选，不是提交；keyCode 229 覆盖部分浏览器在 compositionend 之后才报的状态。
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter") onRename(file);
     if (event.key === "Escape") onCancelRename();
   };

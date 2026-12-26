@@ -159,6 +159,27 @@ describe("RootFileTable 桌面表格", () => {
     expect(rowClick).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["isComposing", { isComposing: true }],
+    ["keyCode 229", { keyCode: 229 }],
+  ])("重命名输入框在输入法合成期（%s）按 Enter 不提交，compositionend 后的普通 Enter 提交", (_, init) => {
+    const props = baseProps();
+    render(<RootFileTable {...props} renaming={1} newName="我的.txt" />);
+    const input = screen.getByLabelText("重命名文件");
+
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "我的 文件.txt" } });
+    fireEvent.keyDown(input, { key: "Enter", ...init });
+    // 合成期的回车是确认候选，不提交重命名。
+    expect(props.onRename).not.toHaveBeenCalled();
+    expect(props.onCancelRename).not.toHaveBeenCalled();
+
+    fireEvent.compositionEnd(input, { data: "我的" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(props.onRename).toHaveBeenCalledTimes(1);
+    expect(props.onRename).toHaveBeenCalledWith(file());
+  });
+
   it("行内操作按钮分别回调分享、删除、开始重命名", () => {
     const props = baseProps();
     render(<RootFileTable {...props} />);

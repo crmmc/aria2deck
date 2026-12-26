@@ -98,6 +98,7 @@ export function FilesPage() {
   const [highlightName, setHighlightName] = useState<string | null>(null);
   const searchCloseTargetRef = useRef<Element | null>(null);
   const toolbarSearchInputRef = useRef<HTMLInputElement>(null);
+  const searchRequestIdRef = useRef(0);
 
   // Batch selection state
   const [isBatchOperating, setIsBatchOperating] = useState(false);
@@ -178,9 +179,17 @@ export function FilesPage() {
   // Pagination state
   const [totalFiles, setTotalFiles] = useState(0);
 
+  // 关闭弹窗或卸载后，在途搜索的响应不再写回；被丢弃请求的 finally 不会再恢复 loading，
+  // 所以关闭时同步恢复，避免工具栏查询按钮停在“查询中…”。
   const closeSearchModal = useCallback(() => {
     searchCloseTargetRef.current = null;
+    searchRequestIdRef.current += 1;
     setShowSearchModal(false);
+    setSearchLoading(false);
+  }, []);
+
+  useEffect(() => () => {
+    searchRequestIdRef.current += 1;
   }, []);
 
   const isMobile = useIsMobile();
@@ -291,23 +300,27 @@ export function FilesPage() {
     setShowSearchModal(true);
     setSearchLoading(true);
     setSearchError(null);
+    const requestId = ++searchRequestIdRef.current;
     try {
       // C08：V2 作用域参数只支持整个目录（file_id），不支持目录内子路径；
       // 非全局且在目录中时，按目录 id 作为作用域。
       const scopeFileId = !searchGlobal && browseContext ? browseContext.fileId : null;
       const response = await searchFiles(keyword, scopeFileId);
+      if (requestId !== searchRequestIdRef.current) return;
       setSearchResults(response.hits.map(toSearchHitView));
       setSearchTruncated(response.truncated);
     } catch (err) {
+      if (requestId !== searchRequestIdRef.current) return;
       setSearchResults([]);
       setSearchTruncated(false);
       setSearchError((err as Error).message);
     } finally {
-      setSearchLoading(false);
+      if (requestId === searchRequestIdRef.current) setSearchLoading(false);
     }
   }, [toolbarSearchKeyword, searchGlobal, browseContext, showToast]);
 
-  // 目录浏览分页加载：requestId 守卫丢弃过期响应
+  // 目录浏览分页加载：requestId 守卫丢弃过期响应；contents、total 和 page 只在成功后一起提交，
+  // 导航失败时保留旧页的行与页码。
   const loadBrowsePage = useCallback(
     async (fileId: number, path: string | undefined, page: number) => {
       const requestId = ++browseRequestIdRef.current;
@@ -343,7 +356,6 @@ export function FilesPage() {
     const segments = item.entryPath?.split("/").filter(Boolean) ?? [];
     const name = segments[segments.length - 1];
     const parentSegments = segments.slice(0, -1);
-    setBrowsePage(1);
     try {
       const result = await loadBrowsePage(
         item.userFileId,
@@ -441,6 +453,8 @@ export function FilesPage() {
   };
 
   const handleToolbarSearchKeyDown = (e: React.KeyboardEvent) => {
+    // 输入法合成期的回车是确认候选，不是提交；keyCode 229 覆盖部分浏览器在 compositionend 之后才报的状态。
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter") {
       void runSearch();
     }
@@ -570,9 +584,11 @@ export function FilesPage() {
     setIssuing(true);
     try {
       const issued = await issueLinks(entries);
-      setLinksDialog(
-        issued ? { status: "ready", links: issued.urls, failedCount: issued.failedCount } : null,
-      );
+      // 签发期间可用右上角 × 关闭：结果只写回仍在签发中的弹窗，关闭后不重开。
+      setLinksDialog((prev) => {
+        if (prev?.status !== "issuing") return prev;
+        return issued ? { status: "ready", links: issued.urls, failedCount: issued.failedCount } : null;
+      });
     } finally {
       setIssuing(false);
     }
@@ -680,7 +696,7 @@ export function FilesPage() {
     }
   };
 
-  // Folder in-page navigation（导航事件内同步重置页码，保证只发一笔「第 1 页」请求）
+  // 从根目录进入文件夹：切换上下文后发一笔「第 1 页」请求，失败时清空上下文回根列表。
   const enterFolder = async (file: FileView) => {
     setBrowseContext({ fileId: file.id, fileName: file.name, path: [] });
     clearRootSelection();
@@ -699,7 +715,6 @@ export function FilesPage() {
   const navigateIntoSubfolder = async (name: string) => {
     if (!browseContext) return;
     const newPath = [...browseContext.path, name];
-    setBrowsePage(1);
     try {
       const result = await loadBrowsePage(browseContext.fileId, newPath.join("/"), 1);
       if (!result) return;
@@ -713,7 +728,6 @@ export function FilesPage() {
   const navigateToBreadcrumb = async (index: number) => {
     if (!browseContext) return;
     const newPath = index < 0 ? [] : browseContext.path.slice(0, index + 1);
-    setBrowsePage(1);
     try {
       const result = await loadBrowsePage(
         browseContext.fileId,

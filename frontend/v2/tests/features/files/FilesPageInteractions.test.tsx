@@ -229,6 +229,32 @@ describe("FilesPage 搜索", () => {
     await waitFor(() => expect(screen.queryByText("搜索 “abc”")).not.toBeInTheDocument());
   });
 
+  it.each([
+    ["isComposing", { isComposing: true }],
+    ["keyCode 229", { keyCode: 229 }],
+  ])("搜索框在输入法合成期（%s）按 Enter 不搜索，compositionend 后的普通 Enter 搜索", async (_, init) => {
+    setup((url) => {
+      if (url.includes("search=")) return { hits: [], truncated: false };
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    const input = screen.getByLabelText("搜索文件");
+    const searchCalls = () => mockFetch.mock.calls.filter(([url]) => String(url).includes("search=")).length;
+
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "设置" } });
+    fireEvent.keyDown(input, { key: "Enter", ...init });
+    // 合成期的回车是确认候选：runSearch 未触发，没有请求也没有弹窗。
+    expect(searchCalls()).toBe(0);
+    expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument();
+
+    fireEvent.compositionEnd(input, { data: "设置" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText("搜索 “设置”")).toBeInTheDocument();
+    expect(searchCalls()).toBe(1);
+  });
+
   it("Escape 只由 ModalOverlay 退出，完成前不卸载且不重复关闭", async () => {
     setup((url) => {
       if (url.includes("search=")) return { hits: [], truncated: false };
@@ -319,6 +345,116 @@ describe("FilesPage 搜索", () => {
     fireEvent.click(screen.getByRole("button", { name: "查询" }));
     await waitFor(() => expect(searchUrls).toHaveLength(2));
     expect(searchUrls[1]).not.toContain("scope=");
+  });
+});
+
+describe("FilesPage 搜索迟到响应守卫", () => {
+  // 每个关键词的搜索请求各自挂起，由用例决定返回顺序。
+  function deferredSearch() {
+    const pending = new Map<string, { resolve: (value: unknown) => void }>();
+    setup((url) => {
+      if (url.includes("search=")) {
+        const keyword = new URL(String(url), "http://localhost").searchParams.get("search") ?? "";
+        return new Promise((resolve) => {
+          pending.set(keyword, { resolve });
+        });
+      }
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    const settle = (keyword: string, value: unknown) => act(async () => {
+      pending.get(keyword)?.resolve(value);
+    });
+    return {
+      succeed: (keyword: string) => settle(keyword, json(200, {
+        hits: [{ user_file_id: 1, display_name: `${keyword}.txt`, path: `目录/${keyword}.txt`, kind: "file", size: 10 }],
+        truncated: false,
+      })),
+      fail: (keyword: string) => settle(keyword, json(500, {
+        error: { code: "internal", message: `搜索 ${keyword} 失败` },
+      })),
+    };
+  }
+
+  function search(keyword: string) {
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: keyword } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+  }
+
+  // 回车不受查询按钮禁用限制：关闭弹窗后在途请求未返回时也能再次搜索。
+  function searchByEnter(keyword: string) {
+    const input = screen.getByLabelText("搜索文件");
+    fireEvent.change(input, { target: { value: keyword } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+
+  async function closeSearch() {
+    fireEvent(screen.getByRole("dialog", { name: "搜索结果" }), new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument());
+  }
+
+  /** 搜索 ab 后关闭弹窗，再回车搜索 abc；两个请求都在途，弹窗显示 abc 的加载态。 */
+  async function staleAbThenAbc() {
+    const responses = deferredSearch();
+    renderPage();
+    await screen.findByText("a.txt");
+    search("ab");
+    await screen.findByText("搜索 “ab”");
+    await closeSearch();
+    searchByEnter("abc");
+    const dialog = await screen.findByRole("dialog", { name: "搜索结果" });
+    expect(within(dialog).getByText("搜索中...")).toBeInTheDocument();
+    return { responses, dialog };
+  }
+
+  it("关闭弹窗后查询按钮立即恢复，迟到的成功不重开弹窗", async () => {
+    const responses = deferredSearch();
+    renderPage();
+    await screen.findByText("a.txt");
+    search("ab");
+    await screen.findByText("搜索 “ab”");
+    expect(screen.getByRole("button", { name: "查询中..." })).toBeDisabled();
+
+    await closeSearch();
+    expect(screen.getByRole("button", { name: "查询" })).toBeEnabled();
+
+    await responses.succeed("ab");
+    expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument();
+    expect(screen.queryByText("ab.txt")).not.toBeInTheDocument();
+  });
+
+  it("旧关键词的成功晚到不覆盖新关键词的结果", async () => {
+    const { responses, dialog } = await staleAbThenAbc();
+
+    await responses.succeed("abc");
+    expect(await within(dialog).findByText("abc.txt")).toBeInTheDocument();
+    await responses.succeed("ab");
+    expect(within(dialog).queryByText("ab.txt")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("abc.txt")).toBeInTheDocument();
+    expect(within(dialog).getByText("搜索 “abc”")).toBeInTheDocument();
+  });
+
+  it("旧关键词的失败晚到不显示错误", async () => {
+    const { responses, dialog } = await staleAbThenAbc();
+
+    await responses.succeed("abc");
+    expect(await within(dialog).findByText("abc.txt")).toBeInTheDocument();
+    await responses.fail("ab");
+    expect(within(dialog).queryByText("搜索 ab 失败")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("abc.txt")).toBeInTheDocument();
+  });
+
+  it("旧请求先返回时不提前结束新请求的加载态，也不闪现旧结果", async () => {
+    const { responses, dialog } = await staleAbThenAbc();
+
+    await responses.succeed("ab");
+    expect(within(dialog).getByText("搜索中...")).toBeInTheDocument();
+    expect(within(dialog).queryByText("ab.txt")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查询中..." })).toBeDisabled();
+
+    await responses.succeed("abc");
+    expect(await within(dialog).findByText("abc.txt")).toBeInTheDocument();
+    expect(within(dialog).queryByText("搜索中...")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查询" })).toBeEnabled();
   });
 });
 
@@ -986,6 +1122,57 @@ describe("FilesPage 批量操作", () => {
     expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled();
   });
 
+  it("签发中点 × 关闭后，迟到的成功结果不重开弹窗，导出按钮恢复", async () => {
+    let resolveIssue: ((value: unknown) => void) | undefined;
+    setup((url) => {
+      if (url === ISSUES_PATH) return new Promise((resolve) => { resolveIssue = resolve; });
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    expect(within(dialog).getByText("正在生成 1 个链接…")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭下载链接" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument());
+
+    await act(async () => {
+      resolveIssue?.(json(200, { links: [{ index: 0, url: "/api/v2/dl/t9/1.bin", filename: "1.bin", error: null }] }));
+      await Promise.resolve();
+    });
+    // 关闭后的迟到结果被丢弃：弹窗不重开、不抢焦点。
+    expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument();
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    // finally 仍恢复共享签发锁。
+    await waitFor(() => expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled());
+    expect(within(bulkBar()).getByRole("button", { name: "批量下载" })).toBeEnabled();
+  });
+
+  it("签发中点 × 关闭后，迟到的失败结果只提示不重开弹窗", async () => {
+    let resolveIssue: ((value: unknown) => void) | undefined;
+    setup((url) => {
+      if (url === ISSUES_PATH) return new Promise((resolve) => { resolveIssue = resolve; });
+      return filesEnvelope([fileItem(1, "a.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "导出下载链接" }));
+    const dialog = await screen.findByRole("dialog", { name: "下载链接" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭下载链接" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument());
+
+    await act(async () => {
+      resolveIssue?.(json(500, { error: { code: "internal", message: "签发服务不可用" } }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("生成下载链接失败: 签发服务不可用")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "下载链接" })).not.toBeInTheDocument();
+    await waitFor(() => expect(within(bulkBar()).getByRole("button", { name: "导出下载链接" })).toBeEnabled());
+  });
+
   it("打包预计算失败关闭弹窗并提示", async () => {
     setup((url) => {
       if (url === "/api/v2/packs/precompute") {
@@ -1281,6 +1468,167 @@ describe("FilesPage 目录浏览", () => {
     await screen.findByText("a.png");
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     expect(await screen.findByText("翻页失败: 翻页失败原因")).toBeInTheDocument();
+  });
+});
+
+describe("FilesPage 目录导航失败保留旧页与页码", () => {
+  // 「素材」根与「子目录」各有两页（共 400 项）；「子目录」第 2 页另含目录项「孙目录」。
+  // failPath 按路径、页码和同键第几次调用决定是否失败；其余导航路径一律失败。
+  function pagedListing(failPath: (path: string, call: number) => boolean) {
+    const calls = new Map<string, number>();
+    return (url: string): unknown => {
+      if (url.startsWith("/api/v2/files?")) return filesEnvelope([fileItem(2, "素材", { kind: "directory" })]);
+      if (!url.includes("/entries")) return {};
+      const parsed = new URL(String(url), "http://localhost");
+      const path = parsed.searchParams.get("path") ?? "";
+      const page = Number(parsed.searchParams.get("page") ?? "1");
+      const call = (calls.get(`${path}|${page}`) ?? 0) + 1;
+      calls.set(`${path}|${page}`, call);
+      if (failPath(path, call)) return json(500, { error: { code: "internal", message: "导航失败原因" } });
+      const label = path || "素材";
+      const items: unknown[] = [
+        { name: `${label}第${page}页.txt`, path: `${path}/${label}第${page}页.txt`.replace(/^\//, ""), kind: "file", size: 1 },
+      ];
+      if (path === "" && page === 1) items.unshift({ name: "子目录", path: "子目录", kind: "directory", size: 0 });
+      if (path === "子目录" && page === 2) items.unshift({ name: "孙目录", path: "子目录/孙目录", kind: "directory", size: 0 });
+      return entriesEnvelope(items, 400);
+    };
+  }
+
+  async function enterSubdirPageTwo() {
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "子目录" }));
+    await screen.findByText("子目录第1页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("子目录第2页.txt");
+  }
+
+  function expectStaysOnPageTwo() {
+    expect(screen.getByText("子目录第2页.txt")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "2" })).toHaveClass("primary");
+    expect(screen.getByRole("button", { name: "1" })).not.toHaveClass("primary");
+    expect(screen.getByRole("button", { name: "上一页" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "首页" })).toBeEnabled();
+  }
+
+  it("进入子目录失败时保留第 2 页的行与页码，点 1 可恢复", async () => {
+    setup(pagedListing((path) => path === "子目录/孙目录"));
+    await enterSubdirPageTwo();
+    fireEvent.click(screen.getByRole("button", { name: "孙目录" }));
+    expect(await screen.findByText("打开文件夹失败: 导航失败原因")).toBeInTheDocument();
+    expectStaysOnPageTwo();
+    expect(document.querySelector(".path-breadcrumb")?.textContent).not.toContain("孙目录");
+
+    fireEvent.click(screen.getByRole("button", { name: "1" }));
+    await screen.findByText("子目录第1页.txt");
+    expect(screen.queryByText("子目录第2页.txt")).not.toBeInTheDocument();
+  });
+
+  it("面包屑导航失败时保留第 2 页的行与页码", async () => {
+    // 第一次进「素材」根成功；在「子目录」第 2 页点面包屑「素材」时同一请求失败。
+    setup(pagedListing((path, call) => path === "" && call === 2));
+    await enterSubdirPageTwo();
+    fireEvent.click(screen.getByRole("button", { name: "素材" }));
+    expect(await screen.findByText("导航失败: 导航失败原因")).toBeInTheDocument();
+    expectStaysOnPageTwo();
+    expect(document.querySelector(".path-breadcrumb")?.textContent).toContain("子目录");
+  });
+
+  it("目录内定位失败时保留第 2 页的行与页码", async () => {
+    setup((url) => {
+      if (url.includes("search=")) {
+        return {
+          hits: [{ user_file_id: 2, display_name: "素材", path: "别处/x.txt", kind: "file", size: 10 }],
+          truncated: false,
+        };
+      }
+      return pagedListing((path) => path !== "" && path !== "子目录")(url);
+    });
+    await enterSubdirPageTwo();
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "x" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    fireEvent.click(await screen.findByRole("button", { name: "定位" }));
+    expect(await screen.findByText("定位失败: 导航失败原因")).toBeInTheDocument();
+    fireEvent(screen.getByRole("dialog", { name: "搜索结果" }), new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument());
+    expectStaysOnPageTwo();
+
+    fireEvent.click(screen.getByRole("button", { name: "1" }));
+    await screen.findByText("子目录第1页.txt");
+  });
+
+  it("进入子目录与面包屑导航各只发一笔第 1 页请求，成功后不闪现旧页", async () => {
+    const urls: string[] = [];
+    const listing = pagedListing(() => false);
+    setup((url) => {
+      if (url.includes("/entries")) urls.push(url);
+      return listing(url);
+    });
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+
+    const pagesSince = (from: number) =>
+      urls.slice(from).map((u) => new URL(u, "http://localhost").searchParams.get("page"));
+    const afterEnter = urls.length;
+    fireEvent.click(screen.getByRole("button", { name: "子目录" }));
+    await screen.findByText("子目录第1页.txt");
+    expect(pagesSince(afterEnter)).toEqual(["1"]);
+    expect(screen.queryByText("素材第1页.txt")).not.toBeInTheDocument();
+
+    const afterSubdir = urls.length;
+    fireEvent.click(screen.getByRole("button", { name: "素材" }));
+    await screen.findByText("素材第1页.txt");
+    expect(pagesSince(afterSubdir)).toEqual(["1"]);
+    expect(screen.queryByText("子目录第1页.txt")).not.toBeInTheDocument();
+  });
+
+  it("根目录进入文件夹失败：提示后回到根列表，再进入另一文件夹从第 1 页开始", async () => {
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([
+          fileItem(2, "素材", { kind: "directory" }),
+          fileItem(3, "素材二", { kind: "directory" }),
+        ]);
+      }
+      if (url.includes("/entries")) {
+        // 进入文件夹时 path 为空，用 URL 里的 fileId 区分目标文件夹。
+        if (url.includes("/files/3/entries")) {
+          const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
+          return entriesEnvelope([{ name: `二第${page}页.txt`, path: `二第${page}页.txt`, kind: "file", size: 1 }], 400);
+        }
+        return json(500, { error: { code: "internal", message: "无法读取目录" } });
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    // 先在「素材二」翻到第 2 页，再回根目录。
+    fireEvent.click(screen.getAllByRole("button", { name: "浏览" })[1]);
+    await screen.findByText("二第1页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("二第2页.txt");
+    fireEvent.click(screen.getByRole("button", { name: /根目录/ }));
+    await screen.findByText("素材");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "浏览" })[0]);
+    expect(await screen.findByText("打开文件夹失败: 无法读取目录")).toBeInTheDocument();
+    // 退出目录视图回到根文件列表：面包屑不含文件夹名，不残留空目录或加载态。
+    await waitFor(() =>
+      expect(document.querySelector(".path-breadcrumb")?.textContent).not.toContain("素材"),
+    );
+    expect(screen.getByText("素材二")).toBeInTheDocument();
+    expect(screen.queryByText("加载中...")).not.toBeInTheDocument();
+    expect(screen.queryByText("文件夹为空")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "浏览" })[1]);
+    await screen.findByText("二第1页.txt");
+    expect(screen.getByRole("button", { name: "1" })).toHaveClass("primary");
+    expect(screen.queryByText("二第2页.txt")).not.toBeInTheDocument();
   });
 });
 
