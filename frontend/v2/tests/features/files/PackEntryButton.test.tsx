@@ -1206,3 +1206,143 @@ describe("PackEntryButton WS 订阅与轮询兜底", () => {
     expect(packCalls()).toBe(baseline + 1);
   });
 });
+
+describe("PackEntryButton createdTask 驱动的完成刷新", () => {
+  function deferred() {
+    let resolve!: (value: unknown) => void;
+    const promise = new Promise((resolvePromise) => {
+      resolve = resolvePromise;
+    });
+    return { promise, resolve };
+  }
+
+  function wrap(task: PackViewResponse | null, onTaskComplete?: () => void) {
+    return (
+      <ToastProvider>
+        <PackEntryButton createdTask={task} onTaskComplete={onTaskComplete} />
+      </ToastProvider>
+    );
+  }
+
+  it("createdTask 为 pending 时先登记前态，读取到 done 只回调一次", async () => {
+    jest.useFakeTimers();
+    try {
+      const onTaskComplete = jest.fn();
+      mockFetch.mockResolvedValueOnce(json(200, listEnvelope([])));
+      const view = render(wrap(null, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      expect(onTaskComplete).not.toHaveBeenCalled();
+
+      // 创建后的权威读取已 done：登记的 pending 前态命中，文件页刷新一次。
+      mockFetch.mockResolvedValue(json(200, listEnvelope([pack({ id: 7, output_name: "archive.zip" })])));
+      view.rerender(wrap(pack({ id: 7, status: "pending", output: null }), onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      expect(packCalls()).toBe(2);
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(6000);
+        await Promise.resolve();
+      });
+      expect(packCalls()).toBe(2);
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("createdTask 已 done 时立即回调一次，后续读取与帧不再回调", async () => {
+    const onTaskComplete = jest.fn();
+    const other = pack({ id: 3, status: "packing", output: null });
+    mockFetch.mockResolvedValueOnce(json(200, listEnvelope([other])));
+    const view = render(wrap(null, onTaskComplete));
+    await settleSockets();
+    const socket = openSocket();
+    await act(async () => { await Promise.resolve(); });
+    expect(onTaskComplete).not.toHaveBeenCalled();
+
+    // B8 挂接：创建响应已是 done，产物此刻已在库中，文件页立即刷新。
+    const reused = pack({ id: 9, output_name: "reused.zip" });
+    mockFetch.mockResolvedValue(json(200, listEnvelope([other, reused])));
+    view.rerender(wrap(reused, onTaskComplete));
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await Promise.resolve(); });
+    const afterRead = packCalls();
+    act(() => socket.onmessage?.({ data: packUpdateFrame("done") }));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(afterRead + 1);
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("连续创建 A、B 时 A 的迟到读取不产生额外刷新", async () => {
+    jest.useFakeTimers();
+    const onTaskComplete = jest.fn();
+    const taskA = pack({ id: 1, status: "pending", output: null, output_name: "a.zip" });
+    const taskB = pack({ id: 2, status: "pending", output: null, output_name: "b.zip" });
+    const doneA = pack({ id: 1, output_name: "a.zip" });
+    const latePoll = deferred();
+    let requests = 0;
+    mockFetch.mockImplementation((url: string) => {
+      if (url !== "/api/v2/packs?limit=50") return Promise.resolve(json(404, {}));
+      requests += 1;
+      if (requests === 1) return Promise.resolve(json(200, listEnvelope([])));
+      if (requests === 2) return Promise.resolve(json(200, listEnvelope([taskA])));
+      if (requests === 3) return latePoll.promise;
+      if (requests === 4) return Promise.resolve(json(200, listEnvelope([taskA, taskB])));
+      return Promise.resolve(json(200, listEnvelope([doneA, taskB])));
+    });
+    try {
+      const view = render(wrap(null, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      view.rerender(wrap(taskA, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+        await Promise.resolve();
+      });
+      expect(requests).toBe(3);
+
+      view.rerender(wrap(taskB, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      expect(onTaskComplete).toHaveBeenCalledTimes(0);
+      await act(async () => {
+        latePoll.resolve(json(200, listEnvelope([doneA])));
+        await Promise.resolve();
+      });
+      expect(onTaskComplete).toHaveBeenCalledTimes(0);
+
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+        await Promise.resolve();
+      });
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(4000);
+        await Promise.resolve();
+      });
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("createdTask 引用不变时不重复读取或回调", async () => {
+    const onTaskComplete = jest.fn();
+    mockFetch.mockResolvedValueOnce(json(200, listEnvelope([])));
+    const view = render(wrap(null, onTaskComplete));
+    await act(async () => { await Promise.resolve(); });
+    const created = pack({ id: 7 });
+    mockFetch.mockResolvedValue(json(200, listEnvelope([created])));
+    view.rerender(wrap(created, onTaskComplete));
+    await act(async () => { await Promise.resolve(); });
+    const reads = packCalls();
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+
+    view.rerender(wrap(created, onTaskComplete));
+    view.rerender(wrap(created, onTaskComplete));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(reads);
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+  });
+});

@@ -13,7 +13,7 @@ import { Icon, type SortDirection } from "@/shared/components/Icon";
 import { useMounted } from "@/shared/hooks/useMounted";
 import { useListSelection } from "@/shared/hooks/useListSelection";
 import { ApiRequestError, errorMessage } from "@/shared/api/client";
-import type { DownloadLinkEntry, FileListResponse } from "@/shared/api/types";
+import type { DownloadLinkEntry, FileListResponse, PackViewResponse } from "@/shared/api/types";
 import { triggerBatchDownloads, triggerFileDownload } from "@/shared/lib/download";
 import { formatBytes } from "@/shared/lib/format";
 import { requestModalClose } from "@/shared/ui/modalClose";
@@ -116,7 +116,9 @@ export function FilesPage() {
   const browseRequestIdRef = useRef(0);
   const isInsideFolder = browseContext !== null;
 
-  const [packTasksKey, setPackTasksKey] = useState(0);
+  // 最近一次创建成功的打包任务：由入口按钮按它的身份驱动首次完成刷新。
+  const [createdPack, setCreatedPack] = useState<PackViewResponse | null>(null);
+  const packCreateRequestIdRef = useRef(0);
   const [downloadingFile, setDownloadingFile] = useState<number | null>(null);
 
   const [conditions, setConditions] = useState<FilterCondition[]>([]);
@@ -618,17 +620,19 @@ export function FilesPage() {
   };
 
   const handlePackConfirm = async (trigger: Element) => {
+    const requestId = ++packCreateRequestIdRef.current;
     setPacking(true);
     try {
       const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       // 输出名留空由后端按当前打包格式生成 archive.<format>。
-      await createPack(fileIds, packOutputName, packDeleteSource);
+      const created = await createPack(fileIds, packOutputName, packDeleteSource);
       showToast("打包任务已创建", "success");
       requestModalClose(trigger);
       clearRootSelection();
       setPackOutputName("");
       setPackDeleteSource(false);
-      setPackTasksKey((k) => k + 1);
+      // 只有最新一次创建请求驱动入口按钮：迟到的旧响应与卸载后的响应不覆盖任务身份。
+      if (mounted && requestId === packCreateRequestIdRef.current) setCreatedPack(created);
     } catch (err) {
       showToast(`创建打包任务失败: ${(err as Error).message}`, "error");
     } finally {
@@ -801,7 +805,7 @@ export function FilesPage() {
       <PageHeader
         title="文件"
         description="管理您下载的文件"
-        actions={<PackEntryButton key={packTasksKey} onTaskComplete={handlePackTaskComplete} />}
+        actions={<PackEntryButton createdTask={createdPack} onTaskComplete={handlePackTaskComplete} />}
       />
 
       <section className="panel list-panel file-list-panel" aria-label="文件列表">
