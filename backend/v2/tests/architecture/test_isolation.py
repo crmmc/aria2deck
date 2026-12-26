@@ -234,7 +234,10 @@ def test_https_entry_serves_http3_alongside_http2_on_same_port() -> None:
 
     gateway = _gateway_service(compose)
     image_digest = "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
-    assert f"    image: nginx:1.30.7-alpine@{image_digest}\n" in gateway
+    # 网关镜像由 deploy/nginx/Dockerfile 基于固定版本构建（非 root 运行），Compose 只指向该构建
+    gateway_dockerfile = (REPO_ROOT / "deploy" / "nginx" / "Dockerfile").read_text()
+    assert f"FROM nginx:1.30.7-alpine@{image_digest}\n" in gateway_dockerfile
+    assert "    build:\n      context: .\n      dockerfile: deploy/nginx/Dockerfile\n" in gateway
     listen_port_source = re.search(r"^      ARIA2DECK_LISTEN_PORT: (.+)$", gateway, re.MULTILINE)
     assert listen_port_source is not None
     assert listen_port_source.group(1) == '"${ARIA2DECK_GATEWAY_PORT:-80}"'
@@ -275,6 +278,75 @@ def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     assert "      - PGID=0" not in compose
     assert "      - ./data/downloads:/app/backend/downloads" in compose
     assert "      - ./data/downloads:/downloads" in compose
+
+
+def test_application_and_gateway_share_non_root_uid_without_kill() -> None:
+    """应用与网关同 UID/GID 1000：同 UID 的 SIGHUP 保持热重载，不授予 CAP_KILL，root 只出现在一次性初始化。"""
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    engine, services = compose.split("\n  gateway:\n")
+    gateway, app = services.split("\n  app:\n")
+
+    for name, block in (("gateway", gateway), ("app", app)):
+        assert '    user: "1000:1000"\n' in block, name
+        assert "    cap_drop:\n      - ALL\n" in block, name
+        assert "KILL" not in block, name
+    assert "    cap_add:\n      - NET_BIND_SERVICE\n" in gateway
+    assert "cap_add" not in app
+    assert "    pid: service:gateway\n" in app
+    assert "    network_mode: service:gateway\n" in app
+
+    assert '    user: "0:0"\n' in engine
+    assert '    restart: "no"\n' in engine
+    assert "KILL" not in engine
+    # 一次性所有权迁移：应用数据、网关共享配置与网关日志目录在非 root 写入前归 1000
+    assert (
+        "chown -R 1000:1000 /app/backend/data /etc/nginx/aria2deck /var/log/monitoring/nginx\n"
+        in engine
+    )
+    for mount in (
+        "./data/app:/app/backend/data",
+        "gateway-config:/etc/nginx/aria2deck",
+        "./data/logs/nginx:/var/log/monitoring/nginx",
+    ):
+        assert f"      - {mount}\n" in engine
+    # 网关的 chmod 依赖迁移完成，必须等初始化服务成功退出
+    assert "    depends_on:\n      aria2-init:\n        condition: service_completed_successfully\n" in gateway
+
+    for dockerfile in (REPO_ROOT / "Dockerfile", REPO_ROOT / "deploy" / "nginx" / "Dockerfile"):
+        assert "USER 1000:1000\n" in dockerfile.read_text(encoding="utf-8"), dockerfile
+    assert "COPY --chown=1000:1000 backend/v2/src ./src/\n" in (REPO_ROOT / "Dockerfile").read_text()
+    assert "HOME=/tmp" in (REPO_ROOT / "Dockerfile").read_text()
+
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    assert "user nginx;" not in nginx
+    assert all(not line.startswith("user ") for line in nginx.splitlines())
+    entrypoint = (REPO_ROOT / "deploy" / "nginx" / "40-aria2deck-gateway.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "su -s" not in entrypoint
+    assert "syslogd" not in entrypoint
+
+
+def test_monitor_log_rotation_does_not_need_dev_log() -> None:
+    """busybox syslogd 必须绑定 /dev/log，非 root 网关改为 Nginx 直写文件 + logrotate 轮转。"""
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    assert "/dev/log" not in nginx
+    assert "access_log /var/log/monitoring/nginx/current monitor if=$monitor_error;" in nginx
+
+    rotate = (REPO_ROOT / "deploy" / "nginx" / "logrotate.conf").read_text(encoding="utf-8")
+    block = rotate.split("/var/log/monitoring/nginx/current {", 1)[1]
+    for directive in ("size 10M", "start 0", "rotate 2", "copytruncate", "missingok"):
+        assert f"    {directive}\n" in block, directive
+
+    entrypoint = (REPO_ROOT / "deploy" / "nginx" / "40-aria2deck-gateway.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "/usr/sbin/logrotate -s /tmp/logrotate.status /etc/logrotate.d/monitoring.conf" in entrypoint
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    gateway = _gateway_service(compose)
+    assert "      - ./deploy/nginx/logrotate.conf:/etc/logrotate.d/monitoring.conf:ro\n" in gateway
+    gateway_dockerfile = (REPO_ROOT / "deploy" / "nginx" / "Dockerfile").read_text()
+    assert "apk add --no-cache logrotate" in gateway_dockerfile
 
 
 def test_monitoring_log_mounts_isolate_writers_and_limit_gateway_fields() -> None:
@@ -564,7 +636,12 @@ def test_release_package_is_a_compose_build_kit() -> None:
     # 包内清单必须覆盖根 Dockerfile 的每个 COPY 源路径
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
     copy_lines = re.findall(r"^COPY (?!--from)(.+?) \S+\s*$", dockerfile, re.MULTILINE)
-    copied = {source.rstrip("/") for line in copy_lines for source in line.split()}
+    copied = {
+        source.rstrip("/")
+        for line in copy_lines
+        for source in line.split()
+        if not source.startswith("--")
+    }
     assert copied == {
         "frontend/v2/package.json",
         "frontend/v2/bun.lock",

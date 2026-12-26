@@ -40,14 +40,15 @@ COPY --from=ghcr.io/astral-sh/uv:0.8.12@sha256:f64ad69940b634e75d2e4d799eb523806
 COPY backend/v2/pyproject.toml backend/v2/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
-# Copy backend code
-COPY backend/v2/src ./src/
+# Copy backend code as the runtime user so __pycache__ is writable without root
+COPY --chown=1000:1000 backend/v2/src ./src/
 
 # Copy frontend build output
 COPY --from=frontend-builder /app/frontend/v2/dist ./static/
 
 # Create directories for data persistence
-RUN mkdir -p /app/backend/data /app/backend/downloads
+RUN mkdir -p /app/backend/data /app/backend/downloads \
+    && chown 1000:1000 /app/backend/data /app/backend/downloads
 
 # Environment variables
 ENV PYTHONPATH=/app/backend/v2/src \
@@ -55,7 +56,8 @@ ENV PYTHONPATH=/app/backend/v2/src \
     ARIA2DECK_DATABASE_PATH=/app/backend/data/v2.db \
     ARIA2DECK_DOWNLOAD_DIR=/app/backend/downloads \
     ARIA2DECK_HOST=0.0.0.0 \
-    ARIA2DECK_PORT=8001
+    ARIA2DECK_PORT=8001 \
+    HOME=/tmp
 
 # Expose port
 EXPOSE 8001
@@ -63,6 +65,10 @@ EXPOSE 8001
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:${ARIA2DECK_PORT:-8001}/api/health/ready || exit 1
+
+# 应用与 Nginx 同 UID/GID 1000：共享 PID 命名空间下同 UID 的 SIGHUP 用于配置热重载，不需要 CAP_KILL。
+# HOME=/tmp 让 uv 的缓存落在可写目录，src 以 1000 属主复制使 __pycache__ 可写。
+USER 1000:1000
 
 # 下载 token 会出现在 URL 中，应用访问日志保持关闭。
 CMD ["sh", "-c", "uv run --no-sync uvicorn aria2deck.main:app --host ${ARIA2DECK_HOST:-0.0.0.0} --port ${ARIA2DECK_PORT:-8001} --no-access-log"]
