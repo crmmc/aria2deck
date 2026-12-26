@@ -234,7 +234,7 @@ export function TasksPage() {
     }
   }, [refreshTasks]);
 
-  const { connected } = useTaskWebSocket(
+  useTaskWebSocket(
     useCallback(
       (frame) => {
         if (frame.type === "task_update") handleTaskUpdate(frame.task);
@@ -243,15 +243,6 @@ export function TasksPage() {
     ),
     { pollFallback },
   );
-
-  useEffect(() => {
-    if (!connected) return;
-    // 连上即权威重读一次（对齐 归档参考 onConnected 语义）。
-    refreshTasks().catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : "未知错误";
-      showToast(`同步任务状态失败: ${message}`, "warning");
-    });
-  }, [connected, refreshTasks, showToast]);
 
   const refreshAfterSubmit = useCallback(async () => {
     try {
