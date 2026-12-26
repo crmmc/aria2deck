@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
@@ -39,6 +40,11 @@ from .torrent_parsing import parse_torrent_offload
 
 PENDING_SELECTION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 FOLLOW_CREATE_FAILED = "follow_create_failed"
+FOLLOW_APPLY_FAILED = "follow_apply_failed"
+# aria2.unpause 对非 paused 任务返回 code=1（不是 missing_gid）：恢复时看到这些状态视为已恢复。
+_RESUMED_STATUSES = frozenset({"active", "waiting", "complete"})
+
+logger = logging.getLogger(__name__)
 
 
 class FollowCommands(Protocol):
@@ -523,41 +529,82 @@ class TorrentFollowService:
             follows = await self.repository_factory(uow).list_open_follows()
         recovered_tasks: set[int] = set()
         for follow in follows:
-            if follow.state is FollowState.CREATING:
-                async with self.uow_factory() as uow:
-                    repository = self.repository_factory(uow)
-                    source_attempt = await repository.get_attempt(follow.source_attempt_id)
-                    if source_attempt.status not in {
-                        AttemptStatus.COMPLETED,
-                        AttemptStatus.FAILED,
-                        AttemptStatus.CANCELLED,
-                    }:
-                        continue
-                    await repository.save_follow(
-                        replace(
-                            follow,
-                            state=FollowState.FAILED,
-                            source_delivered=True,
-                            error_code=FOLLOW_CREATE_FAILED,
-                            updated_at_ms=self.clock_ms(),
-                        )
-                    )
-                continue
-            if (
-                follow.state is not FollowState.APPLYING_SELECTION
-                or follow.bt_task_id is None
-                or follow.bt_task_id in recovered_tasks
-            ):
-                continue
+            # 单条 follow 的失败只记日志：不得拖垮整轮，更不得让恢复 worker 退出。
+            try:
+                await self._recover_follow(follow, recovered_tasks)
+            except DomainError as error:
+                logger.warning(
+                    "跟随恢复失败，下一轮重试 source_attempt_id=%s task_id=%s state=%s error_code=%s",
+                    follow.source_attempt_id,
+                    follow.bt_task_id,
+                    follow.state.value,
+                    error.code.value,
+                )
+
+    async def _recover_follow(
+        self, follow: FollowRecord, recovered_tasks: set[int]
+    ) -> None:
+        if follow.state is FollowState.CREATING:
             async with self.uow_factory() as uow:
                 repository = self.repository_factory(uow)
-                record = await repository.get_task(
-                    user_id=follow.user_id, task_id=follow.bt_task_id
+                source_attempt = await repository.get_attempt(follow.source_attempt_id)
+                if source_attempt.status not in {
+                    AttemptStatus.COMPLETED,
+                    AttemptStatus.FAILED,
+                    AttemptStatus.CANCELLED,
+                }:
+                    return
+                await repository.save_follow(
+                    replace(
+                        follow,
+                        state=FollowState.FAILED,
+                        source_delivered=True,
+                        error_code=FOLLOW_CREATE_FAILED,
+                        updated_at_ms=self.clock_ms(),
+                    )
                 )
-                attempt = await repository.get_attempt(record.attempt_id)
-                source = await repository.get_source_for_attempt(attempt.id)
-            if source.selected_file_indexes is None:
-                continue
+            return
+        if (
+            follow.state is not FollowState.APPLYING_SELECTION
+            or follow.bt_task_id is None
+            or follow.bt_task_id in recovered_tasks
+        ):
+            return
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            record = await repository.get_task(
+                user_id=follow.user_id, task_id=follow.bt_task_id
+            )
+            attempt = await repository.get_attempt(record.attempt_id)
+            source = await repository.get_source_for_attempt(attempt.id)
+            if attempt.status is AttemptStatus.COMPLETED:
+                # unpause 成功后、置 followed 前任务已跑完：按已跟随收口。
+                await repository.retarget_follow_task(
+                    follow.bt_task_id,
+                    follow.bt_task_id,
+                    state=FollowState.FOLLOWED,
+                    now_ms=self.clock_ms(),
+                )
+                recovered_tasks.add(follow.bt_task_id)
+                return
+            if attempt.status in {AttemptStatus.FAILED, AttemptStatus.CANCELLED}:
+                # 任务已终止（例如 GID 缺失被判失败），选择无从应用。
+                await repository.save_follow(
+                    replace(
+                        follow,
+                        state=FollowState.FAILED,
+                        error_code=FOLLOW_APPLY_FAILED,
+                        updated_at_ms=self.clock_ms(),
+                    )
+                )
+                return
+        if source.selected_file_indexes is None:
+            return
+        snapshot = await self.backend.snapshot(gid=attempt.gid, attempt_id=attempt.id)
+        # 已恢复的直接收口；GID 缺失或出错/被移除的任务交给 lifecycle 判定终态后由上面收口。
+        if snapshot is None or snapshot.status not in {*_RESUMED_STATUSES, "paused"}:
+            return
+        if snapshot.status == "paused":
             await self.backend.change_option(
                 gid=attempt.gid,
                 options={
@@ -567,14 +614,14 @@ class TorrentFollowService:
                 },
             )
             await self.backend.unpause(gid=attempt.gid)
-            async with self.uow_factory() as uow:
-                await self.repository_factory(uow).retarget_follow_task(
-                    follow.bt_task_id,
-                    follow.bt_task_id,
-                    state=FollowState.FOLLOWED,
-                    now_ms=self.clock_ms(),
-                )
-            recovered_tasks.add(follow.bt_task_id)
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).retarget_follow_task(
+                follow.bt_task_id,
+                follow.bt_task_id,
+                state=FollowState.FOLLOWED,
+                now_ms=self.clock_ms(),
+            )
+        recovered_tasks.add(follow.bt_task_id)
 
     async def expire_pending(self, now_ms: int) -> None:
         async with self.uow_factory() as uow:

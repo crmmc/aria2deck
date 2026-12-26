@@ -225,6 +225,162 @@ async def test_follow_recover_applying_selection_replays_options(tmp_path: Path)
         assert record.state is FollowState.FOLLOWED
 
 
+@pytest.mark.parametrize("status", ["active", "waiting", "complete"])
+async def test_follow_recover_treats_resumed_task_as_followed_without_unpause(
+    tmp_path: Path, status: str
+) -> None:
+    """unpause 已到达 aria2 但置 followed 前中断：aria2 对非 paused 任务拒绝 unpause（code=1），
+    恢复必须先看状态，已恢复的直接收口，不重做两步 RPC。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.unpause_error_after_call = DomainError(ErrorCode.RPC_UNAVAILABLE, "crash")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        backend.unpause_error_after_call = None
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.APPLYING_SELECTION
+        backend.selection_operations.clear()
+        backend.snapshots[attempt.gid] = replace(backend.snapshots[attempt.gid], status=status)
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.FOLLOWED
+
+
+async def test_follow_recover_isolates_rpc_failure_and_converges_next_round(
+    tmp_path: Path,
+) -> None:
+    """一条 follow 的 RPC 失败只影响它自己：其他候选照常收口，recover 不抛，下一轮重试收敛。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+        async with commands.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        first, follow, first_attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.unpause_error_after_call = DomainError(ErrorCode.RPC_UNAVAILABLE, "crash")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=first.task_id, selected_file_indexes=[1]
+            )
+        backend.unpause_error_after_call = None
+        second, _follow, _attempt, _payload = await pending_selection(commands, other_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=other_id, task_id=second.task_id, selected_file_indexes=[2]
+            )
+        backend.snapshots[first_attempt.gid] = replace(
+            backend.snapshots[first_attempt.gid], status="active"
+        )
+        backend.selection_operations.clear()
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == ["change_option"], "第一条跳过，第二条改选项失败"
+        async with commands.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            first_record = await repository.get_follow_for_task(first.task_id)
+            second_record = await repository.get_follow_for_task(second.task_id)
+        assert first_record.state is FollowState.FOLLOWED
+        assert second_record.state is FollowState.APPLYING_SELECTION
+
+        backend.change_option_error = None
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == ["change_option", "change_option", "unpause"]
+        async with commands.uow_factory() as uow:
+            second_record = await DownloadRepository(uow.connection).get_follow_for_task(
+                second.task_id
+            )
+        assert second_record.state is FollowState.FOLLOWED
+
+
+@pytest.mark.parametrize(
+    ("attempt_status", "expected_state", "expected_error"),
+    [
+        ("completed", FollowState.FOLLOWED, None),
+        ("failed", FollowState.FAILED, "follow_apply_failed"),
+        ("cancelled", FollowState.FAILED, "follow_apply_failed"),
+    ],
+)
+async def test_follow_recover_closes_follow_when_task_already_terminal(
+    tmp_path: Path, attempt_status: str, expected_state: FollowState, expected_error: str | None
+) -> None:
+    """unpause 之后任务已跑完或被判定终态：follow 分别收口为 followed / failed，不再调 RPC。"""
+    from sqlalchemy import update
+
+    from aria2deck.infrastructure.sqlite.schema import download_attempts
+
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.unpause_error_after_call = DomainError(ErrorCode.RPC_UNAVAILABLE, "crash")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        async with commands.uow_factory() as uow:
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == attempt.id)
+                .values(status=attempt_status)
+            )
+        backend.selection_operations.clear()
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is expected_state
+        assert record.error_code == expected_error
+
+
+@pytest.mark.parametrize("snapshot_status", [None, "error", "removed"])
+async def test_follow_recover_leaves_follow_open_when_task_unreadable_or_broken(
+    tmp_path: Path, snapshot_status: str | None
+) -> None:
+    """GID 缺失或 aria2 报 error/removed：不动 follow 行、不调 RPC，等 lifecycle 判定终态后收口。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        backend.change_option_error = None
+        if snapshot_status is None:
+            del backend.snapshots[attempt.gid]
+        else:
+            backend.snapshots[attempt.gid] = replace(
+                backend.snapshots[attempt.gid], status=snapshot_status
+            )
+        backend.selection_operations.clear()
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.APPLYING_SELECTION
+
+
 async def test_follow_recover_creating_with_terminal_source_marks_failed(
     tmp_path: Path,
 ) -> None:

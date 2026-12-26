@@ -64,6 +64,7 @@ class SelectionBackend(FakeSubmissionBackend):
         self.unpause_calls: list[str] = []
         self.selection_operations: list[str] = []
         self.change_option_error: DomainError | None = None
+        self.unpause_error_after_call: DomainError | None = None
 
     async def snapshot(self, *, gid: str, attempt_id: int) -> DownloadObservation | None:
         return self.snapshots.get(gid)
@@ -77,6 +78,9 @@ class SelectionBackend(FakeSubmissionBackend):
     async def unpause(self, *, gid: str) -> None:
         self.unpause_calls.append(gid)
         self.selection_operations.append("unpause")
+        # 调用已到达 aria2 并生效，但应用侧在置 followed 之前中断。
+        if self.unpause_error_after_call is not None:
+            raise self.unpause_error_after_call
 
 
 class FixedMachineSpace:

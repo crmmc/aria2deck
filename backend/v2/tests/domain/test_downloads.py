@@ -620,6 +620,7 @@ def test_follow_selection_pause_is_not_a_system_pause() -> None:
         ("external_paused", "任务被外部暂停"),
         ("selection_paused", "等待选择文件"),
         ("follow_create_failed", "跟随 BT 下载创建失败"),
+        ("follow_apply_failed", "跟随 BT 下载应用文件选择失败"),
         # aria2 相关内部码一律泛化，后端技术细节不上屏。
         ("aria2_1", "服务器后端失败"),
         ("aria2_24", "服务器后端失败"),
