@@ -17,7 +17,8 @@ jobs:
   backend:
     name: Backend (ruff + mypy + pytest/cov95)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 全量 pytest 带分支覆盖率在 CI runner 上约 25 分钟，ruff 与 mypy 另计
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
