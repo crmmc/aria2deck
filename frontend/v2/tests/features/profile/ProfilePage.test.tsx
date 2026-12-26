@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { ProfilePage } from "@/features/profile/ProfilePage";
@@ -112,6 +112,48 @@ function renderPageWithToggle(initialEntry = "/profile") {
   );
 }
 
+function LocationProbe() {
+  const location = useLocation();
+  return <span data-testid="route-location">{location.search}</span>;
+}
+
+function renderPageWithLocation(initialEntry = "/profile") {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <LocationProbe />
+        <ProfilePage />
+      </AppProviders>
+    </MemoryRouter>,
+  );
+}
+
+/** 页面可卸载再重新挂载、Provider 与路由保持：用于验证重新挂载不会重复弹出。 */
+function renderPageWithRemount(initialEntry = "/profile") {
+  function Harness() {
+    const [mounted, setMounted] = useState(true);
+    return (
+      <>
+        <LocationProbe />
+        <button type="button" onClick={() => setMounted(false)}>
+          卸载页面
+        </button>
+        <button type="button" onClick={() => setMounted(true)}>
+          重新挂载页面
+        </button>
+        {mounted && <ProfilePage />}
+      </>
+    );
+  }
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <Harness />
+      </AppProviders>
+    </MemoryRouter>,
+  );
+}
+
 function passwordInput(label: string): HTMLInputElement {
   return screen.getByLabelText(label) as HTMLInputElement;
 }
@@ -194,17 +236,74 @@ describe("ProfilePage 渲染（V1 四分区）", () => {
 });
 
 describe("ProfilePage 初始密码提示", () => {
-  it("URL 带 ?initial_password=1 时弹出提醒，点「我知道了」关闭", async () => {
-    setup(() => RPC_ON);
-    renderPage("/profile?initial_password=1");
+  it("初始密码用户带 ?initial_password=1 时弹出提醒并移除参数，点「我知道了」关闭", async () => {
+    setup(() => RPC_ON, ME_INITIAL);
+    renderPageWithLocation("/profile?initial_password=1&from=login");
     const dialog = await screen.findByRole("dialog", { name: "初始密码安全提醒" });
     expect(
       within(dialog).getByText(/您当前使用的是管理员设置的初始密码/),
     ).toBeInTheDocument();
+    // 参数消费后从地址栏摘掉，其它查询参数保留。
+    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent("?from=login"));
     fireEvent.click(within(dialog).getByRole("button", { name: "我知道了" }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument(),
     );
+    expect(screen.getByTestId("route-location")).toHaveTextContent("?from=login");
+  });
+
+  it("D21 非初始密码用户带参数时不弹提醒，参数同样移除", async () => {
+    setup(() => RPC_ON);
+    renderPageWithLocation("/profile?initial_password=1");
+    await screen.findByRole("heading", { name: "用户设置" });
+    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent(""));
+    expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument();
+  });
+
+  it("D21 关闭提醒并完成改密后重新挂载不再弹", async () => {
+    let passwordChanged = false;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, passwordChanged ? ME : ME_INITIAL);
+      if (url === "/api/v2/public/site-info") {
+        return json(200, {
+          site_title: "Aria2Deck",
+          ws_reconnect_max_delay_seconds: 30,
+          ws_reconnect_jitter_seconds: 1,
+          ws_reconnect_factor: 2,
+        });
+      }
+      if (url === "/api/v2/auth/password" && init?.method === "POST") {
+        passwordChanged = true;
+        return json(200, {});
+      }
+      return json(200, RPC_ON);
+    });
+    renderPageWithRemount("/profile?initial_password=1");
+    const dialog = await screen.findByRole("dialog", { name: "初始密码安全提醒" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "我知道了" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument(),
+    );
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+    expect(await screen.findByText("密码修改成功")).toBeInTheDocument();
+    // 改密成功后重读用户信息（is_initial_password 已为 false）再卸载。
+    await waitFor(
+      () =>
+        expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/me").length).toBeGreaterThanOrEqual(2),
+      { timeout: 5000 },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "卸载页面" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "用户设置" })).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "重新挂载页面" }));
+    await screen.findByRole("heading", { name: "用户设置" });
+    expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("route-location")).toHaveTextContent("");
   });
 
   it("URL 无参数时不弹提醒", async () => {

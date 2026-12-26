@@ -38,7 +38,10 @@ function ShareContent({ code }: { code: string }) {
   const [goneCard, setGoneCard] = useState<ShareGoneCard | null>(null);
   // 访问令牌只存组件内存：不写 URL、localStorage 或控制台。
   const [accessToken, setAccessToken] = useState("");
-  const [password, setPassword] = useState("");
+  // 旧分享链接的 ?password= 只在首次渲染读一次并预填表单，不自动验密；挂载后立即从地址栏摘掉。
+  const [password, setPassword] = useState(
+    () => new URLSearchParams(window.location.search).get("password") ?? "",
+  );
   const [passwordError, setPasswordError] = useState("");
   const [downloading, setDownloading] = useState(false);
   const [isGroup, setIsGroup] = useState(false);
@@ -95,6 +98,13 @@ function ShareContent({ code }: { code: string }) {
 
   useEffect(() => {
     mountedRef.current = true;
+    // 只能清掉前端这侧的地址栏、历史记录与复制链接；首个 GET 已携带的查询串无法由前端撤回。
+    // 保留其它查询参数与 history.state（React Router 把路由状态放在里面）。
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("password")) {
+      url.searchParams.delete("password");
+      window.history.replaceState(window.history.state, "", url);
+    }
     const urlCode = code;
     // 分享码变化时清掉上一份分享的展示状态，避免残留内容与旧令牌串页。
     setShareInfo(null);
@@ -105,8 +115,6 @@ function ShareContent({ code }: { code: string }) {
     setDirItems([]);
     setDirTotal(0);
     setCurrentPath("");
-    // 若 URL 带 password 参数，只预填密码框，仍由用户手动提交（归档参考语义，C19）。
-    setPassword(new URLSearchParams(window.location.search).get("password") ?? "");
     if (!urlCode || urlCode === "_") {
       setError("无效的分享链接");
       setLoading(false);
@@ -156,17 +164,18 @@ function ShareContent({ code }: { code: string }) {
       const res = await verifyShare(codeRef.current, password);
       if (!mountedRef.current) return;
       setAccessToken(res.access_token);
-      // 验密成功后才摘掉地址栏里的旧密码参数；token 始终只留在内存。
-      const url = new URL(window.location.href);
-      if (url.searchParams.has("password")) {
-        url.searchParams.delete("password");
-        window.history.replaceState(null, "", url);
-      }
+      // token 始终只留在内存；password 参数已在挂载时摘掉。
       if (shareInfo?.is_directory) {
         void loadDirectory(codeRef.current, res.access_token, "", 1);
       }
     } catch (err: unknown) {
       if (!mountedRef.current) return;
+      // 410（过期、次数用尽、撤销、文件已删）与 info / 目录浏览同口径：转失效卡，不留在密码表单。
+      const card = goneCardFor(err);
+      if (card !== null) {
+        setGoneCard(card);
+        return;
+      }
       setPasswordError(errorMessage(err, "密码错误"));
     }
   };

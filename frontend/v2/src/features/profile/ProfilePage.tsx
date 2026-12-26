@@ -31,7 +31,7 @@ export function ProfilePage() {
   const { showToast, showConfirm } = useToast();
   const { user, refresh } = useAuth();
   const copyToClipboard = useClipboard();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const mounted = useMounted();
@@ -88,10 +88,14 @@ export function ProfilePage() {
   }, [copyTimerSet]);
 
   useEffect(() => {
-    if (searchParams.get("initial_password") === "1") {
-      setShowInitialPasswordAlert(true);
-    }
-  }, [searchParams]);
+    // 登录页跳转带来的参数只消费一次：用户信息就位后从地址栏摘掉，后退/刷新/重新挂载不再弹；
+    // 弹不弹以真实用户标志为准，改完密码后即使带参数也不弹。
+    if (searchParams.get("initial_password") !== "1" || user === null) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("initial_password");
+    setSearchParams(next, { replace: true });
+    if (user.is_initial_password) setShowInitialPasswordAlert(true);
+  }, [searchParams, user, setSearchParams]);
 
   const handleRpcToggle = async (enabled: boolean) => {
     setRpcLoading(true);

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
@@ -55,7 +56,7 @@ function RouteProbe() {
 
 function setup(
   handler: (url: string, init?: Init) => unknown,
-  options: { me?: unknown; routeProbe?: boolean } = {},
+  options: { me?: unknown; routeProbe?: boolean; route?: string; strictMode?: boolean } = {},
 ) {
   mockFetch.mockReset();
   window.localStorage.clear();
@@ -82,14 +83,15 @@ function setup(
     return json(200, result);
   });
   // 经由完整路由渲染：等价于直接刷新 /s/:code 的入口路径。
-  return render(
-    <MemoryRouter initialEntries={["/s/abc123"]}>
+  const app = (
+    <MemoryRouter initialEntries={[options.route ?? "/s/abc123"]}>
       <AppProviders>
         <AppRouter />
         {options.routeProbe && <RouteProbe />}
       </AppProviders>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  return render(options.strictMode ? <StrictMode>{app}</StrictMode> : app);
 }
 
 beforeEach(() => {
@@ -204,7 +206,7 @@ describe("公开分享页 · V1 提取码表单（手动提交，C19）", () => 
     );
   });
 
-  it("?password= 只预填不自动提交；手动验密成功后清掉地址栏参数", async () => {
+  it("F13 ?password= 只预填不自动提交；挂载即从地址栏摘掉，验密成功后不再出现", async () => {
     window.history.replaceState(null, "", "/s/abc123?password=s3cret");
     const replaceState = jest.spyOn(window.history, "replaceState");
     try {
@@ -216,20 +218,69 @@ describe("公开分享页 · V1 提取码表单（手动提交，C19）", () => 
       });
       const input = await screen.findByLabelText("提取码");
       expect(input).toHaveValue("s3cret");
-      // V1 语义：URL 参数不回自动提交。
+      // 任何验密请求之前地址栏已无 password；V1 语义：URL 参数不自动提交。
+      expect(window.location.search).toBe("");
       expect(
         mockFetch.mock.calls.some(([, init]) => (init as Init | undefined)?.method === "POST"),
       ).toBe(false);
       expect(screen.getByRole("button", { name: "提取文件" })).toBeInTheDocument();
+      expect(replaceState).toHaveBeenCalledTimes(1);
 
       fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
       await screen.findByRole("button", { name: "下载文件" });
-      await waitFor(() => expect(replaceState).toHaveBeenCalled());
-      const target = String(replaceState.mock.calls.at(-1)![2]);
-      expect(target).not.toContain("password");
+      expect(window.location.search).toBe(""); // 验密后 token 也不进 URL。
+      expect(window.localStorage.length).toBe(0);
+      expect(replaceState).toHaveBeenCalledTimes(1);
     } finally {
       replaceState.mockRestore();
     }
+  });
+
+  it("F13 验密失败后地址栏保持无 password，预填仍在表单内", async () => {
+    window.history.replaceState(null, "", "/s/abc123?password=s3cret");
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(403, { error: { code: "password_invalid", message: "分享密码错误" } });
+      }
+      return info({ has_password: true });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText("分享密码错误")).toBeInTheDocument();
+    expect(window.location.search).toBe("");
+    expect(screen.getByLabelText("提取码")).toHaveValue("s3cret");
+  });
+
+  it("F13 清理 password 时保留其它查询参数与 history.state", async () => {
+    window.history.replaceState({ from: "msg" }, "", "/s/abc123?password=s3cret&referrer=chat");
+    setup(() => info({ has_password: true }));
+    expect(await screen.findByLabelText("提取码")).toHaveValue("s3cret");
+    expect(window.location.search).toBe("?referrer=chat");
+    expect(window.history.state).toEqual({ from: "msg" });
+  });
+
+  it("F13 没有 password 参数时不调用 replaceState，无效分享码也一样先清理", async () => {
+    const replaceState = jest.spyOn(window.history, "replaceState");
+    try {
+      setup(() => info({ has_password: true }));
+      await screen.findByLabelText("提取码");
+      expect(replaceState).not.toHaveBeenCalled();
+
+      window.history.replaceState(null, "", "/s/_?password=s3cret");
+      replaceState.mockClear();
+      setup(() => info(), { route: "/s/_" });
+      expect(await screen.findByText("无效的分享链接")).toBeInTheDocument();
+      expect(window.location.search).toBe("");
+      expect(replaceState).toHaveBeenCalledTimes(1);
+    } finally {
+      replaceState.mockRestore();
+    }
+  });
+
+  it("F13 StrictMode 重放挂载 effect 不清空已预填的密码", async () => {
+    window.history.replaceState(null, "", "/s/abc123?password=s3cret");
+    setup(() => info({ has_password: true }), { strictMode: true });
+    expect(await screen.findByLabelText("提取码")).toHaveValue("s3cret");
+    expect(window.location.search).toBe("");
   });
 
 });
@@ -245,6 +296,62 @@ describe("公开分享页 · V1 失效与错误卡片", () => {
     expect(await screen.findByText(title)).toBeInTheDocument();
     expect(screen.getByText(hint)).toBeInTheDocument();
     expect(screen.getByText(icon)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["share_expired", "该分享已失效", "分享链接已过期，请联系分享者重新分享", "⏰"],
+    ["share_exhausted", "下载次数已用完", "该分享的下载次数已达上限", "📊"],
+    ["share_revoked", "该分享已失效", "分享已撤销", "⏰"],
+    ["share_unavailable", "该分享已失效", "分享文件已删除", "⏰"],
+  ])("D18 验密返回 410 %s 时离开提取码表单显示失效卡", async (code, title, hint, icon) => {
+    setup(
+      (url, init) => {
+        if (init?.method === "POST" && url.includes("/verify")) {
+          return json(410, { error: { code, message: hint } });
+        }
+        return info({ has_password: true });
+      },
+      { routeProbe: true },
+    );
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    expect(screen.getByText(icon)).toBeInTheDocument();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.queryByRole("button", { name: "提取文件" })).toBeNull();
+    // 页面内业务结果：仍停在分享路由，不跳登录页。
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/s/abc123");
+  });
+
+  it("D18 撤销的失效卡提示用后端原因，与过期卡的固定提示可区分", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(410, { error: { code: "share_revoked", message: "分享已撤销" } });
+      }
+      return info({ has_password: true });
+    });
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText("分享已撤销")).toBeInTheDocument();
+    expect(screen.getByText("⏰")).toBeInTheDocument();
+    expect(screen.queryByLabelText("提取码")).toBeNull();
+    expect(screen.queryByText("分享链接已过期，请联系分享者重新分享")).toBeNull();
+  });
+
+  it("D18 验密返回 403 时停留提取码表单并显示后端原提示，不显示失效卡", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        return json(403, { error: { code: "password_invalid", message: "分享密码错误" } });
+      }
+      return info({ has_password: true });
+    });
+    fireEvent.change(await screen.findByLabelText("提取码"), { target: { value: "错的" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    expect(await screen.findByText("分享密码错误")).toBeInTheDocument();
+    expect(screen.getByLabelText("提取码")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "提取文件" })).toBeInTheDocument();
+    expect(screen.queryByText("该分享已失效")).toBeNull();
   });
 
   it.each([404, 500])("%i 显示 V1「访问出错」卡", async (status) => {

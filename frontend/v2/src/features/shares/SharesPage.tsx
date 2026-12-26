@@ -66,6 +66,15 @@ export function SharesPage() {
 
   const revokeShare = useCallback(
     async (id: number) => {
+      // 单条失效与一键失效一样不可恢复：先走危险确认，取消不发请求。
+      const confirmed = await showConfirm({
+        title: "失效分享",
+        message: "确定要让这条分享链接失效吗？此操作不可恢复。",
+        confirmText: "确定失效",
+        danger: true,
+      });
+      if (!confirmed) return;
+
       try {
         const result = await revokeShares([id]);
         const first = result.results[0];
@@ -79,7 +88,7 @@ export function SharesPage() {
         showToast("操作失败：" + (err as Error).message, "error");
       }
     },
-    [showToast, loadShares],
+    [showConfirm, showToast, loadShares],
   );
 
   const deleteShare = useCallback(

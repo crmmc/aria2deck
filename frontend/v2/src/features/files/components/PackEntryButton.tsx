@@ -105,6 +105,14 @@ export function PackEntryButton({ onTaskComplete }: PackEntryButtonProps) {
   }, [open, hasPackingTasks]);
 
   const handleClear = async () => {
+    // 清空作用于本人全部已结束记录（不限于浮层已加载的 50 条）且不可恢复：先走危险确认。
+    const confirmed = await showConfirm({
+      title: "清空打包记录",
+      message: "确定要清空全部已结束的打包记录吗？包括未显示在浮层里的记录，此操作不可恢复。",
+      confirmText: "清空",
+      danger: true,
+    });
+    if (!confirmed) return;
     setOperation("clear");
     try {
       const result = await clearPackRecords();

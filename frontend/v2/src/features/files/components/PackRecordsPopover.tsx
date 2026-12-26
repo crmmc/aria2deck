@@ -300,6 +300,12 @@ function PackRecordsPopoverPortal({
     };
   }, [trigger]);
 
+  // 打开即把焦点放到浮层根节点，键盘用户不必穿过背后的页面；Tab 从根节点进入浮层内第一个控件，不做焦点陷阱。
+  // 只在挂载时聚焦一次，加载中、空列表、失败与列表之间切换不把焦点从用户正在操作的控件上拉走。
+  useEffect(() => {
+    rootRef.current?.focus();
+  }, []);
+
   const active = tasks.filter((task) => task.status === "pending" || task.status === "packing");
   const finished = tasks.filter((task) => task.status === "done" || task.status === "failed" || task.status === "cancelled");
   const rowProps = { nowMs, operation, onCancel, onDelete, onDownload };
@@ -310,6 +316,7 @@ function PackRecordsPopoverPortal({
       className={closing ? "pack-pop is-closing" : "pack-pop is-open"}
       role="dialog"
       aria-label="打包记录"
+      tabIndex={-1}
     >
       <div className="pack-pop-body">
         {error && (
