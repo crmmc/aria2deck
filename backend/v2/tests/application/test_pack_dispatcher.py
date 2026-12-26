@@ -177,10 +177,10 @@ class GatedContentStore(DownloadContentStore):
         self.install_gate = asyncio.Event()
         self.install_returned = False
 
-    async def install_prepared(self, storage_path: str, digest: str):
+    async def install_prepared(self, storage_path: str, digest: str, *, canonical: str | None = None):
         self.install_entered.set()
         await self.install_gate.wait()
-        outcome = await super().install_prepared(storage_path, digest)
+        outcome = await super().install_prepared(storage_path, digest, canonical=canonical)
         self.install_returned = True
         return outcome
 
@@ -309,7 +309,7 @@ class FailingWriter:
 class QuotaExhaustedRepository(PackRepository):
     """完成记账时抛出配额错误，模拟受控损坏/旧数据而非正常降配额。"""
 
-    async def complete_job(self, pack_id: int, *, now_ms: int) -> int:
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int:
         raise DomainError(ErrorCode.QUOTA_EXCEEDED, "配额账目不一致")
 
 
@@ -563,7 +563,7 @@ async def test_output_name_conflict_fails_deterministically(tmp_path: Path) -> N
 class ContentLookupFailingRepository(PackRepository):
     """回收前查内容对象失败：只记日志，不能掩盖原来的完成失败。"""
 
-    async def content_object_exists(self, content_key: str) -> bool:
+    async def content_registered_at(self, storage_path: str) -> bool:
         raise OSError("内容对象查询失败")
 
 
@@ -1548,7 +1548,7 @@ async def test_second_cancellation_still_waits_for_the_install_outcome(tmp_path:
 
 
 class CancelledInstallStore(DownloadContentStore):
-    async def install_prepared(self, storage_path: str, digest: str):
+    async def install_prepared(self, storage_path: str, digest: str, *, canonical: str | None = None):
         raise asyncio.CancelledError
 
 
@@ -2753,15 +2753,15 @@ async def _drive_until_terminal(
     return job
 
 
-async def test_v44_pending_delete_output_fails_once_the_transient_budget_is_spent(
+async def test_pending_delete_output_completes_immediately_in_a_new_generation(
     tmp_path: Path,
 ) -> None:
-    """V44：产物处于 pending_delete 且交接期限未到，重试预算耗尽后以 content_pending_delete 失败。"""
+    """B5：产物处于 pending_delete 且交接期限未到，再次打包同来源立即在新代际完成，不重排。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
     store = DownloadContentStore(root)
-    _, content_id, digest = await _pack_then_claim_output_for_deletion(
+    _, retired_id, digest = await _pack_then_claim_output_for_deletion(
         database, clock, store, user_id, first
     )
     async with SQLiteUnitOfWork(database) as uow:
@@ -2770,42 +2770,51 @@ async def test_v44_pending_delete_output_fails_once_the_transient_budget_is_spen
             text(
                 "UPDATE content_objects SET next_delete_attempt_at_ms = :deadline WHERE id = :id"
             ),
-            {"deadline": clock() + 3_600_000, "id": content_id},
+            {"deadline": clock() + 3_600_000, "id": retired_id},
         )
     second = await create_pack(database, clock, store, user_id, [first])
     dispatcher = make_dispatcher(database, clock, store)
 
-    await dispatcher.step_once()
-    job = await _drive_until_terminal(dispatcher, database, clock, second)
+    await dispatcher.step_once()  # 第一步即完成：不撞旧代际，不等删除。
+    job = await get_job(database, second)
 
-    assert job.status is PackStatus.FAILED
-    assert job.error_code == "content_pending_delete"
-    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
-    assert job.retry_count == MAX_TRANSIENT_RETRIES
+    assert job.status is PackStatus.DONE
+    generation = f"objects/file-{digest}-p{second}"
+    assert (root / generation).is_file()
+    assert (root / f"objects/file-{digest}").is_file(), "旧代际字节保留给删除 worker"
     assert not (root / "packs" / f"prepared-{second}.part").exists()
     async with SQLiteUnitOfWork(database) as uow:
+        rows = (
+            await uow.connection.execute(
+                text("SELECT storage_path, deletion_state FROM content_objects WHERE digest = :digest"),
+                {"digest": digest},
+            )
+        ).all()
         registered = {
             row.storage_path
-            for row in (
-                await uow.connection.execute(text("SELECT storage_path FROM content_objects"))
-            ).all()
+            for row in (await uow.connection.execute(text("SELECT storage_path FROM content_objects"))).all()
         }
-    # 规范位文件属于待删对象（pending_delete 记录仍引用它），由删除 worker 处理；不留无记录引用的孤儿。
+    assert sorted((row.storage_path, row.deletion_state) for row in rows) == [
+        (f"objects/file-{digest}", "pending_delete"),
+        (generation, "active"),
+    ]
+    # 新旧两行并存且都被登记：不留无记录引用的孤儿。
     assert registered == {
         path.relative_to(root).as_posix() for path in (root / "objects").iterdir()
     }
-    assert f"objects/file-{digest}" in registered
 
 
-async def test_v44_pending_delete_output_converges_to_done_once_the_deletion_finishes(
+async def test_pending_delete_output_keeps_working_after_the_retired_generation_is_removed(
     tmp_path: Path,
 ) -> None:
-    """V44：产物处于 pending_delete 且删除 worker 正常推进，再次打包同来源自动收敛为 done。"""
+    """B5：新代际完成后，删除 worker 只清掉旧路径；新产物、新内容行与引用保持可用。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
     store = DownloadContentStore(root)
-    _, _, digest = await _pack_then_claim_output_for_deletion(database, clock, store, user_id, first)
+    first_pack, retired_id, digest = await _pack_then_claim_output_for_deletion(
+        database, clock, store, user_id, first
+    )
     second = await create_pack(database, clock, store, user_id, [first])
     dispatcher = make_dispatcher(database, clock, store)
     deletion = ContentDeletionWorker(
@@ -2816,14 +2825,16 @@ async def test_v44_pending_delete_output_converges_to_done_once_the_deletion_fin
         clock_ms=clock,
     )
 
-    await dispatcher.step_once()  # 撞上 pending_delete 产物：暂态重排，让出全局单活跃槽位。
-    assert (await get_job(database, second)).status is PackStatus.PENDING
-    await deletion.step_once()
-    job = await _drive_until_terminal(dispatcher, database, clock, second)
-
+    await dispatcher.step_once()
+    job = await get_job(database, second)
     assert job.status is PackStatus.DONE
-    assert (root / "objects" / f"file-{digest}").is_file()
-    assert not (root / "packs" / f"prepared-{second}.part").exists()
+    generation = f"objects/file-{digest}-p{second}"
+
+    await deletion.step_once()  # pending_delete → tombstoned → 物理删除旧路径
+    await deletion.step_once()  # finalize：旧行删除，首份打包历史转为 pack_output_deleted
+
+    assert (root / generation).is_file()
+    assert not (root / f"objects/file-{digest}").exists()
     async with SQLiteUnitOfWork(database) as uow:
         states = (
             await uow.connection.execute(
@@ -2831,4 +2842,8 @@ async def test_v44_pending_delete_output_converges_to_done_once_the_deletion_fin
                 {"digest": digest},
             )
         ).scalars().all()
-    assert states == ["active"], "该摘要只有一行且为 active"
+    assert states == ["active"], "只剩新代际一行且为 active"
+    assert (await get_job(database, second)).output_content_id == job.output_content_id
+    retired_history = await get_job(database, first_pack)
+    assert retired_history.status is PackStatus.FAILED
+    assert retired_history.error_code == "pack_output_deleted"

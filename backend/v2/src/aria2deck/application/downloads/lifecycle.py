@@ -5,9 +5,16 @@ import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import replace
 from typing import Protocol
 
-from ...domain.content import ContentDeletionState, ContentKind, content_identity
+from ...domain.content import (
+    ContentDeletionState,
+    ContentKind,
+    canonical_storage_path,
+    content_identity,
+    download_generation,
+)
 from ...domain.downloads import (
     ADMISSION_PAUSED,
     EXTERNAL_PAUSED,
@@ -148,6 +155,8 @@ class ContentView(Protocol):
 
 class LifecycleContentRepository(Protocol):
     async def find_object_by_key(self, content_key: str) -> ContentView | None: ...
+
+    async def has_retired_object(self, content_key: str) -> bool: ...
 
     async def create_object(
         self, *, kind: str, digest: str, size: int, storage_path: str, now_ms: int
@@ -570,11 +579,22 @@ class DownloadLifecycleService:
             content_repository = self.content_repository_factory(uow)
             existing = await content_repository.find_object_by_key(preparation.identity.key)
             if existing is None:
+                storage_path = preparation.storage_path
+                if await content_repository.has_retired_object(preparation.identity.key):
+                    # 同键旧代际仍占着无代际规范位：新对象改用由 attempt ID 派生的代际路径，
+                    # 不等旧字节删完；路径随行持久化，重启与重试都沿用它。
+                    # shortcut: attempt 主键被复用且上一代际尚未 finalize 时，路径唯一约束让建行以
+                    # DUPLICATE_RESOURCE 失败并走既有失败路径，上一代际删除后重试即成功。
+                    storage_path = canonical_storage_path(
+                        preparation.identity.kind,
+                        preparation.identity.digest,
+                        generation=download_generation(attempt.id),
+                    )
                 content_id = await content_repository.create_object(
                     kind=preparation.identity.kind.value,
                     digest=preparation.identity.digest,
                     size=preparation.size,
-                    storage_path=preparation.storage_path,
+                    storage_path=storage_path,
                     now_ms=self.clock_ms(),
                 )
                 for entry in preparation.entries:
@@ -587,14 +607,14 @@ class DownloadLifecycleService:
                         size=entry.size,
                         now_ms=self.clock_ms(),
                     )
+                preparation = replace(preparation, storage_path=storage_path)
             else:
-                if (
-                    existing.deletion_state is not ContentDeletionState.ACTIVE
-                    or existing.size != preparation.size
-                    or existing.storage_path != preparation.storage_path
-                ):
+                # ACTIVE 对象可能位于任一代际路径：复用它的路径，字节身份由 install 在该路径上
+                # 重算摘要保证。
+                if existing.size != preparation.size:
                     raise DomainError(ErrorCode.INVALID_STATE, "现有内容身份与入库结果冲突")
                 content_id = existing.id
+                preparation = replace(preparation, storage_path=existing.storage_path)
             await repository.begin_completion(
                 attempt.id,
                 expected_gid=attempt.gid,

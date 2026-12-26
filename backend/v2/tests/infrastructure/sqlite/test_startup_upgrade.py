@@ -1,6 +1,7 @@
 """启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
 
-夹具从当前代码建出的 (8,0) 库反向退回更低版本，不手写任何整库 DDL：
+夹具从当前代码建出的 (9,0) 库反向退回更低版本，不手写任何整库 DDL：
+- (8,2)：把 `content_objects` 退回表级 `UNIQUE(content_key)` 形态并删掉 ACTIVE 部分唯一索引；
 - (5,0)：删两条新索引、删 `schema_minor` 与 `pack_compression_threads` 列、版本写回 5；
 - (1,0)/(4,0)/(9,9)：在 (5,0) 库上只改 `schema_version`；
 - (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」；
@@ -57,6 +58,10 @@ from aria2deck.infrastructure.sqlite.upgrade import (
 FIXED_TIME = datetime(2026, 12, 6, 2, 30, tzinfo=UTC)
 TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 USERS_INDEX = "ix_users_pending_delete"
+ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
+CONTENT_OBJECTS_INDEXES = sorted(
+    [ACTIVE_KEY_INDEX, "ix_content_objects_pending_delete", TOMBSTONED_INDEX, "sqlite_autoindex_content_objects_1"]
+)
 NEW_INDEXES = sorted([TOMBSTONED_INDEX, USERS_INDEX])
 THREADS_COLUMN = "pack_compression_threads"
 STEP_IDS = [f"{step.version[0]}.{step.version[1]}" for step in STEPS]
@@ -159,8 +164,40 @@ async def make_current(path: Path) -> Path:
     return path
 
 
+async def make_schema_8(path: Path) -> Path:
+    """退回 (8,2) 形态：`content_objects` 带表级 UNIQUE(content_key)，没有 ACTIVE 部分唯一索引。
+
+    重建手法与 (9,0) 步骤相同：legacy_alter_table=ON 让 RENAME 不改写引用方外键，
+    foreign_keys=OFF 让 DROP 不做隐式外键检查，两条缺一不可。
+    """
+    old_ddl = create_table_statement("content_objects").replace(
+        "CONSTRAINT uq_content_objects_path UNIQUE (storage_path), ",
+        "CONSTRAINT uq_content_objects_key UNIQUE (content_key), "
+        "CONSTRAINT uq_content_objects_path UNIQUE (storage_path), ",
+    )
+    execute(
+        path,
+        "PRAGMA foreign_keys = OFF",
+        "PRAGMA legacy_alter_table = ON",
+        f"DROP INDEX {ACTIVE_KEY_INDEX}",
+        "ALTER TABLE content_objects RENAME TO content_objects_v9",
+        old_ddl,
+        "INSERT INTO content_objects (id, content_key, kind, digest, size, storage_path, "
+        "deletion_state, delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+        "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms) "
+        "SELECT id, content_key, kind, digest, size, storage_path, deletion_state, "
+        "delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+        "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms "
+        "FROM content_objects_v9",
+        "DROP TABLE content_objects_v9",
+        index_statement("ix_content_objects_pending_delete"),
+        index_statement(TOMBSTONED_INDEX),
+        "UPDATE schema_meta SET schema_version = 8, schema_minor = 2",
+    )
+    return path
+
+
 async def make_schema_7(path: Path) -> Path:
-    await make_current(path)
     old_ddl = (
         create_table_statement("share_links")
         .replace("content_key TEXT,", "content_key TEXT NOT NULL,")
@@ -185,6 +222,8 @@ async def make_version(path: Path, version: tuple[int, int]) -> Path:
     minor 非 0 的版本（如 (9,9)）保留 `schema_minor` 列再写入，这样读取方看到的就是
     真实的两列版本，而不是被列缺失压成 0 的假值。
     """
+    await make_current(path)
+    await make_schema_8(path)
     await make_schema_7(path)
     # 版本号来自参数化用例，走绑定参数。
     execute(path, "UPDATE schema_meta SET schema_version = ?, schema_minor = ?", parameters=version)
@@ -206,6 +245,7 @@ async def _apply_step_and_write_version(path: Path, step: upgrade_module.Step) -
     database = SQLiteDatabase(path)
     try:
         async with database.connection() as connection:
+            await upgrade_module.prepare_step_connection(connection, step)
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
             await step.apply(connection)
             await connection.exec_driver_sql(
@@ -239,9 +279,11 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (8, 2)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (9, 0)
     assert MINIMUM_VERSION == (5, 0)
-    assert [step.version for step in STEPS] == [(6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2)]
+    assert [step.version for step in STEPS] == [
+        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0),
+    ]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
         "新增删除候选与待删除用户的部分索引",
@@ -249,6 +291,10 @@ def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
+    ]
+    assert [step.rebuilds_referenced_table for step in STEPS] == [
+        False, False, False, False, False, False, True,
     ]
 
 
@@ -319,6 +365,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -423,6 +470,7 @@ async def test_each_step_is_idempotent_when_reapplied(
     try:
         for _ in range(2):
             async with database.connection() as connection:
+                await upgrade_module.prepare_step_connection(connection, step)
                 await connection.exec_driver_sql("BEGIN IMMEDIATE")
                 await step.apply(connection)
                 await connection.commit()
@@ -433,7 +481,8 @@ async def test_each_step_is_idempotent_when_reapplied(
         assert column_names(schema_5, "schema_meta").count("schema_minor") == 1
     if step.version == (7, 0):
         assert column_names(schema_5, "app_settings").count(THREADS_COLUMN) == 1
-    expected = NEW_INDEXES if step.version == (6, 1) else []
+    # (6,1) 新建两条索引；(9,0) 重建 content_objects 时顺带重建它的墓碑索引。
+    expected = NEW_INDEXES if step.version == (6, 1) else ([TOMBSTONED_INDEX] if step.version == (9, 0) else [])
     assert new_index_names(schema_5) == expected
 
 
@@ -473,6 +522,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -559,6 +609,7 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
@@ -603,7 +654,7 @@ async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> N
 
     message = str(caught.value)
     assert "(9,9)" in message
-    assert "(8,2)" in message
+    assert "(9,0)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -640,7 +691,7 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
     assert "(9,9)" in message
-    assert "(8,2)" in message
+    assert "(9,0)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -681,6 +732,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -688,8 +740,8 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    # 程序已是 (8,2)：把 minor 退回 0 才能制造版本漂移。
-    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    # 程序已是 (9,0)：把 major 退回 8 才能制造版本漂移（结构不动）。
+    execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 0")
     database = SQLiteDatabase(path)
     try:
         with pytest.raises(DomainError) as caught:
@@ -698,8 +750,8 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
         await database.close()
 
     message = str(caught.value)
-    assert "(8,2)" in message
-    assert "(8,0)" in message
+    assert "schema 版本为 (8,0)" in message
+    assert "期望 (9,0)" in message
 
 
 async def test_backup_failure_is_reported_without_touching_the_database(
@@ -956,20 +1008,23 @@ async def test_missing_database_file_is_refused(tmp_path: Path) -> None:
 async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     schema_5: Path,
 ) -> None:
-    """同名但定义不同的索引：`IF NOT EXISTS` 不替换旧定义，最终结构校验以差异拒绝。"""
-    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    """同名但定义不同的索引：`IF NOT EXISTS` 不替换旧定义，最终结构校验以差异拒绝。
+
+    用 users 上的索引制造冲突：content_objects 会被 (9,0) 重建，它上面的索引冲突会被自愈。
+    """
+    execute(schema_5, f"CREATE INDEX {USERS_INDEX} ON users (pending_delete)")
 
     with pytest.raises(UpgradeRefused) as caught:
         await upgrade_to_current(schema_5, now=FIXED_TIME)
 
     message = str(caught.value)
     assert "结构校验失败" in message
-    assert TOMBSTONED_INDEX in message
+    assert USERS_INDEX in message
     assert "定义不同" in message
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1019,6 +1074,7 @@ async def test_repaired_database_continues_from_the_failed_step(
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1125,7 +1181,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "8.2" in output
+    assert "9.0" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1223,7 +1279,7 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
     schema_5: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """最终校验失败时两条步骤都已提交：报「升级未完成」，且步骤列表只出现一次。"""
-    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    execute(schema_5, f"CREATE INDEX {USERS_INDEX} ON users (pending_delete)")
     monkeypatch.setenv("ARIA2DECK_DATABASE_PATH", str(schema_5))
 
     assert upgrade_module.main([]) == 1
@@ -1237,7 +1293,8 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
         "(6,1) 新增删除候选与待删除用户的部分索引、"
         "(7,0) 新增打包压缩线程数设置列并钳制 zip 压缩等级、(8,0) 支持多文件分享成员、"
         "(8,1) BT 停止超时旧默认值改为两天、"
-        "(8,2) 撤销旧格式分享密码的分享。" in error
+        "(8,2) 撤销旧格式分享密码的分享、"
+        "(9,0) 内容键唯一性限定为 ACTIVE 对象。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1320,21 +1377,21 @@ async def test_step_connection_state_never_leaks_into_the_caller_pool(schema_5: 
 
 async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Path) -> None:
     """升级内部抛出的原因先剥掉通用前缀，启动流程再统一加一次。"""
-    execute(schema_5, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    execute(schema_5, f"CREATE INDEX {USERS_INDEX} ON users (pending_delete)")
 
     with pytest.raises(UpgradeRefused) as caught:
         await upgrade_to_current(schema_5, now=FIXED_TIME)
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (8,2) 后结构校验失败：索引 ix_content_objects_tombstoned")
+    assert message.startswith("升级到 (9,0) 后结构校验失败：索引 ix_users_pending_delete")
     assert "定义不同" in message
 
 
 def test_startup_message_carries_the_prefix_exactly_once(tmp_path: Path) -> None:
     """启动路径：通用前缀出现且只出现一次，后面紧跟具体差异。"""
     path = asyncio.run(make_version(tmp_path / "v2.db", (5, 0)))
-    execute(path, f"CREATE INDEX {TOMBSTONED_INDEX} ON content_objects (deletion_state)")
+    execute(path, f"CREATE INDEX {USERS_INDEX} ON users (pending_delete)")
     database = SQLiteDatabase(path)
     try:
         with pytest.raises(DomainError) as caught:
@@ -1346,7 +1403,7 @@ def test_startup_message_carries_the_prefix_exactly_once(tmp_path: Path) -> None
     assert message.count(STRUCTURE_MISMATCH_PREFIX) == 1
     assert message.startswith(STRUCTURE_MISMATCH_PREFIX)
     assert "结构校验失败" in message
-    assert TOMBSTONED_INDEX in message
+    assert USERS_INDEX in message
 
 
 # ---------- 结构差异要点名到列 ----------
@@ -1515,7 +1572,8 @@ async def test_missing_column_description_names_default_and_primary_key(tmp_path
 
 
 async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path: Path) -> None:
-    path = await make_schema_7(tmp_path / "v2.db")
+    path = await make_current(tmp_path / "v2.db")
+    await make_schema_7(path)
     execute(path, """
         INSERT INTO users (id, username, username_key, password_hash, is_admin, quota_bytes,
                            is_initial_password, credential_generation, pending_delete, delete_retry_count,
@@ -1534,6 +1592,7 @@ async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path:
         "支持多文件分享成员",
         "BT 停止超时旧默认值改为两天",
         "撤销旧格式分享密码的分享",
+        "内容键唯一性限定为 ACTIVE 对象",
     )
     assert query(path, "SELECT * FROM share_links ORDER BY id") == rows
     assert query(path, "PRAGMA foreign_key_check") == []
@@ -1571,7 +1630,7 @@ async def test_upgrade_to_8_2_revokes_legacy_password_shares(tmp_path: Path) -> 
     assert by_code["legacy-code"] is not None
     assert by_code["new-code"] is None
     assert by_code["open-code"] is None
-    assert version_of(path) == (8, 2)
+    assert version_of(path) == SCHEMA_CURRENT
 
     first_rows = query(path, "SELECT code, revoked_at_ms FROM share_links ORDER BY code")
     again = await upgrade_to_current(path, now=FIXED_TIME)
@@ -1586,13 +1645,13 @@ async def test_fresh_database_uses_two_day_bt_stop_timeout(tmp_path: Path) -> No
 
 async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 0")
     execute(path, "UPDATE app_settings SET aria2_bt_stop_timeout_seconds = 300")
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("BT 停止超时旧默认值改为两天", "撤销旧格式分享密码的分享")
-    assert version_of(path) == (8, 2)
+    assert report.steps == ("BT 停止超时旧默认值改为两天", "撤销旧格式分享密码的分享", "内容键唯一性限定为 ACTIVE 对象")
+    assert version_of(path) == SCHEMA_CURRENT
     assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
 
     again = await upgrade_to_current(path, now=FIXED_TIME)
@@ -1603,7 +1662,7 @@ async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Pa
 async def test_bt_stop_timeout_custom_value_is_preserved(tmp_path: Path) -> None:
     """管理员手工调过的值不是旧默认值，迁移不得覆盖。"""
     path = await make_current(tmp_path / "v2.db")
-    execute(path, "UPDATE schema_meta SET schema_minor = 0")
+    execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 0")
     execute(path, "UPDATE app_settings SET aria2_bt_stop_timeout_seconds = 600")
 
     await upgrade_to_current(path, now=FIXED_TIME)
@@ -1612,7 +1671,8 @@ async def test_bt_stop_timeout_custom_value_is_preserved(tmp_path: Path) -> None
 
 
 async def test_share_table_rebuild_rolls_back_on_migration_error(tmp_path: Path, monkeypatch) -> None:
-    path = await make_schema_7(tmp_path / "v2.db")
+    path = await make_current(tmp_path / "v2.db")
+    await make_schema_7(path)
     original = query(path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'share_links' ORDER BY name")
     run_sql = upgrade_module._execute
 
@@ -1629,4 +1689,139 @@ async def test_share_table_rebuild_rolls_back_on_migration_error(tmp_path: Path,
     assert query(path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'share_links' ORDER BY name") == original
     assert query(path, "SELECT name FROM sqlite_master WHERE name IN ('share_members', 'share_links_v7')") == []
     monkeypatch.setattr(upgrade_module, "_execute", run_sql)
-    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == (8, 2)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == SCHEMA_CURRENT
+
+
+# ---------- (9,0)：content_objects 重建为 ACTIVE 部分唯一索引 ----------
+
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+
+
+def seed_content_rows(path: Path) -> None:
+    execute(
+        path,
+        """
+        INSERT INTO users (id, username, username_key, password_hash, is_admin, quota_bytes,
+                           is_initial_password, credential_generation, pending_delete, delete_retry_count,
+                           created_at_ms, updated_at_ms)
+        VALUES (1, 'user', 'user', 'hash', 0, 0, 0, 1, 0, 0, 0, 0)
+        """,
+        "INSERT INTO user_files (id, user_id, content_id, display_name, created_at_ms) "
+        "VALUES (10, 1, 1, 'a.bin', 1)",
+        "INSERT INTO content_entries (content_id, parent_path, name, path, entry_kind, size, modified_at_ms) "
+        "VALUES (1, '', 'a.bin', 'a.bin', 'file', 3, 1)",
+        "INSERT INTO pack_jobs (id, owner_id, status, pack_format, output_name, source_size, "
+        "reserved_bytes, physical_reserved_bytes, retry_count, output_content_id, "
+        "delete_source, cleanup_pending, step_progress, created_at_ms, updated_at_ms) "
+        "VALUES (5, 1, 'done', 'zip', 'a.zip', 3, 0, 0, 0, 1, 0, 0, 0, 1, 1)",
+    )
+    execute(
+        path,
+        "INSERT INTO content_objects (id, content_key, kind, digest, size, storage_path, deletion_state, "
+        "delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+        "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms) "
+        "VALUES (1, :key_a, 'file', :digest_a, 3, :path_a, 'active', NULL, NULL, 0, NULL, NULL, 1, 1), "
+        "       (2, :key_b, 'file', :digest_b, 4, :path_b, 'pending_delete', "
+        "               'content-deletion', 9, 0, 7, NULL, 1, 1)",
+        parameters={
+            "key_a": f"file:{DIGEST_A}", "digest_a": DIGEST_A, "path_a": f"objects/file-{DIGEST_A}",
+            "key_b": f"file:{DIGEST_B}", "digest_b": DIGEST_B, "path_b": f"objects/file-{DIGEST_B}",
+        },
+    )
+
+
+def content_index_names(path: Path) -> list[str]:
+    return [
+        str(name)
+        for (name,) in query(path, "SELECT name FROM pragma_index_list('content_objects') ORDER BY name")
+    ]
+
+
+async def test_upgrade_to_9_0_keeps_rows_references_and_rebuilds_indexes(tmp_path: Path) -> None:
+    """(8,2) → (9,0)：重建 content_objects 后行、四张引用方的外键定义与三条索引都必须到位。"""
+    path = await make_current(tmp_path / "v2.db")
+    await make_schema_8(path)
+    assert version_of(path) == (8, 2)
+    assert ACTIVE_KEY_INDEX not in content_index_names(path)
+    seed_content_rows(path)
+    row_queries = {
+        "content_objects": "SELECT * FROM content_objects ORDER BY id",
+        "user_files": "SELECT * FROM user_files ORDER BY id",
+        "content_entries": "SELECT * FROM content_entries ORDER BY id",
+        "pack_jobs": "SELECT * FROM pack_jobs ORDER BY id",
+    }
+    foreign_key_queries = {
+        "user_files": 'SELECT "from", "table" FROM pragma_foreign_key_list(\'user_files\')',
+        "content_entries": 'SELECT "from", "table" FROM pragma_foreign_key_list(\'content_entries\')',
+        "pack_jobs": 'SELECT "from", "table" FROM pragma_foreign_key_list(\'pack_jobs\')',
+        "download_attempts": 'SELECT "from", "table" FROM pragma_foreign_key_list(\'download_attempts\')',
+    }
+    before = {table: query(path, sql) for table, sql in row_queries.items()}
+    foreign_keys_before = {table: query(path, sql) for table, sql in foreign_key_queries.items()}
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.steps == ("内容键唯一性限定为 ACTIVE 对象",)
+    assert report.backup_path is not None
+    assert version_of(path) == SCHEMA_CURRENT
+    for table, sql in row_queries.items():
+        assert query(path, sql) == before[table], table
+    for table, sql in foreign_key_queries.items():
+        keys = query(path, sql)
+        assert keys == foreign_keys_before[table], table
+        parents = {parent for _, parent in keys}
+        assert "content_objects" in parents, table
+        assert not any(parent.startswith("content_objects_") for parent in parents), table
+    assert content_index_names(path) == CONTENT_OBJECTS_INDEXES
+    assert query(path, "SELECT name FROM sqlite_master WHERE name = 'content_objects_v8'") == []
+    table_ddl = query(path, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_objects'")
+    assert normalized(table_ddl[0][0]) == normalized(create_table_statement("content_objects"))
+    assert query(path, "PRAGMA foreign_key_check") == []
+    # 部分唯一索引的语义：两个 ACTIVE 同键仍拒绝，同键的 pending_delete 与 ACTIVE 可以并存。
+    insert_active = (
+        "INSERT INTO content_objects (content_key, kind, digest, size, storage_path, deletion_state, "
+        "delete_retry_count, created_at_ms, updated_at_ms) "
+        "VALUES (:key_a, 'file', :digest_a, 3, :path_a, 'active', 0, 1, 1)"
+    )
+    insert_active_params = {
+        "key_a": f"file:{DIGEST_A}", "digest_a": DIGEST_A, "path_a": f"objects/file-{DIGEST_A}-a7",
+    }
+    with pytest.raises(sqlite3.IntegrityError):
+        execute(path, insert_active, parameters=insert_active_params)
+    execute(path, "UPDATE content_objects SET deletion_state = 'pending_delete' WHERE id = 1")
+    execute(path, insert_active, parameters=insert_active_params)
+    assert query(path, "PRAGMA foreign_key_check") == []
+
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+    assert again.changed is False
+
+
+async def test_content_objects_rebuild_rolls_back_on_migration_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = await make_current(tmp_path / "v2.db")
+    await make_schema_8(path)
+    seed_content_rows(path)
+    original = query(
+        path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'content_objects' ORDER BY type, name"
+    )
+    run_sql = upgrade_module._execute
+
+    async def fail_at_tombstoned_index(connection, operation, statement, parameters=None):
+        if operation == "重建墓碑索引":
+            await run_sql(connection, operation, "INVALID SQL")
+            return
+        await run_sql(connection, operation, statement, parameters)
+
+    monkeypatch.setattr(upgrade_module, "_execute", fail_at_tombstoned_index)
+    with pytest.raises(UpgradeRefused, match="重建墓碑索引"):
+        await upgrade_to_current(path, now=FIXED_TIME)
+    assert version_of(path) == (8, 2)
+    assert query(
+        path, "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'content_objects' ORDER BY type, name"
+    ) == original
+    assert query(path, "SELECT name FROM sqlite_master WHERE name = 'content_objects_v8'") == []
+    assert query(path, "SELECT * FROM user_files") == [(10, 1, 1, "a.bin", 1)]
+    monkeypatch.setattr(upgrade_module, "_execute", run_sql)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == SCHEMA_CURRENT

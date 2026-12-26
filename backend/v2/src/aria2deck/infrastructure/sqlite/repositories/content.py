@@ -159,12 +159,35 @@ class ContentRepository:
         )
 
     async def find_object_by_key(self, content_key: str) -> ContentRecord | None:
+        """只返回 ACTIVE 对象：标记删除的旧代际立即退出去重，同键新对象可以立即创建。"""
         row = (
             await self.connection.execute(
-                select(content_objects).where(content_objects.c.content_key == content_key)
+                select(content_objects.c.id)
+                .where(content_objects.c.content_key == content_key)
+                .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
             )
         ).first()
         return None if row is None else await self.get_object(int(row.id))
+
+    async def has_retired_object(self, content_key: str) -> bool:
+        """同键是否仍有旧代际行（pending_delete 或 tombstoned）。
+
+        两条查询各带精确的删除状态谓词，分别可以走 ix_content_objects_pending_delete 与
+        ix_content_objects_tombstoned；合并成 OR 或用绑定参数的 IN 都会让部分索引失效。
+        """
+        key = content_objects.c.content_key == content_key
+        for state in (ContentDeletionState.PENDING_DELETE, ContentDeletionState.TOMBSTONED):
+            row = (
+                await self.connection.execute(
+                    select(content_objects.c.id)
+                    .where(content_objects.c.deletion_state == state)
+                    .where(key)
+                    .limit(1)
+                )
+            ).first()
+            if row is not None:
+                return True
+        return False
 
     async def find_by_storage_path(self, storage_path: str) -> ContentRecord | None:
         row = (

@@ -7,6 +7,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 
 from aria2deck.domain import packs as pack_domain
+from aria2deck.domain.content import ContentDeletionState
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.packs import PackSourceSnapshot, PackStatus, PackStep, PreparedOutput
 from aria2deck.domain.quota import PhysicalPack, Quota
@@ -442,7 +443,7 @@ async def test_complete_job_converts_reservation_and_installs_output(database) -
         await repo.update_step(pack_id, from_step=PackStep.COMPRESSING, to_step=PackStep.VERIFYING, now_ms=4)
         await repo.set_prepared(pack_id, PreparedOutput("packs/prepared-1.part", 10, digest), now_ms=5)
 
-        content_id = await repo.complete_job(pack_id, now_ms=6)
+        content_id = await repo.complete_job(pack_id, now_ms=6, storage_path=f"objects/file-{digest}")
         job = await repo.get_job(pack_id)
         quota = await QuotaRepository(uow.connection).get(owner)
         content = ContentRepository(uow.connection)
@@ -461,7 +462,9 @@ async def test_complete_job_converts_reservation_and_installs_output(database) -
     # 已完成或无 prepared 的任务不能再次完成。
     async with SQLiteUnitOfWork(database) as uow:
         with pytest.raises(DomainError):
-            await PackRepository(uow.connection).complete_job(pack_id, now_ms=7)
+            await PackRepository(uow.connection).complete_job(
+                pack_id, now_ms=7, storage_path=f"objects/file-{digest}"
+            )
 
 
 async def test_complete_job_reuses_existing_output_identity(database) -> None:
@@ -479,23 +482,23 @@ async def test_complete_job_reuses_existing_output_identity(database) -> None:
         await repo.update_step(pack_id, from_step=PackStep.VALIDATING, to_step=PackStep.COMPRESSING, now_ms=3)
         await repo.update_step(pack_id, from_step=PackStep.COMPRESSING, to_step=PackStep.VERIFYING, now_ms=4)
         await repo.set_prepared(pack_id, PreparedOutput("packs/prepared-1.part", 8, digest), now_ms=5)
-        content_id = await repo.complete_job(pack_id, now_ms=6)
+        content_id = await repo.complete_job(pack_id, now_ms=6, storage_path=f"objects/file-{digest}")
         quota = await QuotaRepository(uow.connection).get(owner)
     assert content_id == existing_id  # 秒传：复用既有内容对象。
     assert quota == Quota(10_000, 8, 0)  # 仅输出引用（无既有文件）。
 
 
-async def test_v44_complete_job_rejects_a_pending_delete_output_identity(database) -> None:
-    """V44：产物身份命中删除态对象时抛 CONTENT_PENDING_DELETE，交给 dispatcher 暂态重排。"""
+async def test_complete_job_creates_a_new_generation_alongside_a_retired_identity(database) -> None:
+    """B5：产物身份命中删除态对象时不再等待：按传入的代际路径新建 ACTIVE 对象，旧行原样。"""
     owner = await _seed_user(database)
     digest = f"{11:064x}"
     async with SQLiteUnitOfWork(database) as uow:
         content = ContentRepository(uow.connection)
-        existing_id = await content.create_object(
+        retired_id = await content.create_object(
             kind="file", digest=digest, size=8, storage_path=f"objects/file-{digest}", now_ms=1
         )
         assert await content.claim_orphan_delete(
-            existing_id, now_ms=2, lease_owner="content-deletion", lease_ttl_ms=300_000
+            retired_id, now_ms=2, lease_owner="content-deletion", lease_ttl_ms=300_000
         )
         repo = PackRepository(uow.connection)
         pack_id = await repo.create_job(
@@ -507,13 +510,45 @@ async def test_v44_complete_job_rejects_a_pending_delete_output_identity(databas
         await repo.update_step(pack_id, from_step=PackStep.VALIDATING, to_step=PackStep.COMPRESSING, now_ms=3)
         await repo.update_step(pack_id, from_step=PackStep.COMPRESSING, to_step=PackStep.VERIFYING, now_ms=4)
         await repo.set_prepared(pack_id, PreparedOutput("packs/prepared-1.part", 8, digest), now_ms=5)
+        generation = f"objects/file-{digest}-p{pack_id}"
 
-        with pytest.raises(DomainError) as caught:
-            await repo.complete_job(pack_id, now_ms=6)
+        content_id = await repo.complete_job(pack_id, now_ms=6, storage_path=generation)
         job = await repo.get_job(pack_id)
 
-    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
-    assert job.status is PackStatus.PACKING
+    assert content_id != retired_id
+    assert job.status is PackStatus.DONE
+    assert job.output_content_id == content_id
+    assert job.output_content_key == f"file:{digest}"
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        assert (await content.get_object(content_id)).storage_path == generation
+        assert (await content.get_object(retired_id)).deletion_state is ContentDeletionState.PENDING_DELETE
+        assert (await content.find_user_file(user_id=owner, content_id=content_id)) is not None
+
+
+async def test_output_storage_path_three_states(database) -> None:
+    """ACTIVE 同键 → 复用其路径；只有旧代际 → 本任务代际位；无同键行 → 无代际规范位。"""
+    digest = f"{21:064x}"
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+        content = ContentRepository(uow.connection)
+        assert await repo.output_storage_path(digest, 7) == f"objects/file-{digest}"
+        retired_id = await content.create_object(
+            kind="file", digest=digest, size=8, storage_path=f"objects/file-{digest}", now_ms=1
+        )
+        assert await repo.output_storage_path(digest, 7) == f"objects/file-{digest}", "ACTIVE 同键直接复用其路径"
+        assert await content.claim_orphan_delete(
+            retired_id, now_ms=2, lease_owner="worker", lease_ttl_ms=1000
+        )
+        assert await repo.output_storage_path(digest, 7) == f"objects/file-{digest}-p7"
+        await content.create_object(
+            kind="file", digest=digest, size=8, storage_path=f"objects/file-{digest}-a9", now_ms=3
+        )
+        assert await repo.output_storage_path(digest, 7) == f"objects/file-{digest}-a9", "新 ACTIVE 位于另一代际时按其路径复用"
+        # content_registered_at：只看 ACTIVE 行是否引用该路径。
+        assert await repo.content_registered_at(f"objects/file-{digest}-a9")
+        assert not await repo.content_registered_at(f"objects/file-{digest}")
+        assert not await repo.content_registered_at(f"objects/file-{digest}-p7")
 
 
 async def test_mark_cancelled_clears_reservation_and_prepared(database) -> None:
@@ -550,7 +585,7 @@ async def test_source_cleanup_state_machine_converges(database) -> None:
         await repo.update_step(pack_id, from_step=PackStep.VALIDATING, to_step=PackStep.COMPRESSING, now_ms=3)
         await repo.update_step(pack_id, from_step=PackStep.COMPRESSING, to_step=PackStep.VERIFYING, now_ms=4)
         await repo.set_prepared(pack_id, PreparedOutput("packs/prepared-1.part", 20, digest), now_ms=5)
-        await repo.complete_job(pack_id, now_ms=6)
+        await repo.complete_job(pack_id, now_ms=6, storage_path=f"objects/file-{digest}")
         assert (await repo.get_job(pack_id)).cleanup_pending is True
         pending_jobs = await repo.list_cleanup_pending_jobs()
         assert pending_jobs[0].id == pack_id
@@ -614,7 +649,7 @@ async def test_requeue_rejects_negative_delay_and_output_identity_conflict_fails
         await repo.update_step(pack_id, from_step=PackStep.COMPRESSING, to_step=PackStep.VERIFYING, now_ms=5)
         await repo.set_prepared(pack_id, PreparedOutput("packs/prepared-1.part", 4, digest), now_ms=6)
         with pytest.raises(DomainError) as caught:
-            await repo.complete_job(pack_id, now_ms=7)
+            await repo.complete_job(pack_id, now_ms=7, storage_path=f"objects/file-{digest}")
         assert caught.value.code is ErrorCode.INVALID_STATE
         assert (await repo.get_job(pack_id)).status is PackStatus.PACKING
 
@@ -748,7 +783,7 @@ async def test_prepared_and_complete_reject_an_output_over_the_frozen_budget(dat
             text("UPDATE pack_jobs SET reserved_bytes = 119 WHERE id = :id"), {"id": pack_id}
         )
         with pytest.raises(DomainError) as caught:
-            await repo.complete_job(pack_id, now_ms=7)
+            await repo.complete_job(pack_id, now_ms=7, storage_path=f"objects/file-{digest}")
         assert caught.value.code is ErrorCode.TASK_TOO_LARGE
         job = await repo.get_job(pack_id)
         objects = (

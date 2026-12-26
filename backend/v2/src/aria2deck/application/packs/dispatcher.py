@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
+from ...domain.content import ContentKind, canonical_storage_path, pack_generation
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.packs import (
     PackStatus,
@@ -73,7 +74,9 @@ class PackContentStorePort(Protocol):
 
     async def remove_prepared(self, storage_path: str) -> None: ...
 
-    async def install_prepared(self, storage_path: str, digest: str) -> InstallOutcome: ...
+    async def install_prepared(
+        self, storage_path: str, digest: str, *, canonical: str | None = None
+    ) -> InstallOutcome: ...
 
     async def physical_delete(self, storage_path: str) -> None: ...
 
@@ -108,9 +111,11 @@ class PackRepositoryPort(Protocol):
 
     async def fail_job(self, pack_id: int, *, error_code: str, now_ms: int) -> bool: ...
 
-    async def content_object_exists(self, content_key: str) -> bool: ...
+    async def content_registered_at(self, storage_path: str) -> bool: ...
 
-    async def complete_job(self, pack_id: int, *, now_ms: int) -> int: ...
+    async def output_storage_path(self, digest: str, pack_id: int) -> str: ...
+
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int: ...
 
     async def list_admission_sources(
         self, *, user_id: int, user_file_ids: list[int]
@@ -358,9 +363,16 @@ class PackDispatcher:
             await self._requeue(job)
             return
         prepared = job.prepared
-        canonical = f"objects/file-{prepared.digest}"
+        canonical = await self._output_target(job.id, prepared.digest)
         part_state = await self._probe(prepared.path)
         if part_state is None:
+            # 崩溃前可能已经按当时的库状态装到本任务代际位：先探测它，避免重启后旧代际已
+            # finalize、按新状态重算就把该文件丢掉。
+            own_generation = canonical_storage_path(
+                ContentKind.FILE, prepared.digest, generation=pack_generation(job.id)
+            )
+            if await self._probe(own_generation) == (prepared.size, prepared.digest):
+                canonical = own_generation
             canonical_state = await self._probe(canonical)
             if canonical_state is None:
                 # part 与规范位都不在：旧登记无法证明可用，清空后重新压缩。
@@ -374,7 +386,7 @@ class PackDispatcher:
             await self._requeue(job, discard_prepared=True)
             return
         _raise_if_stopped(cancel_event)
-        await self._install_and_complete(job, cancel_event)
+        await self._install_and_complete(job, cancel_event, canonical=canonical)
 
     async def _requeue(self, job: PackJobRecord, *, discard_prepared: bool = False) -> None:
         # transient=True 时 retry_delay_ms 必有返回值。
@@ -518,18 +530,20 @@ class PackDispatcher:
         cancel_event: threading.Event,
         *,
         part_state: tuple[int, str] | None = None,
+        canonical: str | None = None,
     ) -> None:
         """校验、安装并结算一个 prepared 输出；正常执行与恢复共用同一条安装路径。
 
         `part_state` 由连续路径的读回校验直接给出：part 是本进程刚写出、位于私有目录的
         文件，两次读回之间没有外部写入者，无需再探测一次。恢复路径跨重启，必须传 None
-        让这里重新探测。
+        让这里重新探测。`canonical` 由 _resume 在探测到本任务代际位时一并传入，
+        避免按新库状态重算把已安装的文件丢掉。
         """
         _raise_if_stopped(cancel_event)
         prepared = job.prepared
         if prepared is None:
             raise DomainError(ErrorCode.INVALID_STATE, "prepared 输出缺失，不能安装")
-        canonical = f"objects/file-{prepared.digest}"
+        canonical = canonical or await self._output_target(job.id, prepared.digest)
         if part_state is None:
             part_state = await self._probe(prepared.path)
         outcome: InstallOutcome | None = None
@@ -549,13 +563,18 @@ class PackDispatcher:
                 existing = await self._probe(canonical)
                 if existing is not None and existing != (prepared.size, prepared.digest):
                     raise DomainError(ErrorCode.INVALID_STATE, "规范位内容与登记结果不一致")
-                outcome, cancelled = await self._install_shielded(prepared)
+                outcome, cancelled = await self._install_shielded(prepared, canonical)
                 if cancelled:
                     raise asyncio.CancelledError
             # 无论直接安装或 canonical 补登记，完成前都再次确认停止事件。
             _raise_if_stopped(cancel_event)
+            installed_path = outcome.storage_path if outcome is not None else canonical
             async with self.uow_factory() as uow:
-                await self.repository_factory(uow).complete_job(job.id, now_ms=self.clock_ms())
+                await self.repository_factory(uow).complete_job(
+                    job.id, now_ms=self.clock_ms(), storage_path=installed_path
+                )
+            # 竞态下 ACTIVE 已指向别处：本次新建的规范位没被登记，与失败路径同一套回收逻辑清掉。
+            await self._reclaim_canonical_if_owned(prepared, outcome)
             self._publish(job, PackStatus.DONE, step=None, step_progress=100)
         except asyncio.CancelledError:
             # 取消：回收本次新建、且回滚后仍无内容对象的 canonical。
@@ -567,14 +586,14 @@ class PackDispatcher:
             raise
 
     async def _install_shielded(
-        self, prepared: PreparedOutput
+        self, prepared: PreparedOutput, canonical: str | None = None
     ) -> tuple[InstallOutcome, bool]:
         """shield 真实安装，并返回 (安装结果, 是否在等待中收到取消)。
 
         外层取消时必须继续等到真实 rename 结束，否则会丢掉 created 归属信息。
         """
         installing = asyncio.create_task(
-            self.content_store.install_prepared(prepared.path, prepared.digest)
+            self.content_store.install_prepared(prepared.path, prepared.digest, canonical=canonical)
         )
         cancelled = False
         while not installing.done():
@@ -595,8 +614,8 @@ class PackDispatcher:
             return
         try:
             async with self.uow_factory() as uow:
-                registered = await self.repository_factory(uow).content_object_exists(
-                    f"file:{prepared.digest}"
+                registered = await self.repository_factory(uow).content_registered_at(
+                    outcome.storage_path
                 )
             if registered:
                 return
@@ -608,6 +627,11 @@ class PackDispatcher:
                 outcome.storage_path,
                 exc_info=True,
             )
+
+    async def _output_target(self, pack_id: int, digest: str) -> str:
+        """由仓储决定本任务产物的安装目标（复用 ACTIVE 路径或本任务代际位）。"""
+        async with self.uow_factory() as uow:
+            return await self.repository_factory(uow).output_storage_path(digest, pack_id)
 
     async def _probe(self, storage_path: str) -> tuple[int, str] | None:
         """返回 (size, digest)；只有真实不存在返回 None，目录/符号链接等错误如实上抛。"""
