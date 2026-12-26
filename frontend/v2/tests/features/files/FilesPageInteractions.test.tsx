@@ -2246,6 +2246,47 @@ describe("FilesPage 打包任务身份驱动的完成刷新", () => {
     expect(packReads()).toBe(1);
     expect(listCalls()).toBe(before);
   });
+
+  it("浮层已打开时创建打包，浮层保持打开、不闪加载态且静默更新列表", async () => {
+    let releaseRead!: (value: unknown) => void;
+    let packReads = 0;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/packs/precompute") {
+        return json(200, { items: [{ user_file_id: 1, accepted: true, display_name: "a.txt", size: 100, error: null }], total_size: 100, available_bytes: 1000 });
+      }
+      if (url === "/api/v2/packs" && init?.method === "POST") return json(201, packView(5, "pending"));
+      if (url === "/api/v2/packs?limit=50") {
+        packReads += 1;
+        // 创建后的权威重读挂起：期间观察浮层是否被重挂载或闪出加载态。
+        return packReads === 1
+          ? json(200, { items: [] })
+          : { status: 200, ok: true, json: () => new Promise((resolve) => { releaseRead = resolve; }) };
+      }
+      return json(200, filesEnvelope([fileItem(1, "a.txt")]));
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    fireEvent.click(screen.getByRole("button", { name: /打包记录/ }));
+    const popover = await screen.findByRole("dialog", { name: "打包记录" });
+    expect(await within(popover).findByText("还没有打包记录")).toBeInTheDocument();
+
+    await createPackFromDialog();
+    await waitFor(() => expect(packReads).toBe(2));
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toBe(popover);
+    expect(screen.queryByText("正在读取打包记录...")).toBeNull();
+    expect(within(popover).getByText("还没有打包记录")).toBeInTheDocument();
+
+    await act(async () => {
+      releaseRead({ items: [packView(5, "done")] });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(popover.querySelector('.pack-record[data-pack-id="5"]')).not.toBeNull());
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toBe(popover);
+    expect(screen.queryByText("正在读取打包记录...")).toBeNull();
+  });
 });
 
 describe("FilesPage 导航竞态（prev 为 null 的回调）", () => {
