@@ -1,15 +1,18 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import os
+from collections.abc import Callable, Collection, Iterable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 from ...domain.content import ContentDeletionState, ContentKind
+from ...domain.downloads import allocate_download_display_name
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.packs import (
     ArchiveBudget,
     ArchiveEntrySummary,
     ArchiveItem,
+    compute_pack_signature,
     resolve_pack_output_name,
 )
 from ...domain.quota import (
@@ -19,13 +22,14 @@ from ...domain.quota import (
     available_machine_bytes,
     available_user_bytes,
 )
-from ...domain.settings import SystemSettings
+from ...domain.settings import SystemSettings, resolve_pack_compression_threads
 from ..ports import UnitOfWork
 from .models import (
     PackAdmissionSource,
     PackSourceSnapshot,
     PrecomputeItemView,
     PrecomputeResultView,
+    ReusablePackOutput,
 )
 
 MAX_PACK_SOURCES = 100
@@ -33,6 +37,8 @@ MAX_PACK_SOURCES = 100
 
 class DownloadRepositoryPort(Protocol):
     async def list_active_physical(self) -> list[PhysicalDownload]: ...
+
+    async def list_occupied_display_names(self, user_id: int) -> set[str]: ...
 
 
 class PackRepositoryPort(Protocol):
@@ -57,9 +63,31 @@ class PackRepositoryPort(Protocol):
         physical_reserved_bytes: int,
         delete_source: bool,
         now_ms: int,
+        signature: str | None = None,
     ) -> int: ...
 
     async def add_source(self, pack_id: int, snapshot: PackSourceSnapshot) -> int: ...
+
+    async def find_active_job_id_by_signature(
+        self, *, owner_id: int, signature: str
+    ) -> int | None: ...
+
+    async def find_reusable_output(self, signature: str) -> ReusablePackOutput | None: ...
+
+    async def attach_completed_job(
+        self,
+        *,
+        owner_id: int,
+        output_name: str,
+        pack_format: str,
+        signature: str,
+        delete_source: bool,
+        source_size: int,
+        sources: list[PackSourceSnapshot],
+        output: ReusablePackOutput,
+        now_ms: int,
+        occupied_names: Collection[str],
+    ) -> int: ...
 
 
 class QuotaRepositoryPort(Protocol):
@@ -92,6 +120,7 @@ class PackAdmissionService:
         settings: SettingsGetter,
         clock_ms: ClockMs,
         wake: Callable[[], None] | None = None,
+        cpu_count: Callable[[], int | None] = os.cpu_count,
     ) -> None:
         self.uow_factory = uow_factory
         self.repository_factory = repository_factory
@@ -100,6 +129,8 @@ class PackAdmissionService:
         self.machine_space = machine_space
         self.settings = settings
         self.clock_ms = clock_ms
+        # 签名里的线程数必须与 dispatcher 实际传给 writer 的解析值同源。
+        self.cpu_count = cpu_count
         # 事务提交后叫醒 dispatcher；None 表示没有可唤醒的调度者（单测与离线场景）。
         self.wake = wake
 
@@ -178,19 +209,43 @@ class PackAdmissionService:
             budget = ArchiveBudget()
             for source in sources:
                 budget = self._add_source(budget, source, summaries)
+            signature = self._signature(sources, pack_format)
+            active_id = await repository.find_active_job_id_by_signature(
+                owner_id=user_id, signature=signature
+            )
+            if active_id is not None:
+                return active_id
+            # 下载注册与打包准入共用同一份占用定义（含活跃下载、用户文件与活跃打包输出名），
+            # 新建与挂接在本事务内各分配一次名，后注册的一方看到后注册前的占用。
+            occupied = await self.download_repository_factory(uow).list_occupied_display_names(user_id)
+            reusable = await repository.find_reusable_output(signature)
+            if reusable is not None:
+                return await repository.attach_completed_job(
+                    owner_id=user_id,
+                    output_name=resolved_name,
+                    pack_format=pack_format,
+                    signature=signature,
+                    delete_source=delete_source,
+                    source_size=sum(source.size for source in sources),
+                    sources=[source.snapshot() for source in sources],
+                    output=reusable,
+                    now_ms=now_ms,
+                    occupied_names=occupied,
+                )
             reserved = budget.reserved_bytes
             machine_available = await self._machine_available(uow)
             if reserved > machine_available:
                 raise DomainError(ErrorCode.PHYSICAL_SPACE_EXCEEDED, "机器可用空间不足")
             pack_id = await repository.create_job(
                 owner_id=user_id,
-                output_name=resolved_name,
+                output_name=allocate_download_display_name(resolved_name, occupied),
                 pack_format=pack_format,
                 source_size=sum(source.size for source in sources),
                 reserved_bytes=reserved,
                 physical_reserved_bytes=reserved,
                 delete_source=delete_source,
                 now_ms=now_ms,
+                signature=signature,
             )
             for source in sources:
                 await repository.add_source(pack_id, source.snapshot())
@@ -199,6 +254,17 @@ class PackAdmissionService:
             # 事务已提交才叫醒调度者：worker 读不到未提交的任务。
             self.wake()
         return pack_id
+
+    def _signature(self, sources: list[PackAdmissionSource], pack_format: str) -> str:
+        settings = self.settings()
+        return compute_pack_signature(
+            [source.snapshot() for source in sources],
+            pack_format=pack_format,
+            compression_level=settings.pack_compression_level,
+            compression_threads=resolve_pack_compression_threads(
+                settings.pack_compression_threads, self.cpu_count()
+            ),
+        )
 
     async def _directory_summaries(
         self, repository: PackRepositoryPort, sources: Iterable[PackAdmissionSource]

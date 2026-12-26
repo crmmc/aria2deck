@@ -2,6 +2,7 @@ import { api } from "@/shared/api/client";
 import { fetchAllPages } from "@/shared/api/pagination";
 import type {
   TaskResponse,
+  DownloadPreferences,
   TaskListResponse,
   TaskBatchResponse,
   TaskWriteResultResponse,
@@ -15,8 +16,8 @@ import { CURRENT_LOAD_STATUSES } from "./model";
  * 任务页单段式：终态任务不在任务页显示，只在历史页查看。
  */
 export async function fetchTasksAll(): Promise<TaskResponse[]> {
-  return fetchAllPages((page) =>
-    fetchTasksList([...CURRENT_LOAD_STATUSES], page, 100),
+  return fetchAllPages((page, cursor) =>
+    fetchTasksList([...CURRENT_LOAD_STATUSES], page, 100, cursor),
   );
 }
 
@@ -24,11 +25,13 @@ async function fetchTasksList(
   statuses: string[],
   page: number,
   pageSize: number,
+  cursor?: string,
 ): Promise<TaskListResponse> {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
   });
+  if (cursor !== undefined) params.set("cursor", cursor);
   for (const status of statuses) params.append("status", status);
   return api.get<TaskListResponse>(`/api/v2/tasks?${params.toString()}`);
 }
@@ -100,6 +103,30 @@ export async function createTorrent(
     throw new Error(response.error?.message ?? "创建种子任务失败");
   }
   return response.task;
+}
+
+export async function confirmTaskSelection(
+  taskId: number,
+  selectedFileIndexes: number[],
+): Promise<TaskResponse> {
+  const response = await api.post<TaskWriteResultResponse>(
+    `/api/v2/tasks/${taskId}/selection`,
+    { selected_file_indexes: selectedFileIndexes },
+  );
+  if (!response.accepted || response.task === null) {
+    throw new Error(response.error?.message ?? "文件选择失败");
+  }
+  return response.task;
+}
+
+export async function fetchDownloadPreferences(): Promise<DownloadPreferences> {
+  return api.get<DownloadPreferences>("/api/v2/tasks/preferences");
+}
+
+export async function updateDownloadPreferences(
+  preferences: DownloadPreferences,
+): Promise<DownloadPreferences> {
+  return api.put<DownloadPreferences>("/api/v2/tasks/preferences", preferences);
 }
 
 export async function cancelTasks(taskIds: number[]): Promise<TaskBatchResponse> {

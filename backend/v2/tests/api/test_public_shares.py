@@ -503,7 +503,8 @@ def test_upgrade_revokes_legacy_password_shares_public_routes(settings, tmp_path
                     expires_at_ms=None, max_downloads=None, now_ms=1,
                 )
                 await uow.connection.execute(
-                    text("UPDATE schema_meta SET schema_minor = 1 WHERE id = 1")
+                    # 回到 (8,1) 触发 (8,2) 撤销步骤重跑；当前结构已是程序版本，后续步骤靠幂等性通过
+                    text("UPDATE schema_meta SET schema_version = 8, schema_minor = 1 WHERE id = 1")
                 )
         finally:
             await database.close()

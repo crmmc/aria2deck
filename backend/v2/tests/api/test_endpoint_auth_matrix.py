@@ -76,10 +76,6 @@ PUBLIC_ENDPOINTS: dict[tuple[str, str], str] = {
         "/api/v2/dl/{token}/{filename}",
     ): "临时下载链接：链接自带凭证，由 DownloadLinkStore 校验，免会话",
     ("HEAD", "/api/v2/dl/{token}/{filename}"): "临时下载链接的轻量 HEAD（同上，只回头部）",
-    (
-        "GET",
-        "/api/v2/internal/fetch/{attempt_id}/{source_index}",
-    ): "内部下载网关；由 X-Mjiz-Fetch-Capability 签名校验，非 principal 认证",
     ("GET", "/docs"): "FastAPI 自带交互文档",
     ("GET", "/docs/oauth2-redirect"): "FastAPI 自带文档的 OAuth 回跳",
     ("GET", "/openapi.json"): "OpenAPI 契约文件",
@@ -202,23 +198,6 @@ def test_unauthenticated_requests_are_rejected(client: TestClient, app: FastAPI)
         "以下端点在未认证时没有得到明确的 401/403：\n"
         + "\n".join(f"  - {item}" for item in sorted(exposed))
     )
-
-
-def test_internal_fetch_endpoint_requires_capability(client: TestClient) -> None:
-    """内部下载网关不走 principal 认证，但缺 capability 时必须 401。
-
-    它出现在公开白名单里（无 principal 依赖），所以单独断言其真实防护有效，
-    避免「白名单」变成「无防护」。
-    """
-    response = client.get("/api/v2/internal/fetch/1/0")
-    assert response.status_code == 401
-    assert response.json()["error"]["code"] == "unauthenticated"
-
-    forged = client.get(
-        "/api/v2/internal/fetch/1/0", headers={"X-Mjiz-Fetch-Capability": "forged"}
-    )
-    assert forged.status_code == 403
-    assert forged.json()["error"]["code"] == "permission_denied"
 
 
 def test_websocket_requires_session(client: TestClient, app: FastAPI) -> None:

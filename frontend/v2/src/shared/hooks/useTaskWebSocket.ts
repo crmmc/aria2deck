@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { api } from "@/shared/api/client";
+import { api, triggerUnauthorized } from "@/shared/api/client";
 import type { PublicSiteInfoResponse, TaskResponse } from "@/shared/api/types";
 
 /** WS-05 前端侧：单连接、指数退避+jitter、断线/隐藏时轮询补偿、心跳、4401 登出。 */
@@ -77,7 +77,7 @@ export function useTaskWebSocket(
     onFrame?: (frame: unknown) => void;
   } = {},
 ): WebSocketState {
-  const { enabled = true, onUnauthorized, pollFallback, onFrame } = options;
+  const { enabled = true, onUnauthorized = triggerUnauthorized, pollFallback, onFrame } = options;
   const [connected, setConnected] = useState(false);
   const attemptRef = useRef(0);
   const seenUpdatedRef = useRef(new Map<number, number>());

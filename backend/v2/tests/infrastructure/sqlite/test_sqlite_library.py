@@ -186,6 +186,16 @@ async def test_pending_pack_sources_are_detected_per_content(database: SQLiteDat
         )
         assert await repo.has_pending_pack_sources(blocked) is True
         assert await repo.has_pending_pack_sources(free) is False
+        # 终态任务的待清理来源不再占用：两个 DONE 的 delete_source 任务才不会互相卡死。
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'done', output_content_id = :out WHERE id = :id"),
+            {"out": free, "id": pack_id},
+        )
+        assert await repo.has_pending_pack_sources(blocked) is False
+        await repo.remove_user_file(user_id=user_id, file_id=blocked_file)
+        assert await repo.claim_orphan_delete(
+            blocked, now_ms=1, lease_owner="t", lease_ttl_ms=1
+        ), "零引用内容不再被终态任务的来源阻塞"
 
 
 async def test_revoke_shares_only_touches_unrevoked_rows(database: SQLiteDatabase) -> None:
@@ -1024,3 +1034,31 @@ async def test_deletion_candidate_queries_use_partial_indexes(
     for sql, parameters in statements:
         assert "tombstoned" not in sql and "pending_delete" not in sql, sql
         assert {"tombstoned", "pending_delete"} & set(parameters), (sql, parameters)
+
+
+async def test_content_key_lookups_use_partial_indexes(database: SQLiteDatabase) -> None:
+    """find_object_by_key 命中 ACTIVE 部分唯一索引；has_retired_object 两条查询各走自己的部分索引。"""
+    await _seed_scaled_objects(database)
+
+    async def run() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            content = ContentRepository(uow.connection)
+            await content.find_object_by_key("key-3")
+            await content.has_retired_object("key-100")  # 100 是 50 的倍数：墓碑行
+
+    # get_object 的整行回读也含 content_key 列，按谓词筛出三条按内容键查找的语句。
+    statements = matching(await capture(database, run), "content_key = ?")
+    assert len(statements) == 3, [sql for sql, _ in statements]
+    async with database.connection() as connection:
+        active_plan, pending_plan, tombstoned_plan = [
+            await explain(connection, statement) for statement in statements
+        ]
+
+    assert any("uq_content_objects_active_key" in line for line in active_plan), active_plan
+    assert any("ix_content_objects_pending_delete" in line for line in pending_plan), pending_plan
+    assert any("ix_content_objects_tombstoned" in line for line in tombstoned_plan), tombstoned_plan
+    assert full_scans(active_plan + pending_plan + tombstoned_plan) == [], (
+        active_plan,
+        pending_plan,
+        tombstoned_plan,
+    )

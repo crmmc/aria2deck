@@ -15,6 +15,8 @@ from .models import CanonicalEntry, ContentRecord, StorageDeleteOutcome
 logger = logging.getLogger(__name__)
 
 MAX_PENDING = 1000
+# DONE 与 FAILED 合计的保留上限：管理页每秒轮询快照，终态条目不淘汰会让序列化成本随历史线性增长。
+MAX_FINISHED = 500
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 ClockMs = Callable[[], int]
 ProgressCallback = Callable[[int], None]
@@ -25,6 +27,9 @@ class QueueState(StrEnum):
     RUNNING = "running"
     DONE = "done"
     FAILED = "failed"
+
+
+_FINISHED_STATES = frozenset({QueueState.DONE, QueueState.FAILED})
 
 
 class AdmissionCancelled(Exception):
@@ -101,8 +106,11 @@ class DiskAdmissionQueue:
     需要重启后续跑时升级为持久化队列。
     """
 
-    def __init__(self, *, max_pending: int = MAX_PENDING) -> None:
+    def __init__(
+        self, *, max_pending: int = MAX_PENDING, max_finished: int = MAX_FINISHED
+    ) -> None:
         self.max_pending = max_pending
+        self.max_finished = max_finished
         self._items: dict[str, QueueEntry] = {}
         self._running = False
 
@@ -169,25 +177,46 @@ class DiskAdmissionQueue:
             raise AdmissionCancelled
 
     def mark_done(self, storage_path: str, *, content_id: int, now_ms: int) -> None:
-        entry = self._items[storage_path]
+        # 条目可能在校验期间被管理员删除收尾或终态淘汰移除：worker 的收尾写入不得因此退出。
+        entry = self._items.get(storage_path)
+        if entry is None:
+            return
         entry.state = QueueState.DONE
         entry.content_id = content_id
         entry.finished_at_ms = now_ms
         entry.error_code = None
         entry.message = None
+        self._trim_finished()
 
     def mark_failed(self, storage_path: str, *, code: str, message: str, now_ms: int) -> None:
-        entry = self._items[storage_path]
+        entry = self._items.get(storage_path)
+        if entry is None:
+            return
         entry.state = QueueState.FAILED
         entry.finished_at_ms = now_ms
         entry.error_code = code
         entry.message = message
+        self._trim_finished()
 
     def release(self, storage_path: str) -> None:
-        entry = self._items[storage_path]
+        entry = self._items.get(storage_path)
+        if entry is None:
+            return
         entry.state = QueueState.QUEUED
         entry.started_at_ms = None
         entry.processed_bytes = 0
+
+    def _trim_finished(self) -> None:
+        """终态超过上限时淘汰 finished_at_ms 最旧的条目；排队中与处理中永不淘汰。"""
+        finished = [
+            entry for entry in self._items.values() if entry.state in _FINISHED_STATES
+        ]
+        excess = len(finished) - self.max_finished
+        if excess <= 0:
+            return
+        finished.sort(key=lambda entry: (entry.finished_at_ms or 0, entry.storage_path))
+        for entry in finished[:excess]:
+            del self._items[entry.storage_path]
 
     def remove(self, storage_path: str) -> QueueEntry | None:
         return self._items.pop(storage_path, None)

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
@@ -185,6 +185,46 @@ describe("LoginPage", () => {
     expect(await screen.findByText("登录后任务页", undefined, { timeout: 3000 })).toBeInTheDocument();
   });
 
+  it("F15 挂起登录响应时重入只产生一次 POST，按钮禁用显示登录中，失败恢复后可重试成功", async () => {
+    let release: (value: unknown) => void = () => undefined;
+    routeMocks({
+      ["/api/v2/auth/login"]: new Promise((resolve) => { release = resolve; }),
+    });
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <AppProviders>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/tasks" element={<div>登录后任务页</div>} />
+          </Routes>
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    const loginCalls = () => mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/login");
+    fillAndSubmit("admin", "pw");
+    const busyButton = await screen.findByRole("button", { name: "登录中..." });
+    expect(busyButton).toBeDisabled();
+    // 重入（连续回车）不会发出第二笔登录请求。
+    fireEvent.submit(document.querySelector("form") as HTMLFormElement);
+    fireEvent.submit(document.querySelector("form") as HTMLFormElement);
+    // POST 要等客户端密码慢哈希完成后才发出，慢机器上不能假设 act 一次 flush 内完成。
+    await waitFor(() => expect(loginCalls()).toHaveLength(1), { timeout: 5000 });
+
+    await act(async () => {
+      release(json(401, err()));
+    });
+    expect(await screen.findByText("用户名或密码无效")).toBeInTheDocument();
+    const retryButton = screen.getByRole("button", { name: "登录" });
+    expect(retryButton).not.toBeDisabled();
+    expect(loginCalls()).toHaveLength(1);
+
+    mockFetch.mockResolvedValueOnce(json(200, ME));
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "pw" } });
+    fireEvent.click(retryButton);
+    expect(await screen.findByText("登录后任务页", undefined, { timeout: 3000 })).toBeInTheDocument();
+    expect(loginCalls()).toHaveLength(2);
+  });
+
   it("redirects back to the origin page after login", async () => {
     routeMocks({
       "/api/v2/auth/login": json(200, ME),
@@ -364,6 +404,7 @@ describe("LoginPage", () => {
       fillAndSubmit("admin", "x");
       await waitFor(() => {
         expect(document.querySelector(".alert-danger")).toHaveTextContent("boom");
+        expect(screen.getByRole("button", { name: "登录" })).not.toBeDisabled();
       });
     } finally {
       if (descriptor !== undefined) {

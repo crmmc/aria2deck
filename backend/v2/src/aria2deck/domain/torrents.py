@@ -6,10 +6,14 @@ import hashlib
 from dataclasses import dataclass
 
 from .content import validate_display_name
-from .downloads import torrent_resource_key
+from .downloads import bt_v1_resource_key
 from .errors import DomainError, ErrorCode
 
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
+# 条目上限由 tests/tools/torrent_parse_benchmark.py 实测选定（A4 design §8）：
+# 10000 是「预览 JSON ≤ 1 MiB、序列化 ≤ 50 ms、卸载后循环停顿 ≤ 20 ms」全满足的最大候选，
+# 20000 条目的预览 JSON 已达 1.2 MB。
+MAX_TORRENT_FILES = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,20 +34,6 @@ class TorrentMetadata:
     resource_key: str
     payload_base64: str
 
-
-
-def _encode(value: object) -> bytes:
-    if isinstance(value, bytes):
-        return str(len(value)).encode("ascii") + b":" + value
-    if isinstance(value, int) and not isinstance(value, bool):
-        return b"i" + str(value).encode("ascii") + b"e"
-    if isinstance(value, list):
-        return b"l" + b"".join(_encode(item) for item in value) + b"e"
-    if isinstance(value, dict):
-        return b"d" + b"".join(
-            _encode(key) + _encode(item) for key, item in value.items()
-        ) + b"e"
-    raise _invalid("种子包含不支持的数据类型")
 
 def _invalid(message: str = "种子文件无效") -> DomainError:
     return DomainError(ErrorCode.INVALID_INPUT, message)
@@ -157,6 +147,9 @@ def _files(info: dict[bytes, object], name: str) -> tuple[TorrentFile, ...]:
     raw_files = info.get(b"files")
     if not isinstance(raw_files, list) or not raw_files:
         raise _invalid("种子缺少文件列表")
+    # 在构造任何 TorrentFile 之前拒绝超限种子：10 MiB 字节上限拦不住小字节高条目。
+    if len(raw_files) > MAX_TORRENT_FILES:
+        raise _invalid(f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）")
     files: list[TorrentFile] = []
     for index, raw in enumerate(raw_files, 1):
         if not isinstance(raw, dict) or not isinstance(raw.get(b"path"), list):
@@ -185,7 +178,7 @@ def _selected_indexes(
 
 def _parse_payload(
     payload_base64: str,
-) -> tuple[bytes, dict[bytes, object], dict[bytes, object], tuple[int, int]]:
+) -> tuple[bytes, dict[bytes, object], tuple[int, int]]:
     if not payload_base64 or len(payload_base64) > 14_000_000:
         raise _invalid("种子内容为空或过大")
     try:
@@ -199,57 +192,15 @@ def _parse_payload(
     info = root.get(b"info")
     if not isinstance(info, dict) or parser.info_span is None:
         raise _invalid("种子缺少 info 字典")
-    # 根级 url-list/httpseeds 是 BEP-19/BEP-17 的规范位置，提交前逐条校验并剔除非法项。
-    # info 内同名键不在此处拒绝：它们逐字节参与 info hash（内容身份），剔除会改变身份；
-    # 保留则只能在提交边界逐条校验，非法时整种子拒绝（见 rebuild_torrent_peer_payload）。
-    return data, root, info, parser.info_span
-
-
-def _encode_shell(
-    data: bytes, root: dict[bytes, object], info_span: tuple[int, int]
-) -> str:
-    start, end = info_span
-    encoded = [b"d"]
-    for key, value in root.items():
-        encoded_value = data[start:end] if key == b"info" else _encode(value)
-        encoded.extend((_encode(key), encoded_value))
-    encoded.append(b"e")
-    return base64.b64encode(b"".join(encoded)).decode("ascii")
-
-
-def _peer_text(value: object) -> str | None:
-    if not isinstance(value, bytes):
-        return None
-    try:
-        return value.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-
-def _peer_texts(value: object) -> list[str]:
-    """BEP-19 允许 url-list 为单字符串，BEP-17 的 httpseeds 为列表；两种形态都接受。"""
-    if isinstance(value, bytes):
-        text = _peer_text(value)
-        return [text] if text else []
-    if not isinstance(value, list):
-        return []
-    return [text for item in value if (text := _peer_text(item))]
-
-
-def _peer_node(value: object) -> tuple[str, int] | None:
-    if not isinstance(value, list) or len(value) != 2:
-        return None
-    host = _peer_text(value[0])
-    port = value[1]
-    if host is None or not isinstance(port, int) or isinstance(port, bool):
-        return None
-    return host, port
+    # tracker、webseed 与 DHT nodes 由 aria2 自行连接，应用不校验、不剔除、不重建，
+    # 根级与 info 内的端点键都随原始字节原样交付。
+    return data, info, parser.info_span
 
 
 def parse_torrent(
     payload_base64: str, selected_file_indexes: list[int] | tuple[int, ...] | None = None
 ) -> TorrentMetadata:
-    data, root, info, info_span = _parse_payload(payload_base64)
+    data, info, info_span = _parse_payload(payload_base64)
     name = _text(info.get(b"name"), "种子名称无效")
     files = _files(info, name)
     selected = _selected_indexes(selected_file_indexes, len(files))
@@ -259,8 +210,6 @@ def parse_torrent(
     info_hash = hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
         data[start:end], usedforsecurity=False
     ).hexdigest()
-    # Peer candidates are validated asynchronously at the aria2 submission boundary.
-    safe_payload = _encode_shell(data, root, info_span)
     return TorrentMetadata(
         info_hash=info_hash,
         name=name,
@@ -268,126 +217,6 @@ def parse_torrent(
         total_size=sum(file.size for file in files),
         selected_file_indexes=selected,
         selected_size=sum(file.size for file in chosen),
-        resource_key=torrent_resource_key(info_hash, selected),
-        payload_base64=safe_payload,
+        resource_key=bt_v1_resource_key(info_hash, selected),
+        payload_base64=payload_base64,
     )
-
-
-def torrent_peer_candidates(
-    payload_base64: str,
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, int], ...]]:
-    _data, root, info, _info_span = _parse_payload(payload_base64)
-    trackers: list[str] = []
-    announce = _peer_text(root.get(b"announce"))
-    if announce is not None:
-        trackers.append(announce)
-    tiers = root.get(b"announce-list")
-    if isinstance(tiers, list):
-        for tier in tiers:
-            if not isinstance(tier, list):
-                continue
-            for value in tier:
-                tracker = _peer_text(value)
-                if tracker is not None:
-                    trackers.append(tracker)
-    raw_nodes = root.get(b"nodes")
-    nodes = (
-        tuple(node for value in raw_nodes if (node := _peer_node(value)) is not None)
-        if isinstance(raw_nodes, list)
-        else ()
-    )
-    webseeds = (
-        *_peer_texts(root.get(b"url-list")),
-        *_peer_texts(root.get(b"httpseeds")),
-        # info 内同名键 aria2 并不读取（只读根级字典），但仍纳入白名单校验：
-        # 它们无法在不改变 info hash 的前提下剔除，因此校验不通过时由重建阶段整种子拒绝。
-        *_peer_texts(info.get(b"url-list")),
-        *_peer_texts(info.get(b"httpseeds")),
-    )
-    return tuple(trackers), webseeds, nodes
-
-
-def rebuild_torrent_peer_payload(
-    payload_base64: str,
-    *,
-    trackers: tuple[str, ...],
-    webseeds: tuple[str, ...],
-    nodes: tuple[tuple[str, int], ...],
-) -> str:
-    data, root, info, info_span = _parse_payload(payload_base64)
-    allowed_trackers = set(trackers)
-    allowed_webseeds = set(webseeds)
-    allowed_nodes = set(nodes)
-    for key in (b"url-list", b"httpseeds"):
-        rejected = [url for url in _peer_texts(info.get(key)) if url not in allowed_webseeds]
-        if rejected:
-            # 非规范位置且无法剔除：剔除会改 info hash（内容身份），只能拒绝整份种子。
-            raise _invalid("种子 info 内含未通过校验的下载源")
-    seen_trackers: set[str] = set()
-    rebuilt: dict[bytes, object] = {}
-    for key, value in root.items():
-        if key == b"announce":
-            tracker = _peer_text(value)
-            if tracker is None or tracker not in allowed_trackers:
-                continue
-            # announce 与其在 announce-list 第 0 层的副本并存是 BEP 12 常态，不得去重：
-            # aria2 等 BEP 12 客户端只认 announce-list，记入 seen_trackers 会把主 tracker
-            # 从 announce-list 丢掉，导致 aria2 侧整体跳过该 tracker。
-        elif key == b"announce-list":
-            if not isinstance(value, list):
-                continue
-            tiers: list[object] = []
-            for tier in value:
-                if not isinstance(tier, list):
-                    continue
-                kept: list[object] = []
-                for raw in tier:
-                    tracker = _peer_text(raw)
-                    if (
-                        tracker is None
-                        or tracker not in allowed_trackers
-                        or tracker in seen_trackers
-                    ):
-                        continue
-                    seen_trackers.add(tracker)
-                    kept.append(raw)
-                if kept:
-                    tiers.append(kept)
-            if not tiers:
-                continue
-            value = tiers
-        elif key in (b"url-list", b"httpseeds"):
-            if isinstance(value, bytes):
-                # 单字符串形态（BEP-19 允许）：合法则原样保留，否则整键去除。
-                webseed = _peer_text(value)
-                if webseed is None or webseed not in allowed_webseeds:
-                    continue
-            elif isinstance(value, list):
-                # 列表形态：逐条剔除非法项，过滤后为空则整键去除。
-                kept_webseeds = [
-                    raw
-                    for raw in value
-                    if (webseed := _peer_text(raw)) is not None
-                    and webseed in allowed_webseeds
-                ]
-                if not kept_webseeds:
-                    continue
-                value = kept_webseeds
-            else:
-                continue
-        elif key == b"nodes":
-            if not isinstance(value, list):
-                continue
-            seen_nodes: set[tuple[str, int]] = set()
-            kept_nodes: list[object] = []
-            for raw in value:
-                node = _peer_node(raw)
-                if node is None or node not in allowed_nodes or node in seen_nodes:
-                    continue
-                seen_nodes.add(node)
-                kept_nodes.append(raw)
-            if not kept_nodes:
-                continue
-            value = kept_nodes
-        rebuilt[key] = value
-    return _encode_shell(data, rebuilt, info_span)

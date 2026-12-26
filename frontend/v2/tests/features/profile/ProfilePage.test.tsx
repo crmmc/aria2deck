@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { ProfilePage } from "@/features/profile/ProfilePage";
@@ -33,6 +33,12 @@ const RPC_OFF: RpcAccessResponse = { enabled: false, secret: null };
 
 const RPC_URL = `${window.location.origin}/aria2/jsonrpc`;
 
+const DOWNLOAD_PREFERENCES = {
+  auto_follow_bt: true,
+  select_files_before_follow: false,
+  keep_follow_source_torrent: false,
+};
+
 function json(status: number, body: unknown): unknown {
   return { status, ok: status >= 200 && status < 300, json: () => Promise.resolve(body) };
 }
@@ -53,6 +59,9 @@ function setup(
       });
     }
     const result = handler(url, init);
+    if (result === undefined && url === "/api/v2/tasks/preferences" && (!init?.method || init.method === "GET")) {
+      return json(200, DOWNLOAD_PREFERENCES);
+    }
     if (
       typeof result === "object" &&
       result !== null &&
@@ -100,6 +109,48 @@ function renderPageWithToggle(initialEntry = "/profile") {
           卸载页面
         </button>
         {visible && <ProfilePage />}
+      </>
+    );
+  }
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <Harness />
+      </AppProviders>
+    </MemoryRouter>,
+  );
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return <span data-testid="route-location">{location.search}</span>;
+}
+
+function renderPageWithLocation(initialEntry = "/profile") {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <LocationProbe />
+        <ProfilePage />
+      </AppProviders>
+    </MemoryRouter>,
+  );
+}
+
+/** 页面可卸载再重新挂载、Provider 与路由保持：用于验证重新挂载不会重复弹出。 */
+function renderPageWithRemount(initialEntry = "/profile") {
+  function Harness() {
+    const [mounted, setMounted] = useState(true);
+    return (
+      <>
+        <LocationProbe />
+        <button type="button" onClick={() => setMounted(false)}>
+          卸载页面
+        </button>
+        <button type="button" onClick={() => setMounted(true)}>
+          重新挂载页面
+        </button>
+        {mounted && <ProfilePage />}
       </>
     );
   }
@@ -194,17 +245,74 @@ describe("ProfilePage 渲染（V1 四分区）", () => {
 });
 
 describe("ProfilePage 初始密码提示", () => {
-  it("URL 带 ?initial_password=1 时弹出提醒，点「我知道了」关闭", async () => {
-    setup(() => RPC_ON);
-    renderPage("/profile?initial_password=1");
+  it("初始密码用户带 ?initial_password=1 时弹出提醒并移除参数，点「我知道了」关闭", async () => {
+    setup(() => RPC_ON, ME_INITIAL);
+    renderPageWithLocation("/profile?initial_password=1&from=login");
     const dialog = await screen.findByRole("dialog", { name: "初始密码安全提醒" });
     expect(
       within(dialog).getByText(/您当前使用的是管理员设置的初始密码/),
     ).toBeInTheDocument();
+    // 参数消费后从地址栏摘掉，其它查询参数保留。
+    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent("?from=login"));
     fireEvent.click(within(dialog).getByRole("button", { name: "我知道了" }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument(),
     );
+    expect(screen.getByTestId("route-location")).toHaveTextContent("?from=login");
+  });
+
+  it("D21 非初始密码用户带参数时不弹提醒，参数同样移除", async () => {
+    setup(() => RPC_ON);
+    renderPageWithLocation("/profile?initial_password=1");
+    await screen.findByRole("heading", { name: "用户设置" });
+    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent(""));
+    expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument();
+  });
+
+  it("D21 关闭提醒并完成改密后重新挂载不再弹", async () => {
+    let passwordChanged = false;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, passwordChanged ? ME : ME_INITIAL);
+      if (url === "/api/v2/public/site-info") {
+        return json(200, {
+          site_title: "Aria2Deck",
+          ws_reconnect_max_delay_seconds: 30,
+          ws_reconnect_jitter_seconds: 1,
+          ws_reconnect_factor: 2,
+        });
+      }
+      if (url === "/api/v2/auth/password" && init?.method === "POST") {
+        passwordChanged = true;
+        return json(200, {});
+      }
+      return json(200, RPC_ON);
+    });
+    renderPageWithRemount("/profile?initial_password=1");
+    const dialog = await screen.findByRole("dialog", { name: "初始密码安全提醒" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "我知道了" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument(),
+    );
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+    expect(await screen.findByText("密码修改成功")).toBeInTheDocument();
+    // 改密成功后重读用户信息（is_initial_password 已为 false）再卸载。
+    await waitFor(
+      () =>
+        expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/me").length).toBeGreaterThanOrEqual(2),
+      { timeout: 5000 },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "卸载页面" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "用户设置" })).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "重新挂载页面" }));
+    await screen.findByRole("heading", { name: "用户设置" });
+    expect(screen.queryByRole("dialog", { name: "初始密码安全提醒" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("route-location")).toHaveTextContent("");
   });
 
   it("URL 无参数时不弹提醒", async () => {
@@ -243,6 +351,32 @@ describe("ProfilePage 修改密码", () => {
         mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/me").length,
       ).toBeGreaterThanOrEqual(2);
     });
+  });
+
+  it("F14 改密成功后刷新 /auth/me 返回 500 时保留登录状态", async () => {
+    let meCalls = 0;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === "/api/v2/auth/me") {
+        meCalls += 1;
+        return meCalls === 1
+          ? json(200, ME)
+          : json(500, { error: { code: "internal", message: "数据库不可用" } });
+      }
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      return json(200, RPC_ON);
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "oldpw" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+
+    expect(await screen.findByText("密码修改成功")).toBeInTheDocument();
+    await waitFor(() => expect(meCalls).toBe(2), { timeout: 5000 });
+    expect(screen.getByTestId("auth-state").textContent).toBe("alice");
+    expect(screen.getByRole("heading", { name: "用户设置" })).toBeInTheDocument();
   });
 
   it("初始密码用户隐藏当前密码框并提交 null 旧密码", async () => {
@@ -898,18 +1032,94 @@ describe("ProfilePage 外部访问", () => {
     expect(await screen.findByText("设置 RPC 访问失败: 状态冲突")).toBeInTheDocument();
   });
 
-  it("RPC 首读失败不阻塞页面渲染", async () => {
-    const consoleError = jest.spyOn(console, "error").mockImplementation(() => undefined);
-    setup((url) => {
-      if (url === "/api/v2/credentials/rpc") {
-        return json(500, { error: { code: "internal", message: "后端错误" } });
-      }
-      return RPC_ON;
-    });
+  it.each([
+    ["服务端错误", (): unknown => json(500, { error: { code: "internal", message: "后端错误" } }), "后端错误"],
+    ["网络异常", (): unknown => { throw new TypeError("offline"); }, "网络异常，请检查连接后重试"],
+    ["限流", (): unknown => json(429, { error: { code: "rate_limited", message: "请求过于频繁" } }), "请求过于频繁"],
+    ["无权限", (): unknown => json(403, {}), "没有执行该操作的权限"],
+  ])("RPC 首读失败（%s）不阻塞页面，显示状态未知与真实错误，不展示密钥且不发 PUT", async (_name, respond, message) => {
+    setup((url) => (url === "/api/v2/credentials/rpc" ? respond() : RPC_ON));
     renderPage();
     expect(await screen.findByRole("heading", { name: "用户设置" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "修改密码" })).toBeInTheDocument();
-    consoleError.mockRestore();
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByText("raw-secret-value")).not.toBeInTheDocument();
+    expect(screen.queryByText("RPC 密钥")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeDisabled();
+    expect(mockFetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+  });
+
+  it.each([
+    ["已启用", RPC_ON],
+    ["已停用", RPC_OFF],
+  ])("读取成功后显示「%s」，开关可用且没有重试入口", async (label, data) => {
+    setup(() => data);
+    renderPage();
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    expect(screen.queryByText("状态未知")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+  });
+
+  it("首读失败后重试：请求中清除旧错误并禁用开关，成功后展示真实状态", async () => {
+    let release: (value: unknown) => void = () => undefined;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    setup((_url, init) => {
+      if (_url === "/api/v2/tasks/preferences") return DOWNLOAD_PREFERENCES;
+      if (init?.method === "PUT") return RPC_ON;
+      reads += 1;
+      return reads === 1 ? json(500, { error: { code: "internal", message: "后端错误" } }) : pending;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("后端错误");
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(reads).toBe(2));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重试" })).toBeDisabled();
+
+    await act(async () => {
+      release(RPC_ON);
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("已启用")).toBeInTheDocument();
+    expect(screen.queryByText("状态未知")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(screen.getByText("raw-secret-value")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeEnabled();
+  });
+
+  it("重试再次失败仍显示状态未知与本次错误，可再次重试并在成功后恢复", async () => {
+    let reads = 0;
+    setup((_url, init) => {
+      if (_url === "/api/v2/tasks/preferences") return DOWNLOAD_PREFERENCES;
+      if (init?.method === "PUT") return RPC_ON;
+      reads += 1;
+      if (reads === 1) return json(500, { error: { code: "internal", message: "后端错误" } });
+      if (reads === 2) return json(429, { error: { code: "rate_limited", message: "请求过于频繁" } });
+      return RPC_OFF;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("后端错误");
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请求过于频繁");
+    expect(screen.getByText("状态未知")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("已停用")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "允许外部 aria2 客户端连接" })).toBeEnabled();
+    expect(reads).toBe(3);
   });
 
   it("复制密钥与地址调用剪贴板，按钮短暂变为「已复制」", async () => {
@@ -970,5 +1180,98 @@ describe("ProfilePage 外部访问", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+
+describe("A1 下载偏好", () => {
+  function preferenceSetup(put: (body: typeof DOWNLOAD_PREFERENCES) => unknown) {
+    return (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      if (url === "/api/v2/tasks/preferences" && init?.method === "PUT") {
+        return put(JSON.parse(String(init.body)) as typeof DOWNLOAD_PREFERENCES);
+      }
+      return undefined;
+    };
+  }
+
+  it("加载并显示当前下载偏好", async () => {
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") {
+        return { auto_follow_bt: false, select_files_before_follow: true, keep_follow_source_torrent: true };
+      }
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("checkbox", { name: "自动跟随 BT 下载" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "跟随前选择文件" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "保留源种子" })).toBeChecked();
+  });
+
+  it("切换偏好只发送一次 PUT", async () => {
+    const putSpy = jest.fn((body: typeof DOWNLOAD_PREFERENCES) => body);
+    setup(preferenceSetup(putSpy));
+    renderPage();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "自动跟随 BT 下载" }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    expect(putSpy).toHaveBeenCalledWith({
+      auto_follow_bt: false,
+      select_files_before_follow: false,
+      keep_follow_source_torrent: false,
+    });
+  });
+
+  it("保存失败显示错误并让开关回弹", async () => {
+    const putSpy = jest.fn(() => json(500, { error: { code: "internal", message: "保存失败" } }));
+    setup(preferenceSetup(putSpy));
+    renderPage();
+    const keep = await screen.findByRole("checkbox", { name: "保留源种子" });
+    fireEvent.click(keep);
+    expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
+    await waitFor(() => expect(keep).not.toBeChecked());
+  });
+
+  it("加载失败显示后端错误且不渲染开关", async () => {
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") return json(500, { error: { code: "internal", message: "偏好服务不可用" } });
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("偏好服务不可用");
+    expect(screen.queryByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeNull();
+  });
+
+  it("加载失败时不显示加载中，重试期间按钮禁用，成功后显示开关并清掉错误", async () => {
+    let resolveRetry!: (value: unknown) => void;
+    let reads = 0;
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") {
+        reads += 1;
+        if (reads === 1) return json(500, { error: { code: "internal", message: "偏好服务不可用" } });
+        return { status: 200, ok: true, json: () => new Promise((resolve) => { resolveRetry = resolve; }) };
+      }
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("偏好服务不可用");
+    expect(screen.queryByText("加载中...")).toBeNull();
+
+    const retry = screen.getByRole("button", { name: "重试" });
+    fireEvent.click(retry);
+    expect(retry).toBeDisabled();
+    expect(screen.queryByText("加载中...")).toBeNull();
+
+    await waitFor(() => expect(resolveRetry).toBeDefined());
+    await act(async () => {
+      resolveRetry(DOWNLOAD_PREFERENCES);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeChecked();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    expect(reads).toBe(2);
   });
 });

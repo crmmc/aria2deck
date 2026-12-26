@@ -4,6 +4,8 @@ import asyncio
 import base64
 import socket
 import time
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from fastapi import FastAPI
@@ -14,7 +16,7 @@ from sqlalchemy import select
 from aria2deck.application.downloads.models import BackendSubmissionResult
 from aria2deck.domain.downloads import AttemptStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.domain.torrents import _Parser
+from aria2deck.domain.torrents import _Parser, parse_torrent
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
@@ -26,8 +28,15 @@ from aria2deck.infrastructure.sqlite.schema import (
     user_files,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, fetch_task, login
-from tests.download_fakes import FakeSubmissionBackend, bencode, make_torrent
+from tests.api.conftest import (
+    OTHER_PASSWORD,
+    THIRD_PASSWORD,
+    create_admin,
+    create_user,
+    fetch_task,
+    login,
+)
+from tests.download_fakes import FakePreflightClient, FakeSubmissionBackend, bencode, make_torrent
 
 
 def install_backend(client: TestClient) -> FakeSubmissionBackend:
@@ -35,6 +44,24 @@ def install_backend(client: TestClient) -> FakeSubmissionBackend:
     client.app.state.download_commands.backend = backend
     client.app.state.download_recovery.backend = backend
     return backend
+
+
+def record_terminal_broadcasts(client: TestClient) -> list[int]:
+    """包装命令服务的广播端口，记录取消结算后扇出终态的 attempt_id（仍转发给真实入口）。"""
+    commands = client.app.state.download_commands
+    original = commands.attempt_broadcast.broadcast_attempt
+    attempts: list[int] = []
+
+    async def record(attempt_id: int) -> None:
+        attempts.append(attempt_id)
+        await original(attempt_id)
+
+    commands.attempt_broadcast = SimpleNamespace(broadcast_attempt=record)
+    return attempts
+
+
+def _frames(sink) -> list[tuple[int, str]]:
+    return [(message.task_id, message.status) for message in sink.queue]
 
 
 def test_batch_create_deduplicates_http_and_magnet_but_rejects_ftp_per_item(
@@ -217,14 +244,17 @@ def test_torrent_preview_selection_create_and_definite_rejection_release_quota(
 def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
     client: TestClient,
 ) -> None:
-    create_admin(client)
+    admin = create_admin(client)
     login(client)
     create_user(client)
     backend = install_backend(client)
+    broadcasts = record_terminal_broadcasts(client)
     first = client.post(
         "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/shared"}]}
     ).json()["items"][0]
     first_id = first["task"]["id"]
+    # 管理员的另一个标签页：只订阅任务总线，不发起任何请求。
+    admin_frames = client.app.state.ws_service.broadcast.subscribe(int(admin["id"]))
 
     login(client, "user", OTHER_PASSWORD)
     joined = client.post(
@@ -235,13 +265,18 @@ def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
     cancelled_other = client.post("/api/v2/tasks/cancel", json={"task_ids": [joined["task"]["id"]]})
     assert cancelled_other.json()["items"][0]["accepted"] is True
     assert backend.stop_calls == []
+    assert broadcasts == []  # 还有订阅者，attempt 未停止，没有终态可扇出
 
     login(client)
     cancelled_admin = client.post("/api/v2/tasks/cancel", json={"task_ids": [first_id]})
     assert cancelled_admin.json()["items"][0]["stop_confirmed"] is True
     assert len(backend.stop_calls) == 1
+    assert len(broadcasts) == 1  # 最后一个订阅者取消后经公开广播端口扇出终态
+    assert _frames(admin_frames) == [(first_id, "cancelled")]
     repeated = client.post("/api/v2/tasks/cancel", json={"task_ids": [first_id]})
     assert repeated.json()["items"][0]["accepted"] is False
+    assert len(broadcasts) == 1
+    assert _frames(admin_frames) == [(first_id, "cancelled")]
 
     retry = client.post(f"/api/v2/tasks/{first_id}/retry")
     assert retry.status_code == 200
@@ -250,18 +285,91 @@ def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
 
 
 def test_cancel_stop_failure_is_reported_unconfirmed_and_recoverable(client: TestClient) -> None:
-    create_admin(client)
+    admin = create_admin(client)
     login(client)
     backend = install_backend(client)
+    broadcasts = record_terminal_broadcasts(client)
     task_id = client.post(
         "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/a"}]}
     ).json()["items"][0]["task"]["id"]
+    frames = client.app.state.ws_service.broadcast.subscribe(int(admin["id"]))
     backend.stop_error = DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "offline")
 
     result = client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]}).json()["items"][0]
     assert result["accepted"] is True
     assert result["stop_confirmed"] is False
     assert result["task"]["status"] == "cancelled"
+    assert len(broadcasts) == 1  # 停止失败也广播库里的取消终态
+    assert _frames(frames) == [(task_id, "cancelled")]
+
+    repeated = client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]})
+    assert repeated.json()["items"][0]["accepted"] is False
+    assert len(broadcasts) == 1  # 重复终态不重复发帧
+    assert _frames(frames) == [(task_id, "cancelled")]
+
+
+@pytest.mark.parametrize("first_kind", ["magnet", "torrent"])
+def test_torrent_joins_live_magnet_attempt_of_the_same_info_hash(
+    client: TestClient, settings: Settings, first_kind: str
+) -> None:
+    """统一 BT v1 身份：hex / Base32 磁力与默认全部种子跨 kind 共享 live attempt 与完成内容。"""
+    admin = create_admin(client)
+    other_kind = "torrent" if first_kind == "magnet" else "magnet"
+    login(client)
+    create_user(client, "second", password=OTHER_PASSWORD)
+    create_user(client, "third", password=THIRD_PASSWORD)
+    backend = install_backend(client)
+    torrent = make_torrent([("Movie.mkv", 3)], name="Movie.mkv")
+    info_hash = parse_torrent(torrent).info_hash
+    magnet = f"magnet:?xt=urn:btih:{info_hash.upper()}"
+
+    def create(kind: str) -> dict[str, object]:
+        if kind == "magnet":
+            return client.post("/api/v2/tasks", json={"tasks": [{"uri": magnet}]}).json()["items"][0]
+        return client.post("/api/v2/tasks/torrent", json={"torrent": torrent}).json()
+
+    first = create(first_kind)
+    assert first["outcome"] == "created"
+    base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+    duplicate = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": f"magnet:?xt=urn:btih:{base32}"}]}
+    ).json()["items"][0]
+    assert duplicate["outcome"] == "duplicate"
+    assert duplicate["task"]["id"] == first["task"]["id"]
+
+    login(client, "second", OTHER_PASSWORD)
+    joined = create(other_kind)
+    assert joined["outcome"] == "joined_live"
+    assert joined["task"]["id"] != first["task"]["id"]
+    assert len(backend.submit_calls) == 1
+
+    async def complete() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                downloads = DownloadRepository(uow.connection)
+                record = await downloads.get_task(
+                    user_id=int(admin["id"]), task_id=int(cast(int, first["task"]["id"]))
+                )
+                now_ms = time.time_ns() // 1_000_000
+                content_id = await ContentRepository(uow.connection).create_object(
+                    kind="file", digest="ab" * 32, size=3, storage_path="objects/movie", now_ms=now_ms
+                )
+                await downloads.begin_completion(
+                    record.attempt_id, expected_gid=record.gid, content_id=content_id, now_ms=now_ms
+                )
+                await downloads.finalize_completion(
+                    record.attempt_id, expected_gid=record.gid, now_ms=now_ms
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(complete())
+    login(client, "third", THIRD_PASSWORD)
+    attached = create(other_kind)
+    assert attached["outcome"] == "attached_completed"
+    assert attached["task"]["status"] == "completed"
+    assert len(backend.submit_calls) == 1
 
 
 def test_completed_content_attaches_to_another_user_and_same_user_is_idempotent(
@@ -432,11 +540,12 @@ def test_create_task_accepts_new_option_whitelist_without_echoing_credentials(
     detail = str(fetch_task(client, accepted_task["id"]))
     assert "alice" not in detail and "s3cret-passwd" not in detail
 
-    # aria2 提交载荷不含凭据（HTTP 走内部网关，凭据只留在来源数据里）。
+    # aria2 提交载荷保留凭据：A3 后 HTTP 直连原站，认证随 aria2 发出，不再经应用网关。
     assert backend.submit_calls
     submission = backend.submit_calls[-1][-1]
     call = submission  # Submission 数据类
-    assert call.source.options["http-user"] == "alice"  # 来源侧保留用于网关
+    assert call.source.options["http-user"] == "alice"
+    assert call.source.payload["preflighted"] is True
 
 
 # --- 回归（D1/D7）：批内同名分配用户级名称，共享 source 不保存最终名与策略 ---
@@ -650,13 +759,13 @@ def test_full_quota_user_is_blocked_by_known_size_and_keeps_read_access(
     asyncio.run(exercise())
 
 
-def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
+def test_torrent_with_idna_label_too_long_tracker_is_accepted_unchanged(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """超长 IDNA 标签的 tracker 只剔除自己一条：POST /tasks/torrent 返回 200，不出现 500。"""
+    """提交链不解析 tracker：含超长 IDNA 标签 tracker 的种子 POST /tasks/torrent 返回 200，提交字节与上传字节一致。"""
     create_admin(client)
     login(client)
-    # 保留真实 Aria2SubmissionClient：只有它会解析 tracker，FakeSubmissionBackend 不走 PublicResolver。
+    # 保留真实 Aria2SubmissionClient：它是唯一会组装 aria2.addTorrent 参数的提交后端。
     backend = client.app.state.download_commands.backend
     calls: list[dict[str, object]] = []
 
@@ -669,14 +778,12 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
         return [[item["params"][-1]["gid"]] for item in params[0]]
 
     monkeypatch.setattr(backend, "_call", fake_call)
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise AssertionError("提交链不应解析 tracker 或其他端点")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
     long_label = "a" * 64
-
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        if host.startswith(long_label):
-            raise UnicodeError("label empty or too long")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
     good = "udp://tracker.example:6969/announce"
     bad = f"udp://{long_label}.com:80/announce"
     payload = base64.b64encode(
@@ -693,9 +800,105 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_and_sanitized(
 
     assert response.status_code == 200
     assert response.json()["accepted"] is True
-    # 提交给 aria2 的种子里只剩合法 tracker：不合法的 announce 整键删除，合法项留在 announce-list。
+    # 端点原样交付：超长标签的 announce 与 announce-list 条目都保留，不做任何剔除。
     submitted = base64.b64decode(calls[0]["params"][0][0]["params"][0])
+    assert calls[0]["params"][0][0]["params"][0] == payload
     root = _Parser(submitted).parse()
-    assert b"announce" not in root
-    assert root[b"announce-list"] == [[good.encode()]]
-    assert long_label.encode() not in submitted
+    assert root[b"announce"] == bad.encode()
+    assert root[b"announce-list"] == [[good.encode(), bad.encode()]]
+    assert long_label.encode() in submitted
+
+
+# --- A3：添加前 GET 预检的风控拒绝走逐项业务失败契约 ---
+
+
+@pytest.mark.parametrize(
+    ("uri", "code", "message"),
+    [
+        (
+            "http://127.0.0.1/private",
+            "permission_denied",
+            "被风控拒绝添加的任务：目标地址不是公网地址（主地址）",
+        ),
+        (
+            "https://example.com/toolarge.bin",
+            "task_too_large",
+            "被风控拒绝添加的任务：下载超过系统单任务大小上限（主地址）",
+        ),
+    ],
+)
+def test_preflight_rejection_is_per_item_failure_without_history(
+    client: TestClient, settings: Settings, uri: str, code: str, message: str
+) -> None:
+    """预检拒绝：HTTP 200、逐项 accepted=false、无任务、无 aria2 提交、无来源/尝试/订阅行。"""
+    from sqlalchemy import func, select
+
+    from aria2deck.infrastructure.sqlite.schema import (
+        download_attempts,
+        download_sources,
+        task_subscriptions,
+    )
+
+    create_admin(client)
+    login(client)
+    backend = install_backend(client)
+    preflight = client.app.state.download_commands.preflight.client
+    assert isinstance(preflight, FakePreflightClient)
+    preflight.errors = {
+        uri: DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址")
+        if code == "permission_denied"
+        else DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限")
+    }
+
+    response = client.post("/api/v2/tasks", json={"tasks": [{"uri": uri}]})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["accepted_count"], body["rejected_count"]) == (0, 1)
+    item = body["items"][0]
+    assert item["accepted"] is False
+    assert item["task"] is None
+    assert item["error"]["code"] == code
+    assert item["error"]["message"] == message
+    assert backend.submit_calls == []
+
+    async def counts() -> tuple[int, int, int]:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as connection:
+                return (
+                    int((await connection.execute(select(func.count()).select_from(download_sources))).scalar()),
+                    int((await connection.execute(select(func.count()).select_from(download_attempts))).scalar()),
+                    int((await connection.execute(select(func.count()).select_from(task_subscriptions))).scalar()),
+                )
+        finally:
+            await database.close()
+
+    assert client.portal.call(counts) == (0, 0, 0)
+
+
+# --- A4：预览规模在构造响应前受条目上限约束 ---
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_preview_file_limit(client: TestClient, offset: int) -> None:
+    """条目数恰好上限返回完整列表；上限加一在构造响应前拒绝为 422，文案含实际限制。"""
+    from aria2deck.domain.torrents import MAX_TORRENT_FILES
+
+    create_admin(client)
+    login(client)
+    entries = MAX_TORRENT_FILES + offset
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(entries)])
+
+    response = client.post("/api/v2/tasks/torrent/preview", json={"torrent": payload})
+
+    if offset == 0:
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body["files"]) == MAX_TORRENT_FILES
+        assert body["default_selection"] == list(range(1, MAX_TORRENT_FILES + 1))
+        assert body["total_size"] == MAX_TORRENT_FILES
+        return
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_input"
+    assert response.json()["error"]["message"] == f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）"

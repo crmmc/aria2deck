@@ -245,10 +245,25 @@ describe("Sidebar（V1 侧栏与移动底栏）", () => {
 
   it("桌面侧栏底部退出登录调用登出接口", async () => {
     await renderSidebar({ user: ADMIN });
-    fireEvent.click(document.querySelector(".logout-btn")!);
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
     await waitFor(() => {
       const calls = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/logout");
       expect(calls).toHaveLength(1);
     });
+  });
+
+  it("F11 折叠与展开状态均能按名称退出登录找到按钮，激活各只登出一次", async () => {
+    const collapsed = await renderSidebar({ user: ADMIN });
+    const logoutCalls = () => mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/logout");
+    expect(document.querySelector(".nav-text")).toBeNull(); // 折叠态只剩图标，名称来自 aria-label
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+    await waitFor(() => expect(logoutCalls()).toHaveLength(1));
+    collapsed.unmount();
+
+    const expanded = await renderSidebar({ user: ADMIN, expanded: true });
+    expect(screen.getByRole("button", { name: "退出登录" })).toHaveTextContent("退出登录");
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+    await waitFor(() => expect(logoutCalls()).toHaveLength(2));
+    expanded.unmount();
   });
 });

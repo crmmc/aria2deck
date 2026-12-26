@@ -36,12 +36,13 @@ from .application.accounts.service import AccountService
 from .application.downloads.broadcast import TaskBroadcast
 from .application.downloads.cleanup import DownloadUserCleanup
 from .application.downloads.commands import DownloadCommandService
-from .application.downloads.gateway import DownloadGatewayService
+from .application.downloads.follow import TorrentFollowService
 from .application.downloads.history import HistoryService
 from .application.downloads.lifecycle import (
     POLL_INTERVAL_SECONDS as download_lifecycle_poll_default,
 )
 from .application.downloads.lifecycle import DownloadLifecycleService
+from .application.downloads.preflight import HttpPreflight
 from .application.downloads.projection import TaskProjector
 from .application.downloads.queries import DownloadQueryService
 from .application.downloads.recovery import (
@@ -188,8 +189,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     submission_backend = Aria2SubmissionClient(
         settings=lambda: settings_service.current(),
-        credentials=credentials,
-        internal_base_url=config.internal_base_url,
         download_directory=config.download_directory,
     )
     settings_service = SettingsService(
@@ -238,6 +237,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     safe_http = SafeHttpClient()
+    http_preflight = HttpPreflight(client=safe_http)
     tracker_service = TrackerService(
         uow_factory=uow_factory,
         repository_factory=tracker_repository,
@@ -246,28 +246,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         clock_ms=_clock_ms,
     )
     submission_lock = asyncio.Lock()
-    download_commands = DownloadCommandService(
-        uow_factory=uow_factory,
-        repository_factory=download_repository,
-        content_repository_factory=content_repository,
-        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
-        pack_repository_factory=pack_repository,
-        backend=submission_backend,
-        trackers=tracker_service,
-        rate_limiter=rate_limiter,
-        machine_space=content_store,
-        settings=settings_service.current,
-        clock_ms=_clock_ms,
-        planned_gid=credentials.derive_download_gid,
-        submission_lock=submission_lock,
-    )
-    download_history = HistoryService(
-        uow_factory=uow_factory,
-        repository_factory=download_repository,
-        projector=task_projector,
-        clock_ms=_clock_ms,
-        retention_days=lambda: settings_service.current().history_retention_days,
-    )
     connectivity = BackendConnectivity()
     machine_stats = MachineStatsService(content_store)
     task_broadcast = TaskBroadcast()
@@ -288,6 +266,40 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
             poll_override if poll_override is not None else download_lifecycle_poll_default
         ),
     )
+    download_commands = DownloadCommandService(
+        uow_factory=uow_factory,
+        repository_factory=download_repository,
+        content_repository_factory=content_repository,
+        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
+        pack_repository_factory=pack_repository,
+        backend=submission_backend,
+        trackers=tracker_service,
+        rate_limiter=rate_limiter,
+        machine_space=content_store,
+        settings=settings_service.current,
+        clock_ms=_clock_ms,
+        planned_gid=credentials.derive_download_gid,
+        attempt_broadcast=download_lifecycle,
+        preflight=http_preflight,
+        submission_lock=submission_lock,
+    )
+    download_follow = TorrentFollowService(
+        uow_factory=uow_factory,
+        repository_factory=download_repository,
+        commands=download_commands,
+        content_store=content_store,
+        backend=submission_backend,
+        clock_ms=_clock_ms,
+    )
+    download_lifecycle.follow = download_follow
+    download_commands.follow = download_follow
+    download_history = HistoryService(
+        uow_factory=uow_factory,
+        repository_factory=download_repository,
+        projector=task_projector,
+        clock_ms=_clock_ms,
+        retention_days=lambda: settings_service.current().history_retention_days,
+    )
     download_recovery = DownloadRecoveryService(
         uow_factory=uow_factory,
         read_factory=read_factory,
@@ -296,23 +308,13 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         trackers=tracker_service,
         clock_ms=_clock_ms,
         lifecycle=download_lifecycle,
+        follow=download_follow,
+        settings=settings_service.current,
+        preflight=http_preflight,
         quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
         submission_lock=submission_lock,
         poll_interval_seconds=(
             poll_override if poll_override is not None else download_recovery_poll_default
-        ),
-    )
-    download_gateway = DownloadGatewayService(
-        uow_factory=uow_factory,
-        repository_factory=download_repository,
-        upstream=safe_http,
-        machine_space=content_store,
-        settings=settings_service.current,
-        clock_ms=_clock_ms,
-        verify_capability=lambda attempt_id, source_index, capability: (
-            credentials.verify_download_fetch(
-                attempt_id=attempt_id, source_index=source_index, capability=capability
-            )
         ),
     )
     supervisor = WorkerSupervisor()
@@ -392,6 +394,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
         stop_writer=pack_writer_control.stop_and_wait,
         clear_writer=pack_writer_control.clear,
+        cancel_unsettled=pack_writer_control.cancel_unsettled,
         prepared_store=content_store,
         clock_ms=_clock_ms,
         lease_owner=DELETE_LEASE_OWNER,
@@ -407,6 +410,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         writer=ArchiveWriter(),
         content_store=content_store,
         writer_control=pack_writer_control,
+        settle_cancel=pack_control.settle_stopped,
         settings=settings_service.current,
         clock_ms=_clock_ms,
         events=task_broadcast,
@@ -533,8 +537,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.download_commands = download_commands
     app.state.download_history = download_history
     app.state.download_recovery = download_recovery
+    app.state.download_follow = download_follow
     app.state.download_lifecycle = download_lifecycle
-    app.state.download_gateway = download_gateway
     app.state.library_queries = library_queries
     app.state.library_commands = library_commands
     app.state.library_download = library_download

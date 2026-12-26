@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
-from sqlalchemy import delete, text
+from sqlalchemy import delete, text, update
 from sqlalchemy.exc import IntegrityError
 
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.domain.shares import ShareStatus, plan_share_download
+from aria2deck.domain.shares import ShareStatus, plan_share_download, share_status
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
 from aria2deck.infrastructure.sqlite.schema import share_links, user_files, users
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
+from .query_plan import capture, explain, full_scans, matching
 from .test_accounts_quota import HASH, create_user
 
 
@@ -371,3 +373,264 @@ async def test_page_shares_filters_status_and_paginates(database: SQLiteDatabase
     assert [record.code for record in everything] == ["p1", "p2", "p3"]
     assert beyond == []
     assert beyond_total == 3
+
+
+# ---------- F05：分享列表筛选、total 与分页下推 SQL ----------
+
+NOW_MS = 1_000
+EXPLAIN_OUTPUT = Path(__file__).resolve().parents[5] / ".tmp" / "verification" / "f05" / "explain.txt"
+
+
+async def seed_named_file(
+    database: SQLiteDatabase, owner: int, index: int, name: str
+) -> tuple[int, int]:
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        content_id = await content.create_object(
+            kind="file", digest=f"{index:064x}", size=100, storage_path=f"objects/share-{index}", now_ms=1
+        )
+        file_row = await content.add_user_file(
+            user_id=owner, content_id=content_id, display_name=name, now_ms=1
+        )
+    return content_id, file_row
+
+
+async def create_share_row(
+    database: SQLiteDatabase,
+    owner: int,
+    file_row: int,
+    code: str,
+    *,
+    revoked_at_ms: int | None = None,
+    expires_at_ms: int | None = None,
+    max_downloads: int | None = None,
+    download_count: int | None = None,
+) -> int:
+    async with SQLiteUnitOfWork(database) as uow:
+        share_id = await ShareRepository(uow.connection).create_share(
+            user_id=owner, user_file_id=file_row, code=code, password_hash=None,
+            expires_at_ms=None, max_downloads=None, now_ms=1,
+        )
+        await uow.connection.execute(
+            update(share_links)
+            .where(share_links.c.id == share_id)
+            .values(
+                revoked_at_ms=revoked_at_ms,
+                expires_at_ms=expires_at_ms,
+                max_downloads=max_downloads,
+                download_count=download_count if download_count is not None else 0,
+            )
+        )
+    return share_id
+
+
+async def test_page_shares_status_filter_matches_the_domain_function(database: SQLiteDatabase) -> None:
+    """五种状态及其优先级组合：SQL CASE 与 domain.share_status 逐条一致。"""
+    owner = await create_user(database)
+    other = await create_user(database, "other", admin=False)
+    rows: list[tuple[str, dict[str, object]]] = [
+        ("active", {}),
+        ("revoked", {"revoked_at_ms": 5}),
+        ("revoked-though-expired", {"revoked_at_ms": 5, "expires_at_ms": 10}),
+        ("revoked-though-exhausted", {"revoked_at_ms": 5, "max_downloads": 1, "download_count": 1}),
+        ("expired", {"expires_at_ms": NOW_MS}),
+        ("expired-though-exhausted", {"expires_at_ms": NOW_MS, "max_downloads": 1, "download_count": 1}),
+        ("exhausted", {"max_downloads": 1, "download_count": 1}),
+        ("not-yet-expired", {"expires_at_ms": NOW_MS + 1}),
+        ("not-yet-exhausted", {"max_downloads": 2, "download_count": 1}),
+    ]
+    codes: dict[str, int] = {}
+    for index, (code, overrides) in enumerate(rows, start=1):
+        _, file_row = await seed_named_file(database, owner, index, code)
+        codes[code] = await create_share_row(database, owner, file_row, code, **overrides)
+    # B5：任何非 active 内容都不可用，不只 pending_delete；引用行消失同样不可用。
+    for index, (code, state) in enumerate(
+        [("pending-delete", "pending_delete"), ("tombstoned", "tombstoned")], start=50
+    ):
+        content_id, file_row = await seed_named_file(database, owner, index, code)
+        codes[code] = await create_share_row(database, owner, file_row, code, revoked_at_ms=5)
+        async with SQLiteUnitOfWork(database) as uow:
+            if state == "tombstoned":
+                await uow.connection.execute(
+                    text("UPDATE content_objects SET deletion_state = 'tombstoned', tombstone_path = storage_path WHERE id = :id"),
+                    {"id": content_id},
+                )
+            else:
+                await uow.connection.execute(
+                    text("UPDATE content_objects SET deletion_state = :state WHERE id = :id"),
+                    {"state": state, "id": content_id},
+                )
+    _, orphan_file = await seed_named_file(database, owner, 60, "reference-gone")
+    codes["reference-gone"] = await create_share_row(database, owner, orphan_file, "reference-gone")
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(text("UPDATE share_links SET user_file_id = NULL WHERE code = 'reference-gone'"))
+    # 文件组：有活跃成员才可用。
+    group_source, group_file = await seed_named_file(database, owner, 70, "group-source")
+    async with SQLiteUnitOfWork(database) as uow:
+        shares = ShareRepository(uow.connection)
+        codes["group-active"] = await shares.create_group(
+            user_id=owner, user_file_ids=[group_file], code="group-active", password_hash=None,
+            expires_at_ms=None, now_ms=1,
+        )
+        codes["group-expired"] = await shares.create_group(
+            user_id=owner, user_file_ids=[group_file], code="group-expired", password_hash=None,
+            expires_at_ms=NOW_MS, now_ms=1,
+        )
+        await uow.connection.execute(text("UPDATE share_members SET user_file_id = NULL WHERE share_id = :id"), {"id": codes["group-expired"]})
+    _, foreign_file = await seed_named_file(database, other, 80, "foreign")
+    await create_share_row(database, other, foreign_file, "foreign")
+
+    async with SQLiteUnitOfWork(database) as uow:
+        shares = ShareRepository(uow.connection)
+        everything = await shares.list_shares(owner)
+        for status in ShareStatus:
+            expected = [record for record in everything if share_status(record.as_domain(), NOW_MS) is status]
+            page, total = await shares.page_shares(owner, now_ms=NOW_MS, status=status)
+            assert [record.code for record in page] == [record.code for record in expected], status
+            assert total == len(expected), status
+        page, total = await shares.page_shares(owner, now_ms=NOW_MS)
+        assert [record.code for record in page] == [record.code for record in everything]
+        assert total == len(everything) == len(codes)
+        _, foreign_total = await shares.page_shares(other, now_ms=NOW_MS, status=ShareStatus.ACTIVE)
+        assert foreign_total == 1, "owner 隔离：他人的分享不计入"
+    assert {record.code for record in everything if share_status(record.as_domain(), NOW_MS) is ShareStatus.UNAVAILABLE} == {
+        "pending-delete", "tombstoned", "reference-gone", "group-expired",
+    }
+
+
+@pytest.mark.parametrize(
+    "term",
+    ["report", " REPORT ", "%", "_", "straße", "STRASSE", "报告", "", "   ", "report pdf"],
+)
+async def test_page_shares_term_is_a_literal_casefold_substring(
+    database: SQLiteDatabase, term: str
+) -> None:
+    """关键词是字面子串加 Unicode casefold：`%`、`_` 不是通配符，空白首尾忽略，空串不过滤。"""
+    owner = await create_user(database)
+    names = ["Report.PDF", "report pdf", "100%_done", "Straße", "中文 报告", "abc"]
+    for index, name in enumerate(names, start=1):
+        _, file_row = await seed_named_file(database, owner, index, name)
+        await create_share_row(database, owner, file_row, f"s{index}")
+
+    async with SQLiteUnitOfWork(database) as uow:
+        shares = ShareRepository(uow.connection)
+        needle = term.strip().casefold()
+        expected = [record for record in await shares.list_shares(owner) if needle in record.file_name.casefold()]
+        page, total = await shares.page_shares(owner, now_ms=NOW_MS, term=term)
+    assert [record.file_name for record in page] == [record.file_name for record in expected], term
+    assert total == len(expected)
+
+
+async def test_page_shares_pushes_owner_term_status_and_paging_into_sql(
+    database: SQLiteDatabase,
+) -> None:
+    """total 与当页共用同一组 SQL 谓词；当页记录只为筛出的 id 构造关联子查询。"""
+    owner = await create_user(database)
+    _, file_row = await seed_named_file(database, owner, 1, "Report")
+    for index in range(5):
+        await create_share_row(database, owner, file_row, f"r{index}", expires_at_ms=NOW_MS + 100 + index)
+
+    async def run() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            await ShareRepository(uow.connection).page_shares(
+                owner, now_ms=NOW_MS, status=ShareStatus.ACTIVE, term="report", offset=1, limit=2
+            )
+
+    statements = await capture(database, run)
+    share_statements = matching(statements, "share_links")
+    async with database.connection() as connection:
+        shares = ShareRepository(connection)
+        page, total = await shares.page_shares(
+            owner, now_ms=NOW_MS, status=ShareStatus.ACTIVE, term="report", offset=1, limit=2
+        )
+    assert [record.code for record in page] == ["r1", "r2"]
+    assert total == 5
+    assert len(share_statements) == 3, [statement[0] for statement in share_statements]
+    count_sql, page_sql, records_sql = (statement[0] for statement in share_statements)
+    assert "count(" in count_sql.lower() and "offset" not in count_sql.lower()
+    assert "instr" in page_sql.lower() and "case" in page_sql.lower()
+    assert "limit" in page_sql.lower() and "offset" in page_sql.lower()
+    assert "member_count" in records_sql, "标量子查询只出现在当页记录查询里"
+    assert all("member_count" not in statement[0] for statement in share_statements[:2])
+
+
+async def test_page_shares_scales_to_all_expired_shares(database: SQLiteDatabase) -> None:
+    """约 8.6 万条全过期分享：total、分页边界、巨大 OFFSET 钳制与 owner 隔离都准确。"""
+    owner = await create_user(database)
+    other = await create_user(database, "other", admin=False)
+    _, owner_file = await seed_named_file(database, owner, 1, "expired")
+    _, other_file = await seed_named_file(database, other, 2, "foreign")
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text(
+                "INSERT INTO share_links (code, owner_id, user_file_id, file_name, file_size, file_kind, "
+                "content_key, download_count, expires_at_ms, created_at_ms) "
+                "WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total) "
+                "SELECT 'exp-' || v, :owner, :file, 'expired-' || v, 100, 'file', :key, 0, 1, 1 FROM seq"
+            ),
+            {"total": 86_000, "owner": owner, "file": owner_file, "key": "file:" + f"{1:064x}"},
+        )
+        await uow.connection.execute(
+            text(
+                "INSERT INTO share_links (code, owner_id, user_file_id, file_name, file_size, file_kind, "
+                "content_key, download_count, expires_at_ms, created_at_ms) "
+                "WITH RECURSIVE seq(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM seq WHERE v < :total) "
+                "SELECT 'oth-' || v, :owner, :file, 'foreign-' || v, 100, 'file', :key, 0, 1, 1 FROM seq"
+            ),
+            {"total": 500, "owner": other, "file": other_file, "key": "file:" + f"{2:064x}"},
+        )
+        shares = ShareRepository(uow.connection)
+        first, total = await shares.page_shares(owner, now_ms=NOW_MS, status=ShareStatus.EXPIRED, offset=0, limit=20)
+        tail, tail_total = await shares.page_shares(owner, now_ms=NOW_MS, status=ShareStatus.EXPIRED, offset=85_990, limit=20)
+        active, active_total = await shares.page_shares(owner, now_ms=NOW_MS, status=ShareStatus.ACTIVE)
+        foreign, foreign_total = await shares.page_shares(other, now_ms=NOW_MS, status=ShareStatus.EXPIRED, limit=10)
+        beyond, beyond_total = await shares.page_shares(owner, now_ms=NOW_MS, offset=2**63, limit=20)
+        named, named_total = await shares.page_shares(owner, now_ms=NOW_MS, term="expired-8599", limit=500)
+    assert (len(first), total) == (20, 86_000)
+    assert [record.code for record in first] == [f"exp-{index}" for index in range(1, 21)]
+    assert (len(tail), tail_total) == (10, 86_000)
+    assert tail[-1].code == "exp-86000"
+    assert (active, active_total) == ([], 0)
+    assert (len(foreign), foreign_total) == (10, 500)
+    assert (beyond, beyond_total) == ([], 86_000), "超出 int64 的 OFFSET 不得溢出，越界页返回空 items 与正确 total"
+    # 字面子串：expired-8599 本身加上 expired-85990 到 expired-85999。
+    assert named_total == 11 and all("8599" in record.file_name for record in named)
+
+
+async def test_page_shares_query_plan_explain(database: SQLiteDatabase) -> None:
+    """对真实下发的语句与参数取 EXPLAIN，计划原文写入 .tmp/verification/f05/explain.txt。"""
+    owner = await create_user(database)
+    _, file_row = await seed_named_file(database, owner, 1, "Report")
+    await create_share_row(database, owner, file_row, "s1", expires_at_ms=NOW_MS + 10)
+    async with SQLiteUnitOfWork(database) as uow:
+        await ShareRepository(uow.connection).create_group(
+            user_id=owner, user_file_ids=[file_row], code="g1", password_hash=None, expires_at_ms=None, now_ms=1
+        )
+
+    async def run() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            await ShareRepository(uow.connection).page_shares(
+                owner, now_ms=NOW_MS, status=ShareStatus.ACTIVE, term="rep", offset=0, limit=20
+            )
+
+    statements = matching(await capture(database, run), "share_links")
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+    EXPLAIN_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    EXPLAIN_OUTPUT.write_text(
+        "\n\n".join(
+            f"-- 语句 {index}\n{sql}\n-- 参数 {parameters!r}\n" + "\n".join(plan)
+            for index, ((sql, parameters), plan) in enumerate(zip(statements, plans, strict=True), start=1)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert len(statements) == 3, [statement[0] for statement in statements]
+    assert EXPLAIN_OUTPUT.read_text(encoding="utf-8").count("-- 语句") == 3
+    for plan in plans:
+        joined = "\n".join(plan)
+        assert "share_links" in joined
+        assert not [line for line in full_scans(plan) if "user_files" in line or "content_objects" in line], (
+            "可用性判定按主键回查 user_files / content_objects，不得整表扫描", plan
+        )

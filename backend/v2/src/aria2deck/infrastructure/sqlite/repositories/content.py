@@ -6,6 +6,7 @@ from sqlalchemy import (
     ColumnElement,
     Exists,
     Row,
+    Select,
     String,
     and_,
     case,
@@ -77,6 +78,21 @@ def _like_pattern(term: str) -> str:
     return f"%{escaped}%"
 
 
+def _active_pack_source(content_id: ColumnElement[int] | int) -> Select[Any]:
+    """仍占用来源内容的打包来源行：来源待清理且其任务在排队或执行。
+
+    已终态任务的待清理来源不再构成占用，否则两个 DONE 的 delete_source 任务会在清理时
+    互相阻塞（各自回滚、每轮重复）。`pack_jobs` 经主键关联，状态列表不需要匹配调度部分索引。
+    """
+    return (
+        select(pack_sources.c.id)
+        .select_from(pack_sources.join(pack_jobs, pack_jobs.c.id == pack_sources.c.pack_id))
+        .where(pack_sources.c.source_content_id == content_id)
+        .where(pack_sources.c.cleanup_status == "pending")
+        .where(pack_jobs.c.status.in_([PackStatus.PENDING, PackStatus.PACKING]))
+    )
+
+
 def _orphan_delete_blockers(exclude_attempt_id: int | None = None) -> tuple[Exists, Exists, Exists]:
     content_id = content_objects.c.id
     unconsumed_attempts = select(download_attempts.c.id).where(
@@ -87,10 +103,7 @@ def _orphan_delete_blockers(exclude_attempt_id: int | None = None) -> tuple[Exis
         unconsumed_attempts = unconsumed_attempts.where(download_attempts.c.id != exclude_attempt_id)
     return (
         select(user_files.c.id).where(user_files.c.content_id == content_id).exists(),
-        select(pack_sources.c.id).where(
-            pack_sources.c.source_content_id == content_id,
-            pack_sources.c.cleanup_status == "pending",
-        ).exists(),
+        _active_pack_source(content_id).exists(),
         unconsumed_attempts.exists(),
     )
 
@@ -159,12 +172,35 @@ class ContentRepository:
         )
 
     async def find_object_by_key(self, content_key: str) -> ContentRecord | None:
+        """只返回 ACTIVE 对象：标记删除的旧代际立即退出去重，同键新对象可以立即创建。"""
         row = (
             await self.connection.execute(
-                select(content_objects).where(content_objects.c.content_key == content_key)
+                select(content_objects.c.id)
+                .where(content_objects.c.content_key == content_key)
+                .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
             )
         ).first()
         return None if row is None else await self.get_object(int(row.id))
+
+    async def has_retired_object(self, content_key: str) -> bool:
+        """同键是否仍有旧代际行（pending_delete 或 tombstoned）。
+
+        两条查询各带精确的删除状态谓词，分别可以走 ix_content_objects_pending_delete 与
+        ix_content_objects_tombstoned；合并成 OR 或用绑定参数的 IN 都会让部分索引失效。
+        """
+        key = content_objects.c.content_key == content_key
+        for state in (ContentDeletionState.PENDING_DELETE, ContentDeletionState.TOMBSTONED):
+            row = (
+                await self.connection.execute(
+                    select(content_objects.c.id)
+                    .where(content_objects.c.deletion_state == state)
+                    .where(key)
+                    .limit(1)
+                )
+            ).first()
+            if row is not None:
+                return True
+        return False
 
     async def find_by_storage_path(self, storage_path: str) -> ContentRecord | None:
         row = (
@@ -396,6 +432,15 @@ class ContentRepository:
                     .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
                     .exists()
                 )
+                .where(
+                    # 活跃打包的输出名同样占用：与 DownloadRepository.list_occupied_display_names 同一份
+                    # 占用定义，否则改名能在压缩期间抢占输出名，完成时撞唯一约束让整次压缩作废。
+                    ~select(pack_jobs.c.id)
+                    .where(pack_jobs.c.owner_id == user_id)
+                    .where(pack_jobs.c.output_name == name)
+                    .where(pack_jobs.c.status.in_((PackStatus.PENDING, PackStatus.PACKING)))
+                    .exists()
+                )
                 .values(display_name=name)
             )
         except IntegrityError:  # pragma: no cover -- 写事务内 NOT EXISTS 已排除并发同名，兜底不可达
@@ -416,13 +461,9 @@ class ContentRepository:
         )
 
     async def has_pending_pack_sources(self, content_id: int) -> bool:
+        """是否有排队或执行中的打包任务仍以待清理来源引用该内容。"""
         row = (
-            await self.connection.execute(
-                select(pack_sources.c.id)
-                .where(pack_sources.c.source_content_id == content_id)
-                .where(pack_sources.c.cleanup_status == "pending")
-                .limit(1)
-            )
+            await self.connection.execute(_active_pack_source(content_id).limit(1))
         ).first()
         return row is not None
 

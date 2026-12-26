@@ -85,14 +85,3 @@ class CredentialManager:
 
     def derive_download_gid(self, attempt_id: int) -> str:
         return derive_planned_gid(attempt_id, pepper=self._key.decode("utf-8"))
-
-    def sign_download_fetch(self, *, attempt_id: int, source_index: int) -> str:
-        value = f"{attempt_id}:{source_index}".encode("ascii")
-        digest = hmac.new(self._key, b"download-fetch:" + value, hashlib.sha256).digest()
-        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-
-    def verify_download_fetch(
-        self, *, attempt_id: int, source_index: int, capability: str
-    ) -> bool:
-        expected = self.sign_download_fetch(attempt_id=attempt_id, source_index=source_index)
-        return hmac.compare_digest(expected.encode("ascii"), capability.encode("utf-8"))

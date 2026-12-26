@@ -99,6 +99,81 @@ async def test_token_repository_round_trip_and_missing_delete(
         assert (await connection.execute(text("SELECT COUNT(*) FROM api_tokens"))).scalar_one() == 0
 
 
+@pytest.mark.parametrize(("offset_ms", "expired"), [(-1, True), (0, True), (1, False)])
+async def test_expired_session_delete_follows_the_expiry_boundary(
+    database: SQLiteDatabase, offset_ms: int, expired: bool
+) -> None:
+    """expires_at_ms <= now_ms 视为过期：恰好到期即删，晚 1 毫秒仍保留。"""
+    user_id = await create_user(database)
+    now_ms = 10_000
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = AccountRepository(uow.connection)
+        await repository.create_session(
+            session_id="boundary",
+            user_id=user_id,
+            credential_generation=1,
+            now_ms=1,
+            expires_at_ms=now_ms + offset_ms,
+        )
+        assert await repository.count_expired_sessions(now_ms) == int(expired)
+        assert await repository.delete_expired_sessions(now_ms) == int(expired)
+    async with database.connection() as connection:
+        remaining = (await connection.execute(text("SELECT id FROM sessions"))).scalars().all()
+    assert remaining == ([] if expired else ["boundary"])
+
+
+async def test_expired_session_cleanup_keeps_revoked_rows_until_expiry(
+    database: SQLiteDatabase,
+) -> None:
+    """撤销不是删除条件：已撤销但未过期的行留到过期，重复执行零删除不报错。"""
+    user_id = await create_user(database)
+    now_ms = 10_000
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = AccountRepository(uow.connection)
+        for session_id, expires_at_ms, revoked_at_ms in (
+            ("fresh", now_ms + 60_000, None),
+            ("revoked-fresh", now_ms + 60_000, 1),
+            ("expired", now_ms - 1, None),
+            ("revoked-expired", now_ms - 1, 1),
+        ):
+            await repository.create_session(
+                session_id=session_id,
+                user_id=user_id,
+                credential_generation=1,
+                now_ms=1,
+                expires_at_ms=expires_at_ms,
+            )
+            if revoked_at_ms is not None:
+                await repository.revoke_session(session_id=session_id, now_ms=revoked_at_ms)
+        assert await repository.count_expired_sessions(now_ms) == 2
+        assert await repository.delete_expired_sessions(now_ms) == 2
+        assert await repository.count_expired_sessions(now_ms) == 0
+        assert await repository.delete_expired_sessions(now_ms) == 0
+    async with database.connection() as connection:
+        remaining = (await connection.execute(text("SELECT id FROM sessions"))).scalars().all()
+    assert sorted(remaining) == ["fresh", "revoked-fresh"]
+
+
+async def test_pending_users_page_follows_the_id_cursor(database: SQLiteDatabase) -> None:
+    """键集分页：id > after_id 按升序取 limit 条，游标到末尾返回空页。"""
+    first = await create_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = AccountRepository(uow.connection)
+        second = await repository.create_user(
+            username="second", password_hash=HASH, is_admin=False, quota_bytes=100, now_ms=2
+        )
+        third = await repository.create_user(
+            username="third", password_hash=HASH, is_admin=False, quota_bytes=100, now_ms=3
+        )
+        for user_id in (first, second, third):
+            await repository.mark_pending_delete(user_id=user_id, now_ms=4)
+
+        assert await repository.list_pending_users(after_id=0, limit=2) == [first, second]
+        assert await repository.list_pending_users(after_id=second, limit=2) == [third]
+        assert await repository.list_pending_users(after_id=third, limit=2) == []
+        assert await repository.list_pending_users(after_id=0, limit=1) == [first]
+
+
 async def test_status_round_trip_and_active_admin_counting(database: SQLiteDatabase) -> None:
     admin_id = await create_user(database)
     async with SQLiteUnitOfWork(database) as uow:
@@ -138,8 +213,6 @@ async def test_status_round_trip_and_active_admin_counting(database: SQLiteDatab
             quota_bytes=100,
             now_ms=5,
         )
-        assert await repository.count_admins() == 2
         assert await repository.count_active_admins() == 2
         await repository.mark_pending_delete(user_id=second, now_ms=6)
-        assert await repository.count_admins() == 2
         assert await repository.count_active_admins() == 1

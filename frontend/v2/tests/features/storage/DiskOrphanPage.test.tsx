@@ -379,6 +379,87 @@ describe("DiskOrphanPage 扫描三态", () => {
     }
   });
 
+  it("第 2 页输入又删除关键词不重扫且仍停在第 2 页", async () => {
+    jest.useFakeTimers();
+    try {
+      setup((url) => {
+        if (url === "/api/v2/storage/disk-orphans/queue") return snapshot();
+        if (url.includes("page=2")) {
+          return scanBody([orphan({ storage_path: PATH_B, digest: DIGEST_B })], { total: 21, page: 2 });
+        }
+        return scanBody([orphan()], { total: 21 });
+      });
+      await screen.findByRole("heading", { name: "未登记文件" });
+      fireEvent.click(screen.getByRole("button", { name: /^扫描$/ }));
+      await screen.findByTestId(`orphan-row-${PATH_A}`);
+      fireEvent.click(screen.getByLabelText("下一页"));
+      await screen.findByTestId(`orphan-row-${PATH_B}`);
+      const before = scanCalls().length;
+
+      const input = screen.getByLabelText("按存储路径过滤");
+      fireEvent.change(input, { target: { value: "bbbb" } });
+      await act(async () => {
+        jest.advanceTimersByTime(150);
+        await Promise.resolve();
+      });
+      expect(scanCalls()).toHaveLength(before);
+      expect(screen.getByLabelText("上一页")).toBeEnabled();
+
+      fireEvent.change(input, { target: { value: "" } });
+      await act(async () => {
+        jest.advanceTimersByTime(400);
+        await Promise.resolve();
+      });
+      expect(scanCalls()).toHaveLength(before);
+      expect(screen.getByTestId(`orphan-row-${PATH_B}`)).toBeInTheDocument();
+      expect(screen.getByLabelText("首页")).toBeEnabled();
+      expect(screen.getByLabelText("上一页")).toBeEnabled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("已提交关键词只差空白时保持当前页与结果且不重扫", async () => {
+    jest.useFakeTimers();
+    try {
+      setup((url) => {
+        if (url === "/api/v2/storage/disk-orphans/queue") return snapshot();
+        if (url.includes("page=2")) {
+          return scanBody([orphan({ storage_path: PATH_B, digest: DIGEST_B })], { total: 21, page: 2 });
+        }
+        return scanBody([orphan()], { total: 21 });
+      });
+      await screen.findByRole("heading", { name: "未登记文件" });
+      fireEvent.click(screen.getByRole("button", { name: /^扫描$/ }));
+      await screen.findByTestId(`orphan-row-${PATH_A}`);
+      const input = screen.getByLabelText("按存储路径过滤");
+      fireEvent.change(input, { target: { value: "bbbb" } });
+      await act(async () => {
+        jest.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(scanCalls().at(-1)).toContain("search=bbbb"));
+      fireEvent.click(screen.getByLabelText("下一页"));
+      await screen.findByTestId(`orphan-row-${PATH_B}`);
+      const before = scanCalls().length;
+
+      for (const value of [" bbbb", "bbbb  "]) {
+        fireEvent.change(input, { target: { value } });
+        await act(async () => {
+          jest.advanceTimersByTime(400);
+          await Promise.resolve();
+        });
+        expect(scanCalls()).toHaveLength(before);
+        expect(screen.getByTestId(`orphan-row-${PATH_B}`)).toBeInTheDocument();
+        expect(screen.getByLabelText("首页")).toBeEnabled();
+        expect(screen.getByLabelText("上一页")).toBeEnabled();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("未扫描时输入关键词不会触发磁盘读取直到手动扫描", async () => {
     jest.useFakeTimers();
     try {

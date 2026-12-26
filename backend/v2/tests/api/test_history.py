@@ -6,10 +6,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
-from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
+from aria2deck.domain.downloads import AttemptStatus, FollowState, SubscriptionStatus
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import (
     download_attempts,
@@ -19,8 +20,90 @@ from aria2deck.infrastructure.sqlite.schema import (
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, login
 from tests.api.test_download_writes import install_backend
-from tests.api.test_downloads import _now_ms, seed_task
+from tests.api.test_downloads import _now_ms, seed_follow, seed_task
 from tests.api.test_files import seed_directory, seed_file
+
+
+def test_follow_history_delete_single_clears_bt_link(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    source_attempt, source_task = seed_task(
+        settings, user_id=user_id, name="source",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    _bt_attempt, bt_task = seed_task(
+        settings, user_id=user_id, name="bt",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    seed_follow(
+        settings, source_attempt_id=source_attempt, user_id=user_id, bt_task_id=bt_task
+    )
+
+    response = client.request(
+        "DELETE", "/api/v2/history", json={"task_ids": [bt_task]}
+    )
+
+    assert response.json()["accepted_count"] == 1
+    source = client.get("/api/v2/history").json()["items"][0]
+    assert source["id"] == source_task
+    assert source["follow"]["state"] == "followed"
+    assert source["follow"]["bt_task_id"] is None
+
+    async def read_follow():
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                return await DownloadRepository(uow.connection).get_follow(
+                    source_attempt_id=source_attempt, user_id=user_id
+                )
+        finally:
+            await database.close()
+
+    record = asyncio.run(read_follow())
+    assert record.state is FollowState.FOLLOWED
+    assert record.bt_task_id is None
+
+
+def test_follow_history_delete_clear_all_preserves_state(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    source_attempt, _source_task = seed_task(
+        settings, user_id=user_id, name="source",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    _bt_attempt, bt_task = seed_task(
+        settings, user_id=user_id, name="bt",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    seed_follow(
+        settings, source_attempt_id=source_attempt, user_id=user_id, bt_task_id=bt_task
+    )
+
+    async def clear():
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                repository = DownloadRepository(uow.connection)
+                assert await repository.clear_history(user_id=user_id, now_ms=2) == 2
+                return await repository.get_follow(
+                    source_attempt_id=source_attempt, user_id=user_id
+                )
+        finally:
+            await database.close()
+
+    record = asyncio.run(clear())
+    assert record.state is FollowState.FOLLOWED
+    assert record.bt_task_id is None
 
 
 def test_completed_history_links_only_current_owned_files(
@@ -79,7 +162,7 @@ def test_completed_history_links_only_current_owned_files(
     assert items[history_id].keys() == {
         "id", "status", "status_label", "name", "uri", "total_bytes", "completed_bytes",
         "download_speed", "upload_speed", "reserved_bytes", "error_code", "error_message",
-        "retryable", "created_at_ms", "updated_at_ms", "finished_at_ms", "user_file_id",
+        "retryable", "created_at_ms", "updated_at_ms", "finished_at_ms", "user_file_id", "follow",
     }
     result = client.get("/api/v2/history", params={"status": "completed", "q": " OLD "})
     assert [(item["id"], item["user_file_id"]) for item in result.json()["items"]] == [(history_id, owner_file)]
@@ -147,6 +230,110 @@ def test_history_filters_paginates_and_deletes_only_terminal_tasks(
     assert client.get("/api/v2/tasks", params={"status": "active"}).json()["total"] == 1
     retry = client.post(f"/api/v2/tasks/{failed}/retry")
     assert retry.status_code == 200, retry.text
+
+
+def test_history_created_at_sort_across_pages_and_search(client: TestClient, settings: Settings) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    _, alpha = seed_task(
+        settings, user_id=user_id, name="Item A", created_at_ms=base,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, beta = seed_task(
+        settings, user_id=user_id, name="Item B", created_at_ms=base + 30,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, gamma = seed_task(
+        settings, user_id=user_id, name="Item C", created_at_ms=base + 30,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, delta = seed_task(
+        settings, user_id=user_id, name="Item D", created_at_ms=base + 20,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, other = seed_task(
+        settings, user_id=user_id, name="other", created_at_ms=base - 1,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    updated = {alpha: base + 40, beta: base + 20, gamma: base + 30, delta: base + 10}
+
+    async def write_updated() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                for task_id, timestamp in updated.items():
+                    await uow.connection.execute(
+                        update(task_subscriptions)
+                        .where(task_subscriptions.c.id == task_id)
+                        .values(updated_at_ms=timestamp)
+                    )
+        finally:
+            await database.close()
+
+    asyncio.run(write_updated())
+
+    default = client.get("/api/v2/history", params={"page_size": 2}).json()
+    assert [item["id"] for item in default["items"]] == [alpha, gamma]
+    assert default["total"] == 5
+    first = client.get(
+        "/api/v2/history", params={"sort": "created_at", "order": "desc", "page_size": 2}
+    ).json()
+    assert [item["id"] for item in first["items"]] == [gamma, beta]
+    second = client.get(
+        "/api/v2/history",
+        params={"sort": "created_at", "order": "desc", "page": 2, "page_size": 2},
+    ).json()
+    assert [item["id"] for item in second["items"]] == [delta, alpha]
+    ascending = client.get(
+        "/api/v2/history", params={"sort": "created_at", "order": "asc", "page_size": 20}
+    ).json()
+    assert [item["id"] for item in ascending["items"]] == [other, alpha, delta, beta, gamma]
+    searched = client.get(
+        "/api/v2/history",
+        params={"q": " ITEM ", "sort": "created_at", "order": "desc", "page_size": 2},
+    ).json()
+    assert [item["id"] for item in searched["items"]] == [gamma, beta]
+    assert searched["total"] == 4
+
+
+def test_history_name_size_sort_and_rejects_unknown_values(client: TestClient, settings: Settings) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    _, beta = seed_task(
+        settings, user_id=user_id, name="beta", created_at_ms=base, total_bytes=100,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, alpha = seed_task(
+        settings, user_id=user_id, name="alpha", created_at_ms=base + 1, total_bytes=300,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, gamma = seed_task(
+        settings, user_id=user_id, name="gamma", created_at_ms=base + 2, total_bytes=200,
+        subscription_status=SubscriptionStatus.COMPLETED, attempt_status=AttemptStatus.COMPLETED,
+    )
+
+    def ids(**params: str) -> list[int]:
+        response = client.get("/api/v2/history", params=params)
+        assert response.status_code == 200
+        return [item["id"] for item in response.json()["items"]]
+
+    assert ids(sort="name", order="asc") == [alpha, beta, gamma]
+    assert ids(sort="name", order="desc") == [gamma, beta, alpha]
+    assert ids(sort="size", order="asc") == [beta, gamma, alpha]
+    assert ids(sort="size", order="desc") == [alpha, gamma, beta]
+    assert client.get("/api/v2/history", params={"sort": "finished_at"}).status_code == 422
+    assert client.get("/api/v2/history", params={"order": "descending"}).status_code == 422
+    parameters = {
+        parameter["name"]: parameter
+        for parameter in client.app.openapi()["paths"]["/api/v2/history"]["get"]["parameters"]
+    }
+    assert parameters["sort"]["schema"]["default"] == "updated_at"
+    assert parameters["sort"]["schema"]["enum"] == ["created_at", "updated_at", "name", "size"]
+    assert parameters["order"]["schema"]["default"] == "desc"
 
 
 def test_history_failed_filter_includes_expired_tasks(
@@ -254,7 +441,12 @@ def test_recreating_empty_source_rebuilds_payload_and_supports_new_retry(
     new_task = recreated.json()["items"][0]
     assert new_task["accepted"] is True
     new_task_id = new_task["task"]["id"]
-    expected_payload = {"uris": [uri, mirror]}
+    expected_payload = {
+        "uris": [uri, mirror],
+        "original_uris": [uri, mirror],
+        "declared_size": None,
+        "preflighted": True,
+    }
     expected_options = {"headers": {"x-test": "one"}, "mirrors": [mirror]}
     assert backend.submit_calls[-1][0].source.payload == expected_payload
     assert backend.submit_calls[-1][0].source.options == expected_options

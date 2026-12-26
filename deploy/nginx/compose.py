@@ -12,12 +12,13 @@ import tempfile
 from pathlib import Path
 
 RPC = "ARIA2DECK_ARIA2_RPC_SECRET"
-SHARE = "ARIA2DECK_SHARE_JWT_SECRET"
 PEPPER = "ARIA2DECK_CREDENTIAL_PEPPER"
 PASSWORD = "ARIA2DECK_INITIAL_ADMIN_PASSWORD"
-KEYS = (RPC, SHARE, PEPPER)
+KEYS = (RPC, PEPPER)
+LEGACY_IGNORED = ("ARIA2DECK_SHARE_JWT_SECRET",)
 SAVED = Path("data/.deploy/credentials.env")
 PENDING = Path("data/app/.initial-admin-password")
+CONTAINER_PENDING = f"/app/backend/data/{PENDING.name}"
 DATABASE = Path("data/app/v2.db")
 ENGINE = Path("data/aria2-config")
 
@@ -68,21 +69,30 @@ def prepare(operation: str, configured: dict[str, str]) -> dict[str, str]:
     if SAVED.exists() or SAVED.is_symlink():
         for line in read_private(SAVED).splitlines():
             name, _, value = line.partition("=")
+            if name in LEGACY_IGNORED:
+                continue
             if name not in KEYS or name in saved or not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise SystemExit(f"自动配置无效，请从备份恢复 {SAVED}")
             saved[name] = value
     keys = {name: configured.get(name) or saved.get(name, "") for name in KEYS}
     missing = [name for name in KEYS if not keys[name].strip()]
-    pending = PENDING.exists() or PENDING.is_symlink()
-    installed = DATABASE.exists() or (ENGINE.exists() and any(ENGINE.iterdir()))
+    try:
+        pending = PENDING.exists() or PENDING.is_symlink()
+        database = DATABASE.exists()
+    except PermissionError:
+        # aria2-init 把 data/app 递归迁移为 1000:1000 且保持 0700，宿主 uid 非 1000 时进不去：
+        # 说明已部署过，不再自动生成密码，待交付密码改由容器内读取
+        pending = False
+        database = True
+    installed = database or (ENGINE.exists() and any(ENGINE.iterdir()))
     if missing and (operation != "up" or installed or SAVED.exists() or pending):
         raise SystemExit(
             f"缺少 {', '.join(missing)}，请恢复原环境变量、.env 或 {SAVED} 后重试"
         )
     generated = {name: secrets.token_hex(32) for name in missing}
     keys.update(generated)
-    if len(keys[SHARE]) < 32 or len(keys[PEPPER]) < 32 or keys[SHARE] == keys[PEPPER]:
-        raise SystemExit("分享密钥和凭证密钥须各至少 32 位且互不相同")
+    if len(keys[PEPPER]) < 32:
+        raise SystemExit("凭证密钥须至少 32 位")
     if len(keys[RPC]) > 4096:
         raise SystemExit("aria2 RPC 密钥长度无效")
     tls = configured.get("ARIA2DECK_TLS_ENABLED") == "true"
@@ -93,9 +103,9 @@ def prepare(operation: str, configured: dict[str, str]) -> dict[str, str]:
     password = configured.get(PASSWORD)
     if pending and password:
         raise SystemExit(f"上次自动初始密码尚未交付，请移除 {PASSWORD} 后重试")
-    if not DATABASE.exists() and password and len(password) < 16:
+    if not database and password and len(password) < 16:
         raise SystemExit("初始管理员密码至少需要 16 位")
-    automatic = pending or (not DATABASE.exists() and not password)
+    automatic = pending or (not database and not password)
     if automatic and not sys.stdout.isatty():
         raise SystemExit(f"请在交互终端启动，或首次部署前显式设置 {PASSWORD}")
     if pending and not re.fullmatch(r"[0-9a-f]{32}", read_private(PENDING)):
@@ -105,6 +115,23 @@ def prepare(operation: str, configured: dict[str, str]) -> dict[str, str]:
     if automatic and not pending:
         save_private(PENDING, secrets.token_hex(16))
     return keys
+
+
+def pending_password(command: list[str], environment: dict[str, str]) -> str:
+    # 宿主 uid 非 1000 时进不了 data/app，待交付密码只能在容器内读
+    result = subprocess.run(
+        [
+            *command, "exec", "-T", "app", ".venv/bin/python", "-c",
+            "import sys;from pathlib import Path;p=Path(sys.argv[1]);"
+            "sys.stdout.write(p.read_text(encoding='utf-8') if p.is_file() else '')",
+            CONTAINER_PENDING,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout
 
 
 def deploy(operation: str, args: list[str]) -> None:
@@ -133,11 +160,16 @@ def deploy(operation: str, args: list[str]) -> None:
         check=True,
     )
     delivery, status = result.stdout.split()
-    if PENDING.exists():
+    password = pending_password(command, environment)
+    if password:
         if delivery != "verified":
             raise SystemExit("初始密码与管理员账号不匹配，请检查原部署数据")
-        print(f"初始管理员 admin 密码：{read_private(PENDING)}", flush=True)
-        PENDING.unlink()
+        if not re.fullmatch(r"[0-9a-f]{32}", password):
+            raise SystemExit(f"初始密码文件无效，请恢复 {PENDING}")
+        print(f"初始管理员 admin 密码：{password}", flush=True)
+        subprocess.run(
+            [*command, "exec", "-T", "app", "rm", CONTAINER_PENDING], env=environment, check=True
+        )
     if status == "rejected":
         raise SystemExit("aria2 拒绝认证，请核对系统设置与引擎的 RPC 密钥")
     if status != "ok":

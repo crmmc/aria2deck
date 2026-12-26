@@ -256,11 +256,46 @@ def test_infrastructure_does_not_import_outer_layers_or_use_case_services() -> N
     assert _infrastructure_application_violations() == []
 
 
-def test_standalone_verification_starts_aria2_and_sets_internal_base_url() -> None:
-    script = (BACKEND_ROOT.parents[1] / "scripts" / "verify-v2-standalone.sh").read_text(
-        encoding="utf-8"
-    )
-    assert "aria2/start.sh" in script
-    assert "aria2.getVersion" in script
-    assert "ARIA2DECK_ARIA2_RPC_URL" in script
-    assert "ARIA2DECK_INTERNAL_BASE_URL" in script
+def test_parse_torrent_offload_boundary() -> None:
+    """种子解析只有 torrent_parsing.py 一个线程边界：application/api/infrastructure 的其他
+    模块既不得直接调用 parse_torrent(...)，也不得导入它（含 from ... import parse_torrent）。"""
+    boundary = "application/downloads/torrent_parsing.py"
+    offenders: list[str] = []
+    for root in (APPLICATION_ROOT, API_ROOT, INFRASTRUCTURE_ROOT):
+        for path in _source_files(root):
+            relative = path.relative_to(PACKAGE_ROOT).as_posix()
+            if relative == boundary:
+                continue
+            source = path.read_text(encoding="utf-8")
+            if "parse_torrent(" in source:
+                offenders.append(relative)
+                continue
+            if any(
+                module == "aria2deck.domain.torrents.parse_torrent"
+                for _, module in _imported_modules(path, source)
+            ):
+                offenders.append(relative)
+    assert offenders == [], f"同步种子解析旁路: {offenders}"
+
+
+def test_standalone_verification_uses_compose_deployment_without_internal_gateway() -> None:
+    # B2 后独立验收改为 Compose 完整部署：aria2 地址由 docker-compose.yml 配置，
+    # 脚本只负责起停与清理；A3 删除了内部文件中转，Compose 与脚本都不再有内部网关地址。
+    repo_root = BACKEND_ROOT.parents[1]
+    script = (repo_root / "scripts" / "verify-v2-standalone.sh").read_text(encoding="utf-8")
+    compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "docker compose -p" in script
+    assert "COMPOSE_PROJECT_NAME" in script
+    assert "down -v" in script
+    assert "http://aria2:6800/jsonrpc" in compose
+    assert "INTERNAL_BASE_URL" not in compose
+    assert "INTERNAL_BASE_URL" not in script
+
+
+def test_standalone_verification_host_network_overlays_base_compose_file() -> None:
+    # 回归：只传覆盖文件时 docker compose 报 "aria2" has neither an image nor a build context，
+    # 验收在 up.sh 处退出 1，trap 里的 down -v 也必须带同一组文件才能定位到项目。
+    repo_root = BACKEND_ROOT.parents[1]
+    script = (repo_root / "scripts" / "verify-v2-standalone.sh").read_text(encoding="utf-8")
+    assert "COMPOSE_FILES+=(-f docker-compose.yml -f deploy/nginx/host-network.compose.yaml)" in script
+    assert '${COMPOSE_FILES[@]+"${COMPOSE_FILES[@]}"} down -v' in script

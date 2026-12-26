@@ -232,3 +232,46 @@ describe("FilterPopover 关闭行为", () => {
     trigger.remove();
   });
 });
+
+describe("FilterPopover 初始焦点", () => {
+  it("F10 打开后焦点在浮层根节点，Tab 进入浮层内第一个控件", async () => {
+    const user = userEvent.setup();
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    render(<Harness trigger={trigger} />);
+    const dialog = screen.getByRole("dialog", { name: "筛选" });
+    expect(dialog).toHaveAttribute("tabindex", "-1");
+    expect(dialog).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "＋ 添加条件" })).toHaveFocus();
+    trigger.remove();
+  });
+
+  it("F10 筛选条件变化后焦点留在用户正在操作的控件上", async () => {
+    const user = userEvent.setup();
+    render(<Harness initial={[condition({})]} />);
+    const dialog = screen.getByRole("dialog", { name: "筛选" });
+    expect(dialog).toHaveFocus();
+    // 键盘把条件 1 的字段从「类型」换成「大小」：条件变化只重渲染，焦点留在该控件上。
+    const fieldButton = screen.getByRole("button", { name: "条件 1 字段" });
+    fieldButton.focus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("listbox", { name: "条件 1 字段" })).toHaveFocus();
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(screen.getByRole("button", { name: "条件 1 字段" })).toHaveTextContent("大小");
+    expect(fieldButton).toHaveFocus();
+    expect(dialog).not.toHaveFocus();
+  });
+
+  it("F10 焦点在根节点时关闭，焦点回到入口按钮", () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    const onClosed = jest.fn();
+    const { rerender } = render(<Harness trigger={trigger} onClosed={onClosed} />);
+    expect(screen.getByRole("dialog", { name: "筛选" })).toHaveFocus();
+    rerender(<Harness trigger={trigger} onClosed={onClosed} closing />);
+    expect(onClosed).toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
+});

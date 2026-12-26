@@ -100,6 +100,12 @@ function listCalls(): Array<[string, { method?: string; body?: string } | undefi
   return mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/shares?"));
 }
 
+/** 单条失效先走危险确认：点卡片「失效」后在确认框里再点「确定失效」。 */
+async function confirmRevoke() {
+  const dialog = await screen.findByRole("dialog", { name: "失效分享" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "确定失效" }));
+}
+
 let originalShowModal: HTMLDialogElement["showModal"] | undefined;
 let originalClose: HTMLDialogElement["close"] | undefined;
 
@@ -283,6 +289,7 @@ describe("SharesPage（V1 分享管理页）", () => {
     await screen.findByText("share-file-1.zip");
     // 失效成功后触发第 2 次聚合（悬而未决），再用一键失效触发第 3 次并落地新数据。
     fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    await confirmRevoke();
     await waitFor(() => expect(listCallCount).toBe(2));
     fireEvent.click(screen.getByRole("button", { name: "一键失效全部" }));
     await screen.findByRole("dialog", { name: "一键失效全部" });
@@ -345,6 +352,40 @@ describe("SharesPage（V1 分享管理页）", () => {
     expect(await screen.findByText("分享已删除")).toBeInTheDocument();
   });
 
+  it("F09 单条失效先弹危险确认，确认后只发一次请求", async () => {
+    let revokeCalls = 0;
+    setup((url, init) => {
+      if (init?.method === "POST" && url === "/api/v2/shares/revoke") {
+        revokeCalls += 1;
+        return batchResponse([[1, true, null]]);
+      }
+      return list([share(1)]);
+    });
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    const dialog = await screen.findByRole("dialog", { name: "失效分享" });
+    expect(dialog.textContent).toContain("确定要让这条分享链接失效吗？此操作不可恢复。");
+    expect(revokeCalls).toBe(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "确定失效" }));
+    expect(await screen.findByText("分享已失效")).toBeInTheDocument();
+    expect(revokeCalls).toBe(1);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "失效分享" })).not.toBeInTheDocument());
+  });
+
+  it("F09 单条失效确认被驳回时不发请求", async () => {
+    setup(() => list([share(1)]));
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    const dialog = await screen.findByRole("dialog", { name: "失效分享" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(
+      mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "POST"),
+    ).toBe(false);
+    expect(screen.getByRole("button", { name: "失效" })).toBeInTheDocument();
+  });
+
   it("单个删除逐项失败按 V1 反馈", async () => {
     setup((url, init) => {
       if (init?.method === "DELETE" && url === "/api/v2/shares") {
@@ -368,6 +409,7 @@ describe("SharesPage（V1 分享管理页）", () => {
     });
     await screen.findByText("share-file-1.zip");
     fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    await confirmRevoke();
     await waitFor(() => {
       const call = mockFetch.mock.calls.find(
         ([url, i]) => url === "/api/v2/shares/revoke" && i?.method === "POST",
@@ -390,6 +432,7 @@ describe("SharesPage（V1 分享管理页）", () => {
       return json(200, list([share(1)]));
     });
     fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    await confirmRevoke();
     expect(await screen.findByText("操作失败：未知错误")).toBeInTheDocument();
   });
 
@@ -477,7 +520,7 @@ describe("SharesPage（V1 分享管理页）", () => {
     expect(screen.getByLabelText("选择分享 share-file-1.zip")).not.toBeChecked();
   });
 
-  it("选中记录消失后批量删除提示请先选择", async () => {
+  it("D20 选中记录消失后重载清空选择，默认工具栏恢复且不再出现删除选中", async () => {
     setup((url, init) => {
       if (init?.method === "DELETE" && url === "/api/v2/shares/all") {
         return { revoked_count: 1 };
@@ -486,7 +529,8 @@ describe("SharesPage（V1 分享管理页）", () => {
     });
     await screen.findByText("share-file-1.zip");
     fireEvent.click(screen.getByLabelText("选择全部分享"));
-    // 一键失效后重新聚合返回空列表，但选中集合保留原 id（V1 语义）。
+    expect(document.querySelector(".bulk-count")?.textContent).toBe("已选 1 个分享");
+    // 一键失效后重新聚合返回空列表：选择随重载清空，与历史页重载行为一致。
     mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
       if (url === "/api/v2/auth/me") return json(200, ME);
       if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
@@ -499,8 +543,78 @@ describe("SharesPage（V1 分享管理页）", () => {
     await screen.findByRole("dialog", { name: "一键失效全部" });
     fireEvent.click(screen.getAllByRole("button", { name: "确定失效" }).at(-1)!);
     expect(await screen.findByText("暂无分享记录")).toBeInTheDocument();
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+    expect(document.querySelector(".toolbar-default")).not.toHaveAttribute("hidden");
+    expect(screen.queryByRole("button", { name: "删除选中" })).not.toBeInTheDocument();
+  });
+
+  it("D20 单行删除后重载清空其余选择，默认工具栏恢复", async () => {
+    let deleted = false;
+    setup((url, init) => {
+      if (init?.method === "DELETE" && url === "/api/v2/shares") {
+        deleted = true;
+        return batchResponse([[1, true, null]]);
+      }
+      return list(deleted ? [share(2)] : [share(1), share(2)]);
+    });
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-1.zip"));
+    expect(document.querySelector(".bulk-count")?.textContent).toBe("已选 1 个分享");
+
+    const firstRow = screen.getByText("share-file-2.zip").closest(".share-card-item") as HTMLElement;
+    fireEvent.click(within(screen.getByText("share-file-1.zip").closest(".share-card-item") as HTMLElement)
+      .getByRole("button", { name: "删除" }));
+    await screen.findByRole("dialog", { name: "删除分享" });
+    fireEvent.click(screen.getAllByRole("button", { name: "删除" }).at(-1)!);
+    expect(await screen.findByText("分享已删除")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("share-file-1.zip")).not.toBeInTheDocument());
+
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+    expect(document.querySelector(".toolbar-default")).not.toHaveAttribute("hidden");
+    expect(screen.queryByRole("button", { name: "删除选中" })).not.toBeInTheDocument();
+    expect(within(firstRow).getByRole("checkbox")).not.toBeChecked();
+  });
+
+  it("D20 active 筛选下选中两条再撤销一条，重载后批量删除不包含已撤销 ID", async () => {
+    let revoked = false;
+    setup((url, init) => {
+      if (init?.method === "POST" && url === "/api/v2/shares/revoke") {
+        revoked = true;
+        return batchResponse([[2, true, null]]);
+      }
+      if (init?.method === "DELETE" && url === "/api/v2/shares") {
+        return batchResponse([[1, true, null]]);
+      }
+      return list([
+        share(1),
+        share(2, revoked ? { status: "revoked" } : {}),
+      ]);
+    });
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByRole("tab", { name: /^活跃/ }));
+    fireEvent.click(screen.getByLabelText("选择全部分享"));
+    expect(document.querySelector(".bulk-count")?.textContent).toBe("已选 2 个分享");
+
+    // 撤销 share-2 后重载：它在活跃筛选下不可见，选择整体清空。
+    const secondRow = screen.getByText("share-file-2.zip").closest(".share-card-item") as HTMLElement;
+    fireEvent.click(within(secondRow).getByRole("button", { name: "失效" }));
+    await confirmRevoke();
+    expect(await screen.findByText("分享已失效")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("share-file-2.zip")).not.toBeInTheDocument());
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+    expect(screen.queryByRole("button", { name: "删除选中" })).not.toBeInTheDocument();
+
+    // 重新选择当前可见的 share-1 再批量删除：请求体只含它。
+    fireEvent.click(screen.getByLabelText("选择分享 share-file-1.zip"));
     fireEvent.click(screen.getByRole("button", { name: "删除选中" }));
-    expect(await screen.findByText("请先选择要删除的记录")).toBeInTheDocument();
+    await screen.findByRole("dialog", { name: "删除分享" });
+    fireEvent.click(screen.getAllByRole("button", { name: "删除" }).at(-1)!);
+    await waitFor(() => {
+      const call = mockFetch.mock.calls.find(
+        ([url, i]) => url === "/api/v2/shares" && i?.method === "DELETE",
+      );
+      expect(JSON.parse(call![1]!.body as string)).toEqual({ share_ids: [1] });
+    });
   });
 
   it("复制链接：无密码为纯链接，有密码走 V2 安全格式", async () => {
@@ -627,6 +741,7 @@ describe("SharesPage 操作失败与展示边界", () => {
     });
     await screen.findByText("share-file-1.zip");
     fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    await confirmRevoke();
     expect(await screen.findByText("操作失败：后端错误")).toBeInTheDocument();
   });
 
@@ -708,6 +823,7 @@ describe("SharesPage 逐项结果与竞态守卫", () => {
     });
     await screen.findByText("share-file-1.zip");
     fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    await confirmRevoke();
     expect(await screen.findByText("操作失败：分享不存在")).toBeInTheDocument();
   });
 
@@ -822,6 +938,7 @@ it("一组显示为一条记录，失效操作传组链接 ID", async () => {
   expect(screen.getAllByRole("article")).toHaveLength(1);
   expect(screen.queryByText(/下载 \d/)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "失效" }));
+  await confirmRevoke();
   await waitFor(() => expect(mockFetch).toHaveBeenCalledWith("/api/v2/shares/revoke", expect.objectContaining({
     method: "POST", body: JSON.stringify({ share_ids: [12] }),
   })));

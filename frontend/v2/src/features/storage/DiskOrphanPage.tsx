@@ -210,6 +210,7 @@ export function DiskOrphanPage() {
       // 只对已扫描过的会话生效：没扫描过的页面不该因为输入就偷偷读磁盘。
       if (!hasScannedRef.current || keywordRef.current === next) return;
       keywordRef.current = next;
+      pageRef.current = 1;
       setPage(1);
       setOrphans([]);
       void runScan(1, next);
@@ -237,12 +238,9 @@ export function DiskOrphanPage() {
   }, [queueRunning, user, loadQueue]);
 
   const handleSearchChange = (value: string) => {
+    // 页码回到第 1 页与重扫由防抖回调在关键词真的变化后完成；这里只清选择，避免旧页的选择带到新条件上。
     clear();
     setSearchKeyword(value);
-    // 页码回到第 1 页由防抖后的扫描完成；这里只清选择，避免旧页的选择带到新条件上。
-    if (!hasScannedRef.current) return;
-    pageRef.current = 1;
-    setPage(1);
   };
 
   const handleScan = () => {

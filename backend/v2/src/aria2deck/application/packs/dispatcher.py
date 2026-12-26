@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
+from ...domain.content import ContentKind, canonical_storage_path, pack_generation
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.packs import (
     PackStatus,
@@ -73,7 +74,9 @@ class PackContentStorePort(Protocol):
 
     async def remove_prepared(self, storage_path: str) -> None: ...
 
-    async def install_prepared(self, storage_path: str, digest: str) -> InstallOutcome: ...
+    async def install_prepared(
+        self, storage_path: str, digest: str, *, canonical: str | None = None
+    ) -> InstallOutcome: ...
 
     async def physical_delete(self, storage_path: str) -> None: ...
 
@@ -108,9 +111,11 @@ class PackRepositoryPort(Protocol):
 
     async def fail_job(self, pack_id: int, *, error_code: str, now_ms: int) -> bool: ...
 
-    async def content_object_exists(self, content_key: str) -> bool: ...
+    async def content_registered_at(self, storage_path: str) -> bool: ...
 
-    async def complete_job(self, pack_id: int, *, now_ms: int) -> int: ...
+    async def output_storage_path(self, digest: str, pack_id: int) -> str: ...
+
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int: ...
 
     async def list_admission_sources(
         self, *, user_id: int, user_file_ids: list[int]
@@ -134,6 +139,8 @@ class WriterControlPort(Protocol):
 
     def allows_resume(self, pack_id: int) -> bool: ...
 
+    def cancel_unsettled(self, pack_id: int) -> bool: ...
+
 
 RepositoryFactory = Callable[[UnitOfWork], PackRepositoryPort]
 QuotaRepositoryFactory = Callable[[UnitOfWork], QuotaRepositoryPort]
@@ -141,6 +148,7 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 ClockMs = Callable[[], int]
 SettingsGetter = Callable[[], SystemSettings]
 Sleep = Callable[[float], Awaitable[object]]
+SettleCancel = Callable[[int], Awaitable[None]]
 
 
 def _part_path(pack_id: int) -> str:
@@ -190,6 +198,7 @@ class PackDispatcher:
         writer: ArchiveWriterPort,
         content_store: PackContentStorePort,
         writer_control: WriterControlPort,
+        settle_cancel: SettleCancel,
         settings: SettingsGetter,
         clock_ms: ClockMs,
         events: PackEventPort,
@@ -204,6 +213,7 @@ class PackDispatcher:
         self.writer = writer
         self.content_store = content_store
         self.writer_control = writer_control
+        self.settle_cancel = settle_cancel
         self.settings = settings
         self.clock_ms = clock_ms
         self.events = events
@@ -287,12 +297,18 @@ class PackDispatcher:
         cancel_event = threading.Event()
         task = asyncio.create_task(self._run_registered_job(pack_id, runner, cancel_event))
         try:
-            self.writer_control.register(pack_id, task, cancel_event)
+            registered = self.writer_control.register(pack_id, task, cancel_event)
         except BaseException:
             # 注册失败也不得留下未等待的孤儿任务。
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             raise
+        if not registered:
+            # 取消请求早于注册：业务一行不跑，写入者立即结束，由本进程完成取消结算。
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await self._settle_requested_cancel(pack_id)
+            return
         await self._supervise(pack_id, task)
 
     async def _run_registered_job(
@@ -344,10 +360,25 @@ class PackDispatcher:
 
     async def _resume_packing_jobs(self, jobs: list[PackJobRecord]) -> None:
         for job in jobs:
-            if not self.writer_control.allows_resume(job.id):
-                # 本进程仍在停止/已请求停止：保持 packing 与单活跃槽位，不得自动重排。
+            if self.writer_control.allows_resume(job.id):
+                await self._run_job(job.id, partial(self._resume, job))
                 continue
-            await self._run_job(job.id, partial(self._resume, job))
+            if self.writer_control.cancel_unsettled(job.id):
+                # 本进程仍在停止/已请求停止：写入者还在跑时不得重排也不得结算；
+                # 写入者已结束而取消未落库（上次结算失败或刚被停止），本轮接管。
+                await self._settle_requested_cancel(job.id)
+
+    async def _settle_requested_cancel(self, pack_id: int) -> None:
+        try:
+            await self.settle_cancel(pack_id)
+        except OSError:
+            # 现场清理暂态失败：保留取消记录与活动状态，下一轮重试；其他异常上抛，
+            # 由 supervisor 退避重启并把持续故障反映到健康状态。
+            logger.warning(
+                "打包取消结算清理现场失败，保留取消请求待重试 pack_id=%s",
+                pack_id,
+                exc_info=True,
+            )
 
     async def _resume(self, job: PackJobRecord, cancel_event: threading.Event) -> None:
         """Restart recovery for a packing job left behind by a crash."""
@@ -358,9 +389,16 @@ class PackDispatcher:
             await self._requeue(job)
             return
         prepared = job.prepared
-        canonical = f"objects/file-{prepared.digest}"
+        canonical = await self._output_target(job.id, prepared.digest)
         part_state = await self._probe(prepared.path)
         if part_state is None:
+            # 崩溃前可能已经按当时的库状态装到本任务代际位：先探测它，避免重启后旧代际已
+            # finalize、按新状态重算就把该文件丢掉。
+            own_generation = canonical_storage_path(
+                ContentKind.FILE, prepared.digest, generation=pack_generation(job.id)
+            )
+            if await self._probe(own_generation) == (prepared.size, prepared.digest):
+                canonical = own_generation
             canonical_state = await self._probe(canonical)
             if canonical_state is None:
                 # part 与规范位都不在：旧登记无法证明可用，清空后重新压缩。
@@ -374,9 +412,15 @@ class PackDispatcher:
             await self._requeue(job, discard_prepared=True)
             return
         _raise_if_stopped(cancel_event)
-        await self._install_and_complete(job, cancel_event)
+        await self._install_and_complete(job, cancel_event, canonical=canonical)
 
     async def _requeue(self, job: PackJobRecord, *, discard_prepared: bool = False) -> None:
+        if job.retry_count >= MAX_TRANSIENT_RETRIES:
+            # 恢复重排与进程内失败共用同一上限：反复崩溃/重启不得让任务无限循环。
+            await self._settle_permanent_failure(
+                job, error_code=RETRY_EXHAUSTED_ERROR_CODE, error_type="recovery"
+            )
+            return
         # transient=True 时 retry_delay_ms 必有返回值。
         delay = retry_delay_ms(job.retry_count + 1, transient=True) or 0
         async with self.uow_factory() as uow:
@@ -518,18 +562,20 @@ class PackDispatcher:
         cancel_event: threading.Event,
         *,
         part_state: tuple[int, str] | None = None,
+        canonical: str | None = None,
     ) -> None:
         """校验、安装并结算一个 prepared 输出；正常执行与恢复共用同一条安装路径。
 
         `part_state` 由连续路径的读回校验直接给出：part 是本进程刚写出、位于私有目录的
         文件，两次读回之间没有外部写入者，无需再探测一次。恢复路径跨重启，必须传 None
-        让这里重新探测。
+        让这里重新探测。`canonical` 由 _resume 在探测到本任务代际位时一并传入，
+        避免按新库状态重算把已安装的文件丢掉。
         """
         _raise_if_stopped(cancel_event)
         prepared = job.prepared
         if prepared is None:
             raise DomainError(ErrorCode.INVALID_STATE, "prepared 输出缺失，不能安装")
-        canonical = f"objects/file-{prepared.digest}"
+        canonical = canonical or await self._output_target(job.id, prepared.digest)
         if part_state is None:
             part_state = await self._probe(prepared.path)
         outcome: InstallOutcome | None = None
@@ -549,13 +595,18 @@ class PackDispatcher:
                 existing = await self._probe(canonical)
                 if existing is not None and existing != (prepared.size, prepared.digest):
                     raise DomainError(ErrorCode.INVALID_STATE, "规范位内容与登记结果不一致")
-                outcome, cancelled = await self._install_shielded(prepared)
+                outcome, cancelled = await self._install_shielded(prepared, canonical)
                 if cancelled:
                     raise asyncio.CancelledError
             # 无论直接安装或 canonical 补登记，完成前都再次确认停止事件。
             _raise_if_stopped(cancel_event)
+            installed_path = outcome.storage_path if outcome is not None else canonical
             async with self.uow_factory() as uow:
-                await self.repository_factory(uow).complete_job(job.id, now_ms=self.clock_ms())
+                await self.repository_factory(uow).complete_job(
+                    job.id, now_ms=self.clock_ms(), storage_path=installed_path
+                )
+            # 竞态下 ACTIVE 已指向别处：本次新建的规范位没被登记，与失败路径同一套回收逻辑清掉。
+            await self._reclaim_canonical_if_owned(prepared, outcome)
             self._publish(job, PackStatus.DONE, step=None, step_progress=100)
         except asyncio.CancelledError:
             # 取消：回收本次新建、且回滚后仍无内容对象的 canonical。
@@ -567,14 +618,14 @@ class PackDispatcher:
             raise
 
     async def _install_shielded(
-        self, prepared: PreparedOutput
+        self, prepared: PreparedOutput, canonical: str | None = None
     ) -> tuple[InstallOutcome, bool]:
         """shield 真实安装，并返回 (安装结果, 是否在等待中收到取消)。
 
         外层取消时必须继续等到真实 rename 结束，否则会丢掉 created 归属信息。
         """
         installing = asyncio.create_task(
-            self.content_store.install_prepared(prepared.path, prepared.digest)
+            self.content_store.install_prepared(prepared.path, prepared.digest, canonical=canonical)
         )
         cancelled = False
         while not installing.done():
@@ -595,8 +646,8 @@ class PackDispatcher:
             return
         try:
             async with self.uow_factory() as uow:
-                registered = await self.repository_factory(uow).content_object_exists(
-                    f"file:{prepared.digest}"
+                registered = await self.repository_factory(uow).content_registered_at(
+                    outcome.storage_path
                 )
             if registered:
                 return
@@ -608,6 +659,11 @@ class PackDispatcher:
                 outcome.storage_path,
                 exc_info=True,
             )
+
+    async def _output_target(self, pack_id: int, digest: str) -> str:
+        """由仓储决定本任务产物的安装目标（复用 ACTIVE 路径或本任务代际位）。"""
+        async with self.uow_factory() as uow:
+            return await self.repository_factory(uow).output_storage_path(digest, pack_id)
 
     async def _probe(self, storage_path: str) -> tuple[int, str] | None:
         """返回 (size, digest)；只有真实不存在返回 None，目录/符号链接等错误如实上抛。"""
@@ -647,19 +703,35 @@ class PackDispatcher:
                     exc_info=True,
                 )
                 return
-            await self._requeue(job)
+            # part 已删：已登记的 prepared 随之失效，同事务清空，否则下一轮恢复会因
+            # 「part 与规范位都缺失」再排一次，一次真实失败消耗两次 retry_count。
+            await self._requeue(job, discard_prepared=job.prepared is not None)
             return
-        error_code = _failure_error_code(error, job.retry_count)
+        await self._settle_permanent_failure(
+            job,
+            error_code=_failure_error_code(error, job.retry_count),
+            error_type=type(error).__name__,
+        )
+
+    async def _settle_permanent_failure(
+        self, job: PackJobRecord, *, error_code: str, error_type: str
+    ) -> None:
+        """永久失败结算：清 part，再在同一 UoW 内重读、释放预留并落 failed。
+
+        进程内失败与恢复重排耗尽共用这一入口。重读时状态已不是 packing 就什么都不做，
+        所以重复恢复、与取消竞态都只结算一次。
+        """
+        pack_id = job.id
         logger.warning(
             "打包任务失败 pack_id=%s error_type=%s error_code=%s retry_count=%s",
             pack_id,
-            type(error).__name__,
+            error_type,
             error_code,
             job.retry_count,
         )
         try:
             # 仍在 packing 时先清现场；删除失败不得提交 FAILED，否则物理清理再无入口。
-            await self.content_store.remove_prepared(part)
+            await self.content_store.remove_prepared(_part_path(pack_id))
         except OSError:
             logger.warning(
                 "打包失败后的现场清理失败，保留 packing 待恢复重试 pack_id=%s",
@@ -683,5 +755,8 @@ class PackDispatcher:
             failed = await self.repository_factory(uow).fail_job(
                 pack_id, error_code=error_code, now_ms=self.clock_ms()
             )
-        if failed:
-            self._publish(fresh, PackStatus.FAILED, step=None, step_progress=0)
+            if not failed:
+                # 预留释放与终态同事务：没落到终态就一起回滚，与取消结算口径一致，
+                # 否则账目已释放而任务仍是 packing，后续结算会再释放一次。
+                raise DomainError(ErrorCode.INVALID_STATE, "打包任务已变化，失败未落库")
+        self._publish(fresh, PackStatus.FAILED, step=None, step_progress=0)

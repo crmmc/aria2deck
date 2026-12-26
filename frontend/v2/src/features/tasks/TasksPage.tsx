@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useSearchParams } from "react-router-dom";
 
 import { ApiRequestError } from "@/shared/api/client";
 import type { TaskResponse, TorrentPreviewResponse } from "@/shared/api/types";
@@ -19,6 +20,7 @@ import { requestModalClose } from "@/shared/ui/modalClose";
 
 import {
   cancelTasks,
+  confirmTaskSelection,
   createTasks,
   fetchTasksAll,
   previewTorrent,
@@ -29,6 +31,7 @@ import {
   isCurrentVisibleStatus,
   isInFlightStatus,
   mergeTaskSnapshot,
+  recordWsFrameVersion,
   searchTasks,
   sortTasks,
   type LegacySortKey,
@@ -39,6 +42,7 @@ import { BatchAddTasksDialog, type BatchFeedback } from "./components/BatchAddTa
 import { TaskToolbar } from "./components/TaskToolbar";
 import { TaskList } from "./components/TaskList";
 import { TorrentCreateWizard } from "./components/TorrentCreateWizard";
+import { TaskSelectionDialog } from "./components/TaskSelectionDialog";
 
 function upsertTaskById(tasks: TaskResponse[], task: TaskResponse): TaskResponse[] {
   const existingIndex = tasks.findIndex((item) => item.id === task.id);
@@ -65,7 +69,9 @@ const NO_BATCH_FAILURES: { uri: string; reason: string }[] = [];
 
 export function TasksPage() {
   const { showToast, showConfirm } = useToast();
+  const [searchParams] = useSearchParams();
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
+  const [hasLoadedTasks, setHasLoadedTasks] = useState(false);
   const [uri, setUri] = useState("");
   const [error, setError] = useState<string | null>(null);
   const copyUri = useClipboard();
@@ -84,17 +90,27 @@ export function TasksPage() {
   const visibleIds = useMemo(() => filteredTasks.map((t) => t.id), [filteredTasks]);
   const {
     selected: selectedTasks,
+    setSelected: setSelectedTasks,
     toggle: toggleTaskSelection,
     setItemSelected,
     clear: clearSelection,
     toggleAll,
     isAllSelected,
   } = useSelection<number>(visibleIds);
+  // 终态帧与权威快照移出任务后同步修剪选择集；无变化时返回原 Set，避免 WS 进度帧多余渲染。
+  useEffect(() => {
+    setSelectedTasks((prev) => {
+      const taskIds = new Set(tasks.map((task) => task.id));
+      const next = new Set([...prev].filter((id) => taskIds.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [tasks, setSelectedTasks]);
   const [showBatchAddModal, setShowBatchAddModal] = useState(false);
   const [isBatchAdding, setIsBatchAdding] = useState(false);
   const [cancelFailures, setCancelFailures] = useState<BatchFailure[]>([]);
   const [batchUris, setBatchUris] = useState("");
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback | null>(null);
+  const [selectionTask, setSelectionTask] = useState<TaskResponse | null>(null);
   const [torrentWizard, setTorrentWizard] = useState<{
     torrentBase64: string;
     preview: TorrentPreviewResponse;
@@ -137,20 +153,45 @@ export function TasksPage() {
   }
   const deletedTaskIds = deletedTaskIdsRef.current;
   const tasksRef = useRef<TaskResponse[]>([]);
+  const wsVersionsRef = useRef<Map<number, number> | null>(null);
+  if (wsVersionsRef.current === null) {
+    wsVersionsRef.current = new Map();
+  }
+  const wsVersions = wsVersionsRef.current;
+  const tasksRequestIdRef = useRef(0);
 
   useEffect(() => {
     tasksRef.current = tasks;
   }, [tasks]);
 
+  // 卸载后递增序号，在途的列表响应一律作废。
+  useEffect(() => () => {
+    tasksRequestIdRef.current += 1;
+  }, []);
+
+  // 初始加载、提交后刷新与连接后的权威重读统一走这里：只有最新一次请求可以写状态，
+  // 被更新请求超过或已卸载的响应返回 false，不写状态也不报错。
+  const refreshTasks = useCallback(async () => {
+    const requestId = ++tasksRequestIdRef.current;
+    const isStale = () => requestId !== tasksRequestIdRef.current;
+    let currentTasks: TaskResponse[];
+    try {
+      currentTasks = await fetchTasksAll();
+    } catch (err) {
+      if (isStale()) return false;
+      throw err;
+    }
+    if (isStale()) return false;
+    setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds, wsVersions));
+    setHasLoadedTasks(true);
+    return true;
+  }, [deletedTaskIds, wsVersions]);
+
   useEffect(() => {
-    fetchTasksAll()
-      .then((currentTasks) => {
-        setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
-      })
-      .catch((err) => {
-        showToast("加载任务失败: " + (err as Error).message, "error");
-      });
-  }, [showToast, deletedTaskIds]);
+    refreshTasks().catch((err: unknown) => {
+      showToast("加载任务失败: " + (err as Error).message, "error");
+    });
+  }, [refreshTasks, showToast]);
 
   const handleTaskUpdate = useCallback((newTask: TaskResponse) => {
     const taskId = newTask.id;
@@ -172,6 +213,7 @@ export function TasksPage() {
     }
 
     const isVisibleStatus = isCurrentVisibleStatus(newTask.status);
+    recordWsFrameVersion(wsVersions, newTask);
 
     setTasks((prev) => {
       const idx = prev.findIndex((task) => task.id === taskId);
@@ -188,24 +230,18 @@ export function TasksPage() {
       next[idx] = newTask;
       return next;
     });
-  }, [deletedTaskIds, showToast]);
+  }, [deletedTaskIds, showToast, wsVersions]);
 
-  const refreshTasks = useCallback(async () => {
-    const currentTasks = await fetchTasksAll();
-    setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
-  }, [deletedTaskIds]);
-
-  // C28：断线补偿轮询由 V2 hook 内置（5s/隐藏态同频）；页面只提供权威重读。
+  // C28：断线补偿轮询由 V2 hook 内置（5s/隐藏态同频）；页面只提供权威重读，被丢弃的响应返回 false 让补偿继续。
   const pollFallback = useCallback(async () => {
     try {
-      await refreshTasks();
-      return true;
+      return await refreshTasks();
     } catch {
       return false;
     }
   }, [refreshTasks]);
 
-  const { connected } = useTaskWebSocket(
+  useTaskWebSocket(
     useCallback(
       (frame) => {
         if (frame.type === "task_update") handleTaskUpdate(frame.task);
@@ -215,19 +251,6 @@ export function TasksPage() {
     { pollFallback },
   );
 
-  useEffect(() => {
-    if (!connected) return;
-    // 连上即权威重读一次（对齐 归档参考 onConnected 语义）。
-    fetchTasksAll()
-      .then((currentTasks) => {
-        setTasks((prev) => mergeTaskSnapshot(prev, currentTasks, deletedTaskIds));
-      })
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : "未知错误";
-        showToast(`同步任务状态失败: ${message}`, "warning");
-      });
-  }, [connected, showToast, deletedTaskIds]);
-
   const refreshAfterSubmit = useCallback(async () => {
     try {
       await refreshTasks();
@@ -235,6 +258,29 @@ export function TasksPage() {
       showToast("任务已提交，但列表刷新失败，请手动刷新", "warning");
     }
   }, [refreshTasks, showToast]);
+
+  const handleConfirmSelection = useCallback(async (indexes: number[], trigger: Element) => {
+    if (selectionTask === null) return;
+    await confirmTaskSelection(selectionTask.id, indexes);
+    // 提交成功与取消、Escape 同一条反向退出：动画完成后 onClose 才卸载弹窗。
+    requestModalClose(trigger);
+    await refreshAfterSubmit();
+  }, [selectionTask, refreshAfterSubmit]);
+
+  const rawTargetTask = searchParams.get("task");
+  const targetTaskId = rawTargetTask !== null && /^[1-9]\d*$/.test(rawTargetTask)
+    ? Number(rawTargetTask)
+    : null;
+  const targetTask = targetTaskId === null
+    ? undefined
+    : tasks.find((task) => task.id === targetTaskId);
+  // 依赖写稳定标量：WS 帧逐帧换新任务对象，不能让它们重新拉回滚动。
+  const targetTaskVisible = targetTaskId !== null && filteredTasks.some((task) => task.id === targetTaskId);
+
+  useEffect(() => {
+    if (targetTaskId === null || !targetTaskVisible) return;
+    document.getElementById(`task-${targetTaskId}`)?.scrollIntoView?.({ block: "center" });
+  }, [targetTaskId, targetTaskVisible]);
 
   const createTask = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -555,9 +601,12 @@ export function TasksPage() {
     <>
       <div
         className="glass-frame full-height animate-in"
-        aria-hidden={torrentWizard ? "true" : undefined}
+        aria-hidden={torrentWizard || selectionTask ? "true" : undefined}
       >
         <PageHeader title="任务" description="管理您的下载" />
+        {targetTaskId !== null && hasLoadedTasks && targetTask === undefined && (
+          <div className="card muted" role="status">BT 任务已结束</div>
+        )}
 
         <StatsWidget />
 
@@ -600,6 +649,8 @@ export function TasksPage() {
             onCancel={cancelTask}
             onCopyUri={copyUri}
             onRetry={handleRetryTask}
+            onOpenSelection={setSelectionTask}
+            focusedTaskId={targetTaskId}
           />
         </section>
       </div>
@@ -627,6 +678,14 @@ export function TasksPage() {
             document.body,
           )
         : null}
+      {selectionTask && (
+        <TaskSelectionDialog
+          key={selectionTask.id}
+          task={selectionTask}
+          onClose={() => setSelectionTask(null)}
+          onConfirmed={handleConfirmSelection}
+        />
+      )}
       <BatchFailureDialog failures={cancelFailures} onClose={() => setCancelFailures([])} />
     </>
   );

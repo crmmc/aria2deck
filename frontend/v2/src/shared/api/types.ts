@@ -41,8 +41,35 @@ export type TaskStatus =
 
 export type HistoryStatus = TaskStatus;
 
+export type TaskFollowState =
+  | "creating"
+  | "followed"
+  | "following"
+  | "pending_selection"
+  | "applying_selection"
+  | "not_torrent"
+  | "deliver_only"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface TaskFollow {
+  state: TaskFollowState;
+  info_hash: string | null;
+  bt_task_id: number | null;
+  source_task_id: number | null;
+  source_uri: string | null;
+}
+
+export interface DownloadPreferences {
+  auto_follow_bt: boolean;
+  select_files_before_follow: boolean;
+  keep_follow_source_torrent: boolean;
+}
+
 export interface TaskFileResponse {
   name: string;
+  index: number;
   total_bytes: number;
   completed_bytes: number;
   selected: boolean;
@@ -70,6 +97,7 @@ export interface TaskResponse {
   created_at_ms: number;
   updated_at_ms: number;
   finished_at_ms: number | null;
+  follow?: TaskFollow | null;
 }
 
 export interface TaskListResponse {
@@ -77,6 +105,7 @@ export interface TaskListResponse {
   total: number;
   page: number;
   page_size: number;
+  next_cursor: string | null;
 }
 
 export interface HistoryItemResponse extends Omit<
@@ -85,7 +114,7 @@ export interface HistoryItemResponse extends Omit<
   user_file_id: number | null;
 }
 
-export interface HistoryListResponse extends Omit<TaskListResponse, "items"> {
+export interface HistoryListResponse extends Omit<TaskListResponse, "items" | "next_cursor"> {
   items: HistoryItemResponse[];
 }
 

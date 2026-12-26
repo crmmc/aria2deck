@@ -8,7 +8,7 @@ from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBea
 from ..application.accounts.models import Principal
 from ..application.accounts.service import AccountService
 from ..application.downloads.commands import DownloadCommandService
-from ..application.downloads.gateway import DownloadGatewayService
+from ..application.downloads.follow import TorrentFollowService
 from ..application.downloads.history import HistoryService
 from ..application.downloads.queries import DownloadQueryService
 from ..application.library.commands import LibraryCommandService
@@ -54,12 +54,12 @@ def download_commands(request: Request) -> DownloadCommandService:
     return cast(DownloadCommandService, request.app.state.download_commands)
 
 
+def download_follow(request: Request) -> TorrentFollowService:
+    return cast(TorrentFollowService, request.app.state.download_follow)
+
+
 def download_history(request: Request) -> HistoryService:
     return cast(HistoryService, request.app.state.download_history)
-
-
-def download_gateway(request: Request) -> DownloadGatewayService:
-    return cast(DownloadGatewayService, request.app.state.download_gateway)
 
 
 def library_queries(request: Request) -> LibraryQueryService:
@@ -148,19 +148,27 @@ async def optional_principal(
     service: AccountService = Depends(account_service),
     limiter: RateLimiter = Depends(rate_limiter),
 ) -> Principal | None:
+    ip = client_ip(request)
     authorization = request.headers.get("Authorization")
     if authorization is not None:
         scheme, separator, value = authorization.partition(" ")
         if scheme.casefold() != "bearer" or not separator or not value.strip():
+            limiter.check_auth_failure(ip)
             raise DomainError(ErrorCode.UNAUTHENTICATED, "认证凭证无效")
-        # 无效凭证只能在查库之前按 IP 挡住：认证查询不该为伪造的凭证开写事务。
-        limiter.check_public(client_ip(request))
-        principal = await service.authenticate_api_token(value.strip())
+        try:
+            # 有效凭证只消耗用户额度；无效凭证识别后按来源 IP 计入认证失败桶（认证查询只读，不开写事务）。
+            principal = await service.authenticate_api_token(value.strip())
+        except DomainError:
+            limiter.check_auth_failure(ip)
+            raise
         return _limit_authenticated(principal, limiter)
     raw_session_id = request.cookies.get(SESSION_COOKIE)
     if raw_session_id is not None:
-        limiter.check_public(client_ip(request))
-        principal = await service.authenticate_session(raw_session_id)
+        try:
+            principal = await service.authenticate_session(raw_session_id)
+        except DomainError:
+            limiter.check_auth_failure(ip)
+            raise
         return _limit_authenticated(principal, limiter)
     return None
 

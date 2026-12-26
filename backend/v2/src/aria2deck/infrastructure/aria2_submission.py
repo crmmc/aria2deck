@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import ipaddress
 import json
 import logging
 import time
@@ -19,18 +17,11 @@ from ..application.downloads.models import (
     ObservedFile,
     Submission,
 )
-from ..domain.downloads import FETCH_CAPABILITY_HEADER, submission_pause_options
+from ..domain.downloads import submission_pause_options
 from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
-from ..domain.torrents import rebuild_torrent_peer_payload, torrent_peer_candidates
-from .http import PublicResolver, require_public_address, validate_public_url
-from .security import CredentialManager
 
 logger = logging.getLogger(__name__)
-
-# 单个主机名的解析上限。提交侧的 tracker/webseed/node 列表里常混着已死的域名，
-# 解析必须短线止损：一个死域名不能让整批磁力提交卡到 submission_timeout。
-_HOST_RESOLVE_TIMEOUT_SECONDS = 3.0
 
 
 def _uncertain(message: str = "aria2 提交结果无法确认") -> DomainError:
@@ -63,201 +54,16 @@ class _RpcRejected(Exception):
         return self.code == 1 and "unauthorized" in (self.message or "").lower()
 
 
-async def _require_public_host(host: str, port: int, resolver: PublicResolver) -> None:
-    normalized = host.rstrip(".").lower()
-    if (
-        not host
-        or not normalized
-        or any(not label for label in normalized.split("."))
-        or host != host.strip()
-        or any(ord(character) < 33 or ord(character) == 127 for character in host)
-        or any(character in host for character in "\\/?#@[]")
-        or normalized == "localhost"
-        or normalized.endswith(".localhost")
-    ):
-        raise DomainError(ErrorCode.PERMISSION_DENIED, "目标主机无效")
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        if ":" in host:
-            raise DomainError(ErrorCode.PERMISSION_DENIED, "目标主机无效") from None
-        try:
-            await asyncio.wait_for(
-                resolver.resolve(host, port), timeout=_HOST_RESOLVE_TIMEOUT_SECONDS
-            )
-        except DomainError:
-            raise
-        except TimeoutError:
-            raise DomainError(ErrorCode.UPSTREAM_FAILURE, "目标域名解析超时") from None
-        except (OSError, UnicodeError):
-            # 超长 IDNA 标签让 getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
-            raise DomainError(ErrorCode.UPSTREAM_FAILURE, "目标域名无法解析") from None
-    else:
-        require_public_address(host)
-
-
-async def _resolves_to_public_host(host: str, port: int, resolver: PublicResolver) -> bool:
-    """提交侧口径：主机不可用（私网，或解析失败/超时）一律只剔除该条目，不向上抛错。
-
-    tracker/webseed/node 只是可选的对端提示，死域名必须只丢自己一条：
-    让它冒泡成 upstream_failure 会把整批提交连活域名一起打死。
-    """
-    try:
-        await _require_public_host(host, port, resolver)
-    except DomainError as error:
-        if error.code is not ErrorCode.PERMISSION_DENIED:
-            # 只记主机名，不记完整 URI（可能含 passkey 等私有参数）。
-            logger.debug("跳过无法解析的下载对端主机 %s（%s）", host, error.code)
-        return False
-    return True
-
-
-def _is_http_url(value: str) -> bool:
-    try:
-        return urlsplit(value).scheme in {"http", "https"}
-    except ValueError:
-        return False
-
-
-async def _valid_tracker(tracker: str, resolver: PublicResolver) -> bool:
-    try:
-        # bt-tracker 使用逗号分隔多个端点；候选项含逗号时必须拒绝，不能校验一部分却转发整串。
-        if "," in tracker:
-            return False
-        parsed = urlsplit(tracker)
-        host = parsed.hostname
-        if parsed.scheme in {"http", "https"}:
-            if host is None:
-                return False
-            validate_public_url(tracker)
-            port = parsed.port if parsed.port is not None else (
-                443 if parsed.scheme == "https" else 80
-            )
-        elif parsed.scheme == "udp":
-            udp_port = parsed.port
-            if (
-                not host
-                or udp_port is None
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.fragment
-            ):
-                return False
-            port = udp_port
-        else:
-            return False
-        if not 1 <= port <= 65535:
-            return False
-        return await _resolves_to_public_host(host, port, resolver)
-    except ValueError:
-        return False
-    except DomainError:
-        # validate_public_url 只抛 PERMISSION_DENIED（协议/userinfo/fragment/localhost）。
-        return False
-
-
-def _peer_verdict(peer: str, verdict: bool | BaseException) -> bool:
-    """gather(return_exceptions=True) 的逐条判定：DomainError 按剔除该条目处理，程序错误原样上抛。"""
-    if not isinstance(verdict, BaseException):
-        return verdict
-    if not isinstance(verdict, DomainError):
-        raise verdict
-    # 只记主机名，不记完整 URI（可能含 passkey 等私有参数）。
-    logger.warning(
-        "剔除解析异常的下载对端主机 %s error_type=%s",
-        urlsplit(peer).hostname or peer,
-        type(verdict).__name__,
-    )
-    return False
-
-
-async def _filter_trackers(
-    trackers: tuple[str, ...], resolver: PublicResolver
-) -> tuple[str, ...]:
-    """并发校验并按首次出现顺序去重：N 个死域名的总耗时 ≈ 单次解析超时，不是 N 倍。"""
-    unique = tuple(dict.fromkeys(trackers))
-    verdicts = await asyncio.gather(
-        *(_valid_tracker(tracker, resolver) for tracker in unique),
-        return_exceptions=True,
-    )
-    return tuple(
-        tracker
-        for tracker, verdict in zip(unique, verdicts, strict=True)
-        if _peer_verdict(tracker, verdict)
-    )
-
-
-async def _filter_webseeds(
-    webseeds: tuple[str, ...], resolver: PublicResolver
-) -> tuple[str, ...]:
-    """webseed 只允许 HTTP(S)，其余校验复用 _valid_tracker 的完整 SSRF 判定链。"""
-    eligible = tuple(webseed for webseed in dict.fromkeys(webseeds) if _is_http_url(webseed))
-    verdicts = await asyncio.gather(
-        *(_valid_tracker(webseed, resolver) for webseed in eligible),
-        return_exceptions=True,
-    )
-    return tuple(
-        webseed
-        for webseed, verdict in zip(eligible, verdicts, strict=True)
-        if _peer_verdict(webseed, verdict)
-    )
-
-
-async def _valid_node(host: str, port: int, resolver: PublicResolver) -> bool:
-    if not 1 <= port <= 65535:
-        return False
-    return await _resolves_to_public_host(host, port, resolver)
-
-
-async def _filter_nodes(
-    nodes: tuple[tuple[str, int], ...], resolver: PublicResolver
-) -> tuple[tuple[str, int], ...]:
-    unique = tuple(dict.fromkeys(nodes))
-    verdicts = await asyncio.gather(
-        *(_valid_node(host, port, resolver) for host, port in unique),
-        return_exceptions=True,
-    )
-    return tuple(
-        node
-        for node, verdict in zip(unique, verdicts, strict=True)
-        if _peer_verdict(node[0], verdict)
-    )
-
-
-async def _sanitize_torrent(payload: str, resolver: PublicResolver) -> str:
-    trackers, webseeds, nodes = torrent_peer_candidates(payload)
-    valid_trackers, valid_webseeds, valid_nodes = await asyncio.gather(
-        _filter_trackers(trackers, resolver),
-        _filter_webseeds(webseeds, resolver),
-        _filter_nodes(nodes, resolver),
-        return_exceptions=True,
-    )
-    if (
-        isinstance(valid_trackers, BaseException)
-        or isinstance(valid_webseeds, BaseException)
-        or isinstance(valid_nodes, BaseException)
-    ):
-        # 三路 filter 都已逐条兜底，再穿出只能是程序错误：fail closed，不伪装成空列表提交。
-        raise DomainError(ErrorCode.UPSTREAM_FAILURE, "种子下载源校验失败")
-    return rebuild_torrent_peer_payload(
-        payload, trackers=valid_trackers, webseeds=valid_webseeds, nodes=valid_nodes
-    )
-
-
 class Aria2SubmissionClient:
     def __init__(
         self,
         *,
         settings: Callable[[], SystemSettings],
-        credentials: CredentialManager,
-        internal_base_url: str,
         download_directory: Path,
         timeout_seconds: float = 10.0,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
     ) -> None:
         self.settings = settings
-        self.credentials = credentials
-        self.internal_base_url = internal_base_url.rstrip("/")
         self.download_directory = download_directory
         # aria2 的 `files[].path` 是 `dir + "/" + 名字`，dir 由平台设为 `{下载根}/{attempt_id}`；
         # 统一成 posix 分隔符后按此前缀裁出清单用的相对路径（Windows 下两侧都可能带反斜杠）。
@@ -369,9 +175,6 @@ class Aria2SubmissionClient:
             raise _uncertain("aria2 响应缺少结果")
         return payload["result"]
 
-    def _internal_uri(self, *, attempt_id: int, source_index: int) -> str:
-        return f"{self.internal_base_url}/api/v2/internal/fetch/{attempt_id}/{source_index}"
-
     def _call_spec(self, submission: Submission, trackers: tuple[str, ...]) -> dict[str, object]:
         source = submission.source
         options: dict[str, object] = dict(submission_pause_options(source.kind))
@@ -389,25 +192,30 @@ class Aria2SubmissionClient:
             options["bt-remove-unselected-file"] = "true"
         params: list[object]
         if source.kind == "http":
+            if source.payload.get("preflighted") is not True:
+                # 旧载荷的地址未经预检：直连会把违规来源交给 aria2，拒绝提交让其回到预检路径。
+                raise DomainError(ErrorCode.INVALID_STATE, "HTTP 下载来源未经预检")
             raw_uris = source.payload.get("uris")
             if not isinstance(raw_uris, list) or not raw_uris or not all(
                 isinstance(uri, str) for uri in raw_uris
             ):
                 raise DomainError(ErrorCode.INVALID_STATE, "HTTP 下载来源数据无效")
-            uris = [
-                self._internal_uri(attempt_id=submission.attempt_id, source_index=index)
-                for index in range(len(raw_uris))
-            ]
+            # 预检后的最终 URL 直接交给 aria2：连接、Range、重试与写盘由 aria2 管理，
+            # 用户请求头与认证随直连发往原站（跨源重定向不再由应用逐跳清头，已接受的风险）。
+            params = [list(raw_uris), options]
+            options["follow-metalink"] = "false"
+            options["follow-torrent"] = "false"
             options["out"] = source.display_name
+            raw_headers = source.options.get("headers", {})
+            if isinstance(raw_headers, dict) and raw_headers:
+                options["header"] = [f"{name}: {value}" for name, value in raw_headers.items()]
+            for key in ("http-user", "http-passwd"):
+                if isinstance(source.options.get(key), str):
+                    options[key] = source.options[key]
             if isinstance(source.options.get("max-connection-per-server"), int):
                 options["max-connection-per-server"] = str(
                     source.options["max-connection-per-server"]
                 )
-            capability = self.credentials.sign_download_fetch(
-                attempt_id=submission.attempt_id, source_index=0
-            )
-            options["header"] = [f"{FETCH_CAPABILITY_HEADER}: {capability}"]
-            params = [uris, options]
             method = "aria2.addUri"
         elif source.kind == "magnet":
             uri = source.payload.get("uri")
@@ -445,31 +253,9 @@ class Aria2SubmissionClient:
         if not submissions:
             return []
         settings = self.settings()
-        resolver = PublicResolver()
-        try:
-            has_bittorrent = any(
-                submission.source.kind in {"magnet", "torrent"}
-                for submission in submissions
-            )
-            valid_trackers = (
-                await _filter_trackers(trackers, resolver) if has_bittorrent else ()
-            )
-            calls: list[dict[str, object]] = []
-            for submission in submissions:
-                if submission.source.kind == "torrent":
-                    torrent = submission.source.payload.get("torrent")
-                    if isinstance(torrent, str):
-                        cleaned = await _sanitize_torrent(torrent, resolver)
-                        submission = dataclasses_replace(
-                            submission,
-                            source=dataclasses_replace(
-                                submission.source,
-                                payload={**submission.source.payload, "torrent": cleaned},
-                            ),
-                        )
-                calls.append(self._call_spec(submission, valid_trackers))
-        finally:
-            await resolver.close()
+        # tracker、webseed 与 DHT node 由 aria2 自行连接：种子字节与管理员 Tracker 原样交付，
+        # 应用不做 DNS 预解析、公网过滤或端点重建（可信 aria2 数据面决策）。
+        calls = [self._call_spec(submission, trackers) for submission in submissions]
         try:
             result = await self._call(settings, "system.multicall", [calls], authenticate=False)
         except _RpcRejected:
@@ -639,7 +425,7 @@ class Aria2SubmissionClient:
             raise self._unavailable()
         prefix = f"{self._download_prefix}{attempt_id}/"
         files: list[ObservedFile] = []
-        for item in raw_files:
+        for position, item in enumerate(raw_files, start=1):
             if not isinstance(item, dict):
                 raise self._unavailable()
             raw_path = item.get("path", "")
@@ -650,6 +436,9 @@ class Aria2SubmissionClient:
                 raise self._unavailable()
             total_bytes = self._number(item.get("length", "0"))
             completed_bytes = self._number(item.get("completedLength", "0"))
+            index = self._number(item.get("index", position))
+            if index < 1:
+                raise self._unavailable()
             # dir 是平台设的，路径不在本次尝试目录下只可能是 aria2 报告异常或任务串了：
             # 不猜、不转换，整条剔除（清单宁缺勿错，缺文件会在入库校验时暴露）。
             normalized = raw_path.replace("\\", "/")
@@ -669,6 +458,7 @@ class Aria2SubmissionClient:
                     completed_bytes=completed_bytes,
                     selected=selected in {"true", True},
                     relpath=relpath,
+                    index=index,
                 )
             )
         following_value = result.get("following")
@@ -677,11 +467,12 @@ class Aria2SubmissionClient:
             following = (following_value,) if following_value else ()
         else:
             following = self._gids(following_value)
+        total_length = self._number(result.get("totalLength", "0"))
         return DownloadObservation(
             gid=gid,
             observed_at_ms=self.clock_ms(),
             status=status,
-            total_length=self._number(result.get("totalLength", "0")),
+            total_length=None if total_length == 0 else total_length,
             completed_length=self._number(result.get("completedLength", "0")),
             download_speed=self._number(result.get("downloadSpeed", "0")),
             upload_speed=self._number(result.get("uploadSpeed", "0")),
@@ -743,6 +534,10 @@ class Aria2SubmissionClient:
             return None
         return self._parse_snapshot(result, gid, attempt_id)
 
+    async def change_option(self, *, gid: str, options: dict[str, str]) -> None:
+        if await self._lifecycle_call("aria2.changeOption", [gid, options]) != "OK":
+            raise self._unavailable()
+
     async def unpause(self, *, gid: str) -> None:
         if await self._lifecycle_call("aria2.unpause", [gid]) != gid:
             raise self._unavailable()
@@ -755,34 +550,42 @@ class Aria2SubmissionClient:
             raise self._unavailable()
 
     @staticmethod
-    def _live_gid(item: object) -> str:
-        """枚举在跑 GID 只认 gid 本身：文件路径必须绑定 attempt 才有相对路径，这里不解析文件。"""
+    def _live_entry(item: object) -> tuple[str, tuple[str, ...]]:
+        """枚举只保留 gid 与 following 父关系，不解析需要 attempt 上下文的文件路径。"""
         if not isinstance(item, dict) or not isinstance(item.get("gid"), str):
             raise Aria2SubmissionClient._unavailable()
-        return str(item["gid"])
+        following_value = item.get("following")
+        following: tuple[str, ...]
+        if isinstance(following_value, str):
+            following = (following_value,) if following_value else ()
+        else:
+            following = Aria2SubmissionClient._gids(following_value)
+        return str(item["gid"]), following
 
-    async def list_live_gids(self) -> list[str]:
-        """列出 aria2 正在跑/待跑的 GID。
-
-        只读 gid 一个字段：完整观测需要 attempt 上下文（目录前缀），枚举场景没有。
-        """
+    async def list_live_gids(self) -> list[tuple[str, tuple[str, ...]]]:
+        """列出 aria2 正在跑/待跑的 GID 及其 following 父 GID。"""
         active = await self._lifecycle_call("aria2.tellActive", [])
         if not isinstance(active, list):
             raise self._unavailable()
-        gids = [self._live_gid(item) for item in active if isinstance(item, dict)]
-        if len(gids) != len(active):
+        entries = [self._live_entry(item) for item in active if isinstance(item, dict)]
+        if len(entries) != len(active):
             raise self._unavailable()
         offset = 0
         while True:
             waiting = await self._lifecycle_call("aria2.tellWaiting", [offset, 1000])
             if not isinstance(waiting, list):
                 raise self._unavailable()
-            parsed = [self._live_gid(item) for item in waiting if isinstance(item, dict)]
+            parsed = [self._live_entry(item) for item in waiting if isinstance(item, dict)]
             if len(parsed) != len(waiting):
                 raise self._unavailable()
-            gids.extend(parsed)
+            entries.extend(parsed)
             if len(waiting) < 1000:
-                return list(dict.fromkeys(gids))
+                relationships: dict[str, tuple[str, ...]] = {}
+                for gid, following in entries:
+                    relationships[gid] = tuple(
+                        dict.fromkeys((*relationships.get(gid, ()), *following))
+                    )
+                return list(relationships.items())
             offset += len(waiting)
 
     async def listen(self, on_gid: Callable[[str], Awaitable[None]]) -> None:

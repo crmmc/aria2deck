@@ -16,6 +16,8 @@ export async function fetchHistory(
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
+    sort: "created_at",
+    order: "desc",
   });
   if (status !== null) params.set("status", status);
   const trimmed = search.trim();

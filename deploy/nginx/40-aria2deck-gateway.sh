@@ -17,7 +17,7 @@ case "${enabled}" in
             exit 1
         fi
         if [ ! -r /etc/nginx/tls/cert.pem ] || [ ! -r /etc/nginx/tls/key.pem ]; then
-            echo "TLS 证书或私钥不可读，请检查 ARIA2DECK_TLS_CERT_FILE 和 ARIA2DECK_TLS_KEY_FILE" >&2
+            echo "TLS 证书或私钥不可读，请检查 ARIA2DECK_TLS_CERT_FILE 和 ARIA2DECK_TLS_KEY_FILE；网关以 UID/GID 1000 运行，私钥需 chown 1000:1000" >&2
             exit 1
         fi
         key_mode="$(stat -c '%a' /etc/nginx/tls/key.pem)"
@@ -99,8 +99,9 @@ if [ ! -d "${content_dir}" ]; then
     echo "ARIA2DECK_DOWNLOAD_DIR 指向的内容目录不存在" >&2
     exit 1
 fi
-if ! su -s /bin/sh nginx -c 'test -r "$1" && test -x "$1"' sh "${content_dir}"; then
-    echo "ARIA2DECK_DOWNLOAD_DIR 必须允许 Nginx 用户读取和进入" >&2
+# 入口脚本与 Nginx worker 同 UID，直接以当前用户检查读写权限
+if [ ! -r "${content_dir}" ] || [ ! -x "${content_dir}" ]; then
+    echo "ARIA2DECK_DOWNLOAD_DIR 必须允许 UID/GID 1000 读取和进入" >&2
     exit 1
 fi
 
@@ -112,5 +113,11 @@ mv "${temporary}" /etc/nginx/aria2deck/download-locations.conf
 nginx -t
 if [ -d /var/log/monitoring/nginx ]; then
     chmod 0700 /var/log/monitoring/nginx
-    syslogd -S -s 10000 -b 3 -O /var/log/monitoring/nginx/current
+    # 监控日志每 5 分钟按大小轮转（10 MiB、保留 3 份）；状态文件放在可写的 /tmp
+    (
+        while :; do
+            /usr/sbin/logrotate -s /tmp/logrotate.status /etc/logrotate.d/monitoring.conf || true
+            sleep 300
+        done
+    ) &
 fi

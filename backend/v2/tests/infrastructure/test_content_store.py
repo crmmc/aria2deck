@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from aria2deck.application.downloads.models import ContentPreparation, ManifestEntry
+from aria2deck.application.packs.models import InstallOutcome
 from aria2deck.domain.content import (
     ContentEntryIdentity,
     ContentKind,
@@ -735,6 +736,8 @@ def test_parse_canonical_path_accepts_canonical_names_without_touching_disk(
         "/objects/file-" + "a" * 64,
         "objects\\file-" + "a" * 64,
         "objects/file-" + "a" * 64 + "\x00",
+        "objects/file-" + "a" * 64 + "-g12",
+        "objects/file-" + "a" * 64 + "-a12/child",
         "file-" + "a" * 64,
         "",
     ],
@@ -744,6 +747,109 @@ def test_parse_canonical_path_rejects_anything_else(tmp_path: Path, storage_path
     with pytest.raises(DomainError) as caught:
         store.parse_canonical_path(storage_path)
     assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize(
+    ("storage_path", "expected"),
+    [
+        ("objects/file-" + "a" * 64 + "-a12", (ContentKind.FILE, "a" * 64)),
+        (
+            "objects/directory-" + "0123456789abcdef" * 4 + "-p3",
+            (ContentKind.DIRECTORY, "0123456789abcdef" * 4),
+        ),
+    ],
+)
+def test_parse_canonical_path_accepts_generation_names(
+    tmp_path: Path, storage_path: str, expected: tuple[ContentKind, str]
+) -> None:
+    """代际后缀不影响身份：解析仍得到 (kind, digest)，与无代际路径同一口径。"""
+    store = DownloadContentStore(tmp_path / "absent")
+    assert store.parse_canonical_path(storage_path) == expected
+
+
+async def test_list_canonical_entries_recognizes_generation_names(tmp_path: Path) -> None:
+    payload = b"hello"
+    digest = hashlib.sha256(payload).hexdigest()
+    objects = tmp_path / "objects"
+    objects.mkdir(parents=True)
+    (objects / f"file-{digest}").write_bytes(payload)
+    (objects / f"file-{digest}-a12").write_bytes(payload)
+    (objects / f"file-{digest}-g12").write_bytes(payload)  # 未知代际前缀：不规范
+    store = DownloadContentStore(tmp_path)
+
+    entries, unrecognized = await store.list_canonical_entries()
+
+    assert unrecognized == 1
+    assert sorted(entry.storage_path for entry in entries) == [
+        f"objects/file-{digest}",
+        f"objects/file-{digest}-a12",
+    ]
+    generation_entry = next(e for e in entries if e.storage_path.endswith("-a12"))
+    assert (generation_entry.kind, generation_entry.digest, generation_entry.size) == (
+        ContentKind.FILE,
+        digest,
+        len(payload),
+    )
+
+
+async def test_stat_and_verify_canonical_accept_generation_paths(tmp_path: Path) -> None:
+    payload = b"hello"
+    digest = hashlib.sha256(payload).hexdigest()
+    objects = tmp_path / "objects"
+    objects.mkdir(parents=True)
+    (objects / f"file-{digest}-p3").write_bytes(payload)
+    identity = [
+        ContentEntryIdentity("child.bin", ContentKind.FILE, 5, hashlib.sha256(b"child").hexdigest())
+    ]
+    directory_digest = directory_content_digest(identity)
+    directory = objects / f"directory-{directory_digest}-a5"
+    directory.mkdir()
+    (directory / "child.bin").write_bytes(b"child")
+    (objects / f"file-{'f' * 64}-p3").write_bytes(b"other")
+    store = DownloadContentStore(tmp_path)
+
+    measured = await store.stat_canonical(f"objects/file-{digest}-p3")
+    verified, entries = await store.verify_canonical(f"objects/file-{digest}-p3")
+    measured_directory, directory_entries = await store.verify_canonical(
+        f"objects/directory-{directory_digest}-a5"
+    )
+
+    assert (measured.kind, measured.digest, measured.size) == (ContentKind.FILE, digest, len(payload))
+    assert verified == measured
+    assert entries == []
+    assert (measured_directory.kind, measured_directory.digest, measured_directory.size) == (
+        ContentKind.DIRECTORY,
+        directory_digest,
+        5,
+    )
+    assert directory_entries == identity
+    # 代际位上的字节仍按文件名里的摘要校验：不符照旧拒绝。
+    with pytest.raises(DomainError) as caught:
+        await store.verify_canonical(f"objects/file-{'f' * 64}-p3")
+    assert caught.value.code is ErrorCode.INVALID_STATE
+
+
+async def test_install_prepared_installs_into_the_requested_generation_canonical(
+    tmp_path: Path,
+) -> None:
+    """调用方指定代际规范位时装到那里，不碰可能仍被旧代际占用的无代际规范位。"""
+    payload = b"archive"
+    digest = hashlib.sha256(payload).hexdigest()
+    part = tmp_path / "packs" / "prepared-1.part"
+    part.parent.mkdir(parents=True)
+    part.write_bytes(payload)
+    canonical = f"objects/file-{digest}-p1"
+    store = DownloadContentStore(tmp_path)
+
+    created = await store.install_prepared("packs/prepared-1.part", digest, canonical=canonical)
+
+    assert created == InstallOutcome(canonical, True)
+    assert (tmp_path / canonical).read_bytes() == payload
+    assert not (tmp_path / "objects" / f"file-{digest}").exists()
+    part.write_bytes(payload)
+    reused = await store.install_prepared("packs/prepared-1.part", digest, canonical=canonical)
+    assert reused == InstallOutcome(canonical, False)
+    assert not part.exists()
 
 
 async def test_list_canonical_entries_counts_unrecognized_and_measures_sizes(

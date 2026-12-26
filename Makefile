@@ -34,10 +34,14 @@ build:
 	cp -R $(FRONTEND_DIR)/dist/* $(STATIC_DIR)/
 	@echo "Build complete."
 
-# Run backend with standard logs (compatibility target)
+# Backend development mode (standard logs)
+# Debug mode: file downloads need the Compose Nginx gateway; direct 8001 serves UI and API only
+
 run:
-	@echo "Starting backend with standard logs..."
-	cd $(BACKEND_DIR) && uv run uvicorn aria2deck.main:app --host 0.0.0.0 --port 8001 --reload --log-level info --no-access-log
+	@echo "Starting backend in development mode (standard logs)..."
+	@echo "开发模式（ARIA2DECK_DEBUG=true）：不含文件下载验收"
+	@echo "文件下载请通过 Compose 的 Nginx 入口：make docker-up"
+	cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn aria2deck.main:app --host 0.0.0.0 --port 8001 --reload --log-level info --no-access-log
 
 # Frontend development mode
 # Use this when developing UI pages/components
@@ -50,7 +54,7 @@ dev-front:
 	cd $(FRONTEND_DIR) && $(BUN) run dev
 
 # Backend development mode (verbose logs)
-# Difference from `run`: ARIA2DECK_DEBUG=true and uvicorn --log-level debug
+# Difference from `run`: uvicorn --log-level debug
 
 dev-back:
 	@echo "Starting V2 backend dev mode with verbose logs..."
@@ -110,7 +114,7 @@ security:
 mutation:
 	cd $(BACKEND_DIR) && uv run python -m tools.mutation.runner
 
-# 在不含 V1 的临时目录重新安装、测试、构建并启动 V2
+# 在临时目录重建 V2，并以 Compose 完整部署验收（含经 Nginx 真实下载非空文件）；需要 Docker
 verify-v2-standalone:
 	bash scripts/verify-v2-standalone.sh
 

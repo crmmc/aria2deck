@@ -184,14 +184,14 @@ class WebSocketTaskService:
         host: str | None = None,
         forwarded_proto: str | None = None,
     ) -> None:
-        try:
-            self.limiter.check_public(ip)
-        except DomainError:
-            # check_public 只抛 RATE_LIMITED；握手在查库之前就按 IP 挡住。
-            await socket.close(WS_TOO_MANY_CONNECTIONS)
-            return
+        # 有效会话只受连接数与用户额度约束；无效会话按来源 IP 计入认证失败桶，超限与无效用不同关闭码区分。
         principal = await self._authenticate(session_id)
         if principal is None:
+            try:
+                self.limiter.check_auth_failure(ip)
+            except DomainError:
+                await socket.close(WS_TOO_MANY_CONNECTIONS)
+                return
             await socket.close(WS_UNAUTHENTICATED)
             return
         if not origin_allowed(

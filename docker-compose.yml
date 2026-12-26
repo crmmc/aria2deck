@@ -5,12 +5,16 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
+        chown -R 1000:1000 /app/backend/data /etc/nginx/aria2deck /var/log/monitoring/nginx
         chown 1000:1000 /app/backend/downloads /var/log/monitoring/aria2
         chmod 0755 /app/backend/downloads
         chmod 0700 /var/log/monitoring/aria2
     volumes:
+      - ./data/app:/app/backend/data
       - ./data/downloads:/app/backend/downloads
       - ./data/logs/aria2:/var/log/monitoring/aria2
+      - ./data/logs/nginx:/var/log/monitoring/nginx
+      - gateway-config:/etc/nginx/aria2deck
     tmpfs:
       - /config
       - /downloads
@@ -45,9 +49,19 @@ services:
         max-size: 1m
 
   gateway:
-    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    build:
+      context: .
+      dockerfile: deploy/nginx/Dockerfile
     container_name: aria2deck-gateway
     restart: unless-stopped
+    depends_on:
+      aria2-init:
+        condition: service_completed_successfully
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     environment:
       NGINX_ENVSUBST_FILTER: "^ARIA2DECK_"
       ARIA2DECK_TLS_ENABLED: "${ARIA2DECK_TLS_ENABLED:-false}"
@@ -68,6 +82,7 @@ services:
       - ./deploy/nginx/40-aria2deck-gateway.sh:/docker-entrypoint.d/40-aria2deck-gateway.sh:ro
       - ./data/downloads:/app/backend/downloads:ro
       - ./data/logs/nginx:/var/log/monitoring/nginx
+      - ./deploy/nginx/logrotate.conf:/etc/logrotate.d/monitoring.conf:ro
       - gateway-config:/etc/nginx/aria2deck
       - type: bind
         source: ${ARIA2DECK_TLS_CERT_FILE:-./deploy/nginx/tls/disabled.pem}
@@ -112,12 +127,13 @@ services:
       - gateway
     network_mode: service:gateway
     pid: service:gateway
+    user: "1000:1000"
+    cap_drop:
+      - ALL
     environment:
       - ARIA2DECK_ARIA2_RPC_URL=http://aria2:6800/jsonrpc
       - "ARIA2DECK_ARIA2_RPC_SECRET=${ARIA2DECK_ARIA2_RPC_SECRET:?ARIA2DECK_ARIA2_RPC_SECRET is required}"
-      - "ARIA2DECK_SHARE_JWT_SECRET=${ARIA2DECK_SHARE_JWT_SECRET:?ARIA2DECK_SHARE_JWT_SECRET is required}"
       - "ARIA2DECK_CREDENTIAL_PEPPER=${ARIA2DECK_CREDENTIAL_PEPPER:?ARIA2DECK_CREDENTIAL_PEPPER is required}"
-      - ARIA2DECK_INTERNAL_BASE_URL=http://gateway:8001
       - ARIA2DECK_NGINX_LOCATIONS_FILE=/etc/nginx/aria2deck/download-locations.conf
       - ARIA2DECK_HOST=0.0.0.0
       - "ARIA2DECK_INITIAL_ADMIN_PASSWORD=${ARIA2DECK_INITIAL_ADMIN_PASSWORD:-}"

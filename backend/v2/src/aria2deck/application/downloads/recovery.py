@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, replace
+from typing import Protocol, cast
 
 from ...domain.downloads import LIVE_ATTEMPT_STATUSES
 from ...domain.errors import DomainError, ErrorCode
+from ...domain.settings import SystemSettings
 from ..ports import UnitOfWork
 from .commands import SubmissionBackend, TrackerProvider
 from .lifecycle import DownloadLifecycleService
 from .models import AttemptRecord, Submission
+from .preflight import HttpPreflight, http_payload_uris, payload_json
+
+logger = logging.getLogger(__name__)
 
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 Sleep = Callable[[float], Awaitable[None]]
@@ -27,8 +32,20 @@ class RecoveryReport:
     failed: int = 0
 
 
+class FollowRecovery(Protocol):
+    async def recover_incomplete(self) -> None: ...
+
+    async def expire_pending(self, now_ms: int) -> None: ...
+
+
 class RecoveryRepository(Protocol):
     async def list_recovery_submissions(self) -> list[Submission]: ...
+
+    async def list_submitted_http(self) -> list[Submission]: ...
+
+    async def rewrite_http_payload(self, source_id: int, payload_json: str) -> None: ...
+
+    async def mark_planned(self, attempt_id: int) -> None: ...
 
     async def list_uncertain_stops(self) -> list[str]: ...
 
@@ -73,6 +90,9 @@ class DownloadRecoveryService:
         trackers: TrackerProvider,
         clock_ms: Callable[[], int],
         lifecycle: DownloadLifecycleService | None = None,
+        follow: FollowRecovery | None = None,
+        settings: Callable[[], SystemSettings],
+        preflight: HttpPreflight,
         quota_repository_factory: QuotaRepositoryFactory | None = None,
         submission_lock: asyncio.Lock | None = None,
         submission_timeout_ms: int = 60_000,
@@ -86,6 +106,9 @@ class DownloadRecoveryService:
         self.trackers = trackers
         self.clock_ms = clock_ms
         self.lifecycle = lifecycle
+        self.follow = follow
+        self.settings = settings
+        self.preflight = preflight
         self.quota_repository_factory = quota_repository_factory
         self.submission_lock = submission_lock or asyncio.Lock()
         self.submission_timeout_ms = submission_timeout_ms
@@ -114,6 +137,33 @@ class DownloadRecoveryService:
             await self.lifecycle.broadcast_attempt(submission.attempt_id)
         return True
 
+    async def _preflight_legacy_http(
+        self, submission: Submission
+    ) -> tuple[Submission, str | None]:
+        """升级前登记的 HTTP 来源在提交前预检并改写载荷；返回 (候选, 失败错误码)。
+
+        写入键保持旧键（attempt 复合外键要求与 source 行一致），不改 resource_key。
+        """
+        source = submission.source
+        if source.kind != "http" or source.payload.get("preflighted") is True:
+            return submission, None
+        try:
+            uris = http_payload_uris(source.payload)
+            original = source.payload.get("original_uris")
+            result = await self.preflight.payload(
+                uris=uris,
+                options=source.options,
+                max_bytes=self.settings().max_task_size,
+                original_uris=cast(list[str], original) if isinstance(original, list) else uris,
+            )
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).rewrite_http_payload(
+                    source.id, payload_json(result.as_payload())
+                )
+        except DomainError as error:
+            return submission, error.code.value
+        return replace(submission, source=replace(source, payload=result.as_payload())), None
+
     async def recover_pending(self) -> RecoveryReport:
         async with self.submission_lock:
             # 候选只读预判：没有待办就不开写事务；候选读取与外部提交仍全部在共享锁内。
@@ -127,6 +177,13 @@ class DownloadRecoveryService:
             for submission in submissions:
                 try:
                     if not await self.backend.confirm(gid=submission.gid):
+                        # aria2 已有同 gid 的候选不预检：对已在下载的任务预检会白白消耗一次
+                        # 上游请求，一次性签名 URL 会被消耗。
+                        submission, failure = await self._preflight_legacy_http(submission)
+                        if failure is not None:
+                            if await self._fail_submission(submission, failure):
+                                failed += 1
+                            continue
                         replies = await self.backend.submit_many(
                             [submission], trackers=await self.trackers.current()
                         )
@@ -167,7 +224,31 @@ class DownloadRecoveryService:
             stopped += 1
         return RecoveryReport(recovered, uncertain, stopped, failed)
 
+    async def _requeue_legacy_submitted(self) -> None:
+        """升级前已提交到 aria2 的 HTTP 任务指向已删除的内部 fetch 端点：停止后回到 planned。
+
+        同 gid 重提由 aria2 默认 continue 续传，不丢已下载进度。stop 失败（aria2 不可达）时
+        保持 submitted，用户手动重试会走预检路径。
+        """
+        async with self.read_factory() as read:
+            candidates = await self.repository_factory(read).list_submitted_http()
+        for submission in candidates:
+            if submission.source.payload.get("preflighted") is True:
+                continue
+            try:
+                await self.backend.stop(gid=submission.gid)
+            except DomainError as error:
+                logger.warning(
+                    "升级前 HTTP 任务停止失败，保持已提交状态 attempt_id=%s error_code=%s",
+                    submission.attempt_id,
+                    error.code.value,
+                )
+                continue
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).mark_planned(submission.attempt_id)
+
     async def recover(self) -> RecoveryReport:
+        await self._requeue_legacy_submitted()
         report = await self.recover_pending()
         candidates_complete = report.uncertain == 0
         if self.lifecycle is not None:
@@ -175,6 +256,9 @@ class DownloadRecoveryService:
                 candidates_complete = False
             if await self.lifecycle.reconcile_live() is False:
                 candidates_complete = False
+        if self.follow is not None:
+            await self.follow.recover_incomplete()
+            await self.follow.expire_pending(self.clock_ms())
         if self.quota_repository_factory is not None:
             async with self.uow_factory() as uow:
                 user_ids = await self.repository_factory(uow).list_quota_user_ids()
@@ -194,4 +278,7 @@ class DownloadRecoveryService:
     async def run_worker(self) -> None:
         while True:
             await self.recover_pending()
+            if self.follow is not None:
+                await self.follow.recover_incomplete()
+                await self.follow.expire_pending(self.clock_ms())
             await self.sleep(self.poll_interval_seconds)

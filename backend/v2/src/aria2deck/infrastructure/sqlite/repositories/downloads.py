@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
@@ -8,12 +9,15 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row, RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement, Join, Select
 
 from ....application.downloads.models import (
     AttemptRecord,
     CancellationResult,
     DownloadRecord,
+    FollowLink,
+    FollowRecord,
     HistoryExpiration,
     ManifestEntry,
     SourceRecord,
@@ -29,7 +33,11 @@ from ....domain.downloads import (
     SYSTEM_PAUSE_CODES,
     TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
+    DownloadPreferences,
+    FollowState,
     SubscriptionStatus,
+    TaskCursor,
+    allocate_download_display_name,
     effective_task_status,
     plan_cancellation,
     reconciled_total_length,
@@ -38,13 +46,17 @@ from ....domain.downloads import (
     transition_subscription,
 )
 from ....domain.errors import DomainError, ErrorCode
+from ....domain.packs import PackStatus
 from ....domain.quota import PhysicalDownload, available_machine_bytes
 from ..schema import (
     attempt_manifests,
     content_objects,
     download_attempts,
+    download_preferences,
     download_sources,
+    pack_jobs,
     task_subscriptions,
+    torrent_follows,
     user_files,
     users,
 )
@@ -196,6 +208,20 @@ class DownloadRepository:
         if result.rowcount != 1:
             raise DomainError(ErrorCode.INVALID_STATE, "下载来源已变化，请重试")
 
+    async def rewrite_http_payload(self, source_id: int, payload_json: str) -> None:
+        """升级前的 HTTP 来源在预检后改写载荷（最终 URI、original_uris、preflighted、declared_size）。
+
+        不改 resource_key：attempt 通过复合外键引用 source 行，两表换键没有合法的中间态。
+        """
+        result = await self.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == source_id)
+            .where(download_sources.c.kind == "http")
+            .values(payload_json=payload_json)
+        )
+        if result.rowcount != 1:
+            raise DomainError(ErrorCode.INVALID_STATE, "下载来源已变化，请重试")
+
     def _attempt(self, row: Row[Any]) -> AttemptRecord:
         record = row._mapping
         return AttemptRecord(
@@ -267,12 +293,14 @@ class DownloadRepository:
             raise DomainError(ErrorCode.NOT_FOUND, "下载尝试不存在")
         return self._attempt(row)
 
-    async def find_live_attempt(self, resource_key: str) -> AttemptRecord | None:
+    async def find_live_attempt(self, resource_keys: Sequence[str]) -> AttemptRecord | None:
+        """按键序列（新键 + 升级前旧键）找 live attempt；两代键同时命中时取最早的一条。"""
         row = (
             await self.connection.execute(
                 select(download_attempts)
-                .where(download_attempts.c.resource_key == resource_key)
+                .where(download_attempts.c.resource_key.in_(tuple(resource_keys)))
                 .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+                .order_by(download_attempts.c.id)
             )
         ).first()
         return None if row is None else self._attempt(row)
@@ -333,6 +361,111 @@ class DownloadRepository:
         ).scalar_one_or_none()
         return None if value is None else int(value)
 
+    async def retarget_pending_selection(
+        self,
+        *,
+        attempt_id: int,
+        source_id: int,
+        new_key: str,
+        selected_json: str,
+    ) -> None:
+        await self.connection.exec_driver_sql("PRAGMA defer_foreign_keys = ON")
+        attempt_update = await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .values(resource_key=new_key, error_code=None)
+        )
+        if attempt_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择任务已变化")
+        source_update = await self.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == source_id)
+            .values(
+                resource_key=new_key,
+                selected_file_indexes_json=selected_json,
+            )
+        )
+        if source_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择来源已变化")
+
+    async def attach_pending_selection(
+        self,
+        *,
+        attempt_id: int,
+        source_id: int,
+        target_source_id: int,
+        new_key: str,
+        selected_json: str,
+        payload_json: str,
+        options_json: str,
+        display_name: str,
+        display_uri: str | None,
+    ) -> None:
+        """待选择 attempt 挂接到已占住 new_key 的 source 行，不改写该行下的历史 attempt。
+
+        download_sources.resource_key 全局唯一，同选择集曾创建过的任务（attempt 已终态，
+        或 completed 内容已进删除链）永久占着该键，改键必然撞约束；挂接让 attempt 直接指向
+        既有 source 行，复合外键立即满足，不需要 defer_foreign_keys。既有 source 行的载荷
+        刷成本次待选择来源的值，重试与元数据生命周期按最近一次请求走。
+        """
+        attempt_update = await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .where(download_attempts.c.source_id == source_id)
+            .values(source_id=target_source_id, resource_key=new_key, error_code=None)
+        )
+        if attempt_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择任务已变化")
+        source_update = await self.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == target_source_id)
+            .where(download_sources.c.resource_key == new_key)
+            .values(
+                payload_json=payload_json,
+                options_json=options_json,
+                selected_file_indexes_json=selected_json,
+                display_name=display_name,
+                display_uri=display_uri,
+                detached_at_ms=None,
+            )
+        )
+        if source_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择来源已变化")
+
+    async def resize_reservation(
+        self, *, attempt_id: int, target_bytes: int, now_ms: int
+    ) -> None:
+        rows = (
+            await self.connection.execute(
+                select(task_subscriptions)
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        quota = QuotaRepository(self.connection)
+        for row in rows:
+            current = int(row.reserved_bytes)
+            user_id = int(row.user_id)
+            if target_bytes > current:
+                await quota.reserve(user_id, target_bytes - current)
+            elif target_bytes < current:
+                await quota.release(user_id, current - target_bytes)
+            await self.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == row.id)
+                .values(reserved_bytes=target_bytes, updated_at_ms=now_ms)
+            )
+        await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .values(
+                total_length=target_bytes,
+                physical_reserved_bytes=target_bytes,
+                updated_at_ms=now_ms,
+            )
+        )
+
     async def create_subscription(
         self,
         *,
@@ -374,6 +507,34 @@ class DownloadRepository:
 
     @classmethod
     def _task_query(cls) -> Select[Any]:
+        source_follow = aliased(torrent_follows)
+        bt_follow = aliased(torrent_follows)
+        source_follow_id = (
+            select(source_follow.c.id)
+            .where(source_follow.c.source_attempt_id == task_subscriptions.c.attempt_id)
+            .where(source_follow.c.user_id == task_subscriptions.c.user_id)
+            .correlate(task_subscriptions)
+            .limit(1)
+            .scalar_subquery()
+        )
+        bt_follow_id = (
+            select(bt_follow.c.id)
+            .where(bt_follow.c.bt_task_id == task_subscriptions.c.id)
+            .correlate(task_subscriptions)
+            .order_by(bt_follow.c.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        follow_id = func.coalesce(source_follow_id, bt_follow_id)
+        source_subscription = aliased(task_subscriptions)
+        follow_source_task_id = (
+            select(source_subscription.c.id)
+            .where(source_subscription.c.attempt_id == torrent_follows.c.source_attempt_id)
+            .where(source_subscription.c.user_id == torrent_follows.c.user_id)
+            .order_by(source_subscription.c.id)
+            .limit(1)
+            .scalar_subquery()
+        )
         return (
             select(
                 task_subscriptions.c.id.label("task_id"),
@@ -393,12 +554,38 @@ class DownloadRepository:
                 func.coalesce(
                     task_subscriptions.c.error_code, download_attempts.c.error_code
                 ).label("error_code"),
+                source_follow_id.label("source_follow_id"),
+                bt_follow_id.label("bt_follow_id"),
+                torrent_follows.c.state.label("follow_state"),
+                torrent_follows.c.info_hash.label("follow_info_hash"),
+                torrent_follows.c.bt_task_id.label("follow_bt_task_id"),
+                torrent_follows.c.source_uri.label("follow_source_uri"),
+                follow_source_task_id.label("follow_source_task_id"),
             )
-            .select_from(cls._task_join())
+            .select_from(
+                cls._task_join().outerjoin(
+                    torrent_follows, torrent_follows.c.id == follow_id
+                )
+            )
         )
 
     @staticmethod
     def _task(row: RowMapping) -> DownloadRecord:
+        follow = None
+        if row["source_follow_id"] is not None:
+            follow = FollowLink(
+                state=FollowState(row["follow_state"]),
+                info_hash=row["follow_info_hash"],
+                bt_task_id=row["follow_bt_task_id"],
+                source_uri=row["follow_source_uri"],
+            )
+        elif row["bt_follow_id"] is not None:
+            follow = FollowLink(
+                state=FollowState.FOLLOWING,
+                info_hash=row["follow_info_hash"],
+                source_task_id=row["follow_source_task_id"],
+                source_uri=row["follow_source_uri"],
+            )
         return DownloadRecord(
             id=int(row["task_id"]),
             attempt_id=int(row["attempt_id"]),
@@ -425,6 +612,7 @@ class DownloadRepository:
                 row["completed_content_id"] is not None
                 and AttemptStatus(row["attempt_status"]) in LIVE_ATTEMPT_STATUSES
             ),
+            follow=follow,
         )
 
     async def list_tasks(
@@ -531,7 +719,8 @@ class DownloadRepository:
         order: str,
         page: int,
         page_size: int,
-    ) -> tuple[list[DownloadRecord], int]:
+        cursor: TaskCursor | None = None,
+    ) -> tuple[list[DownloadRecord], int, bool]:
         """无搜索条件的单页查询：复合状态筛选、排序、分页与 COUNT 全部下推到 SQL。
 
         语义与全量投影后过滤一致（_EFFECTIVE_TASK_STATUS 即 effective_task_status
@@ -557,15 +746,27 @@ class DownloadRepository:
                 )
             ).scalar_one()
         )
+        if cursor is not None:
+            where.append(
+                or_(
+                    column < cursor.created_at_ms,
+                    and_(
+                        column == cursor.created_at_ms,
+                        task_subscriptions.c.id < cursor.id,
+                    ),
+                )
+            )
         start = (page - 1) * page_size
         result = await self.connection.execute(
             self._task_query()
             .where(*where)
             .order_by(column.asc() if ascending else column.desc(), tie)
-            .limit(page_size)
-            .offset(min(start, total))
+            .limit(page_size + 1)
+            .offset(min(start, total) if cursor is None else 0)
         )
-        return [self._task(row) for row in result.mappings().all()], total
+        rows = [self._task(row) for row in result.mappings().all()]
+        has_more = len(rows) > page_size
+        return rows[:page_size], total, has_more
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord:
         row = (
@@ -586,6 +787,192 @@ class DownloadRepository:
             await self.connection.execute(
                 select(task_subscriptions.c.id, task_subscriptions.c.user_id)
                 .where(task_subscriptions.c.attempt_id == attempt_id)
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        return [(int(row.id), int(row.user_id)) for row in rows]
+
+    @staticmethod
+    def _follow(row: RowMapping) -> FollowRecord:
+        return FollowRecord(
+            id=int(row["id"]),
+            source_attempt_id=int(row["source_attempt_id"]),
+            user_id=int(row["user_id"]),
+            state=FollowState(row["state"]),
+            info_hash=row["info_hash"],
+            source_uri=row["source_uri"],
+            file_count=row["file_count"],
+            bt_task_id=row["bt_task_id"],
+            source_content_id=row["source_content_id"],
+            requires_selection=bool(row["requires_selection"]),
+            source_delivered=bool(row["source_delivered"]),
+            error_code=row["error_code"],
+            created_at_ms=int(row["created_at_ms"]),
+            updated_at_ms=int(row["updated_at_ms"]),
+            expires_at_ms=row["expires_at_ms"],
+        )
+
+    async def create_follow(
+        self,
+        *,
+        source_attempt_id: int,
+        user_id: int,
+        state: FollowState,
+        info_hash: str | None,
+        source_uri: str | None,
+        file_count: int | None,
+        source_content_id: int | None,
+        requires_selection: bool,
+        source_delivered: bool,
+        error_code: str | None,
+        now_ms: int,
+        expires_at_ms: int | None = None,
+        bt_task_id: int | None = None,
+    ) -> FollowRecord:
+        result = await self.connection.execute(
+            sqlite_insert(torrent_follows).values(
+                source_attempt_id=source_attempt_id,
+                user_id=user_id,
+                state=state,
+                info_hash=info_hash,
+                source_uri=source_uri,
+                file_count=file_count,
+                bt_task_id=bt_task_id,
+                source_content_id=source_content_id,
+                requires_selection=requires_selection,
+                source_delivered=source_delivered,
+                error_code=error_code,
+                created_at_ms=now_ms,
+                updated_at_ms=now_ms,
+                expires_at_ms=expires_at_ms,
+            )
+        )
+        return FollowRecord(
+            id=int(result.inserted_primary_key[0]),
+            source_attempt_id=source_attempt_id,
+            user_id=user_id,
+            state=state,
+            info_hash=info_hash,
+            source_uri=source_uri,
+            file_count=file_count,
+            bt_task_id=bt_task_id,
+            source_content_id=source_content_id,
+            requires_selection=requires_selection,
+            source_delivered=source_delivered,
+            error_code=error_code,
+            created_at_ms=now_ms,
+            updated_at_ms=now_ms,
+            expires_at_ms=expires_at_ms,
+        )
+
+    async def save_follow(self, follow: FollowRecord) -> None:
+        await self.connection.execute(
+            update(torrent_follows)
+            .where(torrent_follows.c.id == follow.id)
+            .values(
+                state=follow.state,
+                info_hash=follow.info_hash,
+                source_uri=follow.source_uri,
+                file_count=follow.file_count,
+                bt_task_id=follow.bt_task_id,
+                source_content_id=follow.source_content_id,
+                requires_selection=follow.requires_selection,
+                source_delivered=follow.source_delivered,
+                error_code=follow.error_code,
+                updated_at_ms=follow.updated_at_ms,
+                expires_at_ms=follow.expires_at_ms,
+            )
+        )
+
+    async def get_follow(
+        self, *, source_attempt_id: int, user_id: int
+    ) -> FollowRecord | None:
+        row = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.source_attempt_id == source_attempt_id)
+                .where(torrent_follows.c.user_id == user_id)
+            )
+        ).mappings().first()
+        return None if row is None else self._follow(row)
+
+    async def get_follow_for_task(self, task_id: int) -> FollowRecord | None:
+        row = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.bt_task_id == task_id)
+                .order_by(torrent_follows.c.id)
+                .limit(1)
+            )
+        ).mappings().first()
+        return None if row is None else self._follow(row)
+
+    async def list_follows_for_task(self, task_id: int) -> list[FollowRecord]:
+        rows = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.bt_task_id == task_id)
+                .order_by(torrent_follows.c.id)
+            )
+        ).mappings().all()
+        return [self._follow(row) for row in rows]
+
+    async def find_pending_follow(
+        self, *, user_id: int, info_hash: str
+    ) -> FollowRecord | None:
+        row = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(torrent_follows.c.user_id == user_id)
+                .where(torrent_follows.c.info_hash == info_hash)
+                .where(torrent_follows.c.state == FollowState.PENDING_SELECTION)
+                .where(torrent_follows.c.bt_task_id.is_not(None))
+                .order_by(torrent_follows.c.id)
+                .limit(1)
+            )
+        ).mappings().first()
+        return None if row is None else self._follow(row)
+
+    async def list_open_follows(self) -> list[FollowRecord]:
+        rows = (
+            await self.connection.execute(
+                select(torrent_follows)
+                .where(
+                    torrent_follows.c.state.in_(
+                        (
+                            FollowState.CREATING,
+                            FollowState.PENDING_SELECTION,
+                            FollowState.APPLYING_SELECTION,
+                        )
+                    )
+                )
+                .order_by(torrent_follows.c.id)
+            )
+        ).mappings().all()
+        return [self._follow(row) for row in rows]
+
+    async def retarget_follow_task(
+        self,
+        old_task_id: int,
+        new_task_id: int,
+        *,
+        state: FollowState,
+        now_ms: int,
+    ) -> None:
+        await self.connection.execute(
+            update(torrent_follows)
+            .where(torrent_follows.c.bt_task_id == old_task_id)
+            .values(bt_task_id=new_task_id, state=state, updated_at_ms=now_ms)
+        )
+
+    async def list_live_subscription_owners(
+        self, attempt_id: int
+    ) -> list[tuple[int, int]]:
+        rows = (
+            await self.connection.execute(
+                select(task_subscriptions.c.id, task_subscriptions.c.user_id)
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
                 .order_by(task_subscriptions.c.id)
             )
         ).all()
@@ -641,6 +1028,7 @@ class DownloadRepository:
                     task_subscriptions.c.status,
                     task_subscriptions.c.reserved_bytes,
                     download_attempts.c.status.label("attempt_status"),
+                    download_attempts.c.submission_state,
                 )
                 .join(
                     download_attempts,
@@ -671,12 +1059,22 @@ class DownloadRepository:
                     .values(
                         status=AttemptStatus.CANCELLED,
                         physical_reserved_bytes=0,
+                        # 与 cancel_subscription 同一状态机：已提交过的停止交给恢复器确认；
+                        # planned 从未到达 aria2，不需要停。
+                        submission_state=(
+                            "uncertain"
+                            if row.submission_state != "planned"
+                            else row.submission_state
+                        ),
                         updated_at_ms=now_ms,
                         finished_at_ms=now_ms,
                     )
                 )
                 if result.rowcount != 1:
                     raise DomainError(ErrorCode.INVALID_STATE, "下载尝试已变化，请重试清理")
+        await self.connection.execute(
+            delete(torrent_follows).where(torrent_follows.c.user_id == user_id)
+        )
         await self.connection.execute(
             delete(task_subscriptions).where(task_subscriptions.c.user_id == user_id)
         )
@@ -741,12 +1139,12 @@ class DownloadRepository:
         return await self.get_source(attempt.source_id)
 
     async def find_latest_subscription(
-        self, *, resource_key: str, user_id: int
+        self, *, resource_keys: Sequence[str], user_id: int
     ) -> DownloadRecord | None:
         row = (
             await self.connection.execute(
                 self._task_query()
-                .where(download_attempts.c.resource_key == resource_key)
+                .where(download_attempts.c.resource_key.in_(tuple(resource_keys)))
                 .where(task_subscriptions.c.user_id == user_id)
                 .order_by(task_subscriptions.c.id.desc())
                 .limit(1)
@@ -754,7 +1152,9 @@ class DownloadRepository:
         ).mappings().first()
         return None if row is None else self._task(row)
 
-    async def find_completed_attempt(self, resource_key: str) -> AttemptRecord | None:
+    async def find_completed_attempt(
+        self, resource_keys: Sequence[str]
+    ) -> AttemptRecord | None:
         row = (
             await self.connection.execute(
                 select(download_attempts)
@@ -762,7 +1162,7 @@ class DownloadRepository:
                     content_objects,
                     content_objects.c.id == download_attempts.c.completed_content_id,
                 )
-                .where(download_attempts.c.resource_key == resource_key)
+                .where(download_attempts.c.resource_key.in_(tuple(resource_keys)))
                 .where(download_attempts.c.status == AttemptStatus.COMPLETED)
                 .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
                 .order_by(download_attempts.c.id.desc())
@@ -771,21 +1171,69 @@ class DownloadRepository:
         ).first()
         return None if row is None else self._attempt(row)
 
-    async def list_occupied_display_names(self, user_id: int) -> set[str]:
-        """同用户已占用的显示名：全部用户文件 + 所有 live 任务订阅（注册 UoW 内调用）。"""
+    async def get_preferences(self, user_id: int) -> DownloadPreferences:
+        row = (
+            await self.connection.execute(
+                select(download_preferences).where(download_preferences.c.user_id == user_id)
+            )
+        ).mappings().first()
+        if row is None:
+            return DownloadPreferences()
+        return DownloadPreferences(
+            auto_follow_bt=bool(row["auto_follow_bt"]),
+            select_files_before_follow=bool(row["select_files_before_follow"]),
+            keep_follow_source_torrent=bool(row["keep_follow_source_torrent"]),
+        )
+
+    async def set_preferences(
+        self, user_id: int, preferences: DownloadPreferences, now_ms: int
+    ) -> None:
+        values = {
+            "user_id": user_id,
+            "auto_follow_bt": preferences.auto_follow_bt,
+            "select_files_before_follow": preferences.select_files_before_follow,
+            "keep_follow_source_torrent": preferences.keep_follow_source_torrent,
+            "updated_at_ms": now_ms,
+        }
+        await self.connection.execute(
+            sqlite_insert(download_preferences)
+            .values(**values)
+            .on_conflict_do_update(index_elements=["user_id"], set_=values)
+        )
+
+    async def list_occupied_display_names(
+        self, user_id: int, *, exclude_task_id: int | None = None
+    ) -> set[str]:
+        """同用户已占用的显示名：全部用户文件 + 所有 live 任务订阅 + 活跃打包输出名（注册 UoW 内调用）。
+
+        下载注册与打包准入共用这一份占用定义；PENDING/PACKING 之外的打包不占名，
+        保留输出的完成打包由 user_files 继续占用。
+        exclude_task_id 把指定订阅自己的名字排除在占用集之外，供名称交接使用；
+        用户文件与其他订阅的占用不受影响。
+        """
         file_names = (
             await self.connection.execute(
                 select(user_files.c.display_name).where(user_files.c.user_id == user_id)
             )
         ).scalars().all()
-        live_names = (
+        live = (
+            select(task_subscriptions.c.display_name)
+            .where(task_subscriptions.c.user_id == user_id)
+            .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+        )
+        if exclude_task_id is not None:
+            live = live.where(task_subscriptions.c.id != exclude_task_id)
+        live_names = (await self.connection.execute(live)).scalars().all()
+        # 活跃打包的输出名同样占用：下载先建与打包先建两种顺序都据此裁决。
+        # signature 为 NULL 的升级前活跃打包照样计入，不要求经过新准入。
+        pack_names = (
             await self.connection.execute(
-                select(task_subscriptions.c.display_name)
-                .where(task_subscriptions.c.user_id == user_id)
-                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+                select(pack_jobs.c.output_name)
+                .where(pack_jobs.c.owner_id == user_id)
+                .where(pack_jobs.c.status.in_((PackStatus.PENDING, PackStatus.PACKING)))
             )
         ).scalars().all()
-        return {str(name) for name in [*file_names, *live_names]}
+        return {str(name) for name in [*file_names, *live_names, *pack_names]}
 
     async def set_planned_gid(self, attempt_id: int, gid: str) -> None:
         result = await self.connection.execute(
@@ -827,6 +1275,35 @@ class DownloadRepository:
             )
         ).scalars().all()
         return [str(gid) for gid in rows]
+
+    async def list_submitted_http(self) -> list[Submission]:
+        """已提交到 aria2 的 HTTP 候选：升级前指向内部 fetch 端点，启动时停止后预检重提。"""
+        rows = (
+            await self.connection.execute(
+                select(download_attempts.c.id)
+                .join(
+                    download_sources,
+                    download_sources.c.id == download_attempts.c.source_id,
+                )
+                .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+                .where(download_attempts.c.submission_state == "submitted")
+                .where(download_sources.c.kind == "http")
+                .order_by(download_attempts.c.id)
+            )
+        ).scalars().all()
+        return [await self.get_submission(int(attempt_id)) for attempt_id in rows]
+
+    async def mark_planned(self, attempt_id: int) -> None:
+        """已提交的 attempt 停止后回到 planned，gid 不变，等待预检后同 gid 重提续传。"""
+        result = await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+            .where(download_attempts.c.submission_state == "submitted")
+            .values(submission_state="planned")
+        )
+        if result.rowcount != 1:
+            raise DomainError(ErrorCode.INVALID_STATE, "重排队目标已变化")
 
     async def mark_submitted(self, attempt_id: int) -> None:
         await self.connection.execute(
@@ -1250,18 +1727,35 @@ class DownloadRepository:
     async def adopt_display_name(
         self, attempt_id: int, *, fallback_name: str, display_name: str, now_ms: int
     ) -> None:
-        """把仍停在兜底名（info hash）的活动订阅改成观测到的真名。
+        """把仍停在兜底名（info hash）的活动订阅改成观测到的真名，按用户分配无冲突名。
 
-        改名条件写进 WHERE：用户自定义名、dn 名、已分配后缀的名字都不等于兜底名，
-        因此永远不会被覆写；重复观测同一名字也是天然幂等的。
+        只选中 display_name 仍等于兜底名的订阅：用户自定义名、dn 名、已分配后缀的名字都不
+        等于兜底名，不会被覆写；重复观测时订阅已改名，查询为空，天然幂等。同一用户内新名
+        立即计入占用集，共享 attempt 的多个订阅者各自得到可用名，不靠入库唯一约束兜底。
         """
-        await self.connection.execute(
-            update(task_subscriptions)
-            .where(task_subscriptions.c.attempt_id == attempt_id)
-            .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
-            .where(task_subscriptions.c.display_name == fallback_name)
-            .values(display_name=display_name, updated_at_ms=now_ms)
-        )
+        rows = (
+            await self.connection.execute(
+                select(task_subscriptions.c.id, task_subscriptions.c.user_id)
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+                .where(task_subscriptions.c.display_name == fallback_name)
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        occupied_by_user: dict[int, set[str]] = {}
+        for row in rows:
+            user_id = int(row.user_id)
+            if user_id not in occupied_by_user:
+                occupied_by_user[user_id] = await self.list_occupied_display_names(user_id)
+            occupied = occupied_by_user[user_id]
+            allocated = allocate_download_display_name(display_name, occupied)
+            occupied.add(allocated)
+            await self.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == row.id)
+                .where(task_subscriptions.c.display_name == fallback_name)
+                .values(display_name=allocated, updated_at_ms=now_ms)
+            )
 
     async def handoff_attempt(
         self, attempt_id: int, *, expected_gid: str, new_gid: str, now_ms: int
@@ -1350,7 +1844,12 @@ class DownloadRepository:
             raise DomainError(ErrorCode.STALE_EVENT, "入库目标已变化")
 
     async def finalize_completion(
-        self, attempt_id: int, *, expected_gid: str, now_ms: int
+        self,
+        attempt_id: int,
+        *,
+        expected_gid: str,
+        now_ms: int,
+        non_delivering_user_ids: frozenset[int] = frozenset(),
     ) -> bool:
         attempt = await self.get_attempt(attempt_id)
         require_gid_match(attempt_id, expected=expected_gid, observed=attempt.gid)
@@ -1381,6 +1880,8 @@ class DownloadRepository:
         # 先判超额，让它成为一次可预期的失败（调用方 _fail(cleanup=True) 删半成品），而不是卡死。
         for row in rows:
             user_id = int(row.user_id)
+            if user_id in non_delivering_user_ids:
+                continue
             existing = await content_repository.find_user_file(
                 user_id=user_id, content_id=content_id
             )
@@ -1395,7 +1896,7 @@ class DownloadRepository:
             existing = await content_repository.find_user_file(
                 user_id=user_id, content_id=content_id
             )
-            if existing is None:
+            if user_id not in non_delivering_user_ids and existing is None:
                 await content_repository.add_user_file(
                     user_id=user_id,
                     content_id=content_id,
@@ -1405,8 +1906,14 @@ class DownloadRepository:
             await quota.complete_download(
                 user_id,
                 int(row.reserved_bytes),
-                content_size=content.size,
-                already_owned=existing is not None,
+                content_size=(
+                    0 if user_id in non_delivering_user_ids else content.size
+                ),
+                already_owned=(
+                    True
+                    if user_id in non_delivering_user_ids
+                    else existing is not None
+                ),
             )
             updated = await self.connection.execute(
                 update(task_subscriptions)

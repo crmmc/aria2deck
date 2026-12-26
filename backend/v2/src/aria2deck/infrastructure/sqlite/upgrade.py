@@ -15,8 +15,8 @@
 真正要动库、或调用方明确要求时才执行。
 
 每一步的结构改动、版本写入与 `PRAGMA foreign_key_check` 在同一个 `BEGIN IMMEDIATE`
-事务里提交，异常整体回滚；每条 DDL 都幂等（`CREATE INDEX IF NOT EXISTS`、`PRAGMA
-table_info` 守卫的 `ADD COLUMN`）。因此任一步骤失败或进程中断后重新启动，只会重做该步骤。
+事务里提交，异常整体回滚；每条 DDL 都幂等（`CREATE INDEX IF NOT EXISTS`、`pragma_table_info`
+守卫的 `ADD COLUMN`）。因此任一步骤失败或进程中断后重新启动，只会重做该步骤。
 
 每次读版本、检查、执行步骤与校验都用一次性 `SQLiteDatabase`（见 `_disposable`），交出事务
 后立即 dispose：连接级 PRAGMA 与临时状态不会经调用方连接池泄漏给运行期请求。
@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -64,10 +65,14 @@ _SCHEMA_META = "schema_meta"
 _SCHEMA_MINOR_COLUMN = "schema_minor"
 _APP_SETTINGS = "app_settings"
 _PACK_COMPRESSION_THREADS_COLUMN = "pack_compression_threads"
+_PACK_JOBS_SIGNATURE_COLUMN = "signature"
+_PACK_JOBS_SIGNATURE_INDEX = "ix_pack_jobs_signature"
 # zlib 的 deflate 等级上限：旧契约允许 zip 存到 22，升级时钳到这个值。
 _MAX_ZIP_COMPRESSION_LEVEL = 9
 _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
+_CONTENT_OBJECTS_PENDING_DELETE_INDEX = "ix_content_objects_pending_delete"
 _USERS_PENDING_DELETE_INDEX = "ix_users_pending_delete"
+_CONTENT_OBJECTS_ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
 _BACKUP_SUFFIX = "-pre-upgrade"
 _MAX_BACKUP_CANDIDATES = 100
 # `PRAGMA integrity_check` 每个问题返回一行，损坏严重时可能几十行：错误信息只列前几条。
@@ -90,6 +95,9 @@ class Step:
     version: tuple[int, int]
     description: str
     apply: Callable[[AsyncConnection], Awaitable[None]]
+    # 重命名被其他表外键引用的表时必须开启：事务前同时设置 legacy_alter_table=ON（RENAME 不改写
+    # 引用方的外键定义）与 foreign_keys=OFF（DROP 不做隐式 DELETE 的外键检查），两者缺一不可。
+    rebuilds_referenced_table: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +147,11 @@ def index_statement_if_not_exists(name: str) -> str:
 
 
 async def _column_exists(connection: AsyncConnection, table: str, column: str) -> bool:
-    """表名与列名都是内部常量，不来自请求或数据库文本。"""
-    rows = (await connection.exec_driver_sql(f"PRAGMA table_info({table})")).all()
-    return any(str(row[1]) == column for row in rows)
+    """表名走绑定参数：`PRAGMA table_info(...)` 语句形式不接受参数，表值函数形式可以。"""
+    names = await connection.execute(
+        text("SELECT name FROM pragma_table_info(:table_name)"), {"table_name": table}
+    )
+    return column in names.scalars().all()
 
 
 async def _execute(
@@ -157,6 +167,24 @@ async def _execute(
         raise _StepFailure(operation, _original_message(error)) from error
 
 
+async def prepare_step_connection(connection: AsyncConnection, step: Step) -> None:
+    """步骤事务前的连接级 PRAGMA。
+
+    `PRAGMA foreign_keys` 在事务内赋值不生效，所以必须由调用方在 `BEGIN IMMEDIATE` 之前执行；
+    连接是一次性实例，关闭即丢弃，不会回流调用方连接池。
+    """
+    if step.rebuilds_referenced_table:
+        await _execute(connection, "关闭外键校验", "PRAGMA foreign_keys = OFF")
+        await _execute(connection, "启用旧版表重命名语义", "PRAGMA legacy_alter_table = ON")
+
+
+async def _index_exists(connection: AsyncConnection, name: str) -> bool:
+    row = await connection.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = :name", {"name": name}
+    )
+    return row.scalar() is not None
+
+
 async def _add_schema_minor_column(connection: AsyncConnection) -> None:
     if await _column_exists(connection, _SCHEMA_META, _SCHEMA_MINOR_COLUMN):
         return
@@ -165,8 +193,8 @@ async def _add_schema_minor_column(connection: AsyncConnection) -> None:
     await _execute(
         connection,
         f"为 {_SCHEMA_META} 增加 {_SCHEMA_MINOR_COLUMN} 列",
-        f"ALTER TABLE {_SCHEMA_META} "  # noqa: S608  # 表名与列名来自内部常量
-        f"ADD COLUMN {_SCHEMA_MINOR_COLUMN} INTEGER DEFAULT 0 NOT NULL",
+        "ALTER TABLE schema_meta "
+        "ADD COLUMN schema_minor INTEGER DEFAULT 0 NOT NULL",
     )
 
 
@@ -181,8 +209,8 @@ async def _add_pack_compression_threads_column(connection: AsyncConnection) -> N
         await _execute(
             connection,
             f"为 {_APP_SETTINGS} 增加 {_PACK_COMPRESSION_THREADS_COLUMN} 列",
-            f"ALTER TABLE {_APP_SETTINGS} "  # noqa: S608  # 表名与列名来自内部常量
-            f"ADD COLUMN {_PACK_COMPRESSION_THREADS_COLUMN} INTEGER DEFAULT 0 NOT NULL",
+            "ALTER TABLE app_settings "
+            "ADD COLUMN pack_compression_threads INTEGER DEFAULT 0 NOT NULL",
         )
     # 旧契约不区分格式，允许 (zip, 10..22) 落库；新的领域校验按格式卡上限，这种组合会让
     # 应用启动即失败且无法经 API 修正。这里把非法组合钳到 zlib 上限，幂等可重放；
@@ -190,7 +218,7 @@ async def _add_pack_compression_threads_column(connection: AsyncConnection) -> N
     await _execute(
         connection,
         f"把 {_APP_SETTINGS} 的 zip 打包压缩等级钳制到 {_MAX_ZIP_COMPRESSION_LEVEL}",
-        f"UPDATE {_APP_SETTINGS} SET pack_compression_level = :level"  # noqa: S608
+        "UPDATE app_settings SET pack_compression_level = :level"
         " WHERE pack_format = :format AND pack_compression_level > :level",
         {"level": _MAX_ZIP_COMPRESSION_LEVEL, "format": "zip"},
     )
@@ -202,15 +230,18 @@ async def _add_share_members(connection: AsyncConnection) -> None:
     )
     if existing.scalar() is not None:
         return
-    columns = (
-        "id, code, owner_id, user_file_id, file_name, file_size, file_kind, content_key, "
-        "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
-        "created_at_ms, last_accessed_at_ms"
-    )
     for operation, statement in (
         ("暂存旧分享表", "ALTER TABLE share_links RENAME TO share_links_v7"),
         ("创建分享链接表", create_table_statement("share_links")),
-        ("复制现有分享记录", f"INSERT INTO share_links ({columns}) SELECT {columns} FROM share_links_v7"),  # noqa: S608
+        (
+            "复制现有分享记录",
+            "INSERT INTO share_links (id, code, owner_id, user_file_id, file_name, file_size, "
+            "file_kind, content_key, password_hash, expires_at_ms, max_downloads, "
+            "download_count, revoked_at_ms, created_at_ms, last_accessed_at_ms) "
+            "SELECT id, code, owner_id, user_file_id, file_name, file_size, file_kind, "
+            "content_key, password_hash, expires_at_ms, max_downloads, download_count, "
+            "revoked_at_ms, created_at_ms, last_accessed_at_ms FROM share_links_v7",
+        ),
         ("移除旧分享表", "DROP TABLE share_links_v7"),
         ("重建旧分享索引", index_statement("ix_share_links_active_file")),
         ("重建下载计数触发器", SHARE_DOWNLOAD_COUNT_TRIGGER),
@@ -225,7 +256,7 @@ async def _update_bt_stop_timeout_default(connection: AsyncConnection) -> None:
     await _execute(
         connection,
         f"把 {_APP_SETTINGS} 的 BT 停止超时旧默认值改为两天",
-        f"UPDATE {_APP_SETTINGS} SET aria2_bt_stop_timeout_seconds = :new"  # noqa: S608
+        "UPDATE app_settings SET aria2_bt_stop_timeout_seconds = :new"
         " WHERE aria2_bt_stop_timeout_seconds = :old",
         {"new": 172800, "old": 300},
     )
@@ -243,6 +274,69 @@ async def _revoke_legacy_password_shares(connection: AsyncConnection) -> None:
     )
 
 
+async def _add_pack_signature_column(connection: AsyncConnection) -> None:
+    if not await _column_exists(connection, "pack_jobs", _PACK_JOBS_SIGNATURE_COLUMN):
+        # 可空列无 DEFAULT，追加在表尾；DDL 文本与 CreateTable 渲染一致，结构校验才能通过。
+        await _execute(
+            connection,
+            f"为 pack_jobs 增加 {_PACK_JOBS_SIGNATURE_COLUMN} 列",
+            "ALTER TABLE pack_jobs ADD COLUMN signature TEXT",
+        )
+    await _execute(
+        connection,
+        f"创建打包签名索引 {_PACK_JOBS_SIGNATURE_INDEX}",
+        index_statement_if_not_exists(_PACK_JOBS_SIGNATURE_INDEX),
+    )
+
+
+async def _rebuild_content_objects_active_key(connection: AsyncConnection) -> None:
+    """把表级 `UNIQUE(content_key)` 换成只约束 ACTIVE 行的部分唯一索引。
+
+    SQLite 不能删除表级约束，只能重建表。四张表（download_attempts、content_entries、
+    user_files、pack_jobs）用外键引用 content_objects，重命名旧表前必须已由调用方设置
+    legacy_alter_table=ON 与 foreign_keys=OFF（见 `Step.rebuilds_referenced_table`），
+    否则 SQLite 会把引用方的外键目标改成临时表名。复制保留主键，引用关系与数据不变；
+    随旧表一起消失的两条部分索引与新唯一索引都在同一事务内重建。
+    """
+    if await _index_exists(connection, _CONTENT_OBJECTS_ACTIVE_KEY_INDEX):
+        return
+    for operation, statement in (
+        ("暂存旧内容对象表", "ALTER TABLE content_objects RENAME TO content_objects_v8"),
+        ("创建内容对象表", create_table_statement("content_objects")),
+        (
+            "复制现有内容对象",
+            "INSERT INTO content_objects (id, content_key, kind, digest, size, storage_path, "
+            "deletion_state, delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms) "
+            "SELECT id, content_key, kind, digest, size, storage_path, deletion_state, "
+            "delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms "
+            "FROM content_objects_v8",
+        ),
+        ("移除旧内容对象表", "DROP TABLE content_objects_v8"),
+        ("重建待删除候选索引", index_statement(_CONTENT_OBJECTS_PENDING_DELETE_INDEX)),
+        ("重建墓碑索引", index_statement(_CONTENT_OBJECTS_TOMBSTONED_INDEX)),
+        (
+            "创建 ACTIVE 内容键唯一索引",
+            index_statement(_CONTENT_OBJECTS_ACTIVE_KEY_INDEX),
+        ),
+    ):
+        await _execute(connection, operation, statement)
+
+
+async def _add_follow_tables(connection: AsyncConnection) -> None:
+    for table in ("download_preferences", "torrent_follows"):
+        statement = create_table_statement(table).replace(
+            "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1
+        )
+        await _execute(connection, f"创建 {table} 表", statement)
+    await _execute(
+        connection,
+        "创建应用托管跟随开放状态索引",
+        index_statement_if_not_exists("ix_torrent_follows_open"),
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -250,6 +344,14 @@ STEPS: tuple[Step, ...] = (
     Step((8, 0), "支持多文件分享成员", _add_share_members),
     Step((8, 1), "BT 停止超时旧默认值改为两天", _update_bt_stop_timeout_default),
     Step((8, 2), "撤销旧格式分享密码的分享", _revoke_legacy_password_shares),
+    Step(
+        (9, 0),
+        "内容键唯一性限定为 ACTIVE 对象",
+        _rebuild_content_objects_active_key,
+        rebuilds_referenced_table=True,
+    ),
+    Step((10, 0), "新增打包签名列与索引", _add_pack_signature_column),
+    Step((11, 0), "新增下载偏好与应用托管跟随表", _add_follow_tables),
 )
 
 
@@ -275,8 +377,12 @@ def _version_integer(value: object, column: str) -> int:
 
 async def _read_version(connection: AsyncConnection) -> tuple[int, int]:
     has_minor = await _column_exists(connection, _SCHEMA_META, _SCHEMA_MINOR_COLUMN)
-    minor_expression = _SCHEMA_MINOR_COLUMN if has_minor else "0"
-    statement = f"SELECT schema_version, {minor_expression} FROM schema_meta WHERE id = 1"  # noqa: S608  # 内部常量
+    # 旧库没有 schema_minor 列：按列是否存在选一条静态语句，缺失时 minor 视为 0。
+    statement = (
+        "SELECT schema_version, schema_minor FROM schema_meta WHERE id = 1"
+        if has_minor
+        else "SELECT schema_version, 0 FROM schema_meta WHERE id = 1"
+    )
     try:
         row = (await connection.exec_driver_sql(statement)).first()
     except SQLAlchemyError as error:
@@ -361,6 +467,7 @@ async def _run_step(path: Path, step: Step, backup: Path) -> None:
     label = f"步骤 {_version_label(step.version)} {step.description}"
     try:
         async with _disposable(path) as database, database.connection() as connection:
+            await prepare_step_connection(connection, step)
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 await step.apply(connection)

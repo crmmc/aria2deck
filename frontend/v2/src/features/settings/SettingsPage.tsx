@@ -107,11 +107,12 @@ export function SettingsPage() {
     setFocusSection(null);
   }, [activeSection, error, focusSection, loading]);
 
-  /** 配置读取失败进入页面级错误；独立状态失败不阻塞设置编辑。 */
-  const loadConfig = useCallback(async (): Promise<boolean> => {
+  /** 配置读取失败进入页面级错误并可重试；独立状态失败不阻塞设置编辑。 */
+  const loadConfig = useCallback(async (): Promise<void> => {
+    setLoading(true);
     try {
       const cfg = await fetchSettings();
-      if (!mountedRef.current) return false;
+      if (!mountedRef.current) return;
       const nextForm = formFromSettings(cfg);
       dispatch({ type: "replace", state: nextForm });
       setSavedForm(nextForm);
@@ -119,9 +120,9 @@ export function SettingsPage() {
       setTestResult(null);
       setTestError(null);
     } catch {
-      if (!mountedRef.current) return false;
+      if (!mountedRef.current) return;
       setError("加载配置失败");
-      return false;
+      return;
     } finally {
       if (mountedRef.current) setLoading(false);
     }
@@ -144,7 +145,6 @@ export function SettingsPage() {
     } catch {
       if (mountedRef.current) setAria2Status(null);
     }
-    return true;
   }, []);
 
   useEffect(() => {
@@ -173,10 +173,15 @@ export function SettingsPage() {
       }
       if (Object.keys(changes.payload).length === 0) return;
 
-      await updateSettings(changes.payload);
+      const saved = await updateSettings(changes.payload);
       if (!mountedRef.current) return;
-      const reloaded = await loadConfig();
-      if (reloaded && mountedRef.current) showToast("配置已保存", "success");
+      // PATCH 返回的就是持久化后的完整快照，直接采用，不再重读。
+      const nextForm = formFromSettings(saved);
+      dispatch({ type: "replace", state: nextForm });
+      setSavedForm(nextForm);
+      setTestResult(null);
+      setTestError(null);
+      showToast("配置已保存", "success");
     } catch (err) {
       if (!mountedRef.current) return;
       setSaveError(errorMessage(err, "保存配置失败"));
@@ -348,14 +353,24 @@ export function SettingsPage() {
   if (sectionParam !== undefined && !isSettingsSection(sectionParam)) {
     return <Navigate to="/settings/basic" replace />;
   }
-  if (loading) return null;
   if (error !== null) {
     return (
       <div className="glass-frame">
-        <div className="card text-danger">{error}</div>
+        <div className="card row" role="alert">
+          <span className="text-danger">{error}</span>
+          <button
+            type="button"
+            className="button secondary btn-sm"
+            disabled={loading}
+            onClick={() => void loadConfig()}
+          >
+            重试
+          </button>
+        </div>
       </div>
     );
   }
+  if (loading) return null;
 
   return (
     <div className="glass-frame">

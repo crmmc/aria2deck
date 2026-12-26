@@ -10,7 +10,6 @@ import pytest
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient, _RpcRejected
-from aria2deck.infrastructure.security import CredentialManager
 
 GID = "0123456789abcdef"
 # 清单用的相对路径靠 `{下载根}/{attempt_id}/` 前缀裁剪出来，测试里的文件项都挂在这个目录下。
@@ -20,8 +19,6 @@ ATTEMPT_ID = 5
 def client(tmp_path: Path, *, url: str = "https://aria2.example/jsonrpc") -> Aria2SubmissionClient:
     return Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_rpc_url=url),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
         clock_ms=lambda: 100,
     )
@@ -82,6 +79,26 @@ async def test_snapshot_parses_safe_files_numbers_and_handoff_links(
     assert observed.files[0].relpath == "file.bin"
     assert observed.files[0].selected is True
     assert observed.followed_by == ("fedcba0987654321",)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("0", None), (0, None), ("7", 7), (7, 7)],
+)
+async def test_unknown_total_length_zero_is_normalized_to_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: object, expected: int | None
+) -> None:
+    adapter = client(tmp_path)
+    payload = {**snapshot(), "totalLength": raw, "completedLength": "2"}
+
+    async def call(*args: object, **kwargs: object) -> object:
+        return payload
+
+    monkeypatch.setattr(adapter, "_call", call)
+    observed = await adapter.snapshot(gid=GID, attempt_id=ATTEMPT_ID)
+    assert observed is not None
+    assert observed.total_length is expected
+    assert observed.completed_length == 2
 
 
 def malformed_snapshots() -> list[object]:
@@ -218,7 +235,7 @@ async def test_live_gid_enumeration_combines_active_waiting_and_pages(
     ) -> object:
         calls.append((method, params))
         if method == "aria2.tellActive":
-            return [{"gid": GID, "status": "active"}]
+            return [{"gid": GID, "status": "active", "following": "parent-gid"}]
         nonlocal waiting_pages
         waiting_pages += 1
         if waiting_pages == 1:
@@ -226,7 +243,7 @@ async def test_live_gid_enumeration_combines_active_waiting_and_pages(
         return [{"gid": "fedcba0987654321", "status": "paused"}]
 
     monkeypatch.setattr(adapter, "_call", call)
-    assert await adapter.list_live_gids() == [GID, "fedcba0987654321"]
+    assert await adapter.list_live_gids() == [(GID, ("parent-gid",)), ("fedcba0987654321", ())]
     assert calls[1:] == [("aria2.tellWaiting", [0, 1000]), ("aria2.tellWaiting", [1000, 1000])]
 
 

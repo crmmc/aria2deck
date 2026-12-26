@@ -5,66 +5,8 @@ import base64
 import pytest
 
 from aria2deck.domain.errors import DomainError, ErrorCode
-from aria2deck.domain.torrents import (
-    _encode,
-    _Parser,
-    parse_torrent,
-    rebuild_torrent_peer_payload,
-    torrent_peer_candidates,
-)
+from aria2deck.domain.torrents import MAX_TORRENT_BYTES, MAX_TORRENT_FILES, _Parser, parse_torrent
 from tests.download_fakes import bencode, make_torrent
-
-
-def test_rebuild_keeps_announce_tracker_in_announce_list_tier() -> None:
-    """回归：重建不得把 announce-list 第 0 层的主 tracker 去重丢掉。
-
-    announce 与其在 announce-list 的副本并存是 BEP 12 常态；aria2 等 BEP 12
-    客户端只认 announce-list，丢掉后主 tracker 在 aria2 侧整体不可见，曾导致
-    slackware 实测 swarm 只剩备用 tracker、下载因 bt-stop-timeout 失败。
-    """
-    original = bencode({
-        "info": {"length": 1, "name": "file"},
-        "announce": "udp://primary.example:1337/announce",
-        "announce-list": [
-            [
-                "udp://primary.example:1337/announce",
-                "udp://backup.example:6969/announce",
-            ]
-        ],
-    })
-    payload = base64.b64encode(original).decode()
-
-    rebuilt = base64.b64decode(
-        rebuild_torrent_peer_payload(
-            payload,
-            trackers=(
-                "udp://primary.example:1337/announce",
-                "udp://backup.example:6969/announce",
-            ),
-            webseeds=(),
-            nodes=(),
-        )
-    )
-    root = _Parser(rebuilt).parse()
-    assert root[b"announce"] == b"udp://primary.example:1337/announce"
-    assert root[b"announce-list"] == [
-        [
-            b"udp://primary.example:1337/announce",
-            b"udp://backup.example:6969/announce",
-        ]
-    ]
-
-    filtered = base64.b64decode(
-        rebuild_torrent_peer_payload(
-            payload,
-            trackers=("udp://backup.example:6969/announce",),
-            webseeds=(),
-            nodes=(),
-        )
-    )
-    root_filtered = _Parser(filtered).parse()
-    assert b"announce" not in root_filtered
-    assert root_filtered[b"announce-list"] == [[b"udp://backup.example:6969/announce"]]
 
 
 def test_multi_file_preview_selection_and_identity() -> None:
@@ -169,12 +111,14 @@ def test_invalid_info_shapes_are_rejected(info: dict[str, object]) -> None:
         {"url-list": ["https://example.com"]},
         {"url-list": "https://example.com"},
         {"httpseeds": ["https://example.com"]},
+        {"url-list": ["http://127.0.0.1/a"], "nodes": [["10.0.0.1", 6881]]},
     ],
 )
-def test_webseeds_inside_info_do_not_block_parsing(inside: dict[str, object]) -> None:
-    """info 内同名键不阻碍解析：它们逐字节参与 info hash，剔除会改变内容身份。"""
+def test_endpoints_inside_info_are_returned_unchanged(inside: dict[str, object]) -> None:
+    """info 内端点键逐字节参与 info hash：不剔除、不拒绝，随原始字节交付给 aria2。"""
     payload = base64.b64encode(bencode({"info": {"length": 1, "name": "x", **inside}})).decode()
     metadata = parse_torrent(payload)
+    assert metadata.payload_base64 == payload
     preserved = _Parser(base64.b64decode(metadata.payload_base64)).parse()
     assert preserved[b"info"] == _Parser(base64.b64decode(payload)).parse()[b"info"]
 
@@ -185,25 +129,46 @@ def test_decoded_torrent_size_limit_is_enforced_before_parsing() -> None:
         parse_torrent(payload)
 
 
-def test_torrent_shell_preserves_peer_candidates_without_changing_info_identity() -> None:
-    info = {"length": 3, "name": "file"}
+def test_payload_is_returned_byte_for_byte_without_changing_info_identity() -> None:
+    """tracker / webseed / DHT node 原样交付：应用不做公网过滤、DNS 预解析或端点重建。
+
+    含私网、回环、NAT64 与 BEP 12 的 announce + announce-list 第 0 层副本形态，
+    旧实现在这里会重建种子，现在提交字节必须与上传字节完全一致。
+    """
+    info = {"length": 3, "name": "file", "url-list": ["http://10.0.0.5/a"]}
     original = bencode({
         "info": info,
         "announce": "https://tracker.example/announce",
-        "announce-list": [["udp://tracker.example:6969/announce"]],
-        "nodes": [["dht.example", 6881]],
+        "announce-list": [
+            [
+                "https://tracker.example/announce",
+                "udp://127.0.0.1:6969/announce",
+                "http://[64:ff9b::192.0.2.1]:8080/announce",
+            ],
+            ["ftp://tracker.example:21/announce"],
+        ],
+        "url-list": ["http://127.0.0.1/evil", "https://good.example/file.iso"],
+        "httpseeds": ["http://localhost/seed"],
+        "nodes": [["localhost", 6881], ["10.0.0.1", 6881], ["dht.example", 6881]],
+        "comment": "safe",
+        "creation date": 1,
     })
-    metadata = parse_torrent(base64.b64encode(original).decode(), [1])
-    preserved = base64.b64decode(metadata.payload_base64)
-    parser = _Parser(preserved)
+    payload = base64.b64encode(original).decode()
+
+    metadata = parse_torrent(payload, [1])
+
+    assert metadata.payload_base64 == payload
+    assert base64.b64decode(metadata.payload_base64) == original
+    assert metadata.info_hash == parse_torrent(base64.b64encode(bencode({"info": info})).decode()).info_hash
+    parser = _Parser(base64.b64decode(metadata.payload_base64))
     root = parser.parse()
     assert root[b"announce"] == b"https://tracker.example/announce"
-    assert root[b"announce-list"] == [[b"udp://tracker.example:6969/announce"]]
-    assert root[b"nodes"] == [[b"dht.example", 6881]]
-    assert metadata.info_hash == parse_torrent(base64.b64encode(bencode({"info": info})).decode()).info_hash
+    assert root[b"announce-list"][0][0] == b"https://tracker.example/announce"
+    assert root[b"url-list"] == [b"http://127.0.0.1/evil", b"https://good.example/file.iso"]
+    assert root[b"nodes"] == [[b"localhost", 6881], [b"10.0.0.1", 6881], [b"dht.example", 6881]]
     assert parser.info_span is not None
     start, end = parser.info_span
-    assert preserved[start:end] == bencode(info)
+    assert original[start:end] == bencode(info)
     reparsed = parse_torrent(metadata.payload_base64, [1])
     assert reparsed.resource_key == metadata.resource_key
     assert reparsed.files == metadata.files
@@ -211,173 +176,34 @@ def test_torrent_shell_preserves_peer_candidates_without_changing_info_identity(
     assert reparsed.selected_size == metadata.selected_size
 
 
-def test_torrent_shell_encoder_retains_safe_metadata_types() -> None:
-    original = bencode({
-        "info": {"length": 1, "name": "file"},
-        "comment": "safe",
-        "creation date": 1,
-        "extra-list": ["x", 2],
-        "extra-map": {"key": "value"},
-    })
-    metadata = parse_torrent(base64.b64encode(original).decode())
-    sanitized = base64.b64decode(metadata.payload_base64)
-    assert b"safe" in sanitized
-    assert b"extra-list" in sanitized
-    assert b"extra-map" in sanitized
-    with pytest.raises(DomainError):
-        _encode(object())
+# --- A4：文件条目上限 ---
 
 
-@pytest.mark.parametrize(
-    "root_extra,expected",
-    [
-        ({"url-list": "https://seed.example/a"}, ("https://seed.example/a",)),
-        ({"url-list": ["https://seed.example/a", "https://seed.example/b"]}, ("https://seed.example/a", "https://seed.example/b")),
-        ({"httpseeds": ["https://seed.example/c"]}, ("https://seed.example/c",)),
-        ({"url-list": [], "httpseeds": []}, ()),
-        ({"url-list": [1, b"https://seed.example/d"]}, ("https://seed.example/d",)),
-        ({"url-list": 42}, ()),
-        ({}, ()),
-    ],
-)
-def test_peer_candidates_extract_root_webseeds(
-    root_extra: dict[str, object], expected: tuple[str, ...]
-) -> None:
-    payload = base64.b64encode(
-        bencode({"info": {"length": 1, "name": "x"}, **root_extra})
-    ).decode()
-    trackers, webseeds, nodes = torrent_peer_candidates(payload)
-    assert trackers == ()
-    assert webseeds == expected
-    assert nodes == ()
-
-
-def test_peer_candidates_extract_webseeds_inside_info_for_validation() -> None:
-    """info 内同名键 aria2 不读取，但仍纳入白名单校验范围。"""
-    payload = base64.b64encode(
-        bencode({
-            "info": {
-                "length": 1,
-                "name": "x",
-                "url-list": ["https://seed.example/inside"],
-                "httpseeds": ["https://seed.example/info-httpseeds"],
-            },
-        })
-    ).decode()
-    _trackers, webseeds, _nodes = torrent_peer_candidates(payload)
-    assert webseeds == (
-        "https://seed.example/inside",
-        "https://seed.example/info-httpseeds",
-    )
-
-
-def test_rebuild_keeps_only_whitelisted_root_webseeds() -> None:
-    payload = base64.b64encode(
-        bencode({
-            "info": {"length": 1, "name": "x"},
-            "url-list": ["https://good.example/a", "http://127.0.0.1/b"],
-            "httpseeds": ["ftp://bad.example/c", "https://good.example/d"],
-        })
-    ).decode()
-    root = _Parser(
-        base64.b64decode(
-            rebuild_torrent_peer_payload(
-                payload,
-                trackers=(),
-                webseeds=("https://good.example/a", "https://good.example/d"),
-                nodes=(),
-            )
-        )
-    ).parse()
-    assert root[b"url-list"] == [b"https://good.example/a"]
-    assert root[b"httpseeds"] == [b"https://good.example/d"]
-
-
-def test_rebuild_preserves_single_string_url_list_shape() -> None:
-    payload = base64.b64encode(
-        bencode({"info": {"length": 1, "name": "x"}, "url-list": "https://good.example/a"})
-    ).decode()
-    root = _Parser(
-        base64.b64decode(
-            rebuild_torrent_peer_payload(
-                payload, trackers=(), webseeds=("https://good.example/a",), nodes=()
-            )
-        )
-    ).parse()
-    assert root[b"url-list"] == b"https://good.example/a"
-
-
-def test_rebuild_drops_webseed_keys_when_nothing_survives() -> None:
-    payload = base64.b64encode(
-        bencode({
-            "info": {"length": 1, "name": "x"},
-            "url-list": ["http://127.0.0.1/a"],
-            "httpseeds": ["ftp://bad.example/b"],
-        })
-    ).decode()
+def test_file_limit_exact_limit_is_accepted() -> None:
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(MAX_TORRENT_FILES)])
     metadata = parse_torrent(payload)
-    root = _Parser(
-        base64.b64decode(
-            rebuild_torrent_peer_payload(
-                metadata.payload_base64, trackers=(), webseeds=(), nodes=()
-            )
-        )
-    ).parse()
-    assert b"url-list" not in root
-    assert b"httpseeds" not in root
-    assert b"info" in root
+    assert len(metadata.files) == MAX_TORRENT_FILES
+    assert metadata.files[-1].path == f"bundle/f{MAX_TORRENT_FILES - 1}.bin"
 
 
-def test_rebuild_rejects_torrent_when_info_webseed_fails_validation() -> None:
-    """info 内非法 webseed 无法剔除（会改 info hash），只能整种子拒绝。"""
-    payload = base64.b64encode(
-        bencode({
-            "info": {"length": 1, "name": "x", "url-list": ["http://127.0.0.1/a"]},
-        })
-    ).decode()
+def test_file_limit_one_over_is_rejected_with_limit_in_message() -> None:
+    payload = make_torrent([(f"f{index}.bin", 1) for index in range(MAX_TORRENT_FILES + 1)])
     with pytest.raises(DomainError) as caught:
-        rebuild_torrent_peer_payload(payload, trackers=(), webseeds=(), nodes=())
+        parse_torrent(payload)
     assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == f"种子文件条目超过上限（最多 {MAX_TORRENT_FILES} 个）"
 
 
-def test_rebuild_accepts_torrent_when_info_webseed_is_validated() -> None:
-    payload = base64.b64encode(
-        bencode({
-            "info": {"length": 1, "name": "x", "url-list": ["https://good.example/a"]},
-        })
-    ).decode()
-    root = _Parser(
-        base64.b64decode(
-            rebuild_torrent_peer_payload(
-                payload, trackers=(), webseeds=("https://good.example/a",), nodes=()
-            )
-        )
-    ).parse()
-    assert root[b"info"][b"url-list"] == [b"https://good.example/a"]
+def test_file_limit_cannot_be_bypassed_by_zero_length_files() -> None:
+    """小字节高条目种子（每条 length=0、单段路径）在字节上限之下，仍按条目数拒绝。"""
+    payload = make_torrent([("a", 0)] * (MAX_TORRENT_FILES + 1))
+    assert len(base64.b64decode(payload)) < MAX_TORRENT_BYTES
+    with pytest.raises(DomainError) as caught:
+        parse_torrent(payload)
+    assert "种子文件条目超过上限" in str(caught.value)
 
 
-def test_rebuild_drops_single_string_webseed_when_not_whitelisted() -> None:
-    """单字符串形态的 url-list 未通过校验时整键去除（不留下空字符串占位）。"""
-    payload = base64.b64encode(
-        bencode({"info": {"length": 1, "name": "x"}, "url-list": "http://127.0.0.1/a"})
-    ).decode()
-    root = _Parser(
-        base64.b64decode(
-            rebuild_torrent_peer_payload(payload, trackers=(), webseeds=(), nodes=())
-        )
-    ).parse()
-    assert b"url-list" not in root
-
-
-@pytest.mark.parametrize("value", [1, {"nested": "x"}])
-def test_rebuild_ignores_non_string_non_list_webseed_values(value: object) -> None:
-    """非字符串、非列表形态的 url-list 无法解释，直接去掉该键而不是崩溃。"""
-    payload = base64.b64encode(
-        bencode({"info": {"length": 1, "name": "x"}, "url-list": value})
-    ).decode()
-    root = _Parser(
-        base64.b64decode(
-            rebuild_torrent_peer_payload(payload, trackers=(), webseeds=(), nodes=())
-        )
-    ).parse()
-    assert b"url-list" not in root
+def test_file_limit_does_not_affect_single_file_torrents() -> None:
+    """单文件形态只有 info.length，恒计 1 条，不走多文件分支的上限判定。"""
+    metadata = parse_torrent(make_torrent([("only.bin", 7)]))
+    assert [(file.index, file.path, file.size) for file in metadata.files] == [(1, "bundle", 7)]

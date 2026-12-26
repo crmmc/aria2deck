@@ -312,6 +312,116 @@ describe("StoragePage Demo 列表与筛选", () => {
     }
   });
 
+  it("第 2 页输入又删除关键词不发请求且仍停在第 2 页", async () => {
+    jest.useFakeTimers();
+    try {
+      setup((url) => (url.includes("page=2") ? list([content(2)], 21) : list([content(1)], 21)));
+      await screen.findByTestId("storage-row-1");
+      fireEvent.click(screen.getByLabelText("下一页"));
+      await screen.findByTestId("storage-row-2");
+      const before = listCalls().length;
+
+      const input = screen.getByLabelText("搜索内容哈希或存储路径");
+      fireEvent.change(input, { target: { value: "key" } });
+      await act(async () => {
+        jest.advanceTimersByTime(150);
+        await Promise.resolve();
+      });
+      expect(listCalls()).toHaveLength(before);
+      expect(screen.getByLabelText("上一页")).toBeEnabled();
+
+      fireEvent.change(input, { target: { value: "" } });
+      await act(async () => {
+        jest.advanceTimersByTime(400);
+        await Promise.resolve();
+      });
+      expect(listCalls()).toHaveLength(before);
+      expect(screen.getByTestId("storage-row-2")).toBeInTheDocument();
+      expect(screen.getByLabelText("首页")).toBeEnabled();
+      expect(screen.getByLabelText("上一页")).toBeEnabled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("关键词连续变化时每次只发一笔第 1 页请求且旧关键词结果不出现", async () => {
+    jest.useFakeTimers();
+    try {
+      let releaseStale: (value: unknown) => void = () => undefined;
+      const stale = new Promise((resolve) => { releaseStale = resolve; });
+      setup((url) => {
+        if (url.includes("page=2")) return list([content(2)], 21);
+        if (url.includes("search=key-9")) return stale;
+        if (url.includes("search=key-8")) return list([content(8)], 1);
+        return list([content(1)], 21);
+      });
+      await screen.findByTestId("storage-row-1");
+      fireEvent.click(screen.getByLabelText("下一页"));
+      await screen.findByTestId("storage-row-2");
+      const input = screen.getByLabelText("搜索内容哈希或存储路径");
+
+      fireEvent.change(input, { target: { value: "key-9" } });
+      await act(async () => {
+        jest.advanceTimersByTime(300);
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(listCalls()).toHaveLength(3));
+      expect(listCalls().at(-1)).toContain("page=1");
+      expect(listCalls().at(-1)).toContain("search=key-9");
+
+      fireEvent.change(input, { target: { value: "key-8" } });
+      await act(async () => {
+        jest.advanceTimersByTime(300);
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(listCalls()).toHaveLength(4));
+      expect(listCalls().at(-1)).toContain("page=1");
+      expect(listCalls().at(-1)).toContain("search=key-8");
+      expect(await screen.findByTestId("storage-row-8")).toBeInTheDocument();
+
+      await act(async () => {
+        releaseStale(json(200, list([content(99)])));
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId("storage-row-99")).not.toBeInTheDocument();
+      expect(screen.getByTestId("storage-row-8")).toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("已提交关键词只差空白时保持当前页与结果且不重载", async () => {
+    jest.useFakeTimers();
+    try {
+      setup((url) => (url.includes("page=2") ? list([content(2)], 21) : list([content(1)], 21)));
+      await screen.findByTestId("storage-row-1");
+      const input = screen.getByLabelText("搜索内容哈希或存储路径");
+      fireEvent.change(input, { target: { value: "abcd" } });
+      await act(async () => {
+        jest.advanceTimersByTime(300);
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(listCalls().at(-1)).toContain("search=abcd"));
+      fireEvent.click(screen.getByLabelText("下一页"));
+      await screen.findByTestId("storage-row-2");
+      const before = listCalls().length;
+
+      for (const value of [" abcd", "abcd  "]) {
+        fireEvent.change(input, { target: { value } });
+        await act(async () => {
+          jest.advanceTimersByTime(400);
+          await Promise.resolve();
+        });
+        expect(listCalls()).toHaveLength(before);
+        expect(screen.getByTestId("storage-row-2")).toBeInTheDocument();
+        expect(screen.getByLabelText("首页")).toBeEnabled();
+        expect(screen.getByLabelText("上一页")).toBeEnabled();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("孤立筛选同步吸收待防抖关键词且只发一笔请求", async () => {
     jest.useFakeTimers();
     try {

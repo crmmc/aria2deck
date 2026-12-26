@@ -1,16 +1,4 @@
-"""A5：全局请求体上限中间件契约（16 MiB，413 中文错误，双保险）。
-
-覆盖率豁免：
-
-- 分支位置：`src/aria2deck/api/request_body_limit.py:84` 的 `if response_started: raise`。
-- 不可稳定触发的原因：现有所有端点都在读完请求体之后才开始写响应，
-  超限异常必然先于 `http.response.start` 抛出，因此 `response_started` 恒为 False。
-  该分支只防御未来「边流式读体边写响应」的端点（那种情况下已无法补发 413）。
-- 相邻可观测边界的替代测试：本文件的
-  `test_chunked_body_without_content_length_is_rejected_after_read`（分块传输无 content-length，
-  读完才发现超限 → 413）与 `test_oversized_body_with_content_length_is_rejected_413`
-  （预检拦截 → 413）共同锁定未开始响应时的超限行为。
-"""
+"""A5：全局请求体上限中间件契约（16 MiB，413 中文错误，双保险）。"""
 
 from __future__ import annotations
 
@@ -22,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 LIMIT = 16 * 1024 * 1024
+TOO_LARGE_BODY = {"error": {"code": "task_too_large", "message": "请求体过大，最大支持 16 MiB"}}
 
 
 def _body_of_length(total: int) -> str:
@@ -48,14 +37,13 @@ def test_oversized_body_with_content_length_is_rejected_413(client: TestClient) 
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 413
-    assert response.json() == {
-        "error": {"code": "task_too_large", "message": "请求体过大，最大支持 16 MiB"}
-    }
+    assert response.json() == TOO_LARGE_BODY
 
 
 def test_chunked_body_without_content_length_is_rejected_after_read(
     client: TestClient,
 ) -> None:
+    """无 content-length 的分块请求经实际读取计数超限：错误体与预检路径完全一致。"""
     def chunks() -> Iterator[bytes]:
         payload = _body_of_length(LIMIT + 1024).encode()
         step = 1024 * 1024
@@ -66,7 +54,7 @@ def test_chunked_body_without_content_length_is_rejected_after_read(
         "/api/v2/auth/login", content=chunks(), headers={"Content-Type": "application/json"}
     )
     assert response.status_code == 413
-    assert response.json()["error"]["message"] == "请求体过大，最大支持 16 MiB"
+    assert response.json() == TOO_LARGE_BODY
 
 
 def test_normal_small_bodies_are_unaffected(client: TestClient) -> None:

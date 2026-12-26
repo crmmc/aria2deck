@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -15,8 +16,11 @@ from aria2deck.application.packs.admission import (
     PackAdmissionService,
 )
 from aria2deck.application.packs.models import PackAdmissionSource
+from aria2deck.application.packs.progress import PackProgressService
 from aria2deck.domain.downloads import AttemptStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.packs import PackStatus, compute_pack_signature
+from aria2deck.domain.quota import Quota
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import parse_torrent
 from aria2deck.infrastructure.content_store import DownloadContentStore
@@ -100,9 +104,15 @@ def make_admission(
     *,
     min_free_disk: int = 0,
     pack_format: str = "zip",
+    compression_level: int = 3,
+    cpu_count: int | None = 8,
     wake=None,
 ) -> PackAdmissionService:
-    settings = SystemSettings(min_free_disk=min_free_disk, pack_format=pack_format)
+    settings = SystemSettings(
+        min_free_disk=min_free_disk,
+        pack_format=pack_format,
+        pack_compression_level=compression_level,
+    )
     return PackAdmissionService(
         uow_factory=lambda: SQLiteUnitOfWork(database),
         repository_factory=lambda uow: PackRepository(uow.connection),
@@ -112,6 +122,7 @@ def make_admission(
         settings=lambda: settings,
         clock_ms=clock,
         wake=wake,
+        cpu_count=lambda: cpu_count,
     )
 
 
@@ -751,3 +762,568 @@ async def test_create_rejects_pending_delete_owner_without_leaving_a_job(
             await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))
         ).scalar_one() == 0
         assert (await QuotaRepository(uow.connection).get(user_id)).reserved_bytes == 0
+
+
+# ---------- B8：签名、同用户活跃复用与完成后挂接 ----------
+
+
+async def get_job_rows(database: SQLiteDatabase, pack_id: int):
+    async with SQLiteUnitOfWork(database) as uow:
+        return await PackRepository(uow.connection).get_job(pack_id)
+
+
+async def all_job_rows(database: SQLiteDatabase) -> list:
+    """按 id 升序列出全部 pack_jobs 记录。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = PackRepository(uow.connection)
+        ids = (await uow.connection.execute(text("SELECT id FROM pack_jobs ORDER BY id"))).scalars().all()
+        return [await repo.get_job(int(pack_id)) for pack_id in ids]
+
+
+async def quota_of(database: SQLiteDatabase, user_id: int) -> Quota:
+    async with SQLiteUnitOfWork(database) as uow:
+        return await QuotaRepository(uow.connection).get(user_id)
+
+
+async def count_jobs(database: SQLiteDatabase) -> int:
+    async with SQLiteUnitOfWork(database) as uow:
+        return int(
+            (await uow.connection.execute(text("SELECT COUNT(*) FROM pack_jobs"))).scalar_one()
+        )
+
+
+async def admission_sources(database: SQLiteDatabase, user_id: int, file_ids: list[int]):
+    async with SQLiteUnitOfWork(database) as uow:
+        return await PackRepository(uow.connection).list_admission_sources(
+            user_id=user_id, user_file_ids=file_ids
+        )
+
+
+async def pack_view(database: SQLiteDatabase, user_id: int, pack_id: int):
+    progress = PackProgressService(
+        uow_factory=lambda: SQLiteUnitOfWork(database),
+        repository_factory=lambda uow: PackRepository(uow.connection),
+        content_repository_factory=lambda uow: ContentRepository(uow.connection),
+    )
+    return await progress.get_pack(user_id, pack_id)
+
+
+def signature_of(sources: list[PackAdmissionSource], **overrides) -> str:
+    arguments = {"pack_format": "zip", "compression_level": 3, "compression_threads": 8} | overrides
+    return compute_pack_signature([source.snapshot() for source in sources], **arguments)
+
+
+async def seed_done_job(
+    database: SQLiteDatabase,
+    root: Path,
+    owner_id: int,
+    source_file_ids: list[int],
+    *,
+    signature: str | None,
+    output_name: str = "done.zip",
+) -> tuple[int, int]:
+    """用仓储直接造一条带真实输出引用的 DONE 记录，模拟此前完成并保留输出的打包。"""
+    digest = hashlib.sha256(f"{owner_id}:{output_name}".encode()).hexdigest()
+    storage_path = f"objects/file-{digest[:16]}"
+    _write(root, storage_path, b"z" * 8)
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        output_id = await content.create_object(
+            kind="file", digest=digest, size=8, storage_path=storage_path, now_ms=1
+        )
+        await content.add_user_file(
+            user_id=owner_id, content_id=output_id, display_name=output_name, now_ms=1
+        )
+        repository = PackRepository(uow.connection)
+        sources = await repository.list_admission_sources(
+            user_id=owner_id, user_file_ids=source_file_ids
+        )
+        pack_id = await repository.create_job(
+            owner_id=owner_id, output_name=output_name, pack_format="zip",
+            source_size=sum(source.size for source in sources), reserved_bytes=8,
+            physical_reserved_bytes=8, delete_source=False, now_ms=1, signature=signature,
+        )
+        for source in sources:
+            await repository.add_source(pack_id, source.snapshot())
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'done', step_progress = 100, output_content_id = :out, "
+                 "reserved_bytes = 0, physical_reserved_bytes = 0, finished_at_ms = 2 WHERE id = :id"),
+            {"out": output_id, "id": pack_id},
+        )
+        await QuotaRepository(uow.connection).rebuild(owner_id)
+    return pack_id, output_id
+
+
+async def drop_output_reference(database: SQLiteDatabase, user_id: int, output_id: int) -> None:
+    """用户此前删掉了输出文件：引用行不在，内容对象仍 ACTIVE。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        output_file = await content.find_user_file(user_id=user_id, content_id=output_id)
+        await content.remove_user_file(user_id=user_id, file_id=output_file)
+        await QuotaRepository(uow.connection).rebuild(user_id)
+
+
+@pytest.mark.parametrize("state", ["pending", "packing"])
+async def test_create_returns_the_active_job_with_the_same_signature(
+    tmp_path: Path, state: str
+) -> None:
+    """同用户重复提交同签名：直接返回已有活动任务，不新建行、不重复预留、不再唤醒。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    _, second = await seed_pack_file(database, root, user_id, 2, payload=b"b" * 5)
+    woken: list[int] = []
+    service = make_admission(
+        database, clock, DownloadContentStore(root), wake=lambda: woken.append(1)
+    )
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[first, second], output_name="bundle.zip", delete_source=True
+    )
+    if state == "packing":
+        async with SQLiteUnitOfWork(database) as uow:
+            assert await PackRepository(uow.connection).claim_next_pending(now_ms=clock()) == pack_id
+    reserved_before = (await quota_of(database, user_id)).reserved_bytes
+    woken.clear()
+
+    repeated = await service.create(
+        user_id, user_file_ids=[second, first, first], output_name="other.zip", delete_source=False
+    )
+
+    assert repeated == pack_id
+    assert await count_jobs(database) == 1
+    job = await get_job_rows(database, pack_id)
+    assert (job.status.value, job.output_name, job.delete_source) == (state, "bundle.zip", True), (
+        "以首次请求为准"
+    )
+    assert (await quota_of(database, user_id)).reserved_bytes == reserved_before
+    assert woken == [], "没有新建任务就不唤醒调度器"
+
+
+async def test_create_attaches_a_completed_output_for_another_owner(tmp_path: Path) -> None:
+    """另一用户拥有同内容且包内路径相同：权限验证通过后直接挂接既有输出，不压缩、不预留。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    owner = await create_pack_user(database)
+    other = await create_pack_user(database, "other")
+    content_one, owner_one = await seed_pack_file(database, root, owner, 1, payload=b"a" * 10)
+    content_two, owner_two = await seed_pack_file(database, root, owner, 2, payload=b"b" * 5)
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        other_one = await content.add_user_file(
+            user_id=other, content_id=content_one, display_name="src-1", now_ms=1
+        )
+        other_two = await content.add_user_file(
+            user_id=other, content_id=content_two, display_name="src-2", now_ms=1
+        )
+        await QuotaRepository(uow.connection).rebuild(other)
+    signature = signature_of(await admission_sources(database, owner, [owner_one, owner_two]))
+    await seed_done_job(
+        database, root, owner, [owner_one, owner_two], signature=signature, output_name="owner.zip"
+    )
+    woken: list[int] = []
+    service = make_admission(
+        database, clock, DownloadContentStore(root), wake=lambda: woken.append(1)
+    )
+
+    attached = await service.create(
+        other, user_file_ids=[other_one, other_two], output_name="theirs.zip", delete_source=True
+    )
+
+    view = await pack_view(database, other, attached)
+    job = await get_job_rows(database, attached)
+    assert view.status is PackStatus.DONE and view.output is not None
+    assert (view.output_name, view.output.display_name) == ("theirs.zip", "theirs.zip")
+    assert (job.reserved_bytes, job.cleanup_pending, job.delete_source, job.signature) == (
+        0, True, True, signature,
+    )
+    assert woken == []
+    assert await count_jobs(database) == 2
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(other)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(other)
+        sources = await PackRepository(uow.connection).list_sources(attached)
+    assert quota == rebuilt == Quota(100 * 1024 * 1024, 10 + 5 + 8, 0), "自己的来源 15 + 挂接的输出 8"
+    owner_digest = hashlib.sha256(f"{owner}:owner.zip".encode()).hexdigest()[:16]
+    assert sorted(path.name for path in (root / "objects").glob("file-*")) == [
+        "file-1", "file-2", f"file-{owner_digest}",
+    ], "没有新压缩"
+    assert [source.cleanup_status for source in sources] == ["pending", "pending"]
+
+
+async def test_create_attaches_for_the_same_owner_when_no_job_is_live(tmp_path: Path) -> None:
+    """本人此前的 DONE 输出仍在：再次提交同签名也直接挂接，已拥有的引用不重复计费。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    done_id, _ = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="first.zip"
+    )
+    quota_before = await quota_of(database, user_id)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    attached = await service.create(
+        user_id, user_file_ids=[source], output_name="second.zip", delete_source=False
+    )
+
+    job = await get_job_rows(database, attached)
+    assert attached != done_id and job.status is PackStatus.DONE
+    # B4：已拥有同内容的 user_files 时沿用既有引用名 first.zip，显式名不再改名。
+    assert (job.output_name, job.cleanup_pending) == ("first.zip", False)
+    assert await quota_of(database, user_id) == quota_before, "已拥有同内容：不新建引用、不重复计费"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["same", "content", "arcname", "format", "level", "threads", "unsigned", "retired_output"],
+)
+async def test_create_does_not_reuse_when_identity_differs(tmp_path: Path, variant: str) -> None:
+    """身份任一分量不同、签名缺失或输出非 ACTIVE 都不挂接：照常新建排队任务。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    _, other_source = await seed_pack_file(database, root, user_id, 2, payload=b"b" * 5)
+    store = DownloadContentStore(root)
+    request_ids, request_name = [source], "again.zip"
+    service = make_admission(database, clock, store)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    if variant == "unsigned":
+        signature = None
+    done_id, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="done.zip"
+    )
+    if variant == "content":
+        request_ids = [other_source]
+    elif variant == "arcname":
+        async with SQLiteUnitOfWork(database) as uow:
+            await ContentRepository(uow.connection).rename_user_file(
+                user_id=user_id, file_id=source, new_name="renamed.bin"
+            )
+    elif variant == "format":
+        service = make_admission(database, clock, store, pack_format="tar.zst")
+        request_name = "again.tar.zst"
+    elif variant == "level":
+        service = make_admission(database, clock, store, compression_level=6)
+    elif variant == "threads":
+        service = make_admission(database, clock, store, cpu_count=4)
+    elif variant == "retired_output":
+        await drop_output_reference(database, user_id, output_id)
+        async with SQLiteUnitOfWork(database) as uow:
+            assert await ContentRepository(uow.connection).claim_orphan_delete(
+                output_id, now_ms=3, lease_owner="t", lease_ttl_ms=1
+            )
+
+    pack_id = await service.create(
+        user_id, user_file_ids=request_ids, output_name=request_name, delete_source=False
+    )
+
+    job = await get_job_rows(database, pack_id)
+    assert pack_id != done_id
+    assert job.status is (PackStatus.DONE if variant == "same" else PackStatus.PENDING), variant
+    assert await count_jobs(database) == 2
+
+
+async def test_cross_owner_active_duplicates_still_compress_separately(tmp_path: Path) -> None:
+    """明确限制：不同用户同时提交同签名仍各自排队压缩，只有完成后才全局复用。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    first_user = await create_pack_user(database)
+    second_user = await create_pack_user(database, "second")
+    content_id, first_file = await seed_pack_file(database, root, first_user, 1, payload=b"a" * 10)
+    async with SQLiteUnitOfWork(database) as uow:
+        second_file = await ContentRepository(uow.connection).add_user_file(
+            user_id=second_user, content_id=content_id, display_name="src-1", now_ms=1
+        )
+        await QuotaRepository(uow.connection).rebuild(second_user)
+    store = DownloadContentStore(root)
+
+    first_id = await make_admission(database, clock, store).create(
+        first_user, user_file_ids=[first_file], output_name="mine.zip", delete_source=False
+    )
+    second_id = await make_admission(database, clock, store).create(
+        second_user, user_file_ids=[second_file], output_name="theirs.zip", delete_source=False
+    )
+
+    first, second = await get_job_rows(database, first_id), await get_job_rows(database, second_id)
+    assert first_id != second_id
+    assert (first.status, second.status) == (PackStatus.PENDING, PackStatus.PENDING)
+    assert first.signature == second.signature, "同签名只保证完成后可复用，不合并活动任务"
+
+
+async def test_attach_allocates_a_unique_output_name_instead_of_failing_late(tmp_path: Path) -> None:
+    """B4：挂接路径该用户尚无此内容但有同名其他文件——分配 taken (2).zip 并完成挂接，不再迟到失败。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    await seed_pack_file(database, root, user_id, 2, payload=b"b" * 5, name="taken.zip")
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    _, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="done.zip"
+    )
+    await drop_output_reference(database, user_id, output_id)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[source], output_name="taken.zip", delete_source=False
+    )
+
+    row = await get_job_rows(database, pack_id)
+    assert row.output_name == "taken (2).zip"
+    assert row.status is PackStatus.DONE
+    assert row.output_content_id == output_id
+    # 既有 taken.zip（不同 content）保持不变，新引用是分配名，不留半条记录。
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        assert (
+            await content.get_user_file(user_id=user_id, file_id=source)
+        ).display_name == "src-1"
+    assert await count_jobs(database) == 2
+
+
+async def test_attach_requires_quota_headroom(tmp_path: Path) -> None:
+    database, clock, root = await setup_pack_world(tmp_path)
+    tight = await create_pack_user(database, "tight", quota_bytes=17)
+    _, source = await seed_pack_file(database, root, tight, 1, payload=b"a" * 10)
+    signature = signature_of(await admission_sources(database, tight, [source]))
+    done_id, output_id = await seed_done_job(
+        database, root, tight, [source], signature=signature, output_name="done.zip"
+    )
+    await drop_output_reference(database, tight, output_id)  # used 只剩来源 10，再挂接 8 超过 17。
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    with pytest.raises(DomainError) as caught:
+        await service.create(
+            tight, user_file_ids=[source], output_name="again.zip", delete_source=False
+        )
+
+    assert caught.value.code is ErrorCode.QUOTA_EXCEEDED
+    assert await count_jobs(database) == 1
+    assert (await get_job_rows(database, done_id)).output_content_id == output_id
+
+
+async def test_attach_rejects_pending_delete_owner_without_leaving_rows(tmp_path: Path) -> None:
+    """挂接与新建同口径：账号正在删除时拒绝，不新增 user_files 引用与 DONE 记录。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    done_id, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="done.zip"
+    )
+    await drop_output_reference(database, user_id, output_id)
+    async with SQLiteUnitOfWork(database) as uow:
+        await AccountRepository(uow.connection).mark_pending_delete(user_id=user_id, now_ms=5)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    with pytest.raises(DomainError) as caught:
+        await service.create(
+            user_id, user_file_ids=[source], output_name="again.zip", delete_source=False
+        )
+
+    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
+    assert await count_jobs(database) == 1
+    async with SQLiteUnitOfWork(database) as uow:
+        assert (
+            await ContentRepository(uow.connection).find_user_file(
+                user_id=user_id, content_id=output_id
+            )
+            is None
+        )
+
+
+# --- B4：准入分配最终输出名 ---
+
+
+async def _live_download(database: SQLiteDatabase, user_id: int, display_name: str) -> None:
+    """seed 一条该用户的活跃下载订阅（live 订阅占名）。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = DownloadRepository(uow.connection)
+        source_id = await repo.create_source(
+            kind="http",
+            resource_key=f"http:{display_name}",
+            payload_json='{"uris":["https://example.com/x"]}',
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name=display_name,
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt_id = await repo.create_attempt(
+            source_id=source_id, resource_key=f"http:{display_name}", gid="0123456789abcdef", now_ms=1
+        )
+        await repo.create_subscription(
+            attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+            display_name=display_name, display_uri=None, now_ms=1,
+        )
+
+
+async def test_name_allocation_default_archive_increments(tmp_path: Path) -> None:
+    """连续默认打包：第一次 archive.zip，第二次 archive (2).zip，两次都完成。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source1 = await seed_pack_file(database, root, user_id, 1)
+    _, source2 = await seed_pack_file(database, root, user_id, 2)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    first = await service.create(user_id, user_file_ids=[source1], output_name="", delete_source=False)
+    second = await service.create(user_id, user_file_ids=[source2], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["archive.zip", "archive (2).zip"]
+    assert first != second
+    assert await count_jobs(database) == 2
+
+
+async def test_name_allocation_existing_user_file_triggers_suffix(tmp_path: Path) -> None:
+    """该用户已有 archive.zip（不同 content）：默认打包得到 archive (2).zip，既有文件不变。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    await seed_pack_file(database, root, user_id, 1, name="archive.zip")
+    _, source = await seed_pack_file(database, root, user_id, 2)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["archive (2).zip"]
+
+
+async def test_name_allocation_active_download_triggers_suffix(tmp_path: Path) -> None:
+    """活跃下载 photos.zip 进行中时创建同名打包：得到 photos (2).zip。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    await _live_download(database, user_id, "photos.zip")
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    await service.create(user_id, user_file_ids=[source], output_name="photos.zip", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["photos (2).zip"]
+
+
+async def test_name_allocation_pending_and_packing_packs_trigger_suffix(tmp_path: Path) -> None:
+    """PENDING 打包 archive.zip 与 PACKING 打包 archive (2).zip 都在占用集：新默认打包得 archive (3).zip。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        packs = PackRepository(uow.connection)
+        pending_id = await packs.create_job(
+            owner_id=user_id, output_name="archive.zip", pack_format="zip",
+            source_size=1, reserved_bytes=1, physical_reserved_bytes=1,
+            delete_source=False, now_ms=1, signature=None,
+        )
+        packing_id = await packs.create_job(
+            owner_id=user_id, output_name="archive (2).zip", pack_format="zip",
+            source_size=1, reserved_bytes=1, physical_reserved_bytes=1,
+            delete_source=False, now_ms=1, signature=None,
+        )
+        await uow.connection.execute(
+            text("UPDATE pack_jobs SET status = 'packing' WHERE id = :id"), {"id": packing_id}
+        )
+        assert pending_id != packing_id
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert sorted(row.output_name for row in rows) == [
+        "archive (2).zip", "archive (3).zip", "archive.zip",
+    ]
+
+
+async def test_name_allocation_multiple_users_do_not_share_occupancy(tmp_path: Path) -> None:
+    """不同用户同名互不影响：另一用户默认打包仍得 archive.zip。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    async with SQLiteUnitOfWork(database) as uow:
+        other_id = await AccountRepository(uow.connection).create_user(
+            username="other", password_hash="cd" * 32, is_admin=False,
+            is_initial_password=False, quota_bytes=None, now_ms=1,
+        )
+    service = make_admission(database, clock, DownloadContentStore(root))
+    await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
+    _, other_source = await seed_pack_file(database, root, other_id, 2)
+    await service.create(other_id, user_file_ids=[other_source], output_name="", delete_source=False)
+
+    rows = await all_job_rows(database)
+    assert [row.output_name for row in rows] == ["archive.zip", "archive.zip"]
+
+
+async def test_attach_keeps_existing_name_when_already_owned(tmp_path: Path) -> None:
+    """该用户已有同 content 的 user_files：沿用既有文件名、不再 add_user_file，配额不重复计已用。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    done_id, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="kept.zip"
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        before = await QuotaRepository(uow.connection).get(user_id)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[source], output_name="other-name.zip", delete_source=False
+    )
+
+    row = await get_job_rows(database, pack_id)
+    assert row.output_name == "kept.zip"
+    assert row.status is PackStatus.DONE
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        assert await content.find_user_file(user_id=user_id, content_id=output_id) is not None
+        after = await QuotaRepository(uow.connection).get(user_id)
+    # already_owned=True：不重复计已用，只新增这条 DONE 历史。
+    assert after.used_bytes == before.used_bytes
+    assert pack_id != done_id
+
+
+@pytest.mark.parametrize(
+    ("variant", "allowed"),
+    [("pending", False), ("packing", False), ("cancelled", True), ("other_owner_pending", True)],
+)
+async def test_rename_rejects_output_name_held_by_this_users_live_packs(
+    tmp_path: Path, variant: str, allowed: bool
+) -> None:
+    """改名占用集含本用户 PENDING/PACKING 打包的输出名：压缩期间被抢占会让 complete_job 迟到撞名作废。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1, name="keep.bin")
+    store = DownloadContentStore(root)
+    service = make_admission(database, clock, store)
+    if variant == "other_owner_pending":
+        other_id = await create_pack_user(database, "second")
+        _, other_file = await seed_pack_file(database, root, other_id, 2, name="other.bin")
+        pack_id = await service.create(
+            other_id, user_file_ids=[other_file], output_name="busy.zip", delete_source=False
+        )
+    else:
+        pack_id = await service.create(
+            user_id, user_file_ids=[first], output_name="busy.zip", delete_source=False
+        )
+    if variant == "packing":
+        async with SQLiteUnitOfWork(database) as uow:
+            assert await PackRepository(uow.connection).claim_next_pending(now_ms=clock()) == pack_id
+    elif variant == "cancelled":
+        async with SQLiteUnitOfWork(database) as uow:
+            await uow.connection.execute(
+                text("UPDATE pack_jobs SET status = 'cancelled' WHERE id = :id"), {"id": pack_id}
+            )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        if allowed:
+            await ContentRepository(uow.connection).rename_user_file(
+                user_id=user_id, file_id=first, new_name="busy.zip"
+            )
+            renamed = await ContentRepository(uow.connection).get_user_file(
+                user_id=user_id, file_id=first
+            )
+            assert renamed.display_name == "busy.zip"
+            return
+        with pytest.raises(DomainError) as caught:
+            await ContentRepository(uow.connection).rename_user_file(
+                user_id=user_id, file_id=first, new_name="busy.zip"
+            )
+        assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE

@@ -17,7 +17,8 @@ jobs:
   backend:
     name: Backend (ruff + mypy + pytest/cov95)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 全量 pytest 带分支覆盖率在 CI runner 上约 25 分钟，ruff 与 mypy 另计
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,7 +86,11 @@ jobs:
   standalone:
     name: V2 standalone without V1
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 脚本末尾 up --build 要构建应用与网关两个镜像并拉取基础镜像，Compose 构建无 gha 缓存
+    timeout-minutes: 35
+    env:
+      # 脚本末尾经 Nginx 真实下载一个文件；海外 runner 访问国内镜像不稳定，改用仓库自身的 raw 文件
+      ARIA2DECK_VERIFY_SOURCE_URL: https://raw.githubusercontent.com/${{ github.repository }}/main/LICENSE
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,10 +111,7 @@ jobs:
         with:
           bun-version: 1.3.11
 
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-
-      - name: Install, test, build, and start without V1
+      - name: Install, test, build, then deploy with Compose and download through Nginx
         run: make verify-v2-standalone
 
   security:

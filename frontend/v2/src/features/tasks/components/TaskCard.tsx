@@ -1,8 +1,10 @@
 import { memo, useCallback } from "react";
+import { Link } from "react-router-dom";
 import type { TaskResponse } from "@/shared/api/types";
 import { formatBytes } from "@/shared/lib/format";
 import { copyTargetUri } from "@/shared/lib/uri";
 import { Icon, type IconName } from "@/shared/components/Icon";
+import { followBadge, isSelectionPending } from "../model";
 
 function getTaskDisplayName(task: TaskResponse): string {
   return task.name || "未知文件";
@@ -40,6 +42,8 @@ interface TaskCardProps {
   onCancel: (id: number) => void;
   onCopyUri: (uri: string) => void;
   onRetry: (task: TaskResponse) => void;
+  onOpenSelection?: (task: TaskResponse) => void;
+  isFocused?: boolean;
 }
 
 export const TaskCard = memo(function TaskCard({
@@ -50,13 +54,20 @@ export const TaskCard = memo(function TaskCard({
   onCancel,
   onCopyUri,
   onRetry,
+  onOpenSelection,
+  isFocused = false,
 }: TaskCardProps) {
   const displayName = getTaskDisplayName(task);
   const progress = getTaskProgress(task);
 
+  const selectionView = isSelectionPending(task) || task.follow?.state === "following";
   const handleCardClick = useCallback(() => {
+    if (selectionView) {
+      onOpenSelection?.(task);
+      return;
+    }
     if (task.uri) onCopyUri(copyTargetUri(task.uri));
-  }, [task.uri, onCopyUri]);
+  }, [selectionView, task, onOpenSelection, onCopyUri]);
   const handleCheckboxChange = useCallback(() => {
     onToggleSelection(task.id);
   }, [task.id, onToggleSelection]);
@@ -94,11 +105,20 @@ export const TaskCard = memo(function TaskCard({
           </span>
         )}
       </span>
+      {followBadge(task.follow) && (
+        <span className="task-follow-badge muted text-sm">{followBadge(task.follow)}</span>
+      )}
     </>
+  );
+  // 跳转链接不能嵌在任务名按钮里：点击会冒泡触发复制，按钮的可访问名称也会吞入链接文字。
+  const followLink = task.follow?.state === "followed" && task.follow.bt_task_id !== null && (
+    <Link className="text-sm whitespace-nowrap" to={`/tasks?task=${task.follow.bt_task_id}`}>
+      查看 BT 任务
+    </Link>
   );
 
   return (
-    <article className={`task-card-inner task-row${isSelected ? " selected" : ""}`}>
+    <article id={`task-${task.id}`} className={`task-card-inner task-row${isSelected ? " selected" : ""}${isFocused ? " follow-target" : ""}`}>
       <input
         type="checkbox"
         checked={isSelected}
@@ -109,13 +129,19 @@ export const TaskCard = memo(function TaskCard({
 
       <div className="task-main">
         <span className="file-mark"><Icon name="file" /></span>
-        {task.uri ? (
-          <button type="button" className="task-card-copy-target task-name-button" onClick={handleCardClick}>
+        {task.uri || selectionView ? (
+          <button
+            type="button"
+            className="task-card-copy-target task-name-button"
+            aria-label={displayName}
+            onClick={handleCardClick}
+          >
             {nameContent}
           </button>
         ) : (
           <div className="task-card-copy-target non-interactive task-name-button">{nameContent}</div>
         )}
+        {followLink}
       </div>
 
       <div className="progress-cell">

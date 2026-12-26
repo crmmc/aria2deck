@@ -3,9 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
+import { AppRouter } from "@/app/router";
 import { FilesPage } from "@/features/files/FilesPage";
 import { HistoryPage } from "@/features/history/HistoryPage";
-import { sortHistoryRecords, type HistoryRecordView } from "@/features/history/model";
 import type { HistoryItemResponse, UserResponse } from "@/shared/api/types";
 import * as toastContext from "@/shared/components/toast-context";
 
@@ -73,6 +73,13 @@ function renderPage() {
   );
 }
 
+/** 单条删除先走危险确认：点卡片「删除」后在确认框里再点「删除」。 */
+async function confirmSingleDelete() {
+  fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+  const dialog = await screen.findByRole("dialog", { name: "删除历史" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
+}
+
 let originalShowModal: HTMLDialogElement["showModal"] | undefined;
 let originalClose: HTMLDialogElement["close"] | undefined;
 
@@ -122,6 +129,25 @@ describe("HistoryPage（V1 历史页）", () => {
     expect(screen.getByText("存储配额不足")).toBeInTheDocument();
     expect(screen.queryByText("quota_exceeded")).not.toBeInTheDocument();
     expect(screen.getByText("100.0 B")).toBeInTheDocument();
+  });
+
+  it("请求服务端创建时间排序并保留响应顺序", async () => {
+    setup(() => listEnvelope([
+      historyItem(2, "completed", { created_at_ms: 200, updated_at_ms: 1 }),
+      historyItem(1, "completed", { created_at_ms: 100, updated_at_ms: 300 }),
+    ]));
+    renderPage();
+    const second = await screen.findByText("item-2.zip");
+    const first = screen.getByText("item-1.zip");
+    expect(second.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const historyCalls = mockFetch.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.startsWith("/api/v2/history?"));
+    expect(historyCalls.length).toBeGreaterThan(0);
+    for (const url of historyCalls) {
+      expect(url).toContain("sort=created_at");
+      expect(url).toContain("order=desc");
+    }
   });
 
   it("shows empty state when no records", async () => {
@@ -221,9 +247,11 @@ describe("HistoryPage（V1 历史页）", () => {
     expect(writeText).toHaveBeenCalledWith(infoHash);
   });
 
-  it("single delete has no confirm and toasts success", async () => {
+  it("F09 单条删除先弹危险确认，确认后只发一次请求并提示成功", async () => {
+    let deleteCalls = 0;
     setup((url, init) => {
       if (url === "/api/v2/history" && init?.method === "DELETE") {
+        deleteCalls += 1;
         return { items: [{ accepted: true, task: historyItem(1), outcome: null, error: null, stop_confirmed: null }], accepted_count: 1, rejected_count: 0 };
       }
       return listEnvelope([historyItem(1)]);
@@ -231,8 +259,28 @@ describe("HistoryPage（V1 历史页）", () => {
     renderPage();
     await screen.findByText("item-1.zip");
     fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    const dialog = await screen.findByRole("dialog", { name: "删除历史" });
+    expect(dialog).toHaveTextContent('确定要删除历史记录 "item-1.zip" 吗？');
+    expect(deleteCalls).toBe(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
     await screen.findByText("已删除该条历史记录");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteCalls).toBe(1);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除历史" })).not.toBeInTheDocument());
+  });
+
+  it("F09 单条删除确认被驳回时不发请求", async () => {
+    setup(() => listEnvelope([historyItem(1)]));
+    renderPage();
+    await screen.findByText("item-1.zip");
+    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    const dialog = await screen.findByRole("dialog", { name: "删除历史" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(
+      mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "DELETE"),
+    ).toBe(false);
+    expect(screen.getByText("item-1.zip")).toBeInTheDocument();
   });
 
   it("batch delete confirms and reports counts", async () => {
@@ -268,7 +316,7 @@ describe("HistoryPage（V1 历史页）", () => {
     });
     renderPage();
     await screen.findByText("item-1.zip");
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     await screen.findByText("删除失败：记录不存在");
   });
 
@@ -463,7 +511,7 @@ describe("HistoryPage（V1 历史页）", () => {
     await screen.findByText("item-1.zip");
     await waitFor(() => expect(pendingCounts).toHaveLength(4));
 
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     await screen.findByText("已删除该条历史记录");
     await waitFor(() => expect(pendingCounts).toHaveLength(8));
     act(() => {
@@ -544,7 +592,7 @@ describe("HistoryPage 补齐分支", () => {
     });
     renderPage();
     await screen.findByText("item-1.zip");
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     expect(await screen.findByText("删除失败：未知错误")).toBeInTheDocument();
   });
 
@@ -570,7 +618,7 @@ describe("HistoryPage 补齐分支", () => {
     renderPage();
     await screen.findByText("item-1.zip");
     const listCallsBefore = mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/history?")).length;
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     expect(await screen.findByText("删除失败：服务器错误")).toBeInTheDocument();
     expect(deleteCalls).toBe(1);
     await waitFor(() => {
@@ -596,7 +644,7 @@ describe("HistoryPage 补齐分支", () => {
     // 翻到第 2 页，让该页只有一条记录。
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await screen.findByText("item-1.zip");
-    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+    await confirmSingleDelete();
     await screen.findByText("已删除该条历史记录");
     await waitFor(() => {
       const urls = mockFetch.mock.calls.map(([url]) => String(url));
@@ -658,7 +706,7 @@ describe("HistoryPage 补齐分支", () => {
           rejected_count: 0,
         };
       }
-      return listEnvelope([historyItem(1), historyItem(2)]);
+      return listEnvelope([historyItem(2), historyItem(1)]);
     });
     renderPage();
     await screen.findByText("item-1.zip");
@@ -669,7 +717,7 @@ describe("HistoryPage 补齐分支", () => {
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
     expect(await screen.findByText("已删除 2 条历史记录")).toBeInTheDocument();
-    // 列表按 created_at_ms 降序排列，请求顺序即 2、1。
+    // 服务端按 created_at_ms 降序返回，前端按该顺序提交请求。
     expect(deleteBodies).toEqual([[2, 1]]);
     // 响应缺 task 时按请求顺序回填 id：两条都算已删除，随后重新拉取列表并清空选中。
     await waitFor(() => {
@@ -787,33 +835,88 @@ describe("HistoryPage 补齐分支", () => {
   });
 
   it("过期请求的失败结果被丢弃", async () => {
-    let calls = 0;
-    const holder: { reject?: (reason: unknown) => void } = {};
-    mockFetch.mockImplementation(async (url: string) => {
-      if (url === "/api/v2/auth/me") return json(200, ME);
-      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
-      if (url.startsWith("/api/v2/history")) {
-        calls += 1;
-        if (calls === 1) {
-          return new Promise((_resolve, reject) => {
-            holder.reject = reject;
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      let calls = 0;
+      const holder: { reject?: (reason: unknown) => void } = {};
+      mockFetch.mockReset();
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === "/api/v2/auth/me") return json(200, ME);
+        if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+        if (url.startsWith("/api/v2/history")) {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise((_resolve, reject) => {
+              holder.reject = reject;
+            });
+          }
+          return json(200, listEnvelope([historyItem(77)]));
+        }
+        return json(200, {});
+      });
+      renderPage();
+      await screen.findByRole("tablist", { name: "历史筛选" });
+      fireEvent.click(screen.getByRole("tab", { name: /^失败/ }));
+      await screen.findByText("item-77.zip");
+      holder.reject?.(new TypeError("late failure"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText("item-77.zip")).toBeInTheDocument();
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("当前请求卸载后返回 401 时提示一次并进入登录页", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const holder: { resolve?: (value: unknown) => void } = {};
+      mockFetch.mockReset();
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === "/api/v2/auth/me") return json(200, ME);
+        if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+        if (url === "/api/v2/system/status") {
+          return json(200, { download_backend: { status: "ok", message: "" } });
+        }
+        if (url.startsWith("/api/v2/history?")) {
+          if (String(url).includes("page_size=1")) return json(200, listEnvelope([]));
+          return new Promise((resolve) => {
+            holder.resolve = resolve;
           });
         }
-        return json(200, listEnvelope([historyItem(77)]));
-      }
-      return json(200, {});
-    });
-    renderPage();
-    await screen.findByRole("tablist", { name: "历史筛选" });
-    fireEvent.click(screen.getByRole("tab", { name: /^失败/ }));
-    await screen.findByText("item-77.zip");
-    // 第一笔（已过期）请求随后失败：不得再覆盖界面或额外提示。
-    holder.reject?.(new TypeError("late failure"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(screen.getByText("item-77.zip")).toBeInTheDocument();
-    expect(screen.queryByText("加载历史失败:")).not.toBeInTheDocument();
+        return json(200, {});
+      });
+      render(
+        <MemoryRouter initialEntries={["/history"]}>
+          <AppProviders>
+            <AppRouter />
+          </AppProviders>
+        </MemoryRouter>,
+      );
+      await screen.findByRole("tablist", { name: "历史筛选" });
+      await waitFor(() => expect(holder.resolve).toBeDefined());
+      holder.resolve?.(
+        json(401, { error: { code: "unauthenticated", message: "会话已失效" } }),
+      );
+      expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(showToast).toHaveBeenCalledWith(
+        "加载历史失败: 会话已过期，请重新登录",
+        "error",
+      );
+    } finally {
+      useToastSpy.mockRestore();
+    }
   });
 
   it("请求尚未返回时卸载：不再写入状态", async () => {
@@ -853,7 +956,8 @@ describe("HistoryPage 补齐分支", () => {
     const showToast = jest.fn();
     const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
       showToast,
-      showConfirm: jest.fn(),
+      // 单条删除现在先走确认：确认通过才进入请求在途场景。
+      showConfirm: jest.fn(() => Promise.resolve(true)),
     });
     try {
       const holder: { resolve?: (value: unknown) => void } = {};
@@ -868,6 +972,10 @@ describe("HistoryPage 补齐分支", () => {
       const { unmount } = renderPage();
       await screen.findByText("item-1.zip");
       fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+      // 确认框 promise 在微任务里续跑：先等 DELETE 真正发出再卸载，否则场景没进入“请求在途”就结束了。
+      await waitFor(() => {
+        expect(mockFetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
+      });
       unmount();
       // setup() 会把 handler 返回值包成 Response，挂起请求应 resolve 响应体本身（否则走不到成功路径）。
       holder.resolve?.({
@@ -878,6 +986,35 @@ describe("HistoryPage 补齐分支", () => {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("F09 单条删除确认框打开期间卸载：不发请求也不提示", async () => {
+    const showToast = jest.fn();
+    let resolveConfirm: ((value: boolean) => void) | undefined;
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(() => new Promise<boolean>((resolve) => {
+        resolveConfirm = resolve;
+      })),
+    });
+    try {
+      setup(() => listEnvelope([historyItem(1)]));
+      const { unmount } = renderPage();
+      await screen.findByText("item-1.zip");
+      fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]);
+      await waitFor(() => expect(resolveConfirm).toBeDefined());
+      unmount();
+      await act(async () => {
+        resolveConfirm?.(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(
+        mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "DELETE"),
+      ).toBe(false);
       expect(showToast).not.toHaveBeenCalled();
     } finally {
       useToastSpy.mockRestore();
@@ -989,27 +1126,6 @@ describe("HistoryPage 补齐分支", () => {
   });
 });
 
-describe("sortHistoryRecords（V1 排序口径）", () => {
-  const record = (id: number, createdAtMs: number): HistoryRecordView => ({
-    id,
-    taskName: `item-${id}`,
-    totalLength: 0,
-    finishedAtMs: createdAtMs,
-    createdAtMs,
-    result: "completed",
-    reason: null,
-    retryable: false,
-    uri: null,
-    userFileId: null,
-  });
-
-  it("按 created_at_ms 降序、id 降序排列", () => {
-    const input = [record(1, 100), record(2, 300), record(3, 300), record(4, 200)];
-    expect(sortHistoryRecords(input).map((r) => r.id)).toEqual([3, 2, 4, 1]);
-    expect(input.map((r) => r.id)).toEqual([1, 2, 3, 4]);
-  });
-});
-
 describe("HistoryCard 交互分支", () => {
   it("从历史用键盘打开已改名的产物，并按文件 ID 高亮目标", async () => {
     const user = userEvent.setup();
@@ -1076,6 +1192,44 @@ describe("HistoryCard 交互分支", () => {
     expect(await screen.findByText("item-1.zip")).toBeInTheDocument();
     expect(document.querySelector('[aria-label^="复制历史任务链接"]')).toBeNull();
     expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("A1 followed 历史项显示标注和 BT 任务链接", async () => {
+    setup(() => listEnvelope([
+      historyItem(1, "completed", {
+        follow: {
+          state: "followed",
+          info_hash: "ab".repeat(20),
+          bt_task_id: 99,
+          source_task_id: null,
+          source_uri: "https://example.com/source",
+        },
+      }),
+    ]));
+    renderPage();
+    expect(await screen.findByText("已跟随")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看 BT 任务" })).toHaveAttribute("href", "/tasks?task=99");
+  });
+
+  it("A1 followed 但 BT 任务记录已删除时只显示标注不渲染链接", async () => {
+    setup(() => listEnvelope([
+      historyItem(1, "completed", {
+        follow: { state: "followed", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: null, source_uri: null },
+      }),
+    ]));
+    renderPage();
+    expect(await screen.findByText("已跟随")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看 BT 任务" })).toBeNull();
+  });
+
+  it("A1 未识别种子的历史项显示未跟随标注", async () => {
+    setup(() => listEnvelope([
+      historyItem(1, "completed", {
+        follow: { state: "not_torrent", info_hash: null, bt_task_id: null, source_task_id: null, source_uri: null },
+      }),
+    ]));
+    renderPage();
+    expect(await screen.findByText("未识别为有效种子，未跟随")).toBeInTheDocument();
   });
 
   it("按 Enter 与空格复制链接，其他键不触发", async () => {

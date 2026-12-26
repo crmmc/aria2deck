@@ -4,6 +4,8 @@
  */
 import type {
   TaskResponse,
+  TaskFileResponse,
+  TaskFollow,
   TaskStatus,
   TorrentFilePreviewResponse,
 } from "@/shared/api/types";
@@ -102,22 +104,60 @@ export function sortTasks(
  * 重连/刷新快照与本地列表合并：按快照顺序输出，跳过本次会话已取消（deletedIds）的任务。
  * 本地 `updated_at_ms` 严格更大的任务保留本地值，避免慢到的旧快照回退 WS 推送的进度与速度；
  * 本地有而快照没有的任务一律移除（快照是管线状态的权威，终态任务也不在快照里）。
+ * 本地已不存在的任务，若快照版本不晚于最近一次 WS 帧版本（wsVersions），视为被 WS 终态帧抢先的旧快照，丢弃。
  */
 export function mergeTaskSnapshot(
   local: readonly TaskResponse[],
   snapshot: readonly TaskResponse[],
   deletedIds: ReadonlySet<number>,
+  wsVersions: ReadonlyMap<number, number>,
 ): TaskResponse[] {
   const localById = new Map(local.map((task) => [task.id, task]));
   const merged: TaskResponse[] = [];
   for (const item of snapshot) {
     if (deletedIds.has(item.id)) continue;
     const localItem = localById.get(item.id);
+    const wsVersion = wsVersions.get(item.id);
+    if (localItem === undefined && wsVersion !== undefined && item.updated_at_ms <= wsVersion) continue;
     merged.push(
       localItem !== undefined && localItem.updated_at_ms > item.updated_at_ms ? localItem : item,
     );
   }
   return merged;
+}
+
+/**
+ * 页面级 WS 帧版本表（任务 id → 最近一次 WS 帧的 updated_at_ms）。
+ * 终态帧记录版本，供 mergeTaskSnapshot 丢弃晚到的旧快照；较新的可见帧到达时清除该 id 的记录。
+ */
+export function recordWsFrameVersion(versions: Map<number, number>, task: TaskResponse): void {
+  const recorded = versions.get(task.id);
+  if (isCurrentVisibleStatus(task.status)) {
+    if (recorded !== undefined && recorded < task.updated_at_ms) versions.delete(task.id);
+    return;
+  }
+  if (recorded === undefined || recorded < task.updated_at_ms) {
+    versions.set(task.id, task.updated_at_ms);
+  }
+}
+
+export function followBadge(follow: TaskFollow | null | undefined): string {
+  if (follow === null || follow === undefined) return "";
+  const labels: Partial<Record<TaskFollow["state"], string>> = {
+    pending_selection: "待选择文件",
+    followed: "已跟随",
+    not_torrent: "未识别为有效种子，未跟随",
+    failed: "跟随失败",
+  };
+  return labels[follow.state] ?? "";
+}
+
+export function isSelectionPending(task: TaskResponse): boolean {
+  return task.status === "paused" && task.follow?.state === "pending_selection";
+}
+
+export function selectedFilesOf(task: TaskResponse): TaskFileResponse[] {
+  return task.files.filter((file) => file.selected);
 }
 
 /* ============ 种子树（T1：V2 preview 只给平铺 files，树在客户端按插入顺序构建） ============ */

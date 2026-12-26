@@ -20,6 +20,7 @@ import {
   updateRpcAccess,
 } from "./api";
 import { InitialPasswordAlert } from "./components/InitialPasswordAlert";
+import { DownloadPreferenceSection } from "./components/DownloadPreferenceSection";
 import {
   NotificationSection,
   type NotificationSettings,
@@ -31,7 +32,7 @@ export function ProfilePage() {
   const { showToast, showConfirm } = useToast();
   const { user, refresh } = useAuth();
   const copyToClipboard = useClipboard();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const mounted = useMounted();
@@ -50,6 +51,7 @@ export function ProfilePage() {
   const [notificationSupported, setNotificationSupported] = useState(false);
 
   const [rpcAccess, setRpcAccess] = useState<RpcAccessResponse | null>(null);
+  const [rpcError, setRpcError] = useState<string | null>(null);
   const [rpcLoading, setRpcLoading] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -61,11 +63,16 @@ export function ProfilePage() {
   const mountedRef = useRef(true);
 
   const loadRpcAccess = async () => {
+    setRpcLoading(true);
+    setRpcError(null);
     try {
       const data = await fetchRpcAccess();
       if (mountedRef.current) setRpcAccess(data);
     } catch (err) {
-      console.error("加载 RPC 访问状态失败", err);
+      if (!mountedRef.current) return;
+      setRpcError(errorMessage(err, "加载 RPC 访问状态失败"));
+    } finally {
+      if (mountedRef.current) setRpcLoading(false);
     }
   };
 
@@ -82,10 +89,14 @@ export function ProfilePage() {
   }, [copyTimerSet]);
 
   useEffect(() => {
-    if (searchParams.get("initial_password") === "1") {
-      setShowInitialPasswordAlert(true);
-    }
-  }, [searchParams]);
+    // 登录页跳转带来的参数只消费一次：用户信息就位后从地址栏摘掉，后退/刷新/重新挂载不再弹；
+    // 弹不弹以真实用户标志为准，改完密码后即使带参数也不弹。
+    if (searchParams.get("initial_password") !== "1" || user === null) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("initial_password");
+    setSearchParams(next, { replace: true });
+    if (user.is_initial_password) setShowInitialPasswordAlert(true);
+  }, [searchParams, user, setSearchParams]);
 
   const handleRpcToggle = async (enabled: boolean) => {
     setRpcLoading(true);
@@ -258,6 +269,7 @@ export function ProfilePage() {
             onConfirmPasswordChange={setConfirmPassword}
             onSubmit={handleChangePassword}
           />
+          <DownloadPreferenceSection />
           <NotificationSection
             supported={notificationSupported}
             settings={notificationSettings}
@@ -266,12 +278,14 @@ export function ProfilePage() {
           />
           <RpcAccessSection
             rpcAccess={rpcAccess}
+            rpcError={rpcError}
             rpcLoading={rpcLoading}
             copiedSecret={copiedSecret}
             copiedUrl={copiedUrl}
             rpcUrl={rpcEndpointUrl()}
             onToggle={handleRpcToggle}
             onRefreshSecret={handleRefreshSecret}
+            onRetry={() => void loadRpcAccess()}
             onCopySecret={copySecret}
             onCopyRpcUrl={copyRpcUrl}
           />

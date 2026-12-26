@@ -27,6 +27,15 @@ def environment(tmp_path: Path) -> dict[str, str]:
     }
 
 
+def production_environment(tmp_path: Path) -> dict[str, str]:
+    """非 DEBUG 启动的最小合法配置：凭证密钥与 Nginx 下载 location 配置文件。"""
+    return environment(tmp_path) | {
+        "ARIA2DECK_DEBUG": "false",
+        "ARIA2DECK_CREDENTIAL_PEPPER": "test-pepper-key-" + "p" * 24,
+        "ARIA2DECK_NGINX_LOCATIONS_FILE": str(tmp_path / "nginx" / "download-locations.conf"),
+    }
+
+
 def test_debug_configuration_is_independent_and_creates_only_v2_directories(tmp_path: Path) -> None:
     settings = Settings.from_env(environment(tmp_path))
     assert settings.database_path == tmp_path / "data" / "v2.db"
@@ -47,36 +56,66 @@ def test_nginx_locations_file_is_an_internal_deployment_setting(tmp_path: Path) 
     assert settings.nginx_locations_file == path
 
 
-def test_production_configuration_requires_long_distinct_secrets(tmp_path: Path) -> None:
-    env = environment(tmp_path) | {
-        "ARIA2DECK_DEBUG": "false",
-        "ARIA2DECK_SHARE_JWT_SECRET": "test-share-key-" + "s" * 24,
-        "ARIA2DECK_CREDENTIAL_PEPPER": "test-pepper-key-" + "p" * 24,
-        "ARIA2DECK_INITIAL_ADMIN_PASSWORD": "test-initial-admin-password",
-    }
-    settings = Settings.from_env(env)
+def test_production_starts_with_pepper_and_nginx_locations_file(tmp_path: Path) -> None:
+    settings = Settings.from_env(
+        production_environment(tmp_path)
+        | {"ARIA2DECK_INITIAL_ADMIN_PASSWORD": "test-initial-admin-password"}
+    )
     assert not settings.debug
-    assert "test-share-key-" not in repr(settings)
-    assert "test-pepper-key-" not in repr(settings)
+    assert settings.credential_pepper == "test-pepper-key-" + "p" * 24
+    assert settings.nginx_locations_file == tmp_path / "nginx" / "download-locations.conf"
+    assert settings.credential_pepper not in repr(settings)
     assert "test-initial" not in repr(settings)
 
 
-@pytest.mark.parametrize("mode", ["missing", "short", "same"])
-def test_production_configuration_fails_closed(tmp_path: Path, mode: str) -> None:
-    env = environment(tmp_path) | {"ARIA2DECK_DEBUG": "false"}
-    if mode != "missing":
-        env["ARIA2DECK_SHARE_JWT_SECRET"] = (
-            "short" if mode == "short" else "same-test-value-" + "x" * 20
-        )
-        env["ARIA2DECK_CREDENTIAL_PEPPER"] = (
-            "also-short" if mode == "short" else env["ARIA2DECK_SHARE_JWT_SECRET"]
-        )
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_production_requires_nginx_locations_file(tmp_path: Path, value: str | None) -> None:
+    """非 DEBUG 缺少网关配置时拒绝启动：文件正文由 Nginx 代发，没有网关只会得到 200 空正文。"""
+    env = production_environment(tmp_path)
+    if value is None:
+        del env["ARIA2DECK_NGINX_LOCATIONS_FILE"]
     else:
+        env["ARIA2DECK_NGINX_LOCATIONS_FILE"] = value
+    with pytest.raises(DomainError) as caught:
+        Settings.from_env(env)
+    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    assert "ARIA2DECK_NGINX_LOCATIONS_FILE" in str(caught.value)
+    assert "文件下载依赖 Nginx 网关" in str(caught.value)
+
+
+def test_blank_nginx_locations_file_is_treated_as_unset_in_debug(tmp_path: Path) -> None:
+    settings = Settings.from_env(
+        environment(tmp_path) | {"ARIA2DECK_NGINX_LOCATIONS_FILE": "  "}
+    )
+    assert settings.nginx_locations_file is None
+
+
+@pytest.mark.parametrize("mode", ["missing", "short"])
+def test_missing_or_short_pepper_is_rejected_in_production(tmp_path: Path, mode: str) -> None:
+    env = production_environment(tmp_path)
+    if mode == "short":
+        env["ARIA2DECK_CREDENTIAL_PEPPER"] = "short"
+    else:
+        del env["ARIA2DECK_CREDENTIAL_PEPPER"]
         env["SHARE_JWT_SECRET"] = "legacy-secret-must-not-be-used" + "s" * 16
         env["CREDENTIAL_PEPPER"] = "legacy-pepper-must-not-be-used" + "p" * 16
     with pytest.raises(DomainError) as caught:
         Settings.from_env(env)
     assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    assert "凭证密钥" in str(caught.value)
+
+
+@pytest.mark.parametrize("leftover", ["short", "test-pepper-key-" + "p" * 24])
+def test_share_secret_env_is_ignored(tmp_path: Path, leftover: str) -> None:
+    """旧部署残留的分享密钥变量不参与校验：过短或与 pepper 相同都不报错，也不会被读进 Settings。"""
+    pepper = "test-pepper-key-" + "p" * 24
+    env = production_environment(tmp_path) | {
+        "ARIA2DECK_CREDENTIAL_PEPPER": pepper,
+        "ARIA2DECK_SHARE_JWT_SECRET": leftover,
+    }
+    settings = Settings.from_env(env)
+    assert settings.credential_pepper == pepper
+    assert not hasattr(settings, "share_jwt_secret")
 
 
 @pytest.mark.parametrize("value", ["", "   "])
@@ -196,21 +235,12 @@ def test_compose_aria2_configuration_seeds_and_is_read_from_a_new_database(
     assert persisted.aria2_rpc_secret == RPC_SECRET
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["http://127.0.0.1:bad", "ftp://localhost", "http://user@localhost", "http://localhost/?query=1"],
-)
-def test_internal_gateway_url_must_be_a_plain_http_url(value: str) -> None:
-    with pytest.raises(DomainError) as caught:
-        Settings.from_env({"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INTERNAL_BASE_URL": value})
-    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
-
-
-def test_internal_gateway_url_is_configurable() -> None:
+def test_leftover_internal_base_url_env_is_ignored() -> None:
+    """A3 删除了内部网关：环境里残留该变量时不读取、不报错，Settings 上也没有这个字段。"""
     settings = Settings.from_env(
-        {"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INTERNAL_BASE_URL": "http://app:8001/"}
+        {"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INTERNAL_BASE_URL": "not a url"}
     )
-    assert settings.internal_base_url == "http://app:8001"
+    assert not hasattr(settings, "internal_base_url")
 
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes "])

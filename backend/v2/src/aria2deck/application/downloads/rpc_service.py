@@ -100,8 +100,7 @@ def _filter_write_options(
 ) -> dict[str, object]:
     """只保留 `allowed` 内的写入选项，其余 aria2 选项丢弃并记录键名。
 
-    已知限制：pause 不做映射——创建后立即暂停与提交管线存在竞态，因此 pause 与
-    其他未知键一样只记键名后丢弃，任务按正常准入流程提交。
+    shortcut: pause 不做映射，与其他未知键一样丢弃。提交管线能安全支持创建后暂停时升级为映射。
     """
     dropped = sorted(key for key in options if key not in allowed)
     if dropped:
@@ -210,7 +209,7 @@ class Aria2RpcService:
     # --- 创建（RPC-10/11） ---
     # 与 REST 刻意分道扬镳：RPC 只做登记，拿到 task_id 就回虚拟 GID，提交交给恢复循环
     # （DownloadRecoveryService.run_worker，2 秒一轮，进程启动时先跑一次）。真实 aria2 的
-    # addUri/addTorrent 也是登记即返回：客户端不该被 tracker 解析或 aria2 往返卡住，更不能
+    # addUri/addTorrent 也是登记即返回：客户端不该被 aria2 往返卡住，更不能
     # 因为“提交失败”把已经入队的任务判成添加失败。登记级错误（参数、配额、命名冲突）照旧
     # 同步报错。REST 保持同步提交与“提交无法确认整批 502”契约（AGENTS.md），故那里传默认值。
 

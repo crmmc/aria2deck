@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -63,10 +66,13 @@ function json(status: number, body: unknown): unknown {
 }
 
 function tasksEnvelope(tasks: TaskResponse[]): unknown {
-  return { items: tasks, total: tasks.length, page: 1, page_size: 100 };
+  return { items: tasks, total: tasks.length, page: 1, page_size: 100, next_cursor: null };
 }
 
-function setup(tasks: TaskResponse[] = [task(1), task(2, "failed")]): void {
+function setup(
+  tasks: TaskResponse[] = [task(1), task(2, "failed")],
+  listResponse: (url: string, tasks: TaskResponse[]) => unknown = (_url, selected) => tasksEnvelope(selected),
+): void {
   mockFetch.mockReset();
   window.localStorage.clear();
   mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
@@ -79,10 +85,20 @@ function setup(tasks: TaskResponse[] = [task(1), task(2, "failed")]): void {
       // 真实后端按 status 参数过滤：mock 也必须遵守，否则测不出「初始只取管线任务」。
       const requested = new URLSearchParams(String(url).split("?")[1] ?? "").getAll("status");
       const selected = requested.length ? tasks.filter((item) => requested.includes(item.status)) : tasks;
-      return json(200, tasksEnvelope(selected));
+      return json(200, listResponse(String(url), selected));
     }
     return json(404, { error: { code: "not_found", message: "未找到" } });
   });
+}
+
+function renderPageAt(initialEntry = "/tasks") {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppProviders>
+        <TasksPage />
+      </AppProviders>
+    </MemoryRouter>,
+  );
 }
 
 function renderPage() {
@@ -153,6 +169,32 @@ describe("TasksPage（V1 任务页）", () => {
 
   
   
+  it("首页不带游标，后续页携带上一页游标直到 null", async () => {
+    let page = 0;
+    setup(
+      [task(1), task(2), task(3)],
+      (_url, selected) => {
+        page += 1;
+        return {
+          items: [selected[page - 1]],
+          total: 3,
+          page,
+          page_size: 100,
+          next_cursor: page < 3 ? `${page}:${page}` : null,
+        };
+      },
+    );
+    renderPage();
+    await waitFor(() => expect(document.querySelectorAll(".task-card-inner")).toHaveLength(3));
+    const urls = mockFetch.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.startsWith("/api/v2/tasks?") && url.includes("page_size=100"));
+    expect(urls).toHaveLength(3);
+    expect(urls[0]).not.toContain("cursor=");
+    expect(urls[1]).toContain("cursor=1%3A1");
+    expect(urls[2]).toContain("cursor=2%3A2");
+  });
+
   it("搜索过滤任务", async () => {
     // task-2 必须先是 active 可见状态，负断言才有意义（默认 failed 根本进不了列表）
     await renderWithTasks([task(1), task(2, "active")]);
@@ -303,4 +345,57 @@ describe("TasksPage（V1 任务页）", () => {
     expect(listCalls()).toBe(before);
   });
 
+});
+
+
+describe("A1 task query", () => {
+  beforeEach(() => {
+    pageSockets = [];
+    (global as unknown as { WebSocket: unknown }).WebSocket = ControlledWebSocket;
+  });
+
+  afterEach(() => {
+    delete (global as unknown as { WebSocket?: unknown }).WebSocket;
+  });
+
+  it("task query 命中当前任务时高亮并只滚动一次，WS 帧不重复滚动", async () => {
+    const scroll = jest.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+    setup([task(7)]);
+    renderPageAt("/tasks?task=7");
+    await waitFor(() => expect(document.getElementById("task-7")).toHaveClass("follow-target"));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    const socket = pageSockets[pageSockets.length - 1];
+    // 连发 3 帧进度更新：任务对象逐帧换新引用，滚动不重复。
+    for (const updated_at_ms of [101, 102, 103]) {
+      act(() => {
+        socket.onmessage?.({
+          data: JSON.stringify({ type: "task_update", task: task(7, "active", { updated_at_ms }) }),
+        });
+      });
+    }
+    await waitFor(() => expect(document.getElementById("task-7")).toHaveClass("follow-target"));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  });
+
+  it("follow-target 类有可见的高亮样式规则", () => {
+    const css = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const rule = css.match(/(?:^|\n)\.task-card-inner\.follow-target\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toMatch(/outline:\s*2px solid var\(--primary\);/);
+    expect(rule).toMatch(/outline-offset:\s*-2px;/);
+  });
+
+  it("task query 未命中时提示 BT 任务已结束", async () => {
+    setup([]);
+    renderPageAt("/tasks?task=99");
+    expect(await screen.findByText("BT 任务已结束")).toBeInTheDocument();
+  });
+
+  it("无 task query 时不渲染提示", async () => {
+    setup([task(1)]);
+    renderPage();
+    await screen.findByText("task-1.bin");
+    expect(screen.queryByText("BT 任务已结束")).not.toBeInTheDocument();
+  });
 });

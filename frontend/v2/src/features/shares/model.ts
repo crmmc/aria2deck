@@ -97,7 +97,8 @@ export function sharesReducer(state: SharesState, action: SharesAction): SharesS
     case "load_start":
       return { ...state, loading: true };
     case "load_success":
-      return { ...state, records: action.records };
+      // 重载后的记录集是批量操作的唯一依据：整体清空选择，避免幽灵计数与命中已撤销/已不可见记录。
+      return { ...state, records: action.records, selectedIds: new Set() };
     case "load_finish":
       return { ...state, loading: false };
     case "set_filter_status":

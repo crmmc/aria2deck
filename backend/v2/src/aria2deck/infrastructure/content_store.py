@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-import re
 import shutil
 import stat
 from collections.abc import Callable, Iterable
@@ -14,16 +13,17 @@ from ..application.downloads.models import ContentPreparation, ManifestEntry
 from ..application.library.models import CanonicalEntry
 from ..application.packs.models import InstallOutcome
 from ..domain.content import (
+    CANONICAL_NAME,
     ContentEntryIdentity,
     ContentKind,
+    canonical_storage_path,
     content_identity,
     directory_content_digest,
     normalize_relative_path,
+    parse_canonical_storage_path,
 )
 from ..domain.errors import DomainError, ErrorCode
 
-_CANONICAL_NAME = re.compile(r"(file|directory)-([0-9a-f]{64})")
-_CANONICAL_PATH = re.compile(rf"objects/{_CANONICAL_NAME.pattern}")
 ProgressCallback = Callable[[int], None]
 
 
@@ -154,10 +154,11 @@ class DownloadContentStore:
 
     @staticmethod
     def _same(preparation: ContentPreparation, expected: ContentPreparation) -> bool:
+        # storage_path 是独立的分配决策（复用 ACTIVE 对象路径或新代际位），不参与暂存核验；
+        # 搬完后由 _verify_installed 在目标路径上重算摘要复核字节身份。
         return (
             preparation.identity == expected.identity
             and preparation.size == expected.size
-            and preparation.storage_path == expected.storage_path
         )
 
     @staticmethod
@@ -208,7 +209,7 @@ class DownloadContentStore:
             only = files[0]
             identity = content_identity(ContentKind.FILE, only.digest or "")
             return ContentPreparation(
-                identity, only.size, f"objects/file-{identity.digest}", ()
+                identity, only.size, canonical_storage_path(ContentKind.FILE, identity.digest), ()
             )
         entries = files + [
             ContentEntryIdentity(directory, ContentKind.DIRECTORY, 0)
@@ -220,7 +221,7 @@ class DownloadContentStore:
         return ContentPreparation(
             identity,
             sum(entry.size for entry in files),
-            f"objects/directory-{identity.digest}",
+            canonical_storage_path(ContentKind.DIRECTORY, identity.digest),
             tuple(entries),
         )
 
@@ -403,8 +404,11 @@ class DownloadContentStore:
     async def remove_prepared(self, storage_path: str) -> None:
         await asyncio.to_thread(self._remove_prepared, storage_path)
 
-    def _install_prepared(self, storage_path: str, digest: str) -> InstallOutcome:
-        canonical = f"objects/file-{digest}"
+    def _install_prepared(
+        self, storage_path: str, digest: str, canonical: str | None = None
+    ) -> InstallOutcome:
+        # 规范位由调用方按数据库状态决定（复用 ACTIVE 对象路径或新代际位），缺省为无代际规范位。
+        canonical = canonical or canonical_storage_path(ContentKind.FILE, digest)
         source = self._destination(storage_path)
         destination = self._destination(canonical)
         try:
@@ -428,8 +432,10 @@ class DownloadContentStore:
         source.replace(destination)
         return InstallOutcome(canonical, created_by_this_attempt=True)
 
-    async def install_prepared(self, storage_path: str, digest: str) -> InstallOutcome:
-        return await asyncio.to_thread(self._install_prepared, storage_path, digest)
+    async def install_prepared(
+        self, storage_path: str, digest: str, *, canonical: str | None = None
+    ) -> InstallOutcome:
+        return await asyncio.to_thread(self._install_prepared, storage_path, digest, canonical)
 
     def _scan_entries(self, storage_path: str) -> list[ContentEntryIdentity]:
         """物理只读扫描（读模型对账/未登记文件收编用），不是入库入口。"""
@@ -447,10 +453,8 @@ class DownloadContentStore:
 
     def parse_canonical_path(self, storage_path: str) -> tuple[ContentKind, str]:
         """整串匹配规范命名；不匹配即拒绝，绝不触碰文件系统。"""
-        match = _CANONICAL_PATH.fullmatch(storage_path)
-        if match is None:
-            raise DomainError(ErrorCode.INVALID_INPUT, "存储路径格式无效")
-        return ContentKind(match.group(1)), match.group(2)
+        kind, digest, _generation = parse_canonical_storage_path(storage_path)
+        return kind, digest
 
     def _canonical_root(self) -> Path:
         return self.download_directory / "objects"
@@ -490,7 +494,7 @@ class DownloadContentStore:
         unrecognized = 0
         with os.scandir(root) as scanned:
             for item in scanned:
-                match = _CANONICAL_NAME.fullmatch(item.name)
+                match = CANONICAL_NAME.fullmatch(item.name)
                 if match is None or item.is_symlink():
                     unrecognized += 1
                     continue

@@ -4,7 +4,6 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
@@ -31,10 +30,8 @@ class Settings:
     static_directory: Path
     debug: bool
     aria2_rpc_url: str = "http://127.0.0.1:6800/jsonrpc"
-    internal_base_url: str = "http://127.0.0.1:8001"
     nginx_locations_file: Path | None = None
     aria2_rpc_secret: str | None = field(default=None, repr=False)
-    share_jwt_secret: str | None = field(default=None, repr=False)
     credential_pepper: str | None = field(default=None, repr=False)
     initial_admin_password: str | None = field(default=None, repr=False)
     session_ttl_seconds: int = 43200
@@ -71,37 +68,24 @@ class Settings:
         if static_value is not None and not static_value.strip():
             raise DomainError(ErrorCode.CONFIGURATION_INVALID, "静态站点目录不能为空")
         debug = env.get("ARIA2DECK_DEBUG", "false").lower() == "true"
-        share_secret = env.get("ARIA2DECK_SHARE_JWT_SECRET")
         pepper = env.get("ARIA2DECK_CREDENTIAL_PEPPER")
-        if not debug:
-            if share_secret is None or pepper is None or len(share_secret) < 32 or len(pepper) < 32:
-                raise DomainError(
-                    ErrorCode.CONFIGURATION_INVALID,
-                    "生产环境必须配置至少 32 字节的分享密钥和凭证密钥",
-                )
-            if share_secret == pepper:
-                raise DomainError(ErrorCode.CONFIGURATION_INVALID, "分享密钥和凭证密钥不能相同")
+        if not debug and (pepper is None or len(pepper) < 32):
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID,
+                "生产环境必须配置至少 32 字节的凭证密钥",
+            )
+        nginx_locations = env.get("ARIA2DECK_NGINX_LOCATIONS_FILE", "").strip()
+        # 文件由 gateway 入口脚本写入共享卷，depends_on 不保证先于应用启动，这里只校验变量。
+        if not debug and not nginx_locations:
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID,
+                "非调试模式必须配置 ARIA2DECK_NGINX_LOCATIONS_FILE"
+                "（Nginx 下载 location 配置文件），文件下载依赖 Nginx 网关",
+            )
         aria2_rpc_url = env.get(
             "ARIA2DECK_ARIA2_RPC_URL", "http://127.0.0.1:6800/jsonrpc"
         )
         aria2_rpc_secret = env.get("ARIA2DECK_ARIA2_RPC_SECRET")
-        internal_base_url = env.get(
-            "ARIA2DECK_INTERNAL_BASE_URL", "http://127.0.0.1:8001"
-        ).rstrip("/")
-        try:
-            internal = urlsplit(internal_base_url)
-            _ = internal.port
-        except ValueError:
-            raise DomainError(ErrorCode.CONFIGURATION_INVALID, "内部网关地址无效") from None
-        if (
-            internal.scheme not in {"http", "https"}
-            or not internal.hostname
-            or internal.username is not None
-            or internal.password is not None
-            or internal.query
-            or internal.fragment
-        ):
-            raise DomainError(ErrorCode.CONFIGURATION_INVALID, "内部网关地址无效")
         try:
             SystemSettings(
                 aria2_rpc_url=aria2_rpc_url, aria2_rpc_secret=aria2_rpc_secret
@@ -122,14 +106,8 @@ class Settings:
             static_directory=Path(static_value if static_value is not None else "static"),
             debug=debug,
             aria2_rpc_url=aria2_rpc_url,
-            internal_base_url=internal_base_url,
-            nginx_locations_file=(
-                Path(env["ARIA2DECK_NGINX_LOCATIONS_FILE"]).expanduser()
-                if env.get("ARIA2DECK_NGINX_LOCATIONS_FILE")
-                else None
-            ),
+            nginx_locations_file=Path(nginx_locations).expanduser() if nginx_locations else None,
             aria2_rpc_secret=aria2_rpc_secret,
-            share_jwt_secret=share_secret,
             credential_pepper=pepper,
             initial_admin_password=_initial_password(env),
             rpc_allow_all_origins=env.get("ARIA2C_RPC_ALLOW_ALL_ORIGINS", "").strip().lower()

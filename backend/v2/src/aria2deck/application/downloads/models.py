@@ -4,7 +4,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
 from ...domain.content import ContentEntryIdentity, ContentIdentity
-from ...domain.downloads import AttemptStatus, RegistrationOutcome, SubscriptionStatus
+from ...domain.downloads import (
+    AttemptStatus,
+    FollowState,
+    RegistrationOutcome,
+    SubscriptionStatus,
+)
 from ...domain.quota import Quota, VisibleSpace
 
 
@@ -26,6 +31,16 @@ class DownloadRecord:
     finished_at_ms: int | None
     ingestion_pending: bool = False
     completed_content_id: int | None = None
+    follow: FollowLink | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FollowLink:
+    state: FollowState
+    info_hash: str | None = None
+    bt_task_id: int | None = None
+    source_task_id: int | None = None
+    source_uri: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +52,7 @@ class ObservedFile:
     # aria2 报告的路径减去 `{下载根}/{attempt_id}/` 前缀后的相对路径：清单与入库靠它定位磁盘文件。
     # name 仍是 basename，只服务显示场景（RPC 投影、单文件真名回退）。
     relpath: str
+    index: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +108,42 @@ class TaskProjection:
     created_at_ms: int
     updated_at_ms: int
     finished_at_ms: int | None
+    follow: FollowLink | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FollowRecord:
+    id: int
+    source_attempt_id: int
+    user_id: int
+    state: FollowState
+    info_hash: str | None
+    source_uri: str | None
+    file_count: int | None
+    bt_task_id: int | None
+    source_content_id: int | None
+    requires_selection: bool
+    source_delivered: bool
+    error_code: str | None
+    created_at_ms: int
+    updated_at_ms: int
+    expires_at_ms: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class FollowPlanItem:
+    user_id: int
+    deliver_source: bool
+    follow: FollowRecord
+
+
+@dataclass(frozen=True, slots=True)
+class FollowPlan:
+    items: tuple[FollowPlanItem, ...] = ()
+
+    @property
+    def non_delivering_user_ids(self) -> frozenset[int]:
+        return frozenset(item.user_id for item in self.items if not item.deliver_source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +152,7 @@ class TaskPage:
     total: int
     page: int
     page_size: int
+    next_cursor: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +235,8 @@ class PreparedDownload:
     display_uri: str | None = None
     total_bytes: int | None = None
     allow_rename: bool = True
+    # 去重查询键：新键在前，升级前旧键在后；写入（source / attempt 行）仍用 resource_key。
+    lookup_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,14 +291,6 @@ class UpstreamResponse:
     total_bytes: int | None
     body_bytes: int | None
     close: Callable[[], Awaitable[None]]
-    content_offset: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class GatewayResponse:
-    status: int
-    headers: Mapping[str, str]
-    body: AsyncIterator[bytes]
 
 
 @dataclass(frozen=True, slots=True)

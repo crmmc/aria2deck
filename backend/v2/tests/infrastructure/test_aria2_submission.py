@@ -5,8 +5,6 @@ import base64
 import json as json_codec
 import logging
 import socket
-import time
-from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,42 +12,30 @@ import aiohttp
 import pytest
 
 from aria2deck.application.downloads.models import SourceRecord, Submission
+from aria2deck.domain.downloads import normalize_download_options, normalize_resource
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import _Parser, parse_torrent
-from aria2deck.infrastructure.aria2_submission import (
-    Aria2SubmissionClient,
-    _filter_nodes,
-    _filter_trackers,
-    _filter_webseeds,
-)
-from aria2deck.infrastructure.http import PublicResolver
-from aria2deck.infrastructure.security import CredentialManager
+from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient, _RpcRejected
 from tests.download_fakes import bencode, make_torrent
 
 RPC_VALUE = "rpc-" + "value"
 
 
-@pytest.fixture(autouse=True)
-def fake_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-
-
 def make_client(tmp_path: Path) -> Aria2SubmissionClient:
     return Aria2SubmissionClient(
         settings=SystemSettings,
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001/",
         download_directory=tmp_path,
     )
 
 
 def submission(kind: str, gid: str) -> Submission:
     payloads = {
-        "http": {"uris": ["https://origin.example/private", "https://mirror.example/private"]},
+        # 预检后的最终地址与标记：aria2 直连拿到的就是这份列表。
+        "http": {
+            "uris": ["https://origin.example/private", "https://mirror.example/private"],
+            "preflighted": True,
+        },
         "magnet": {"uri": "magnet:?xt=urn:btih:" + "ab" * 20},
         "torrent": {"torrent": make_torrent()},
     }
@@ -90,22 +76,32 @@ def decoded_torrent_call(calls: list[dict[str, object]]) -> tuple[dict[bytes, ob
     return _Parser(raw).parse(), payload
 
 
-async def test_torrent_submission_preserves_only_validated_embedded_peers(
+def fail_on_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """提交链不得解析端点：getaddrinfo、gather 与 wait_for 被调用即失败。"""
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise AssertionError("提交链不应解析端点或调度端点任务")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    monkeypatch.setattr(asyncio, "gather", fail)
+    monkeypatch.setattr(asyncio, "wait_for", fail)
+
+
+async def test_torrent_submission_passes_embedded_peers_through_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    info = {"length": 3, "name": "file"}
+    """公网、私网、回环、localhost、NAT64 与 ftp tracker、webseed、DHT node 全部按原始字节提交。"""
+    fail_on_dns(monkeypatch)
     item = torrent_submission({
-        "info": info,
+        "info": {"length": 3, "name": "file", "url-list": ["http://10.0.0.5/info-seed"]},
         "announce": "https://tracker.example/announce",
         "announce-list": [
             ["udp://tracker.example:6969/announce", "http://127.0.0.1:8080/announce"],
-            ["ftp://tracker.example:21/announce"],
+            ["ftp://tracker.example:21/announce", "http://[64:ff9b::192.0.2.1]:8080/announce"],
         ],
-        "nodes": [
-            ["dht.example", 6881],
-            ["127.0.0.1", 6881],
-            ["localhost", 6881],
-        ],
+        "url-list": ["http://localhost/file.iso"],
+        "httpseeds": ["http://10.0.0.1/seed.iso"],
+        "nodes": [["dht.example", 6881], ["127.0.0.1", 6881], ["localhost", 6881]],
     })
     client = make_client(tmp_path)
     calls: list[dict[str, object]] = []
@@ -121,29 +117,34 @@ async def test_torrent_submission_preserves_only_validated_embedded_peers(
         return [[item.gid]]
 
     monkeypatch.setattr(client, "_call", fake_call)
-    original_payload = item.source.payload["torrent"]
-    original = parse_torrent(original_payload, [1])
+    uploaded = item.source.payload["torrent"]
     replies = await client.submit_many([item], trackers=())
 
-    assert replies[0].accepted
-    root, cleaned_payload = decoded_torrent_call(calls)
+    assert [reply.accepted for reply in replies] == [True]
+    root, submitted = decoded_torrent_call(calls)
+    assert submitted == uploaded
     assert root[b"announce"] == b"https://tracker.example/announce"
-    assert root[b"announce-list"] == [[b"udp://tracker.example:6969/announce"]]
-    assert root[b"nodes"] == [[b"dht.example", 6881]]
-    assert "127.0.0.1" not in repr(calls)
-    assert "localhost" not in repr(calls)
-    assert "ftp://" not in repr(calls)
-    cleaned = parse_torrent(cleaned_payload, [1])
-    assert cleaned.info_hash == original.info_hash
-    assert cleaned.resource_key == original.resource_key
-    assert cleaned.files == original.files
-    assert cleaned.selected_file_indexes == original.selected_file_indexes
-    assert cleaned.selected_size == original.selected_size
+    assert root[b"announce-list"] == [
+        [b"udp://tracker.example:6969/announce", b"http://127.0.0.1:8080/announce"],
+        [b"ftp://tracker.example:21/announce", b"http://[64:ff9b::192.0.2.1]:8080/announce"],
+    ]
+    assert root[b"url-list"] == [b"http://localhost/file.iso"]
+    assert root[b"httpseeds"] == [b"http://10.0.0.1/seed.iso"]
+    assert root[b"nodes"] == [[b"dht.example", 6881], [b"127.0.0.1", 6881], [b"localhost", 6881]]
+    original = parse_torrent(uploaded, [1])
+    reparsed = parse_torrent(submitted, [1])
+    assert reparsed.info_hash == original.info_hash
+    assert reparsed.resource_key == original.resource_key
+    assert reparsed.files == original.files
+    assert reparsed.selected_file_indexes == original.selected_file_indexes
+    assert reparsed.selected_size == original.selected_size
 
 
-async def test_global_trackers_are_filtered_deduped_and_never_attached_to_http(
+async def test_global_trackers_are_passed_to_bt_only_and_never_attached_to_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """管理员 Tracker 原样进入 bt-tracker（去重归 TrackerService.merge_trackers）；HTTP 任务不带。"""
+    fail_on_dns(monkeypatch)
     client = make_client(tmp_path)
     submissions = [
         submission("http", "0000000000000001"),
@@ -165,676 +166,92 @@ async def test_global_trackers_are_filtered_deduped_and_never_attached_to_http(
     monkeypatch.setattr(client, "_call", fake_call)
     trackers = (
         "https://tracker.example/announce",
-        "http://tracker.example/announce",
         "udp://tracker.example:6969/announce",
+        "http://127.0.0.1:8080/announce",
         "https://tracker.example/announce",
-        "https://tracker.example/announce,http://127.0.0.1/announce",
-        "http://tracker.example:0/announce",
-        "http://example..com/announce",
-        "http:///announce",
-        "http://127.0.0.1/announce",
-        "udp://localhost:6969",
-        "ftp://tracker.example:21/announce",
-        "udp://tracker.example",
-        "udp://tracker.example:bad",
-        "udp://tracker.example:0",
-        "udp://tracker.example:65536",
-        "https://user@tracker.example/announce",
-        "udp://user@tracker.example:6969",
-        "udp://tracker.example:6969#fragment",
     )
+
     replies = await client.submit_many(submissions, trackers=trackers)
 
-    assert all(reply.accepted for reply in replies)
+    assert [reply.accepted for reply in replies] == [True, True, True]
     nested = calls[0]["params"][0]
     assert "bt-tracker" not in nested[0]["params"][1]
-    expected = (
-        "https://tracker.example/announce,"
-        "http://tracker.example/announce,"
-        "udp://tracker.example:6969/announce"
-    )
+    expected = ",".join(trackers)
     assert nested[1]["params"][1]["bt-tracker"] == expected
     assert nested[2]["params"][2]["bt-tracker"] == expected
-    for dangerous in (
-        "127.0.0.1",
-        "localhost",
-        "ftp://",
-        "http:///",
-        ":bad",
-        ":0",
-        ":65536",
-        "user@",
-        "example..com",
-        "fragment",
-    ):
-        assert dangerous not in repr(calls)
 
 
-async def test_torrent_peers_dedupe_in_order_and_drop_malformed_or_resolved_private_items(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("kind", ["magnet", "torrent"])
+async def test_submission_never_resolves_dns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    first = "https://one.example/announce"
-    second = "udp://two.example:6969/announce"
-    third = "https://three.example/announce"
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file"},
-        "announce": first,
-        "announce-list": [
-            "not-a-tier",
-            [first, second, first, "http://private-tracker.example/announce", b"\xff"],
-            [second, third],
-            [1],
-        ],
-        "nodes": [
-            ["dht.example", 6881],
-            ["dht.example", 6881],
-            ["1.1.1.1", 6882],
-            ["2606:4700:4700::1111", 6883],
-            ["private-dht.example", 6881],
-            ["127.0.0.1", 6881],
-            ["::1", 6881],
-            ["localhost", 6881],
-            ["sub.localhost", 6881],
-            ["dht.example:6881", 6881],
-            ["dht.example/path", 6881],
-            [b"\xff", 6881],
-            ["dht.example", 0],
-            ["dht.example", 65536],
-            ["dht.example", "6881"],
-            ["dht.example"],
-            ["dht.example", 6881, "extra"],
-            [1, 6881],
-            "not-a-node",
-        ],
-    })
-
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        address = "10.0.0.1" if host.startswith("private-") else "8.8.8.8"
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    """表驱动：magnet/torrent 提交期间没有任何端点解析或端点 asyncio 任务。"""
+    fail_on_dns(monkeypatch)
+    item = submission(kind, "0000000000000001")
+    if kind == "torrent":
+        item = torrent_submission({
+            "info": {"length": 3, "name": "file"},
+            "announce": "udp://tracker.example:6969/announce",
+            "nodes": [["dht.example", 6881]],
+            "url-list": ["https://seed.example/file.iso"],
+        })
     client = make_client(tmp_path)
     calls: list[dict[str, object]] = []
 
     async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
+        settings: object, method: str, params: list[object], *, authenticate: bool = True
     ) -> object:
         calls.append({"method": method, "params": params})
         return [[item.gid]]
 
     monkeypatch.setattr(client, "_call", fake_call)
-    await client.submit_many([item], trackers=())
+    trackers = (
+        "udp://tracker.example:6969/announce",
+        "https://dht-tracker.example/announce",
+    )
+    replies = await client.submit_many([item], trackers=trackers)
 
-    root, _ = decoded_torrent_call(calls)
-    assert root[b"announce"] == first.encode()
-    tiers = root[b"announce-list"]
-    flattened = [item.decode() for tier in tiers for item in tier]
-    # announce 与 announce-list 第 0 层副本并存是 BEP 12 常态（aria2 只认 announce-list）；
-    # 层内去重仍生效：第一个 tier 里重复的 first 被丢弃一次。
-    assert flattened == [first, second, third]
-    assert root[b"nodes"] == [
-        [b"dht.example", 6881],
-        [b"1.1.1.1", 6882],
-        [b"2606:4700:4700::1111", 6883],
-    ]
-    for dangerous in (
-        "private-tracker",
-        "private-dht",
-        "127.0.0.1",
-        "localhost",
-        "dht.example:6881",
-        "dht.example/path",
-        "65536",
-    ):
-        assert dangerous not in repr(calls)
+    assert [reply.accepted for reply in replies] == [True]
+    nested = calls[0]["params"][0]
+    assert nested[0]["params"][-1]["bt-tracker"] == ",".join(trackers)
 
 
 @pytest.mark.parametrize(
-    "peers",
+    ("peers", "announce"),
     [
-        {
-            "announce": "http://localhost/announce",
-            "announce-list": [["ftp://tracker.example:21/announce"]],
-            "nodes": [["127.0.0.1", 6881]],
-        },
-        {"announce": 1, "announce-list": "not-a-list", "nodes": "not-a-list"},
+        ({"announce": 1, "announce-list": "not-a-list", "nodes": "not-a-list"}, 1),
+        (
+            {
+                "announce": "http://localhost/announce",
+                "announce-list": [["ftp://tracker.example:21/announce"]],
+                "nodes": [["127.0.0.1", 6881]],
+            },
+            b"http://localhost/announce",
+        ),
     ],
 )
-async def test_torrent_submission_omits_unsafe_or_malformed_peer_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peers: dict[str, object]
+async def test_malformed_peer_fields_are_passed_through_for_aria2_to_decide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peers: dict[str, object], announce: object
 ) -> None:
+    """端点字段的形态不再由应用判定：原样交给 aria2，解析失败由 multicall 子项拒绝。"""
+    fail_on_dns(monkeypatch)
     item = torrent_submission({"info": {"length": 3, "name": "file"}, **peers})
     client = make_client(tmp_path)
     calls: list[dict[str, object]] = []
 
     async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
-    ) -> object:
-        calls.append({"method": method, "params": params})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    await client.submit_many([item], trackers=())
-
-    root, _ = decoded_torrent_call(calls)
-    assert b"announce" not in root
-    assert b"announce-list" not in root
-    assert b"nodes" not in root
-
-
-@pytest.mark.parametrize("kind", ["magnet", "torrent", "dht-node", "os-error"])
-async def test_unresolvable_peer_hosts_are_skipped_not_fatal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    """死域名只削掉自己一条：磁力/种子/dht 节点均不得因解析失败打死整批提交。"""
-
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        if host == "os-failure.example":
-            raise OSError("offline")
-        if host == "dns-failure.example":
-            raise socket.gaierror("offline")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    if kind in {"magnet", "os-error"}:
-        item = submission("magnet", "0000000000000001")
-    elif kind == "torrent":
-        item = torrent_submission({
-            "info": {"length": 3, "name": "file"},
-            "announce": "https://tracker.example/announce",
-            "announce-list": [["udp://dns-failure.example:6969/announce"]],
-            "url-list": ["https://dns-failure.example/file.iso", "https://good.example/file.iso"],
-        })
-    else:
-        item = torrent_submission({
-            "info": {"length": 3, "name": "file"},
-            "nodes": [["dns-failure.example", 6881], ["dht.example", 6881]],
-        })
-    if kind == "magnet":
-        trackers = (
-            "https://tracker.example/announce",
-            "udp://dns-failure.example:6969/announce",
-        )
-    elif kind == "os-error":
-        trackers = ("udp://os-failure.example:6969/announce",)
-    else:
-        trackers = ()
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
         settings: object, method: str, params: list[object], *, authenticate: bool = True
     ) -> object:
         calls.append({"method": method, "params": params})
         return [[item.gid]]
 
     monkeypatch.setattr(client, "_call", fake_call)
-    replies = await client.submit_many([item], trackers=trackers)
+    replies = await client.submit_many([item], trackers=())
 
     assert [reply.accepted for reply in replies] == [True]
-    assert "-failure.example" not in repr(calls)
-    nested = calls[0]["params"][0]
-    if kind == "magnet":
-        assert nested[0]["params"][1]["bt-tracker"] == "https://tracker.example/announce"
-    elif kind == "os-error":
-        # 全部 tracker 被剔除是合法结果：磁力靠 DHT，不需要 bt-tracker。
-        assert "bt-tracker" not in nested[0]["params"][1]
-    elif kind == "torrent":
-        root, _payload = decoded_torrent_call(calls)
-        assert root[b"announce"] == b"https://tracker.example/announce"
-        assert b"announce-list" not in root
-        assert root[b"url-list"] == [b"https://good.example/file.iso"]
-    else:
-        root, _payload = decoded_torrent_call(calls)
-        assert root[b"nodes"] == [[b"dht.example", 6881]]
-
-
-# IDNA 单段标签上限 63 字符；超长标签让 socket.getaddrinfo 抛 UnicodeError（ValueError 子类，不是 OSError）。
-_LONG_IDNA_LABEL = "a" * 64
-
-
-@pytest.mark.parametrize(
-    ("filter_peers", "bad", "good", "expected"),
-    [
-        (
-            _filter_trackers,
-            f"udp://{_LONG_IDNA_LABEL}.com:6969/announce",
-            "udp://tracker.example:6969/announce",
-            ("udp://tracker.example:6969/announce",),
-        ),
-        (
-            _filter_webseeds,
-            f"https://{_LONG_IDNA_LABEL}.com/file.iso",
-            "https://good.example/file.iso",
-            ("https://good.example/file.iso",),
-        ),
-        (
-            _filter_nodes,
-            (_LONG_IDNA_LABEL + ".com", 6881),
-            ("dht.example", 6881),
-            (("dht.example", 6881),),
-        ),
-    ],
-    ids=["trackers", "webseeds", "nodes"],
-)
-async def test_idna_label_too_long_peer_is_skipped_not_fatal(
-    monkeypatch: pytest.MonkeyPatch,
-    filter_peers: Callable[..., Awaitable[tuple[object, ...]]],
-    bad: object,
-    good: object,
-    expected: tuple[object, ...],
-) -> None:
-    """超长 IDNA 标签的解析失败与 gaierror 同口径：只剔除该条目，不向上抛错。"""
-
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        if host.startswith(_LONG_IDNA_LABEL):
-            raise UnicodeError("label empty or too long")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    assert await filter_peers((bad, good), PublicResolver()) == expected
-
-
-async def test_resolver_unicode_error_is_skipped_at_require_public_host(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """resolver 实例被替换时，_require_public_host 自身也把 UnicodeError 归入「目标域名无法解析」。"""
-
-    async def raise_unicode_error(self: object, host: str, port: int = 0, family: int = 0) -> list[object]:
-        raise UnicodeError("label empty or too long")
-
-    monkeypatch.setattr(PublicResolver, "resolve", raise_unicode_error)
-    assert await _filter_trackers(("udp://tracker.example:6969/announce",), PublicResolver()) == ()
-
-
-async def test_domain_error_from_peer_validation_is_skipped_with_warning(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """逐条校验抛 DomainError 时只剔除该条目，并记一条含主机名的 warning。"""
-
-    async def validate(tracker: str, resolver: PublicResolver) -> bool:
-        if "dead.example" in tracker:
-            raise DomainError(ErrorCode.UPSTREAM_FAILURE, "解析失败")
-        return True
-
-    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._valid_tracker", validate)
-    with caplog.at_level(logging.WARNING, logger="aria2deck.infrastructure.aria2_submission"):
-        kept = await _filter_trackers(
-            ("udp://dead.example:6969/announce?key=pass", "udp://tracker.example:6969/announce"),
-            PublicResolver(),
-        )
-
-    assert kept == ("udp://tracker.example:6969/announce",)
-    assert "dead.example" in caplog.text
-    assert "DomainError" in caplog.text
-    # 完整 URI 及其查询参数不得进日志。
-    assert "announce" not in caplog.text
-    assert "pass" not in caplog.text
-
-
-async def test_torrent_peer_filter_crash_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """三路 filter 任一整体抛出时整条提交按 upstream_failure 失败，不伪装成空 tracker 种子提交。"""
-
-    async def crash(webseeds: tuple[str, ...], resolver: PublicResolver) -> tuple[str, ...]:
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._filter_webseeds", crash)
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file"},
-        "announce": "https://tracker.example/announce",
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(*args: object, **kwargs: object) -> object:
-        calls.append({"args": args})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    with pytest.raises(DomainError) as caught:
-        await client.submit_many([item], trackers=())
-
-    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
-    assert calls == []
-
-
-async def test_tracker_filter_program_error_fails_whole_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """filter 内部抛程序错误（非 DomainError）：整批提交失败，不静默少 tracker 提交。"""
-
-    async def crash(tracker: str, resolver: PublicResolver) -> bool:
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr("aria2deck.infrastructure.aria2_submission._valid_tracker", crash)
-    item = submission("magnet", "0000000000000001")
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(*args: object, **kwargs: object) -> object:
-        calls.append({"args": args})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    with pytest.raises(RuntimeError):
-        await client.submit_many([item], trackers=("https://tracker.example/announce",))
-
-    assert calls == []
-
-
-async def test_unresolvable_tracker_hosts_are_logged_without_uri_parameters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        if host.endswith(".invalid"):
-            raise socket.gaierror("offline")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    item = submission("magnet", "0000000000000001")
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object, method: str, params: list[object], *, authenticate: bool = True
-    ) -> object:
-        calls.append({"method": method, "params": params})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    with caplog.at_level(logging.DEBUG, logger="aria2deck.infrastructure.aria2_submission"):
-        replies = await client.submit_many(
-            [item],
-            trackers=(
-                "https://dead.invalid/announce?key=pass",
-                "udp://tracker.example:6969/announce",
-            ),
-        )
-
-    assert [reply.accepted for reply in replies] == [True]
-    # debug 记录只给主机名（排查用），完整 URI 及其查询参数不得进日志。
-    assert "dead.invalid" in caplog.text
-    assert "pass" not in caplog.text
-
-
-async def test_all_trackers_unresolvable_submit_without_bt_tracker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        raise socket.gaierror("offline")
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    submissions = [
-        submission("magnet", "0000000000000001"),
-        submission("torrent", "0000000000000003"),
-    ]
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object, method: str, params: list[object], *, authenticate: bool = True
-    ) -> object:
-        calls.append({"method": method, "params": params})
-        return [[item.gid] for item in submissions]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    replies = await client.submit_many(
-        submissions,
-        trackers=("udp://dead.invalid:6969/announce", "https://also-dead.invalid/announce"),
-    )
-
-    assert [reply.accepted for reply in replies] == [True, True]
-    nested = calls[0]["params"][0]
-    assert "bt-tracker" not in nested[0]["params"][1]
-    assert "bt-tracker" not in nested[1]["params"][2]
-
-
-async def test_hung_resolution_costs_one_timeout_and_runs_concurrently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """解析挂起时：每个主机有 wait_for 上限，且 N 个主机并发校验（max_in_flight 证明）。"""
-    monkeypatch.setattr(
-        "aria2deck.infrastructure.aria2_submission._HOST_RESOLVE_TIMEOUT_SECONDS", 0.1
-    )
-    in_flight = {"now": 0, "max": 0}
-
-    class HangingResolver:
-        async def resolve(
-            self, host: str, port: int = 0, family: int = socket.AF_UNSPEC
-        ) -> list[object]:
-            in_flight["now"] += 1
-            in_flight["max"] = max(in_flight["max"], in_flight["now"])
-            try:
-                await asyncio.sleep(30)
-            finally:
-                in_flight["now"] -= 1
-            return []
-
-        async def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(
-        "aria2deck.infrastructure.aria2_submission.PublicResolver", HangingResolver
-    )
-    item = submission("magnet", "0000000000000001")
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object, method: str, params: list[object], *, authenticate: bool = True
-    ) -> object:
-        calls.append({"method": method, "params": params})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    dead = tuple(f"udp://dead-{index}.example:6969/announce" for index in range(6))
-    started = time.monotonic()
-    replies = await client.submit_many([item], trackers=dead)
-    elapsed = time.monotonic() - started
-
-    assert [reply.accepted for reply in replies] == [True]
-    assert in_flight["max"] == len(dead)
-    assert elapsed < 5  # 没有 wait_for 时会被 30 秒的挂起拖住
-    assert "bt-tracker" not in calls[0]["params"][0][0]["params"][1]
-
-
-@pytest.mark.parametrize(
-    "webseed,kept",
-    [
-        ("https://good.example/file.iso", True),
-        ("http://good.example/file.iso", True),
-        ("http://127.0.0.1/file.iso", False),
-        ("http://10.0.0.5/file.iso", False),
-        ("http://localhost/file.iso", False),
-        ("https://user:pass@good.example/file.iso", False),
-        ("ftp://good.example/file.iso", False),
-        ("https://good.example/file.iso#frag", False),
-        ("https://good.example/a,https://evil.example/b", False),
-        # urlsplit 自身解析失败（非法 IPv6 字面量）也不得穿透。
-        ("https://[::1/file.iso", False),
-        ("https://good.example/file.iso", True),  # 重复项只保留一份（下方断言去重）
-    ],
-)
-async def test_torrent_webseeds_are_validated_individually(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, webseed: str, kept: bool
-) -> None:
-    """表驱动：协议白名单 + 拒 userinfo/fragment/localhost + 公网 IP，逐条剔除而非整体拒绝。"""
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file"},
-        "url-list": [webseed],
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
-    ) -> object:
-        calls.append({"method": method, "params": params, "authenticate": authenticate})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    replies = await client.submit_many([item], trackers=())
-
-    assert replies[0].accepted
-    root, _payload = decoded_torrent_call(calls)
-    if kept:
-        assert root[b"url-list"] == [webseed.encode()]
-    else:
-        assert b"url-list" not in root
-        assert webseed.split("?")[0] not in repr(calls)
-
-
-async def test_one_bad_webseed_does_not_drop_the_good_ones_or_trackers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file"},
-        "announce": "https://tracker.example/announce",
-        "url-list": ["http://127.0.0.1/evil", "https://good.example/file.iso"],
-        "httpseeds": ["https://good.example/httpseed.iso"],
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
-    ) -> object:
-        calls.append({"method": method, "params": params, "authenticate": authenticate})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    replies = await client.submit_many([item], trackers=())
-
-    assert replies[0].accepted
-    root, _payload = decoded_torrent_call(calls)
-    assert root[b"url-list"] == [b"https://good.example/file.iso"]
-    assert root[b"httpseeds"] == [b"https://good.example/httpseed.iso"]
-    assert root[b"announce"] == b"https://tracker.example/announce"
-
-
-async def test_torrent_with_only_invalid_webseeds_degrades_to_plain_bt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """全部 webseed 非法时静默退化为纯 BT，不报错（用户已确认的用户可见行为）。"""
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file"},
-        "announce": "https://tracker.example/announce",
-        "url-list": ["http://127.0.0.1/a", "ftp://bad.example/b"],
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
-    ) -> object:
-        calls.append({"method": method, "params": params, "authenticate": authenticate})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    replies = await client.submit_many([item], trackers=())
-
-    assert replies[0].accepted
-    root, _payload = decoded_torrent_call(calls)
-    assert b"url-list" not in root
-    assert root[b"announce"] == b"https://tracker.example/announce"
-
-
-async def test_info_scoped_webseed_that_fails_validation_rejects_the_torrent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """info 内非法 webseed 不能被剔除（会改 info hash），只能拒绝整份种子且不发起 RPC。"""
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file", "url-list": ["http://127.0.0.1/a"]},
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(*args: object, **kwargs: object) -> object:
-        calls.append({"args": args, "kwargs": kwargs})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    with pytest.raises(DomainError) as caught:
-        await client.submit_many([item], trackers=())
-
-    assert caught.value.code is ErrorCode.INVALID_INPUT
-    assert "127.0.0.1" not in str(caught.value)
-    assert calls == []
-
-
-async def test_info_scoped_valid_webseed_keeps_info_hash_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file", "url-list": ["https://good.example/a"]},
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
-    ) -> object:
-        calls.append({"method": method, "params": params, "authenticate": authenticate})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    original = parse_torrent(item.source.payload["torrent"], [1])
-    replies = await client.submit_many([item], trackers=())
-
-    assert replies[0].accepted
-    _root, cleaned_payload = decoded_torrent_call(calls)
-    assert parse_torrent(cleaned_payload, [1]).info_hash == original.info_hash
-
-
-async def test_info_scoped_peer_that_fails_validation_rejects_the_torrent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """info 内的下载源无法剔除（会改 info hash）：解析失败也只能整种子拒绝，不发起 RPC。"""
-    def resolve(host: str, port: int, *, family: int, type: int) -> list[tuple[object, ...]]:
-        raise socket.gaierror("offline")
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file", "url-list": ["https://dead.invalid/a"]},
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(*args: object, **kwargs: object) -> object:
-        calls.append({"args": args, "kwargs": kwargs})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    with pytest.raises(DomainError) as caught:
-        await client.submit_many([item], trackers=())
-
-    assert caught.value.code is ErrorCode.INVALID_INPUT
-    assert "dead.invalid" not in str(caught.value)
-    assert calls == []
+    root, submitted = decoded_torrent_call(calls)
+    assert submitted == item.source.payload["torrent"]
+    assert root[b"announce"] == announce
 
 
 async def test_submission_multicall_uses_internal_uris_pause_and_selection(
@@ -868,13 +285,15 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
     assert http["pause-metadata"] == "true"
     assert http["max-connection-per-server"] == "16"
     assert "bt-tracker" not in http
-    assert http["header"][0].startswith("X-Mjiz-Fetch-Capability:")
+    # HTTP 直连：预检后的最终地址原样交给 aria2，用户请求头随行，无内部网关与 capability。
     assert nested[0]["params"][0] == [
-        "http://app:8001/api/v2/internal/fetch/7/0",
-        "http://app:8001/api/v2/internal/fetch/7/1",
+        "https://origin.example/private",
+        "https://mirror.example/private",
     ]
-    assert "origin.example" not in repr(calls)
-    assert "secret" not in repr(calls)
+    assert http["header"] == ["authorization: secret"]
+    assert nested[0]["methodName"] == "aria2.addUri"
+    assert "X-Mjiz-Fetch-Capability" not in repr(calls)
+    assert "internal/fetch" not in repr(calls)
     magnet = nested[1]["params"][1]
     assert magnet["pause-metadata"] == "true"
     assert magnet["bt-tracker"] == "udp://tracker.example:80"
@@ -891,8 +310,6 @@ async def test_bt_stop_timeout_is_a_string_for_bt_submissions_only(
 ) -> None:
     client = Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_bt_stop_timeout_seconds=17),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
     )
     captured: list[object] = []
@@ -1092,6 +509,50 @@ async def test_rpc_transport_protocol_and_rejection_fail_closed(
         with pytest.raises(DomainError) as caught:
             await client.confirm(gid="abc")
         assert caught.value.code is ErrorCode.SUBMISSION_UNCERTAIN
+
+
+async def test_change_option_success_uses_aria2_method(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+    calls: list[tuple[object, ...]] = []
+
+    async def fake_call(*args: object) -> object:
+        calls.append(args)
+        return "OK"
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    await client.change_option(gid="gid", options={"select-file": "1,3"})
+    assert calls[0][1] == "aria2.changeOption"
+    assert calls[0][2] == ["gid", {"select-file": "1,3"}]
+
+
+async def test_change_option_rejects_non_ok_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+
+    async def fake_call(*args: object) -> object:
+        return "NO"
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(DomainError) as caught:
+        await client.change_option(gid="gid", options={"select-file": "1"})
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
+
+
+async def test_change_option_maps_rpc_rejection_to_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+
+    async def fake_call(*args: object) -> object:
+        raise _RpcRejected(1, "rejected")
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    with pytest.raises(DomainError) as caught:
+        await client.change_option(gid="gid", options={"select-file": "1"})
+    assert caught.value.code is ErrorCode.RPC_UNAVAILABLE
 
 
 # --- 回归：aria2 对方法级错误返回非 200（error.code=1），必须按协议解析为 ---
@@ -1306,6 +767,7 @@ async def test_stop_validates_result_and_accepts_terminal_after_rejection(
         ("http", {}),
         ("http", {"uris": []}),
         ("http", {"uris": [1]}),
+        ("http", {"uris": ["https://origin.example/a"]}),  # 未经预检的旧载荷
         ("magnet", {"uri": 1}),
         ("torrent", {"torrent": 1}),
     ],
@@ -1346,8 +808,6 @@ async def test_rpc_secret_is_inserted_for_authenticated_calls(
     monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
     client = Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_rpc_secret=RPC_VALUE),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
     )
     assert await client.confirm(gid="abc") is True
@@ -1418,8 +878,6 @@ async def test_stop_accepts_missing_gid_reported_by_tell_status(
 def test_nested_submission_uses_engine_rpc_secret(tmp_path: Path) -> None:
     client = Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_rpc_secret=RPC_VALUE),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
     )
     spec = client._call_spec(submission("magnet", "0000000000000001"), ())
@@ -1550,33 +1008,6 @@ async def test_version_failures_raise_domain_error(
         await client.version()
     assert caught.value.code is expected_code
     assert str(caught.value) == expected_message
-
-
-async def test_duplicate_webseeds_are_deduplicated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item = torrent_submission({
-        "info": {"length": 3, "name": "file"},
-        "url-list": ["https://good.example/a", "https://good.example/a"],
-    })
-    client = make_client(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    async def fake_call(
-        settings: object,
-        method: str,
-        params: list[object],
-        *,
-        authenticate: bool = True,
-    ) -> object:
-        calls.append({"method": method, "params": params, "authenticate": authenticate})
-        return [[item.gid]]
-
-    monkeypatch.setattr(client, "_call", fake_call)
-    assert (await client.submit_many([item], trackers=()))[0].accepted
-    root, _payload = decoded_torrent_call(calls)
-    # 重建按白名单过滤，重复项不会重复出现在提交的种子里
-    assert root[b"url-list"] == [b"https://good.example/a"] * 2
 
 
 # --- 会话复用：空闲时每 2 秒的版本探测曾每次都新建 TCP 连接（审计 §F4） ---
@@ -1722,3 +1153,140 @@ def test_parse_snapshot_carries_native_error_fields(tmp_path: Path) -> None:
     )
     assert snapshot.error_code == "7"
     assert snapshot.error_message.startswith("Stop downloading torrent")
+
+
+def test_parse_snapshot_file_index_survives_path_filtering(tmp_path: Path):
+    client = make_client(tmp_path)
+    prefix = f"{tmp_path}/7/"
+
+    def payload(paths: list[str]) -> dict[str, object]:
+        return {
+            "gid": "g",
+            "status": "paused",
+            "files": [
+                {
+                    "index": str(index),
+                    "path": path,
+                    "length": "1",
+                    "completedLength": "0",
+                    "selected": "true",
+                }
+                for index, path in enumerate(paths, start=1)
+            ],
+        }
+
+    complete = client._parse_snapshot(
+        payload([f"{prefix}a", f"{prefix}b", f"{prefix}c"]), "g", 7
+    )
+    filtered = client._parse_snapshot(
+        payload([f"{prefix}a", "/outside/b", f"{prefix}c"]), "g", 7
+    )
+
+    assert [item.index for item in complete.files] == [1, 2, 3]
+    assert [item.index for item in filtered.files] == [1, 3]
+
+
+# --- A3：HTTP 直连提交 ---
+
+
+def http_direct_spec(tmp_path: Path, **options: object) -> dict[str, object]:
+    item = submission("http", "0000000000000001")
+    item = replace(item, source=replace(item.source, options=options))
+    return make_client(tmp_path)._call_spec(item, ())
+
+
+def test_follow_off_http_submission_disables_metalink_and_torrent(tmp_path: Path):
+    _, options = http_direct_spec(tmp_path)["params"]
+
+    assert options["follow-metalink"] == "false"
+    assert options["follow-torrent"] == "false"
+
+
+def test_follow_off_does_not_add_http_only_options_to_torrent(tmp_path: Path):
+    spec = make_client(tmp_path)._call_spec(submission("torrent", "0000000000000001"), ())
+    options = spec["params"][-1]
+
+    assert "follow-metalink" not in options
+    assert "follow-torrent" not in options
+
+
+def test_follow_off_user_options_cannot_reenable_automatic_follow():
+    with pytest.raises(DomainError) as caught:
+        normalize_download_options(
+            normalize_resource("https://example.com/file.torrent"),
+            {"follow-torrent": "true"},
+        )
+
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+def test_http_direct_passes_final_uris_user_headers_and_credentials(tmp_path: Path) -> None:
+    """aria2 收到预检后的最终 URI、用户请求头与认证，没有内部网关与 capability。"""
+    spec = http_direct_spec(
+        tmp_path,
+        headers={"x-auth": "token", "referer": "https://example.com/page"},
+        mirrors=[],
+        **{"http-user": "alice", "http-passwd": "s3cret", "max-connection-per-server": 8},
+    )
+    assert spec["methodName"] == "aria2.addUri"
+    uris, options = spec["params"]
+    assert uris == ["https://origin.example/private", "https://mirror.example/private"]
+    assert options["header"] == ["x-auth: token", "referer: https://example.com/page"]
+    assert (options["http-user"], options["http-passwd"]) == ("alice", "s3cret")
+    assert options["max-connection-per-server"] == "8"
+    assert options["out"] == "file.iso"
+    assert (options["pause"], options["pause-metadata"]) == ("true", "true")
+    assert not any("capability" in str(value).lower() for value in options.values())
+    assert "internal/fetch" not in repr(spec)
+
+
+def test_http_direct_without_user_headers_sends_no_header_option(tmp_path: Path) -> None:
+    _, options = http_direct_spec(tmp_path, headers={}, mirrors=[])["params"]
+    assert "header" not in options
+    assert "http-user" not in options
+    assert "http-passwd" not in options
+
+
+def test_http_direct_rejects_payload_without_preflight_mark(tmp_path: Path) -> None:
+    """旧载荷（无 preflighted）绕过预检直连会把违规来源交给 aria2，提交侧 fail closed。"""
+    item = submission("http", "0000000000000001")
+    legacy = replace(
+        item,
+        source=replace(
+            item.source,
+            payload={"uris": ["http://127.0.0.1/private"]},
+        ),
+    )
+    with pytest.raises(DomainError) as caught:
+        make_client(tmp_path)._call_spec(legacy, ())
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert str(caught.value) == "HTTP 下载来源未经预检"
+
+
+def test_http_direct_ignores_non_string_credentials(tmp_path: Path) -> None:
+    """畸形认证值（非字符串）不交给 aria2，避免把 repr 发往原站。"""
+    _, options = http_direct_spec(
+        tmp_path, headers={}, mirrors=[], **{"http-user": 123, "http-passwd": None}
+    )["params"]
+    assert "http-user" not in options
+    assert "http-passwd" not in options
+
+
+async def test_http_direct_submission_reaches_aria2_in_multicall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    async def fake_call(
+        settings: object, method: str, params: list[object], *, authenticate: bool = True
+    ) -> object:
+        calls.append({"method": method, "params": params})
+        return [["0000000000000001"]]
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    replies = await client.submit_many([submission("http", "0000000000000001")], trackers=())
+    assert [reply.accepted for reply in replies] == [True]
+    nested = calls[0]["params"][0]
+    assert nested[0]["methodName"] == "aria2.addUri"
+    assert nested[0]["params"][0][0] == "https://origin.example/private"

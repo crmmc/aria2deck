@@ -236,11 +236,11 @@ def test_ws_connection_limit_per_user(client: TestClient) -> None:
     assert caught.value.code == 4429
 
 
-def test_invalid_cookie_handshake_is_rate_limited_before_database(
+def test_invalid_cookie_handshake_is_rate_limited_per_ip_with_read_only_queries(
     client: TestClient, app: FastAPI
 ) -> None:
-    """R4：同一 IP 连续 4 次带随机 Cookie 握手，前 3 次 4401、第 4 次 4429，且零 BEGIN IMMEDIATE。"""
-    # 握手固定来自 testclient；管理员用独立 IP 登录并收紧限额，不占握手的桶。
+    """同一 IP 连续 4 次带随机 Cookie 握手：先查库识别再计入失败桶，前 3 次 4401、第 4 次 4429，零 BEGIN IMMEDIATE。"""
+    # 握手固定来自 testclient；管理员用独立 IP 登录并收紧限额。
     admin = portal_client(client, client=("ws-admin", 50002))
     create_admin(client)
     login(admin)
@@ -254,6 +254,7 @@ def test_invalid_cookie_handshake_is_rate_limited_before_database(
         statements.append(str(args[2]))
 
     codes: list[int] = []
+    statements_per_handshake: list[int] = []
     event.listen(engine, "before_cursor_execute", listener)
     try:
         for _ in range(4):
@@ -261,10 +262,36 @@ def test_invalid_cookie_handshake_is_rate_limited_before_database(
                 with _connect(client, headers=_session_headers(secrets.token_urlsafe(32))):
                     pass
             codes.append(caught.value.code)
+            statements_per_handshake.append(len(statements))
     finally:
         event.remove(engine, "before_cursor_execute", listener)
-    begin_immediate = [sql for sql in statements if sql.strip().upper() == "BEGIN IMMEDIATE"]
-    assert (codes, len(begin_immediate)) == ([4401, 4401, 4401, 4429], 0)
+    # 失败桶不免除数据库读取：四次握手都先各发一次只读 SELECT 识别凭证。
+    per_handshake = [
+        after - before
+        for before, after in zip(
+            [0, *statements_per_handshake[:-1]], statements_per_handshake, strict=True
+        )
+    ]
+    assert (codes, per_handshake[0] > 0, per_handshake == [per_handshake[0]] * 4) == (
+        [4401, 4401, 4401, 4429], True, True
+    )
+    assert all(sql.strip().upper().startswith("SELECT") for sql in statements)
+
+
+def test_valid_ws_handshake_ignores_exhausted_public_ip_bucket(client: TestClient) -> None:
+    """同 IP 匿名请求打满公共桶后，有效会话的 WS 握手仍然成功。"""
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"public_api_rate_limit": 1}
+    ).status_code == 200
+    anon = portal_client(client)
+    assert anon.get("/api/v2/public/site-info").status_code == 200
+    assert anon.get("/api/v2/public/site-info").status_code == 429
+
+    with _connect(client) as socket:
+        socket.send_text("ping")
+        assert socket.receive_text() == "pong"
 
 
 def test_ws_rest_ws_field_by_field_consistency(client: TestClient, app: FastAPI, settings) -> None:
@@ -396,21 +423,32 @@ def test_bootstrap_wiring_broadcast_shared(app: FastAPI) -> None:
     # 若未接通会抛 TypeError（publish 只迭代已注册回调），此处静默即接通。
 
 
-def _drain_pack_frames(socket, pack_id: int) -> list[dict[str, object]]:
-    """按到达顺序读到 pong 为止，收集同一打包任务的 pack_update 帧体。
+def _drain_pack_frames(
+    socket, pack_id: int, *, until: str | None = None
+) -> list[dict[str, object]]:
+    """按到达顺序收集同一打包任务的 pack_update 帧体。
 
-    WS 没有「读空」语义：推送帧可能先于 pong 到达，所以以 pong 作为本轮读取的终止标记。
+    WS 没有「读空」语义：以 ping 的 pong 作为一轮读取的终止标记，pong 之前入队的帧都已读到。
+    库内终态先于终态帧发布，done 帧可能晚于首个 pong 到达，所以指定 until 时继续发 ping
+    直到读到该状态帧；不指定时读一轮即止，用于断言某个连接没有收到帧。
     """
-    socket.send_text("ping")
     frames: list[dict[str, object]] = []
-    for _ in range(64):
-        text = socket.receive_text()
-        if text == "pong":
+    for _ in range(16):
+        socket.send_text("ping")
+        for _ in range(64):
+            text = socket.receive_text()
+            if text == "pong":
+                break
+            message = json.loads(text)
+            assert message["type"] == "pack_update", message
+            frames.append(message["pack"])
+        else:
+            raise AssertionError(f"未在 64 帧内读到 pong，已收到 {frames}")
+        if until is None or any(
+            frame["id"] == pack_id and frame["status"] == until for frame in frames
+        ):
             return [frame for frame in frames if frame["id"] == pack_id]
-        message = json.loads(text)
-        assert message["type"] == "pack_update", message
-        frames.append(message["pack"])
-    raise AssertionError(f"未在 64 帧内读到 pong，已收到 {frames}")
+    raise AssertionError(f"多轮 ping 后仍未读到任务 {pack_id} 的 {until} 帧，已收到 {frames}")
 
 
 def _session_headers(session_id: str) -> dict[str, str]:
@@ -447,7 +485,7 @@ def test_ws_pack_update_reaches_owner_only(client: TestClient, app: FastAPI, set
         pack_id = int(created.json()["id"])
         _wait_pack_status_in_db(settings, pack_id, ("done",))
 
-        frames = _drain_pack_frames(owner_socket, pack_id)
+        frames = _drain_pack_frames(owner_socket, pack_id, until="done")
 
     assert frames, "所有者必须收到本任务的 pack_update 帧"
     step_frames = [frame for frame in frames if frame["status"] == "packing"]
@@ -488,7 +526,8 @@ def test_ws_pack_update_is_not_delivered_to_another_user(
         _wait_pack_status_in_db(settings, pack_id, ("done",))
         # 所有者确实收到 done 帧，证明该帧曾发布到总线；他人连接仍只有 pong。
         assert any(
-            frame["status"] == "done" for frame in _drain_pack_frames(owner_socket, pack_id)
+            frame["status"] == "done"
+            for frame in _drain_pack_frames(owner_socket, pack_id, until="done")
         )
         assert _drain_pack_frames(outsider_socket, pack_id) == []
 

@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import overload
@@ -37,14 +37,81 @@ class SubscriptionStatus(StrEnum):
     EXPIRED = "expired"
 
 
+@dataclass(frozen=True, slots=True)
+class TaskCursor:
+    created_at_ms: int
+    id: int
+
+    def encode(self) -> str:
+        return f"{self.created_at_ms}:{self.id}"
+
+
+def parse_task_cursor(value: str) -> TaskCursor:
+    created_at, separator, task_id = value.partition(":")
+    try:
+        if (
+            not separator
+            or not created_at.isascii()
+            or not created_at.isdigit()
+            or not task_id.isascii()
+            or not task_id.isdigit()
+        ):
+            raise ValueError
+        cursor = TaskCursor(created_at_ms=int(created_at), id=int(task_id))
+    except ValueError:
+        raise DomainError(ErrorCode.INVALID_INPUT, "任务游标无效") from None
+    if cursor.id < 1 or cursor.created_at_ms > 2**63 - 1 or cursor.id > 2**63 - 1:
+        raise DomainError(ErrorCode.INVALID_INPUT, "任务游标无效")
+    return cursor
+
+
 ADMISSION_PAUSED = "admission_paused"
 METADATA_ADMISSION_PAUSED = "metadata_admission_paused"
 EXTERNAL_PAUSED = "external_paused"
+SELECTION_PAUSED = "selection_paused"
 SYSTEM_PAUSE_CODES = frozenset({ADMISSION_PAUSED, METADATA_ADMISSION_PAUSED})
 
-# 内部下载网关的能力头：aria2 回源时携带，用户请求头里禁止同名。
-FETCH_CAPABILITY_HEADER = "X-Mjiz-Fetch-Capability"
 
+@dataclass(frozen=True, slots=True)
+class DownloadPreferences:
+    auto_follow_bt: bool = True
+    select_files_before_follow: bool = False
+    keep_follow_source_torrent: bool = False
+
+
+class FollowState(StrEnum):
+    CREATING = "creating"
+    FOLLOWED = "followed"
+    FOLLOWING = "following"
+    PENDING_SELECTION = "pending_selection"
+    APPLYING_SELECTION = "applying_selection"
+    NOT_TORRENT = "not_torrent"
+    DELIVER_ONLY = "deliver_only"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+
+
+class FollowAction(StrEnum):
+    NOT_TORRENT = "not_torrent"
+    DELIVER_ONLY = "deliver_only"
+    CREATE_ALL = "create_all"
+    CREATE_PENDING = "create_pending"
+
+
+def decide_follow(
+    *,
+    torrent_valid: bool,
+    file_count: int,
+    preferences: DownloadPreferences,
+) -> FollowAction:
+    if not torrent_valid:
+        return FollowAction.NOT_TORRENT
+    if not preferences.auto_follow_bt:
+        return FollowAction.DELIVER_ONLY
+    if preferences.select_files_before_follow and file_count > 1:
+        return FollowAction.CREATE_PENDING
+    return FollowAction.CREATE_ALL
 
 LIVE_ATTEMPT_STATUSES = frozenset(
     {
@@ -250,10 +317,14 @@ _TASK_FAILURE_MESSAGES: dict[str, str] = {
     "ingestion_timeout": "下载完成后入库超时",
     "manifest_unavailable": "下载完成后无法核对文件清单，文件已保留在下载目录中，请联系管理员处理",
     "expired": "任务已过期",
+    "handoff_invalid": "下载交接目标无效",
     # 系统暂停标记：不是失败原因，但会随暂停态显示在任务上。
     "admission_paused": "系统暂停期间任务未提交",
     "metadata_admission_paused": "系统暂停期间元数据未提交",
     "external_paused": "任务被外部暂停",
+    "selection_paused": "等待选择文件",
+    "follow_create_failed": "跟随 BT 下载创建失败",
+    "follow_apply_failed": "跟随 BT 下载应用文件选择失败",
 }
 
 
@@ -358,6 +429,7 @@ class NormalizedResource:
     canonical_uri: str
     resource_key: str
     display_uri: str
+    info_hash: str | None = None
 
 
 def _invalid_resource(message: str = "下载地址无效") -> DomainError:
@@ -392,25 +464,39 @@ def _normalize_http(uri: str) -> NormalizedResource:
     return NormalizedResource("http", canonical, _resource_key("http", canonical), display)
 
 
-def _normalize_magnet(uri: str) -> NormalizedResource:
-    values = parse_qs(urlsplit(uri).query).get("xt", [])
-    info_hash = next(
-        (value[9:] for value in values if value.lower().startswith("urn:btih:")),
-        None,
-    )
-    if info_hash is None:
-        raise _invalid_resource("Magnet 缺少有效的 info-hash")
-    if re.fullmatch(r"[0-9a-fA-F]{40}", info_hash):
-        normalized_hash = info_hash.lower()
-    elif re.fullmatch(r"[0-9A-Z2-7]{32}", info_hash):
+def _normalize_btih(value: str) -> str:
+    """40 位 hex 与 32 位 Base32 都是同一个 20 字节 info hash，统一成小写 hex。"""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        return value.lower()
+    if re.fullmatch(r"[0-9A-Z2-7]{32}", value):
         try:
-            normalized_hash = base64.b32decode(info_hash).hex()
+            return base64.b32decode(value).hex()
         except binascii.Error:
             raise _invalid_resource("Magnet info-hash 无效") from None
-    else:
-        raise _invalid_resource("Magnet info-hash 无效")
+    raise _invalid_resource("Magnet info-hash 无效")
+
+
+def _normalize_magnet(uri: str) -> NormalizedResource:
+    values = parse_qs(urlsplit(uri).query).get("xt", [])
+    # 纯 v2（只有 btmh）没有 btih，这里明确不支持；btih + btmh 的混合磁力按 btih 进入 BT v1 路径。
+    hashes = {
+        _normalize_btih(value[9:])
+        for value in values
+        if value.lower().startswith("urn:btih:")
+    }
+    if not hashes:
+        raise _invalid_resource("Magnet 缺少有效的 info-hash")
+    if len(hashes) > 1:
+        raise _invalid_resource("Magnet 包含多个不同的 info-hash")
+    normalized_hash = hashes.pop()
     canonical = f"magnet:?xt=urn:btih:{normalized_hash}"
-    return NormalizedResource("magnet", canonical, _resource_key("magnet", canonical), canonical)
+    return NormalizedResource(
+        "magnet",
+        canonical,
+        bt_v1_resource_key(normalized_hash, None),
+        canonical,
+        normalized_hash,
+    )
 
 
 def normalize_resource(uri: str) -> NormalizedResource:
@@ -430,12 +516,13 @@ def normalize_resource(uri: str) -> NormalizedResource:
     raise _invalid_resource("仅支持 HTTP(S)、Magnet 或种子下载")
 
 
-def torrent_resource_key(info_hash: str, selected_file_indexes: object) -> str:
+def bt_v1_resource_key(info_hash: str, selected_file_indexes: object) -> str:
+    """BT v1 资源身份：磁力与种子共用，默认全部文件为 all，精确子集按升序索引。"""
     if not re.fullmatch(r"[0-9a-fA-F]{40}", info_hash):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子 info-hash 无效")
     normalized_hash = info_hash.lower()
     if selected_file_indexes is None:
-        return f"torrent:{normalized_hash}:all"
+        return f"bt:v1:{normalized_hash}:all"
     if not isinstance(selected_file_indexes, list | tuple):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子文件选择无效")
     indexes = list(selected_file_indexes)
@@ -444,7 +531,27 @@ def torrent_resource_key(info_hash: str, selected_file_indexes: object) -> str:
     if len(set(indexes)) != len(indexes):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子文件选择不能重复")
     selection = ",".join(str(index) for index in sorted(indexes))
-    return f"torrent:{normalized_hash}:selected:{selection}"
+    return f"bt:v1:{normalized_hash}:selected:{selection}"
+
+
+def pending_selection_resource_key(info_hash: str, user_id: int) -> str:
+    normalized = bt_v1_resource_key(info_hash, None).removesuffix(":all")
+    return f"{normalized}:pending:{user_id}"
+
+
+def bt_lookup_keys(kind: str, info_hash: str, selected_file_indexes: object) -> tuple[str, ...]:
+    """BT v1 资源的查询键：新键在前，升级前的旧键（magnet:<sha256> / torrent:<hash>:...）在后。
+
+    旧键行被历史 attempt 的复合外键锁定，不改写；去重查询同时命中两代键，升级前后连续。
+    """
+    current = bt_v1_resource_key(info_hash, selected_file_indexes)
+    if kind == "magnet":
+        legacy = _resource_key("magnet", f"magnet:?xt=urn:btih:{info_hash.lower()}")
+    elif kind == "torrent":
+        legacy = f"torrent:{current.removeprefix('bt:v1:')}"
+    else:
+        raise DomainError(ErrorCode.INVALID_INPUT, "下载类型无效")
+    return (current, legacy)
 
 
 def derive_planned_gid(attempt_id: int, *, pepper: str) -> str:
@@ -486,14 +593,50 @@ def submission_pause_options(kind: str) -> dict[str, str]:
     raise DomainError(ErrorCode.INVALID_INPUT, "下载类型无效")
 
 
+def _identity_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def http_resource_key(final_uris: Sequence[str], options: Mapping[str, object]) -> str:
+    """HTTP 资源身份以预检后的最终 URL 列表为准；headers / http-user / http-passwd 参与身份。
+
+    out 与 max-connection-per-server 不参与：同一资源换名或换连接数仍是同一下载。
+    """
+    identity = _identity_json(
+        {
+            "uris": list(final_uris),
+            "headers": options.get("headers", {}),
+            "http-user": options.get("http-user"),
+            "http-passwd": options.get("http-passwd"),
+        }
+    )
+    return f"http:{hashlib.sha256(identity.encode()).hexdigest()}"
+
+
+def legacy_http_resource_key(
+    canonical_uri: str, options: Mapping[str, object]
+) -> str:
+    """升级前的 HTTP 键（原始 URI 加原始镜像列表）：一个任务只有一个，供旧键回查。"""
+    identity = _identity_json(
+        {
+            "uri": canonical_uri,
+            "headers": options.get("headers", {}),
+            "mirrors": options.get("mirrors", []),
+            "http-user": options.get("http-user"),
+            "http-passwd": options.get("http-passwd"),
+        }
+    )
+    return f"http:{hashlib.sha256(identity.encode()).hexdigest()}"
+
+
 def normalize_download_options(
     resource: NormalizedResource, options: Mapping[str, object]
 ) -> tuple[dict[str, object], str]:
-    """Validate the small write-option contract and include it in HTTP identity.
+    """Validate the small write-option contract.
 
     白名单与旧版对齐：headers / mirrors / out / http-user / http-passwd /
-    max-connection-per-server（A9）。http-user/http-passwd 参与资源身份；
-    out 与 max-connection-per-server 不参与（同一资源换名仍是同一下载）。
+    max-connection-per-server（A9）。HTTP 资源键由调用方在预检后用
+    `http_resource_key` 重算，这里对 HTTP 只返回占位。
     """
     allowed = {
         "headers",
@@ -516,13 +659,7 @@ def normalize_download_options(
     if len(raw_headers) > 50 or len(raw_mirrors) > 10:
         raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头或镜像数量过多")
     headers: dict[str, str] = {}
-    forbidden = {
-        "host",
-        "content-length",
-        "connection",
-        "transfer-encoding",
-        FETCH_CAPABILITY_HEADER.lower(),
-    }
+    forbidden = {"host", "content-length", "connection", "transfer-encoding"}
     for raw_name, raw_value in raw_headers.items():
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头格式无效")
@@ -558,21 +695,7 @@ def normalize_download_options(
         normalized["http-passwd"] = password
     if connections is not None:
         normalized["max-connection-per-server"] = connections
-    if resource.kind != "http":
-        return normalized, resource.resource_key
-    identity = json.dumps(
-        {
-            "uri": resource.canonical_uri,
-            "headers": headers,
-            "mirrors": mirrors,
-            "http-user": username,
-            "http-passwd": password,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return normalized, f"http:{hashlib.sha256(identity.encode()).hexdigest()}"
+    return normalized, resource.resource_key
 
 
 def _normalize_out_option(value: object) -> str | None:

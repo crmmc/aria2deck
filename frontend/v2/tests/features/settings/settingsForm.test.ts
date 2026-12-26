@@ -453,9 +453,13 @@ describe("限流与连接限制字段的真实语义", () => {
     expect(target.description).not.toContain("查询");
   });
 
-  it("describes the public API limit across all anonymous public requests", () => {
+  it("describes the public API limit as anonymous public requests plus failed authentication per IP", () => {
     const target = field("public_api_rate_limit");
-    expect(target.description).toContain("每分钟最大匿名公开请求次数");
+    expect(target.description).toContain("按来源 IP");
+    expect(target.description).toContain("匿名公开请求");
+    expect(target.description).toContain("认证失败");
+    // 已登录请求只按用户计数，不能再写成与匿名请求共用额度。
+    expect(target.description).toContain("已登录请求按用户单独计数");
     expect(target.description).not.toContain("查询");
   });
 

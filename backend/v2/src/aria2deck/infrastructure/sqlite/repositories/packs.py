@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from sqlalchemy import (
@@ -24,12 +25,17 @@ from ....application.packs.models import (
     PackAdmissionSource,
     PackJobRecord,
     PackSourceRecord,
+    ReusablePackOutput,
 )
 from ....domain.content import (
     ContentDeletionState,
     ContentKind,
+    canonical_storage_path,
+    content_identity,
+    pack_generation,
     validate_display_name,
 )
+from ....domain.downloads import allocate_download_display_name
 from ....domain.errors import DomainError, ErrorCode
 from ....domain.packs import (
     ArchiveEntrySummary,
@@ -104,19 +110,12 @@ class PackRepository:
         physical_reserved_bytes: int,
         delete_source: bool,
         now_ms: int,
+        signature: str | None = None,
     ) -> int:
         name = validate_display_name(output_name)
         if min(source_size, reserved_bytes, physical_reserved_bytes) < 0:
             raise DomainError(ErrorCode.INVALID_INPUT, "打包大小或预留不能为负数")
-        owner = (
-            await self.connection.execute(
-                select(users.c.pending_delete).where(users.c.id == owner_id)
-            )
-        ).first()
-        if owner is None:
-            raise DomainError(ErrorCode.NOT_FOUND, "打包任务的用户不存在")
-        if bool(owner.pending_delete):
-            raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "账号正在删除，不能创建打包任务")
+        await self._require_active_owner(owner_id)
         result = await self.connection.execute(
             pack_jobs.insert().values(
                 owner_id=owner_id,
@@ -126,11 +125,24 @@ class PackRepository:
                 reserved_bytes=reserved_bytes,
                 physical_reserved_bytes=physical_reserved_bytes,
                 delete_source=delete_source,
+                signature=signature,
                 created_at_ms=now_ms,
                 updated_at_ms=now_ms,
             )
         )
         return int(result.inserted_primary_key[0])
+
+    async def _require_active_owner(self, owner_id: int) -> None:
+        """新建与挂接两条创建路径共用：账号不存在或正在删除时拒绝在事务内新增引用与配额结算。"""
+        owner = (
+            await self.connection.execute(
+                select(users.c.pending_delete).where(users.c.id == owner_id)
+            )
+        ).first()
+        if owner is None:
+            raise DomainError(ErrorCode.NOT_FOUND, "打包任务的用户不存在")
+        if bool(owner.pending_delete):
+            raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "账号正在删除，不能创建打包任务")
 
     def _job(self, row: Row[Any]) -> PackJobRecord:
         return PackJobRecord(
@@ -159,6 +171,7 @@ class PackRepository:
                 None if row.output_content_id is None else int(row.output_content_id)
             ),
             output_content_key=row.content_key,
+            signature=row.signature,
             created_at_ms=int(row.created_at_ms),
             updated_at_ms=int(row.updated_at_ms),
             finished_at_ms=None if row.finished_at_ms is None else int(row.finished_at_ms),
@@ -254,6 +267,110 @@ class PackRepository:
             )
             for row in rows
         ]
+
+    async def find_active_job_id_by_signature(
+        self, *, owner_id: int, signature: str
+    ) -> int | None:
+        """同用户同签名且仍在排队或执行的任务：重复提交直接返回它，不新建任务。"""
+        value = (
+            await self.connection.execute(
+                select(pack_jobs.c.id)
+                .where(pack_jobs.c.owner_id == owner_id)
+                .where(pack_jobs.c.signature == signature)
+                .where(pack_jobs.c.status.in_([PackStatus.PENDING, PackStatus.PACKING]))
+                .order_by(pack_jobs.c.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return None if value is None else int(value)
+
+    async def find_reusable_output(self, signature: str) -> ReusablePackOutput | None:
+        """同签名 DONE 任务中输出仍为 ACTIVE 的最早产物；待删除输出不承接新引用（B5）。"""
+        row = (
+            await self.connection.execute(
+                select(pack_jobs.c.output_content_id, content_objects.c.size)
+                .select_from(
+                    pack_jobs.join(
+                        content_objects,
+                        content_objects.c.id == pack_jobs.c.output_content_id,
+                    )
+                )
+                .where(pack_jobs.c.signature == signature)
+                .where(pack_jobs.c.status == PackStatus.DONE)
+                .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
+                .order_by(pack_jobs.c.id)
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            return None
+        return ReusablePackOutput(content_id=int(row.output_content_id), size=int(row.size))
+
+    async def attach_completed_job(
+        self,
+        *,
+        owner_id: int,
+        output_name: str,
+        pack_format: str,
+        signature: str,
+        delete_source: bool,
+        source_size: int,
+        sources: list[PackSourceSnapshot],
+        output: ReusablePackOutput,
+        now_ms: int,
+        occupied_names: Collection[str],
+    ) -> int:
+        """为请求者新建一条 DONE 记录挂接既有产物：不压缩、不预留，配额按本次引用结算。
+
+        该用户已有同 content 的 user_files 行时沿用该文件的显示名、不再 add_user_file；
+        尚无此内容时按下载注册同一份占用定义分配名后新增引用，不再迟到撞唯一约束。
+        """
+        await self._require_active_owner(owner_id)
+        content = ContentRepository(self.connection)
+        existing_file_id = await content.find_user_file(
+            user_id=owner_id, content_id=output.content_id
+        )
+        already_owned = existing_file_id is not None
+        if existing_file_id is not None:
+            name = (
+                await content.get_user_file(user_id=owner_id, file_id=existing_file_id)
+            ).display_name
+        else:
+            name = allocate_download_display_name(output_name, occupied_names)
+            await content.add_user_file(
+                user_id=owner_id, content_id=output.content_id, display_name=name, now_ms=now_ms
+            )
+        await QuotaRepository(self.connection).complete_download(
+            owner_id, 0, content_size=output.size, already_owned=already_owned
+        )
+        pack_id = int(
+            (
+                await self.connection.execute(
+                    pack_jobs.insert().values(
+                        owner_id=owner_id,
+                        status=PackStatus.DONE,
+                        step_progress=100,
+                        pack_format=pack_format,
+                        output_name=name,
+                        source_size=source_size,
+                        reserved_bytes=0,
+                        physical_reserved_bytes=0,
+                        output_content_id=output.content_id,
+                        delete_source=delete_source,
+                        cleanup_pending=delete_source,
+                        signature=signature,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                        finished_at_ms=now_ms,
+                    )
+                )
+            ).inserted_primary_key[0]
+        )
+        for snapshot in sources:
+            await self.add_source(pack_id, snapshot)
+        if not delete_source:
+            await self.mark_sources_kept(pack_id)
+        return pack_id
 
     async def list_content_summaries(
         self, *, content_ids: list[int]
@@ -503,19 +620,42 @@ class PackRepository:
             await self.mark_sources_kept(pack_id)
         return result.rowcount == 1
 
-    async def content_object_exists(self, content_key: str) -> bool:
-        """只读查询：输出是否仍被活跃内容对象登记（安装后回收的安全前提，删除态记录不算）。"""
-        existing = await ContentRepository(self.connection).find_object_by_key(content_key)
+    async def output_storage_path(self, digest: str, pack_id: int) -> str:
+        """决定打包产物的安装目标：复用 ACTIVE 对象路径，或为旧代际仍在场时的本任务代际位。
+
+        产物登记必须与安装指向同一路径，所以调用方把这个决策结果一路传到
+        install_prepared 与 complete_job；complete_job 登记的是实际安装的路径。
+        """
+        content = ContentRepository(self.connection)
+        identity = content_identity(ContentKind.FILE, digest)
+        existing = await content.find_object_by_key(identity.key)
+        if existing is not None:
+            return existing.storage_path
+        if await content.has_retired_object(identity.key):
+            # shortcut: pack 主键被复用且上一代际尚未 finalize 时，路径唯一约束让建行以
+            # DUPLICATE_RESOURCE 失败并确定性收尾，上一代际删除后重试即成功。
+            return canonical_storage_path(
+                ContentKind.FILE, digest, generation=pack_generation(pack_id)
+            )
+        return canonical_storage_path(ContentKind.FILE, digest)
+
+    async def content_registered_at(self, storage_path: str) -> bool:
+        """该物理路径是否被 ACTIVE 内容行引用（安装后回收的安全前提，删除态记录不算）。"""
+        existing = await ContentRepository(self.connection).find_by_storage_path(storage_path)
         return existing is not None and existing.deletion_state is ContentDeletionState.ACTIVE
 
-    async def complete_job(self, pack_id: int, *, now_ms: int) -> int:
-        """Atomically install the output reference and convert reservation to used bytes."""
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int:
+        """Atomically install the output reference and convert reservation to used bytes.
+
+        `storage_path` 必须是实际安装结果（或补登记时探测命中的规范位）：登记路径与安装路径
+        不一致会把行写到没有字节的地方。ACTIVE 同键对象直接复用（含不同代际路径的去重），
+        不再等待删除态旧对象。
+        """
         job = await self.get_job(pack_id)
         if job.status is not PackStatus.PACKING or job.prepared is None:
             raise DomainError(ErrorCode.INVALID_STATE, "打包任务尚未完成最终验收")
         require_pack_output_within_budget(job.prepared.size, job.reserved_bytes)
         digest = job.prepared.digest
-        storage_path = f"objects/file-{digest}"
         content = ContentRepository(self.connection)
         existing = await content.find_object_by_key(f"file:{digest}")
         if existing is None:
@@ -527,10 +667,7 @@ class PackRepository:
                 now_ms=now_ms,
             )
         else:
-            if existing.deletion_state is not ContentDeletionState.ACTIVE:
-                # 删除中的对象不能建立新引用：交给 dispatcher 暂态重排，等删除 worker 收尾后重新安装。
-                raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "产物内容仍在删除中")
-            if existing.size != job.prepared.size or existing.storage_path != storage_path:
+            if existing.size != job.prepared.size:
                 raise DomainError(ErrorCode.INVALID_STATE, "输出内容身份与现有对象冲突")
             content_id = existing.id
         already_owned = (

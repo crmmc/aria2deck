@@ -295,7 +295,6 @@ def test_production_session_cookie_is_secure(tmp_path: Path) -> None:
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=False,
-        share_jwt_secret="share-" + "s" * 32,
         credential_pepper="pepper-" + "p" * 32,
         initial_admin_password=INITIAL_ADMIN_PASSWORD,
     )
@@ -327,7 +326,6 @@ def production_settings(tmp_path: Path, initial_password: str | None) -> Setting
         download_directory=tmp_path / "downloads",
         static_directory=tmp_path / "static",
         debug=False,
-        share_jwt_secret="share-" + "s" * 32,
         credential_pepper="pepper-" + "p" * 32,
         initial_admin_password=initial_password,
     )
@@ -433,16 +431,20 @@ def test_authenticated_api_rate_limit_shares_one_bucket_across_endpoints(
 
 
 @pytest.mark.parametrize("credential", ["cookie", "bearer"])
-def test_invalid_credentials_are_rate_limited_before_database(
+def test_invalid_credentials_are_rate_limited_per_ip_with_read_only_queries(
     client: TestClient, app: FastAPI, credential: str
 ) -> None:
-    """无效 Cookie / Bearer 在查库之前按来源 IP 限流：前 3 次 401、第 4 次 429，零 BEGIN IMMEDIATE。"""
+    """无效 Cookie / Bearer 先查库识别再按来源 IP 计入认证失败桶：前 3 次 401、第 4 次 429。
+
+    失败桶不免除数据库读取（查过才知道凭证无效），四次请求都各发一次只读 SELECT，
+    全程零 BEGIN IMMEDIATE。
+    """
     create_admin(client)
     login(client)
     assert client.patch(
         "/api/v2/settings", json={"public_api_rate_limit": 3}
     ).status_code == 200
-    # 匿名来源用独立 IP：管理员 PATCH /settings 本身也消耗同 IP 的公开额度。
+    # 匿名来源用独立 IP，与建库的管理员请求隔开。
     anon = portal_client(client, client=("anon-invalid-credential", 50001))
     engine = app.state.account_service.uow_factory().database.engine.sync_engine
     statements: list[str] = []
@@ -450,9 +452,10 @@ def test_invalid_credentials_are_rate_limited_before_database(
     def listener(*args: object) -> None:
         statements.append(str(args[2]))
 
+    responses: list[Response] = []
+    statements_per_request: list[int] = []
     event.listen(engine, "before_cursor_execute", listener)
     try:
-        responses: list[Response] = []
         for _ in range(4):
             forged = secrets.token_urlsafe(32)
             header = (
@@ -461,15 +464,112 @@ def test_invalid_credentials_are_rate_limited_before_database(
                 else {"Authorization": f"Bearer {forged}"}
             )
             responses.append(anon.get("/api/v2/auth/me", headers=header))
+            statements_per_request.append(len(statements))
     finally:
         event.remove(engine, "before_cursor_execute", listener)
 
-    begin_immediate = [sql for sql in statements if sql.strip().upper() == "BEGIN IMMEDIATE"]
     assert (
         [response.status_code for response in responses],
         [response.headers.get("Retry-After") for response in responses],
-        len(begin_immediate),
-    ) == ([401, 401, 401, 429], [None, None, None, "60"], 0)
+    ) == ([401, 401, 401, 429], [None, None, None, "60"])
+    per_request = [
+        after - before
+        for before, after in zip([0, *statements_per_request[:-1]], statements_per_request, strict=True)
+    ]
+    assert per_request[0] > 0 and per_request == [per_request[0]] * 4
+    assert all(sql.strip().upper().startswith("SELECT") for sql in statements)
+
+
+def test_authenticated_requests_do_not_consume_the_public_ip_bucket(client: TestClient) -> None:
+    """有效 Cookie 只消耗用户额度：同 IP 匿名公开请求的额度不受已登录请求影响。"""
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"public_api_rate_limit": 1}
+    ).status_code == 200
+    anon = portal_client(client)  # 与 client 同 IP，无 Cookie
+
+    assert client.get("/api/v2/auth/me").status_code == 200
+    assert anon.get("/api/v2/public/site-info").status_code == 200
+    assert anon.get("/api/v2/public/site-info").status_code == 429
+    assert client.get("/api/v2/auth/me").status_code == 200
+
+
+def test_users_behind_one_nat_are_limited_per_user_not_per_ip(client: TestClient) -> None:
+    """同 IP 两个用户各自按用户桶限流；公共桶或认证失败桶耗尽都不影响有效会话。"""
+    create_admin(client)
+    admin = portal_client(client, client=("admin-ip", 50002))
+    login(admin)
+    assert admin.request(
+        "PATCH", "/api/v2/settings", json={"public_api_rate_limit": 1}
+    ).status_code == 200
+    create_user(admin, "alice")
+    create_user(admin, "bob", password=THIRD_PASSWORD)
+    alice = portal_client(client)  # 两个用户共用 client 的来源 IP
+    bob = portal_client(client)
+    login(alice, "alice", OTHER_PASSWORD)
+    login(bob, "bob", THIRD_PASSWORD)
+    anon = portal_client(client)
+
+    assert alice.get("/api/v2/auth/me").status_code == 200
+    assert bob.get("/api/v2/auth/me").status_code == 200
+    assert anon.get("/api/v2/public/site-info").status_code == 200
+    assert anon.get("/api/v2/public/site-info").status_code == 429
+    forged = {"Cookie": f"{COOKIE}={secrets.token_urlsafe(32)}"}
+    codes = [anon.get("/api/v2/auth/me", headers=forged).status_code for _ in range(4)]
+    assert codes == [401, 429, 429, 429]  # 失败桶上限沿用 public_api_rate_limit = 1
+    assert alice.get("/api/v2/auth/me").status_code == 200
+    assert bob.get("/api/v2/auth/me").status_code == 200
+
+
+def test_multi_tab_and_api_token_share_only_the_user_bucket(
+    client: TestClient, app: FastAPI, settings: Settings
+) -> None:
+    """同一用户多标签页与 API Token 共用用户桶：超限返回 429 与 Retry-After，不消耗公共桶。"""
+    from tests.api.test_download_links import _api_token
+
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings",
+        json={"authenticated_api_rate_limit": 3, "public_api_rate_limit": 1},
+    ).status_code == 200
+    user = create_user(client, "multi")
+    raw_token = _api_token(app, settings, int(user["id"]))
+    session = login(client, "multi", OTHER_PASSWORD)
+    second_tab = portal_client(client)
+    second_tab.cookies.set(COOKIE, session)
+    anon = portal_client(client)
+
+    responses = [
+        client.get("/api/v2/auth/me"),
+        second_tab.get("/api/v2/auth/me"),
+        client.get("/api/v2/auth/me", headers={"Authorization": f"Bearer {raw_token}"}),
+        client.get("/api/v2/auth/me"),
+    ]
+
+    assert [response.status_code for response in responses] == [200, 200, 200, 429]
+    assert responses[3].headers["Retry-After"] == "60"
+    assert anon.get("/api/v2/public/site-info").status_code == 200
+
+
+def test_malformed_bearer_counts_only_toward_the_auth_failure_bucket(
+    client: TestClient,
+) -> None:
+    """格式错误的 Authorization 头按认证失败桶计数，不消耗同 IP 的匿名公开额度。"""
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"public_api_rate_limit": 2}
+    ).status_code == 200
+    anon = portal_client(client)
+
+    codes = [
+        anon.get("/api/v2/auth/me", headers={"Authorization": "Basic abc"}).status_code
+        for _ in range(3)
+    ]
+    assert codes == [401, 401, 429]
+    assert [anon.get("/api/v2/public/site-info").status_code for _ in range(3)] == [200, 200, 429]
 
 
 def test_valid_session_reads_without_write_lock(

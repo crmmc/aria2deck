@@ -101,6 +101,36 @@ def join_relative_path(parent: str, name: str) -> str:
     return f"{normalized_parent}/{normalized_name}" if normalized_parent else normalized_name
 
 
+# 规范存储位：objects/<kind>-<digest>，可选代际后缀 `-a<attempt_id>`（下载）或 `-p<pack_id>`（打包）。
+# 代际只在同键存在非 ACTIVE 旧对象时启用，让新内容的物理路径与所有旧代际不同，后台删除只触碰旧路径。
+CANONICAL_NAME = re.compile(r"(file|directory)-([0-9a-f]{64})(?:-([ap][0-9]+))?")
+CANONICAL_PATH = re.compile(rf"objects/{CANONICAL_NAME.pattern}")
+
+
+def download_generation(attempt_id: int) -> str:
+    return f"a{attempt_id}"
+
+
+def pack_generation(pack_id: int) -> str:
+    return f"p{pack_id}"
+
+
+def canonical_storage_path(
+    kind: ContentKind, digest: str, *, generation: str | None = None
+) -> str:
+    identity = content_identity(kind, digest)
+    suffix = f"-{generation}" if generation else ""
+    return f"objects/{identity.kind.value}-{identity.digest}{suffix}"
+
+
+def parse_canonical_storage_path(storage_path: str) -> tuple[ContentKind, str, str | None]:
+    """整串匹配规范存储位，返回 (kind, digest, 代际或 None)；不匹配即拒绝，绝不触碰文件系统。"""
+    match = CANONICAL_PATH.fullmatch(storage_path)
+    if match is None:
+        raise DomainError(ErrorCode.INVALID_INPUT, "存储路径格式无效")
+    return ContentKind(match.group(1)), match.group(2), match.group(3)
+
+
 class ContentDeletionState(StrEnum):
     ACTIVE = "active"
     PENDING_DELETE = "pending_delete"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,11 @@ from aria2deck.application.downloads.rpc_service import (
 )
 from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
+from tests.application.test_download_command_edges import (
+    _assert_loop_runs_while_parse_blocked,
+    runtime,
+)
+from tests.download_fakes import make_torrent
 
 USER_ID = 1
 RAW_GID = "0123456789abcdef"
@@ -59,7 +65,7 @@ def _projection(record: DownloadRecord) -> TaskProjection:
         upload_speed=1,
         peer_count=0,
         connection_count=2,
-        files=(ObservedFile("folder/leaf.bin", 100, 40, True, "folder/leaf.bin"),),
+        files=(ObservedFile("folder/leaf.bin", 100, 40, True, "folder/leaf.bin", 1),),
         observation_fresh=True,
         reserved_bytes=0,
         error_code=None,
@@ -864,3 +870,18 @@ async def test_get_option_resolves_raw_gid_too() -> None:
     service, _ = _service([_record(6, SubscriptionStatus.ACTIVE)])
     options = await service.dispatch("aria2.getOption", [RAW_GID], user_id=USER_ID)
     assert options["out"] == "secret-name.bin"
+
+
+async def test_addtorrent_offload_keeps_event_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RPC aria2.addTorrent 经真实 DownloadCommandService 走同一线程边界：解析未返回时事件循环仍能跑。"""
+    async with runtime(tmp_path) as (commands, user_id, _principal, _backend):
+        service = Aria2RpcService(
+            queries=FakeQueries([]), commands=commands, history=FakeHistory(), gids=VirtualGidSpace()
+        )
+        gid = await _assert_loop_runs_while_parse_blocked(
+            lambda: service.dispatch("aria2.addTorrent", [make_torrent()], user_id=user_id),
+            monkeypatch,
+        )
+    assert isinstance(gid, str) and gid

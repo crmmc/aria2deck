@@ -79,6 +79,7 @@ def http_error_content(status: int, detail: object = None) -> dict[str, object]:
         403: ErrorCode.PERMISSION_DENIED,
         404: ErrorCode.NOT_FOUND,
         409: ErrorCode.INVALID_STATE,
+        413: ErrorCode.TASK_TOO_LARGE,
         422: ErrorCode.INVALID_INPUT,
     }.get(status, "http_error")
     message = (

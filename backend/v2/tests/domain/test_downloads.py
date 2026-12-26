@@ -1,24 +1,37 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 
 import pytest
 
 from aria2deck.domain.downloads import (
     GENERIC_TASK_FAILURE_MESSAGE,
+    SELECTION_PAUSED,
+    SYSTEM_PAUSE_CODES,
     AttemptStatus,
+    DownloadPreferences,
+    FollowAction,
     RegistrationOutcome,
     SubscriptionStatus,
+    TaskCursor,
+    bt_lookup_keys,
+    bt_v1_resource_key,
+    decide_follow,
     decide_registration,
     derive_planned_gid,
+    http_resource_key,
+    legacy_http_resource_key,
+    normalize_download_options,
     normalize_resource,
+    parse_task_cursor,
+    pending_selection_resource_key,
     plan_cancellation,
     reconciled_total_length,
     require_gid_match,
     require_orphan_cleanup_safe,
     require_retryable,
     task_failure_message,
-    torrent_resource_key,
     transition_attempt,
     transition_subscription,
 )
@@ -258,22 +271,25 @@ def test_cancellation_rejects_negative_reservation_before_any_release() -> None:
 
 
 @pytest.mark.parametrize(
-    "uri,kind,canonical",
+    "uri,kind,canonical,prefix",
     [
-        (" https://example.com/a.iso?token=hidden#part ", "http", "https://example.com/a.iso?token=hidden"),
-        ("magnet:?xt=urn:btih:" + "A" * 40, "magnet", "magnet:?xt=urn:btih:" + "a" * 40),
+        (" https://example.com/a.iso?token=hidden#part ", "http", "https://example.com/a.iso?token=hidden", "http:"),
+        ("magnet:?xt=urn:btih:" + "A" * 40, "magnet", "magnet:?xt=urn:btih:" + "a" * 40, "bt:v1:"),
     ],
 )
 def test_resource_normalization_is_deterministic_and_display_is_sanitized(
-    uri: str, kind: str, canonical: str
+    uri: str, kind: str, canonical: str, prefix: str
 ) -> None:
     resource = normalize_resource(uri)
     assert resource.kind == kind
     assert resource.canonical_uri == canonical
-    assert resource.resource_key.startswith(f"{kind}:")
+    assert resource.resource_key.startswith(prefix)
     assert "token=hidden" not in resource.display_uri
     if kind == "http":
         assert resource.display_uri == "https://example.com/a.iso"
+        assert resource.info_hash is None
+    else:
+        assert resource.info_hash == "a" * 40
 
 
 def test_base32_magnet_is_normalized_to_the_same_info_hash() -> None:
@@ -283,6 +299,82 @@ def test_base32_magnet_is_normalized_to_the_same_info_hash() -> None:
         "magnet:?xt=urn:btih:" + base64.b32encode(raw).decode("ascii")
     )
     assert base32_magnet.resource_key == hex_magnet.resource_key
+
+
+def test_magnet_and_default_torrent_share_the_all_key() -> None:
+    """hex / Base32 / 带 dn 与 tr 的磁力与默认全部文件种子是同一个 BT v1 资源。"""
+    info_hash = "ab" * 20
+    base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+    keys = {
+        normalize_resource(f"magnet:?xt=urn:btih:{info_hash.upper()}"),
+        normalize_resource(f"magnet:?xt=urn:btih:{base32}"),
+        normalize_resource(
+            f"magnet:?xt=urn:btih:{info_hash}&dn=Movie.mkv&tr=udp://tracker.example:6969/announce"
+        ),
+    }
+    assert {resource.resource_key for resource in keys} == {f"bt:v1:{info_hash}:all"}
+    assert {resource.kind for resource in keys} == {"magnet"}
+    assert bt_v1_resource_key(info_hash, None) == f"bt:v1:{info_hash}:all"
+    assert bt_v1_resource_key(info_hash.upper(), None) == f"bt:v1:{info_hash}:all"
+
+
+@pytest.mark.parametrize(
+    ("uri", "accepted"),
+    [
+        ("magnet:?xt=urn:btmh:1220" + "ab" * 32, False),
+        ("magnet:?xt=urn:btih:" + "ab" * 20 + "&xt=urn:btih:" + "cd" * 20, False),
+        (
+            "magnet:?xt=urn:btih:" + "ab" * 20
+            + "&xt=urn:btih:" + base64.b32encode(bytes.fromhex("ab" * 20)).decode("ascii"),
+            True,
+        ),
+        (
+            "magnet:?xt=urn:btih:" + "ab" * 20 + "&xt=urn:btmh:1220" + "cd" * 32,
+            True,
+        ),
+        ("magnet:?xt=urn:btih:" + "0" * 32, False),
+        ("magnet:?xt=urn:btih:" + "g" * 40, False),
+    ],
+    ids=["pure-v2", "two-distinct-btih", "same-btih-twice", "hybrid", "bad-base32", "bad-hex"],
+)
+def test_magnet_edge_inputs_have_explicit_outcomes(uri: str, accepted: bool) -> None:
+    if not accepted:
+        with pytest.raises(DomainError) as caught:
+            normalize_resource(uri)
+        assert caught.value.code is ErrorCode.INVALID_INPUT
+        return
+    assert normalize_resource(uri).resource_key == f"bt:v1:{'ab' * 20}:all"
+
+
+def test_magnet_with_multiple_distinct_btih_is_rejected() -> None:
+    with pytest.raises(DomainError) as caught:
+        normalize_resource("magnet:?xt=urn:btih:" + "ab" * 20 + "&xt=urn:btih:" + "cd" * 20)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert "多个" in str(caught.value)
+
+
+def test_bt_lookup_keys_put_new_key_before_legacy_key() -> None:
+    """升级前 magnet:<sha256> / torrent:<hash>:... 旧键继续参与去重查询。"""
+    info_hash = "ab" * 20
+    legacy_magnet = "magnet:" + hashlib.sha256(
+        f"magnet\0magnet:?xt=urn:btih:{info_hash}".encode()
+    ).hexdigest()
+    assert bt_lookup_keys("magnet", info_hash, None) == (
+        f"bt:v1:{info_hash}:all",
+        legacy_magnet,
+    )
+    assert bt_lookup_keys("torrent", info_hash, None) == (
+        f"bt:v1:{info_hash}:all",
+        f"torrent:{info_hash}:all",
+    )
+    assert bt_lookup_keys("torrent", info_hash.upper(), [2, 1]) == (
+        f"bt:v1:{info_hash}:selected:1,2",
+        f"torrent:{info_hash}:selected:1,2",
+    )
+    with pytest.raises(DomainError):
+        bt_lookup_keys("http", info_hash, None)
+    with pytest.raises(DomainError):
+        bt_lookup_keys("torrent", info_hash, [1, 1])
 
 
 @pytest.mark.parametrize(
@@ -305,15 +397,16 @@ def test_resource_normalization_rejects_unsupported_or_ambiguous_input(uri: str)
 
 def test_torrent_selection_changes_identity_and_rejects_bad_selection() -> None:
     info_hash = "ab" * 20
-    all_files = torrent_resource_key(info_hash, None)
-    selected = torrent_resource_key(info_hash, [3, 1, 2])
-    assert selected == torrent_resource_key(info_hash.upper(), [1, 2, 3])
+    all_files = bt_v1_resource_key(info_hash, None)
+    selected = bt_v1_resource_key(info_hash, [3, 1, 2])
+    assert selected == bt_v1_resource_key(info_hash.upper(), [1, 2, 3])
+    assert selected == f"bt:v1:{info_hash}:selected:1,2,3"
     assert selected != all_files
     for indexes in ([], [1, 1], [-1]):
         with pytest.raises(DomainError):
-            torrent_resource_key(info_hash, indexes)
+            bt_v1_resource_key(info_hash, indexes)
     with pytest.raises(DomainError):
-        torrent_resource_key("bad", None)
+        bt_v1_resource_key("bad", None)
 
 
 def test_planned_gid_is_stable_but_attempt_and_pepper_scoped() -> None:
@@ -369,7 +462,7 @@ def test_http_port_is_validated_and_kept_in_safe_display() -> None:
 
 def test_torrent_selection_must_be_an_index_sequence() -> None:
     with pytest.raises(DomainError):
-        torrent_resource_key("ab" * 20, "1,2")
+        bt_v1_resource_key("ab" * 20, "1,2")
 
 
 def test_base32_alphabet_is_validated_by_the_decoder() -> None:
@@ -439,6 +532,64 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
 
 
 @pytest.mark.parametrize(
+    "torrent_valid,file_count,preferences,expected",
+    [
+        (False, 0, DownloadPreferences(), FollowAction.NOT_TORRENT),
+        (
+            True,
+            1,
+            DownloadPreferences(auto_follow_bt=False),
+            FollowAction.DELIVER_ONLY,
+        ),
+        (True, 1, DownloadPreferences(), FollowAction.CREATE_ALL),
+        (True, 2, DownloadPreferences(), FollowAction.CREATE_ALL),
+        (
+            True,
+            2,
+            DownloadPreferences(select_files_before_follow=True),
+            FollowAction.CREATE_PENDING,
+        ),
+        (
+            True,
+            1,
+            DownloadPreferences(select_files_before_follow=True),
+            FollowAction.CREATE_ALL,
+        ),
+    ],
+)
+def test_follow_decision_covers_validity_preferences_and_file_count(
+    torrent_valid: bool,
+    file_count: int,
+    preferences: DownloadPreferences,
+    expected: FollowAction,
+) -> None:
+    assert (
+        decide_follow(
+            torrent_valid=torrent_valid,
+            file_count=file_count,
+            preferences=preferences,
+        )
+        is expected
+    )
+
+
+def test_follow_pending_selection_resource_key() -> None:
+    assert pending_selection_resource_key("A" * 40, 7) == f"bt:v1:{'a' * 40}:pending:7"
+
+
+def test_follow_preferences_default_to_automatic_full_download_without_source() -> None:
+    assert DownloadPreferences() == DownloadPreferences(
+        auto_follow_bt=True,
+        select_files_before_follow=False,
+        keep_follow_source_torrent=False,
+    )
+
+
+def test_follow_selection_pause_is_not_a_system_pause() -> None:
+    assert SELECTION_PAUSED not in SYSTEM_PAUSE_CODES
+
+
+@pytest.mark.parametrize(
     "code,expected",
     [
         # 会写到下载任务上的 DomainError 码。
@@ -467,6 +618,9 @@ def test_allocate_download_display_name_keeps_200_character_limit() -> None:
         ("admission_paused", "系统暂停期间任务未提交"),
         ("metadata_admission_paused", "系统暂停期间元数据未提交"),
         ("external_paused", "任务被外部暂停"),
+        ("selection_paused", "等待选择文件"),
+        ("follow_create_failed", "跟随 BT 下载创建失败"),
+        ("follow_apply_failed", "跟随 BT 下载应用文件选择失败"),
         # aria2 相关内部码一律泛化，后端技术细节不上屏。
         ("aria2_1", "服务器后端失败"),
         ("aria2_24", "服务器后端失败"),
@@ -517,3 +671,86 @@ def test_http_non_default_port_is_distinct_identity() -> None:
     default_port = normalize_resource("http://example.com/a.zip")
     assert custom_port.resource_key != default_port.resource_key
     assert custom_port.canonical_uri == "http://example.com:8080/a.zip"
+
+
+def test_task_cursor_round_trip() -> None:
+    cursor = TaskCursor(created_at_ms=0, id=7)
+    assert cursor.encode() == "0:7"
+    assert parse_task_cursor("0:7") == cursor
+    assert parse_task_cursor("9223372036854775807:1") == TaskCursor(
+        created_at_ms=2**63 - 1, id=1
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "1",
+        ":1",
+        "1:",
+        "1:2:3",
+        "-1:2",
+        "1:0",
+        "1:-2",
+        " 1:2",
+        "１:2",
+        "9223372036854775808:1",
+        "1:9223372036854775808",
+        "9" * 5000 + ":1",
+    ],
+)
+def test_task_cursor_rejects_invalid_values(raw: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        parse_task_cursor(raw)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert str(caught.value) == "任务游标无效"
+
+
+# --- A3：HTTP 资源键以预检后的最终 URL 为准，旧键供升级前记录回查 ---
+
+
+def test_http_resource_key_follows_final_urls_not_original_ones() -> None:
+    """不同原始 URL 预检到同一最终 URL 列表得到同一个新键；镜像集合不同得到不同键。"""
+    options = normalize_download_options(
+        normalize_resource("https://example.com/a"), {"headers": {"X-Auth": "one"}}
+    )[0]
+    shared = ("https://cdn.example/file.iso", "https://mirror.example/file.iso")
+    assert http_resource_key(shared, options) == http_resource_key(shared, options)
+    assert http_resource_key(shared, options) != http_resource_key(shared[:1], options)
+    # 原始镜像列表不参与新键（预检后镜像已在最终 URL 列表里）。
+    with_legacy_mirrors = {**options, "mirrors": ["https://old.example/file.iso"]}
+    assert http_resource_key(shared, with_legacy_mirrors) == http_resource_key(shared, options)
+    # out 与连接数不参与；凭据参与。
+    assert http_resource_key(shared, {**options, "out": "x"}) == http_resource_key(shared, options)
+    assert http_resource_key(shared, {**options, "http-user": "alice"}) != http_resource_key(shared, options)
+
+
+def test_legacy_http_resource_key_matches_pre_a3_algorithm_verbatim() -> None:
+    """旧键与 A3 前 normalize_download_options 的 HTTP 分支逐字相同：含两个镜像的固定输入对应固定 hex。"""
+    resource = normalize_resource("https://example.com/file.iso")
+    options = normalize_download_options(
+        resource,
+        {
+            "headers": {"X-Auth": "one"},
+            "mirrors": ["https://mirror.example/file.iso", "https://mirror2.example/file.iso"],
+            "http-user": "alice",
+            "http-passwd": "secret",
+        },
+    )[0]
+    assert legacy_http_resource_key(resource.canonical_uri, options) == (
+        "http:6396b02b91e964d51888c58c65a45f6f87ab705b3b12772b7466e34480a6276e"
+    )
+    # mirrors 字段在键里：少一个镜像就是另一个旧键。
+    fewer = {**options, "mirrors": options["mirrors"][:1]}
+    assert legacy_http_resource_key(resource.canonical_uri, fewer) != legacy_http_resource_key(
+        resource.canonical_uri, options
+    )
+
+
+def test_http_new_key_is_distinct_from_legacy_key() -> None:
+    canonical = "https://example.com/file.iso"
+    options = normalize_download_options(normalize_resource(canonical), {})[0]
+    assert http_resource_key((canonical,), options) != legacy_http_resource_key(
+        canonical, options
+    )

@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Body, Depends, Header, Path, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Body, Depends, Path, Query
 
 from ..application.accounts.models import Principal
 from ..application.downloads.broadcast import task_message
 from ..application.downloads.commands import DownloadCommandService
-from ..application.downloads.gateway import DownloadGatewayService
+from ..application.downloads.follow import TorrentFollowService
 from ..application.downloads.history import HistoryService
 from ..application.downloads.models import (
     DownloadWriteResult,
@@ -18,7 +17,7 @@ from ..application.downloads.models import (
 )
 from ..application.downloads.queries import DownloadQueryService
 from ..domain.downloads import (
-    FETCH_CAPABILITY_HEADER,
+    DownloadPreferences,
     SubscriptionStatus,
     public_error_code,
 )
@@ -26,6 +25,8 @@ from ..domain.errors import public_error_message
 from ..domain.quota import available_user_bytes
 from .contracts import (
     DiskSpaceResponse,
+    DownloadPreferencesRequest,
+    DownloadPreferencesResponse,
     ErrorBody,
     HistoryItemResponse,
     HistoryListResponse,
@@ -36,6 +37,7 @@ from .contracts import (
     TaskQuotaResponse,
     TaskResponse,
     TaskRetryRequest,
+    TaskSelectionRequest,
     TaskStatsResponse,
     TaskStatusCountsResponse,
     TaskWriteResultResponse,
@@ -46,7 +48,7 @@ from .contracts import (
 )
 from .dependencies import (
     download_commands,
-    download_gateway,
+    download_follow,
     download_history,
     download_queries,
     required_principal,
@@ -88,6 +90,41 @@ def _stats(stats: TaskStats) -> TaskStatsResponse:
 
 
 @router.get(
+    "/tasks/preferences",
+    response_model=DownloadPreferencesResponse,
+    responses=error_responses(401, 429, 500),
+)
+async def get_download_preferences(
+    principal: Principal = Depends(required_principal),
+    service: DownloadCommandService = Depends(download_commands),
+) -> DownloadPreferencesResponse:
+    return DownloadPreferencesResponse.model_validate(
+        await service.preferences(principal.user.id), from_attributes=True
+    )
+
+
+@router.put(
+    "/tasks/preferences",
+    response_model=DownloadPreferencesResponse,
+    responses=error_responses(401, 422, 429, 500),
+)
+async def update_download_preferences(
+    payload: DownloadPreferencesRequest,
+    principal: Principal = Depends(required_principal),
+    service: DownloadCommandService = Depends(download_commands),
+) -> DownloadPreferencesResponse:
+    preferences = DownloadPreferences(
+        auto_follow_bt=payload.auto_follow_bt,
+        select_files_before_follow=payload.select_files_before_follow,
+        keep_follow_source_torrent=payload.keep_follow_source_torrent,
+    )
+    return DownloadPreferencesResponse.model_validate(
+        await service.update_preferences(principal.user.id, preferences),
+        from_attributes=True,
+    )
+
+
+@router.get(
     "/tasks/stats",
     response_model=TaskStatsResponse,
     responses=error_responses(401, 429, 500),
@@ -111,6 +148,7 @@ async def list_tasks(
     q: str = Query(default="", max_length=200),
     sort: Literal["created_at", "name", "size"] = "created_at",
     order: Literal["asc", "desc"] = "desc",
+    cursor: str | None = Query(default=None),
     principal: Principal = Depends(required_principal),
     service: DownloadQueryService = Depends(download_queries),
 ) -> TaskListResponse:
@@ -122,12 +160,14 @@ async def list_tasks(
         page_size=page_size,
         sort=sort,
         order=order,
+        cursor=cursor,
     )
     return TaskListResponse(
         items=[_task(task) for task in result.items],
         total=result.total,
         page=result.page,
         page_size=result.page_size,
+        next_cursor=result.next_cursor,
     )
 
 
@@ -213,7 +253,7 @@ async def preview_torrent(
     principal: Principal = Depends(required_principal),
     service: DownloadCommandService = Depends(download_commands),
 ) -> TorrentPreviewResponse:
-    metadata = service.preview_torrent(
+    metadata = await service.preview_torrent(
         user_id=principal.user.id, payload_base64=payload.torrent
     )
     return TorrentPreviewResponse(
@@ -264,6 +304,26 @@ async def cancel_tasks(
 
 
 @router.post(
+    "/tasks/{task_id}/selection",
+    response_model=TaskWriteResultResponse,
+    responses=error_responses(401, 404, 409, 422, 429, 500),
+)
+async def confirm_task_selection(
+    payload: TaskSelectionRequest,
+    task_id: int = Path(ge=1),
+    principal: Principal = Depends(required_principal),
+    service: TorrentFollowService = Depends(download_follow),
+    queries: DownloadQueryService = Depends(download_queries),
+) -> TaskWriteResultResponse:
+    result = await service.confirm_selection(
+        user_id=principal.user.id,
+        task_id=task_id,
+        selected_file_indexes=payload.selected_file_indexes,
+    )
+    return await _write_result(result, queries, user_id=principal.user.id)
+
+
+@router.post(
     "/tasks/{task_id}/retry",
     response_model=TaskWriteResultResponse,
     responses=error_responses(401, 404, 409, 422, 429, 500, 502),
@@ -293,6 +353,8 @@ async def list_history(
     page_size: int = Query(default=20, ge=1, le=100),
     status: SubscriptionStatus | None = None,
     q: str = Query(default="", max_length=200),
+    sort: Literal["created_at", "updated_at", "name", "size"] = "updated_at",
+    order: Literal["asc", "desc"] = "desc",
     principal: Principal = Depends(required_principal),
     service: HistoryService = Depends(download_history),
 ) -> HistoryListResponse:
@@ -302,6 +364,8 @@ async def list_history(
         search=q,
         page=page,
         page_size=page_size,
+        sort=sort,
+        order=order,
     )
     return HistoryListResponse(
         items=[
@@ -330,21 +394,3 @@ async def delete_history(
     results = await service.delete(user_id=principal.user.id, task_ids=payload.task_ids)
     return await _batch_response(results, queries, user_id=principal.user.id, include_task=False)
 
-
-@router.get("/internal/fetch/{attempt_id}/{source_index}", include_in_schema=False)
-async def internal_fetch(
-    attempt_id: int = Path(ge=1),
-    source_index: int = Path(ge=0),
-    capability: str | None = Header(default=None, alias=FETCH_CAPABILITY_HEADER),
-    range_header: str | None = Header(default=None, alias="Range"),
-    service: DownloadGatewayService = Depends(download_gateway),
-) -> StreamingResponse:
-    result = await service.open(
-        attempt_id=attempt_id,
-        source_index=source_index,
-        capability=capability,
-        range_header=range_header,
-    )
-    return StreamingResponse(
-        result.body, status_code=result.status, headers=dict(result.headers)
-    )

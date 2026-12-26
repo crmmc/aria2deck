@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import update
+from sqlalchemy import delete, update
 
 from aria2deck.api.downloads import list_tasks as list_tasks_handler
 from aria2deck.application.accounts.models import Principal
@@ -20,7 +20,12 @@ from aria2deck.application.downloads.models import (
 )
 from aria2deck.application.downloads.queries import DownloadQueryService
 from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
-from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
+from aria2deck.domain.downloads import (
+    SELECTION_PAUSED,
+    AttemptStatus,
+    FollowState,
+    SubscriptionStatus,
+)
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
@@ -109,6 +114,33 @@ def seed_task(
     return asyncio.run(write())
 
 
+def seed_follow(
+    settings: Settings, *, source_attempt_id: int, user_id: int, bt_task_id: int
+) -> None:
+    async def write() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                await DownloadRepository(uow.connection).create_follow(
+                    source_attempt_id=source_attempt_id,
+                    user_id=user_id,
+                    state=FollowState.FOLLOWED,
+                    info_hash="ab" * 20,
+                    source_uri="https://example.com/source",
+                    file_count=1,
+                    bt_task_id=bt_task_id,
+                    source_content_id=None,
+                    requires_selection=False,
+                    source_delivered=False,
+                    error_code=None,
+                    now_ms=1,
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(write())
+
+
 def observe(
     app: FastAPI,
     settings: Settings,
@@ -138,6 +170,7 @@ def observe(
                     completed_bytes=100,
                     selected=True,
                     relpath="public-file.iso",
+                    index=1,
                 ),
             ),
         )
@@ -161,6 +194,60 @@ def authenticated_admin(client: TestClient) -> dict[str, object]:
     admin = create_admin(client)
     login(client)
     return admin
+
+
+def test_follow_field_rest_contains_both_directions(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    source_attempt, source_task = seed_task(settings, user_id=user_id, name="source")
+    _bt_attempt, bt_task = seed_task(settings, user_id=user_id, name="bt")
+    _plain_attempt, plain_task = seed_task(settings, user_id=user_id, name="plain")
+    seed_follow(
+        settings, source_attempt_id=source_attempt, user_id=user_id, bt_task_id=bt_task
+    )
+
+    items = {
+        item["id"]: item
+        for item in client.get("/api/v2/tasks", params={"page_size": 100}).json()["items"]
+    }
+
+    assert items[source_task]["follow"] == {
+        "state": "followed",
+        "info_hash": "ab" * 20,
+        "bt_task_id": bt_task,
+        "source_task_id": None,
+        "source_uri": "https://example.com/source",
+    }
+    assert items[bt_task]["follow"]["state"] == "following"
+    assert items[bt_task]["follow"]["source_task_id"] == source_task
+    assert items[plain_task]["follow"] is None
+
+
+def test_follow_field_history_contains_links(client: TestClient, settings: Settings) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    source_attempt, source_task = seed_task(
+        settings, user_id=user_id, name="source",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    _bt_attempt, bt_task = seed_task(
+        settings, user_id=user_id, name="bt",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    seed_follow(
+        settings, source_attempt_id=source_attempt, user_id=user_id, bt_task_id=bt_task
+    )
+
+    items = {
+        item["id"]: item for item in client.get("/api/v2/history").json()["items"]
+    }
+
+    assert items[source_task]["follow"]["bt_task_id"] == bt_task
+    assert items[bt_task]["follow"]["source_task_id"] == source_task
 
 
 def test_task_list_is_user_scoped_paginated_searchable_and_filterable(
@@ -190,7 +277,13 @@ def test_task_list_is_user_scoped_paginated_searchable_and_filterable(
 
     beyond = client.get("/api/v2/tasks", params={"page": 999, "page_size": 100})
     assert beyond.status_code == 200
-    assert beyond.json() == {"items": [], "total": 2, "page": 999, "page_size": 100}
+    assert beyond.json() == {
+        "items": [],
+        "total": 2,
+        "page": 999,
+        "page_size": 100,
+        "next_cursor": None,
+    }
 
     by_name = client.get("/api/v2/tasks", params={"q": "  alpha  "})
     assert [item["id"] for item in by_name.json()["items"]] == [alpha_id]
@@ -334,6 +427,150 @@ def test_task_list_sorts_by_whitelisted_keys_in_both_directions(
     assert names(sort="name", order="asc") == ["alpha", "beta", "gamma"]
 
 
+def test_task_cursor_reads_250_tasks_without_duplicates_or_gaps(client: TestClient, settings: Settings) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    expected = set()
+    for index in range(250):
+        _, task_id = seed_task(
+            settings,
+            user_id=user_id,
+            name=f"task-{index:03d}",
+            created_at_ms=base + index,
+        )
+        expected.add(task_id)
+
+    collected: set[int] = set()
+    cursor: str | None = None
+    pages = 0
+    while True:
+        params: dict[str, str | int] = {"page_size": 100}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = client.get("/api/v2/tasks", params=params)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 250
+        collected.update(item["id"] for item in body["items"])
+        pages += 1
+        cursor = body["next_cursor"]
+        if cursor is None:
+            break
+
+    assert pages == 3
+    assert len(collected) == 250
+    assert collected == expected
+
+
+def test_task_cursor_excludes_new_head_and_deleted_neighbors(client: TestClient, settings: Settings) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    task_ids: dict[str, int] = {}
+    for index, name in enumerate(["A", "B", "C", "D", "E"]):
+        _, task_id = seed_task(
+            settings, user_id=user_id, name=name, created_at_ms=base + index
+        )
+        task_ids[name] = task_id
+
+    first = client.get("/api/v2/tasks", params={"page_size": 2}).json()
+    assert [item["name"] for item in first["items"]] == ["E", "D"]
+    assert first["next_cursor"] == f"{base + 3}:{task_ids['D']}"
+
+    _, head_id = seed_task(
+        settings, user_id=user_id, name="F", created_at_ms=base + 100
+    )
+
+    async def remove_tasks(ids: list[int]) -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                await uow.connection.execute(
+                    delete(task_subscriptions).where(task_subscriptions.c.id.in_(ids))
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(
+        remove_tasks([task_ids["E"], task_ids["D"], task_ids["C"]])
+    )
+
+    second = client.get(
+        "/api/v2/tasks",
+        params={"page_size": 2, "cursor": first["next_cursor"]},
+    ).json()
+    assert second["total"] == 3
+    assert [item["name"] for item in second["items"]] == ["B", "A"]
+    assert second["next_cursor"] is None
+    assert head_id not in {item["id"] for item in second["items"]}
+
+
+def test_task_cursor_breaks_created_at_ties_by_id(client: TestClient, settings: Settings) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    task_ids = [
+        seed_task(settings, user_id=user_id, name=f"T{index}", created_at_ms=500)[1]
+        for index in range(1, 5)
+    ]
+
+    first = client.get("/api/v2/tasks", params={"page_size": 2}).json()
+    assert [item["id"] for item in first["items"]] == task_ids[::-1][:2]
+    second = client.get(
+        "/api/v2/tasks",
+        params={"page_size": 2, "cursor": first["next_cursor"]},
+    ).json()
+    assert [item["id"] for item in second["items"]] == task_ids[::-1][2:]
+    assert second["next_cursor"] is None
+
+
+def test_task_search_cursor_applies_same_boundary(client: TestClient, settings: Settings) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    base = _now_ms()
+    for index in range(1, 4):
+        seed_task(
+            settings,
+            user_id=user_id,
+            name=f"alpha-{index}",
+            created_at_ms=base + index,
+        )
+    seed_task(settings, user_id=user_id, name="beta", created_at_ms=base)
+
+    first = client.get("/api/v2/tasks", params={"q": "alpha", "page_size": 2}).json()
+    assert [item["name"] for item in first["items"]] == ["alpha-3", "alpha-2"]
+    assert first["total"] == 3
+    seed_task(
+        settings, user_id=user_id, name="alpha-4", created_at_ms=base + 10
+    )
+    second = client.get(
+        "/api/v2/tasks",
+        params={"q": "alpha", "page_size": 2, "cursor": first["next_cursor"]},
+    ).json()
+    assert [item["name"] for item in second["items"]] == ["alpha-1"]
+    assert second["total"] == 4
+    assert second["next_cursor"] is None
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"cursor": "invalid"},
+        {"cursor": "1:0"},
+        {"cursor": "1:1", "sort": "name"},
+        {"cursor": "1:1", "order": "asc"},
+    ],
+)
+def test_task_cursor_rejects_invalid_cursor_and_sort_combinations(
+    client: TestClient, params: dict[str, str]
+) -> None:
+    authenticated_admin(client)
+    response = client.get("/api/v2/tasks", params=params)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_input"
+    assert response.json()["error"]["message"] == "任务游标无效"
+
+
 def test_projection_uses_database_state_and_only_fresh_observation_details(
     app: FastAPI, client: TestClient, settings: Settings
 ) -> None:
@@ -362,6 +599,7 @@ def test_projection_uses_database_state_and_only_fresh_observation_details(
     assert task["files"] == [
         {
             "name": "public-file.iso",
+            "index": 1,
             "total_bytes": 1000,
             "completed_bytes": 100,
             "selected": True,
@@ -724,6 +962,9 @@ def test_download_read_openapi_matches_response_and_query_contract(app: FastAPI)
     assert parameters["page"]["schema"]["minimum"] == 1
     assert parameters["page_size"]["schema"]["maximum"] == 100
     assert parameters["q"]["schema"]["maxLength"] == 200
+    assert parameters["cursor"]["schema"]["anyOf"][0]["type"] == "string"
+    task_list_schema = schema["components"]["schemas"]["TaskListResponse"]
+    assert "next_cursor" in task_list_schema["required"]
     status_array = parameters["status"]["schema"]["anyOf"][0]
     assert status_array["type"] == "array"
     status_ref = status_array["items"]["$ref"]
@@ -768,7 +1009,7 @@ async def test_list_api_adapter_maps_query_arguments_and_typed_response() -> Non
     )
     service = AsyncMock(spec=DownloadQueryService)
     service.list_tasks.return_value = TaskPage(
-        items=[projection], total=20, page=3, page_size=1
+        items=[projection], total=20, page=3, page_size=1, next_cursor=None
     )
     principal = Principal(
         User(
@@ -795,6 +1036,7 @@ async def test_list_api_adapter_maps_query_arguments_and_typed_response() -> Non
         q="alpha",
         sort="name",
         order="asc",
+        cursor=None,
         principal=principal,
         service=service,
     )
@@ -807,9 +1049,101 @@ async def test_list_api_adapter_maps_query_arguments_and_typed_response() -> Non
         page_size=1,
         sort="name",
         order="asc",
+        cursor=None,
     )
     assert response.total == 20
     assert response.page == 3
     assert response.items[0].id == 9
     assert response.items[0].uri == "https://example.com/alpha"
     assert response.items[0].completed_bytes == 25
+
+
+def test_preferences_default_values(client: TestClient) -> None:
+    authenticated_admin(client)
+
+    response = client.get("/api/v2/tasks/preferences")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "auto_follow_bt": True,
+        "select_files_before_follow": False,
+        "keep_follow_source_torrent": False,
+    }
+
+
+def test_preferences_update_round_trip(client: TestClient) -> None:
+    authenticated_admin(client)
+    payload = {
+        "auto_follow_bt": False,
+        "select_files_before_follow": True,
+        "keep_follow_source_torrent": True,
+    }
+
+    updated = client.put("/api/v2/tasks/preferences", json=payload)
+
+    assert updated.status_code == 200
+    assert updated.json() == payload
+    assert client.get("/api/v2/tasks/preferences").json() == payload
+
+
+def test_preferences_reject_missing_field(client: TestClient) -> None:
+    authenticated_admin(client)
+
+    response = client.put("/api/v2/tasks/preferences", json={"auto_follow_bt": True})
+
+    assert response.status_code == 422
+
+
+def test_preferences_reject_non_boolean(client: TestClient) -> None:
+    authenticated_admin(client)
+
+    response = client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": "false",
+            "select_files_before_follow": False,
+            "keep_follow_source_torrent": False,
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_preferences_are_isolated_per_user(client: TestClient) -> None:
+    authenticated_admin(client)
+    create_user(client)
+    assert client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": False,
+            "select_files_before_follow": True,
+            "keep_follow_source_torrent": True,
+        },
+    ).status_code == 200
+
+    login(client, "user", OTHER_PASSWORD)
+
+    assert client.get("/api/v2/tasks/preferences").json() == {
+        "auto_follow_bt": True,
+        "select_files_before_follow": False,
+        "keep_follow_source_torrent": False,
+    }
+
+
+def test_selection_paused_stats_count_paused_not_queued(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = authenticated_admin(client)
+    seed_task(
+        settings,
+        user_id=int(admin["id"]),
+        name="Pending selection",
+        subscription_status=SubscriptionStatus.PAUSED,
+        attempt_status=AttemptStatus.PAUSED,
+        error_code=SELECTION_PAUSED,
+    )
+
+    stats = client.get("/api/v2/tasks/stats").json()
+
+    assert stats["counts"]["paused"] == 1
+    assert stats["counts"]["queued"] == 0

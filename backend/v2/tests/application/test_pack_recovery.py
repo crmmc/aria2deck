@@ -27,9 +27,9 @@ from .test_pack_dispatcher import (
     GatedContentStore,
     RecordingControl,
     RecordingWriter,
-    _drive_until_terminal,
     _pack_then_claim_output_for_deletion,
     create_pack,
+    force_output_name_conflict,
     get_job,
     make_dispatcher,
 )
@@ -372,11 +372,11 @@ class TransientCompleteRepository(PackRepository):
         super().__init__(connection)
         self._failures = failures
 
-    async def complete_job(self, pack_id: int, *, now_ms: int) -> int:
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int:
         if self._failures:
             self._failures.pop()
             raise OSError("simulated transient completion failure")
-        return await super().complete_job(pack_id, now_ms=now_ms)
+        return await super().complete_job(pack_id, now_ms=now_ms, storage_path=storage_path)
 
 
 async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp_path: Path) -> None:
@@ -400,7 +400,7 @@ async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp
     job = await get_job(database, pack_id)
     assert job.status is PackStatus.PENDING
     assert job.retry_count == 1
-    assert job.prepared == prepared, "暂态重排本身保留登记，但无归属物理输出必须按 ownership 回收"
+    assert job.prepared is None, "part 已删：登记随重排同事务清空，一次失败只计一次"
     canonical = root / "objects" / f"file-{prepared.digest}"
     assert not canonical.exists(), "complete 失败后不得留下本次新建且无内容对象的 canonical"
     assert not (root / "packs" / f"prepared-{pack_id}.part").exists()
@@ -408,14 +408,9 @@ async def test_completion_transient_error_reclaims_owned_output_and_recovers(tmp
     clock.advance(RETRY_DELAYS[0])
     await dispatcher.step_once()
     job = await get_job(database, pack_id)
-    assert job.status is PackStatus.PENDING and job.retry_count == 2
-    assert job.prepared is None, "part 与 canonical 均缺失后清登记，下一轮重新压缩"
-    assert writer.calls == [], "双缺失恢复先重排，不直接写新归档"
-
-    clock.advance(RETRY_DELAYS[1])
-    await dispatcher.step_once()
-    assert (await get_job(database, pack_id)).status is PackStatus.DONE
-    assert len(writer.calls) == 1, "无可用 part/canonical 时才重新压缩一次"
+    assert job.status is PackStatus.DONE
+    assert job.retry_count == 1, "下一轮直接重新压缩完成，不再因双缺失多排一次"
+    assert len(writer.calls) == 1, "恢复安装失败一次、下一轮重压一次"
 
 
 async def test_recovery_completion_failure_reclaims_the_canonical_created_by_this_attempt(
@@ -427,6 +422,7 @@ async def test_recovery_completion_failure_reclaims_the_canonical_created_by_thi
     await seed_pack_file(database, root, user_id, 2, payload=b"c" * 5, name="bundle.zip")
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
 
     await make_dispatcher(database, clock, store).step_once()  # 重启恢复：安装后完成失败。
@@ -451,6 +447,7 @@ async def test_canonical_only_recovery_failure_keeps_the_existing_canonical(tmp_
     await seed_pack_file(database, root, user_id, 2, payload=b"c" * 5, name="bundle.zip")
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="bundle.zip")
+    await force_output_name_conflict(database, pack_id)
     prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
     canonical = root / "objects" / f"file-{prepared.digest}"
     await store.install_prepared(prepared.path, prepared.digest)  # part 已不在：只能走 canonical 补登记。
@@ -491,8 +488,8 @@ async def test_cancel_during_recovery_install_reclaims_the_new_canonical(tmp_pat
     assert job.output_content_id is None
 
 
-async def test_v44_tombstoned_output_fails_without_leaving_an_orphan_file(tmp_path: Path) -> None:
-    """V44：产物记录已 tombstoned 且物理文件已删，再打包同来源以 content_pending_delete 失败且规范位无孤儿。"""
+async def test_tombstoned_output_completes_in_a_new_generation_without_orphans(tmp_path: Path) -> None:
+    """B5：产物记录已 tombstoned 且物理文件已删，再打包同来源立即在新代际完成，规范位无孤儿。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
@@ -509,10 +506,127 @@ async def test_v44_tombstoned_output_fails_without_leaving_an_orphan_file(tmp_pa
     dispatcher = make_dispatcher(database, clock, store)
 
     await dispatcher.step_once()
-    job = await _drive_until_terminal(dispatcher, database, clock, second)
+    job = await get_job(database, second)
 
-    assert job.status is PackStatus.FAILED
-    assert not (root / "objects" / f"file-{digest}").exists(), "本次新建的规范位必须回收，不留无记录引用的孤儿"
-    assert job.error_code == "content_pending_delete"
-    assert (job.reserved_bytes, job.physical_reserved_bytes) == (0, 0)
+    assert job.status is PackStatus.DONE
+    generation = f"objects/file-{digest}-p{second}"
+    assert (root / generation).is_file()
+    assert not (root / f"objects/file-{digest}").exists(), "旧代际字节保持已删状态"
     assert not (root / "packs" / f"prepared-{second}.part").exists()
+    # 磁盘上的对象（源文件与新代际）全部被登记，新代际已登记：不留无记录引用的孤儿。
+    on_disk = {path.relative_to(root).as_posix() for path in (root / "objects").iterdir()}
+    async with SQLiteUnitOfWork(database) as uow:
+        registered = {
+            row.storage_path
+            for row in (await uow.connection.execute(text("SELECT storage_path FROM content_objects"))).all()
+        }
+    assert on_disk <= registered
+    assert generation in on_disk
+    assert generation in registered
+
+
+async def test_resume_registers_the_generation_path_even_after_the_retired_row_is_gone(
+    tmp_path: Path,
+) -> None:
+    """B5：装到代际位后崩溃，旧代际在重启前已 finalize：恢复仍登记到本任务代际位，不重压缩。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
+    digest = prepared.digest
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        retired_id = await content.create_object(
+            kind="file", digest=digest, size=prepared.size,
+            storage_path=f"objects/file-{digest}", now_ms=clock(),
+        )
+        assert await content.claim_orphan_delete(
+            retired_id, now_ms=clock(), lease_owner="content-deletion", lease_ttl_ms=300_000
+        )
+    generation = f"objects/file-{digest}-p{pack_id}"
+    # 崩溃前：dispatcher 决策到代际位并完成物理安装，但没来得及 complete_job。
+    outcome = await store.install_prepared(prepared.path, prepared.digest, canonical=generation)
+    assert outcome.created_by_this_attempt
+    # 重启前旧代际被删除并 finalize：按当前库状态重算只能得到无代际规范位。
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        assert await content.write_tombstone(
+            retired_id, owner="content-deletion", now_ms=clock()
+        )
+    await store.physical_delete(f"objects/file-{digest}")
+    async with SQLiteUnitOfWork(database) as uow:
+        assert await ContentRepository(uow.connection).finalize_tombstoned(retired_id)
+    dispatcher = make_dispatcher(database, clock, store)
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.DONE
+    assert job.retry_count == 0, "不得重新压缩：代际位必须被恢复识别"
+    assert (root / generation).is_file()
+    assert not (root / f"objects/file-{digest}").exists()
+    async with SQLiteUnitOfWork(database) as uow:
+        registered = (
+            await ContentRepository(uow.connection).get_object(job.output_content_id)
+        ).storage_path
+    assert registered == generation
+
+
+class RacingCompletionRepository(PackRepository):
+    """在 complete_job 之前，另一写入者把同摘要的 ACTIVE 对象登记到另一代际路径。"""
+
+    def __init__(self, connection, *, digest: str, size: int) -> None:
+        super().__init__(connection)
+        self._digest = digest
+        self._size = size
+
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int:
+        content = ContentRepository(self.connection)
+        if await content.find_object_by_key(f"file:{self._digest}") is None:
+            await content.create_object(
+                kind="file", digest=self._digest, size=self._size,
+                storage_path=f"objects/file-{self._digest}-a99", now_ms=now_ms,
+            )
+        return await super().complete_job(pack_id, now_ms=now_ms, storage_path=storage_path)
+
+
+async def test_output_installed_into_a_path_left_unregistered_reclaims_the_copy(
+    tmp_path: Path,
+) -> None:
+    """B5 竞态：安装与登记之间另一写入者把同摘要 ACTIVE 对象登记到别处，本次新建副本被回收。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [first])
+    prepared = await _prepare_real_output(database, clock, store, user_id, pack_id, first)
+    digest = prepared.digest
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        retired_id = await content.create_object(
+            kind="file", digest=digest, size=prepared.size,
+            storage_path=f"objects/file-{digest}", now_ms=clock(),
+        )
+        assert await content.claim_orphan_delete(
+            retired_id, now_ms=clock(), lease_owner="content-deletion", lease_ttl_ms=300_000
+        )
+    generation = f"objects/file-{digest}-p{pack_id}"
+    dispatcher = make_dispatcher(
+        database,
+        clock,
+        store,
+        repository_factory=lambda uow: RacingCompletionRepository(
+            uow.connection, digest=digest, size=prepared.size
+        ),
+    )
+
+    await dispatcher.step_once()
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.DONE
+    assert not (root / generation).exists(), "未被登记的本次副本必须回收"
+    async with SQLiteUnitOfWork(database) as uow:
+        record = await ContentRepository(uow.connection).get_object(job.output_content_id)
+    assert record.storage_path == f"objects/file-{digest}-a99", "去重复用另一写入者的对象"

@@ -1,8 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { taskCommands } from "@/shared/lib/commands";
+import * as clipboardLib from "@/shared/lib/clipboard";
+import { MODAL_REQUEST_CLOSE_EVENT } from "@/shared/ui/modalClose";
 import { TasksPage } from "@/features/tasks/TasksPage";
 import type { TaskResponse, TaskStatsResponse, UserResponse } from "@/shared/api/types";
 
@@ -64,7 +67,7 @@ function json(status: number, body: unknown): unknown {
 }
 
 function tasksEnvelope(items: TaskResponse[]): unknown {
-  return { items, total: items.length, page: 1, page_size: 100 };
+  return { items, total: items.length, page: 1, page_size: 100, next_cursor: null };
 }
 
 type Handler = (url: string, init?: { method?: string; body?: string }) => unknown;
@@ -155,7 +158,7 @@ describe("TasksPage 加载与连接", () => {
     expect(await screen.findByText("加载任务失败: 服务器错误")).toBeInTheDocument();
   });
 
-  it("WS 连接后权威重读一次列表", async () => {
+  it("WS 连接后只由 hook 权威重读一次列表", async () => {
     await renderWithTasks([task(1)]);
     const before = mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/tasks?")).length;
     const socket = pageSockets[pageSockets.length - 1];
@@ -164,23 +167,8 @@ describe("TasksPage 加载与连接", () => {
     });
     await waitFor(() => {
       const after = mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/tasks?")).length;
-      expect(after).toBeGreaterThan(before);
+      expect(after).toBe(before + 1);
     });
-  });
-
-  it("连上后同步失败给出警告", async () => {
-    await renderWithTasks([task(1)]);
-    const socket = pageSockets[pageSockets.length - 1];
-    mockFetch.mockImplementation(async (url: string) => {
-      if (url === "/api/v2/auth/me") return json(200, ME);
-      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
-      if (url === "/api/v2/tasks/stats") return json(200, STATS);
-      return json(500, { error: { code: "internal", message: "同步失败" } });
-    });
-    act(() => {
-      socket.onopen?.();
-    });
-    expect(await screen.findByText("同步任务状态失败: 同步失败")).toBeInTheDocument();
   });
 
   it("忽略已删除任务的 WS 更新帧", async () => {
@@ -1093,7 +1081,7 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     let snapshot: TaskResponse[] = [task(1, "active", { download_speed: 0 })];
     await renderWithTasks([], (url) => {
       if (url.startsWith("/api/v2/tasks?")) {
-        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100, next_cursor: null };
       }
       return undefined;
     });
@@ -1236,7 +1224,7 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     ];
     await renderWithTasks([], (url) => {
       if (url.startsWith("/api/v2/tasks?")) {
-        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100, next_cursor: null };
       }
       return undefined;
     });
@@ -1257,7 +1245,7 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
     let snapshot: TaskResponse[] = [task(1, "active", { download_speed: 0, updated_at_ms: 10 })];
     await renderWithTasks([], (url) => {
       if (url.startsWith("/api/v2/tasks?")) {
-        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100, next_cursor: null };
       }
       return undefined;
     });
@@ -1279,5 +1267,491 @@ describe("任务页：选择集、终态移除与取消状态回归", () => {
       socket.onopen?.();
     });
     await waitFor(() => expect(taskCard()).toHaveTextContent("30.0 B/s"));
+  });
+});
+
+describe("任务页：终态与权威快照移除后修剪选择集", () => {
+  const header = () => screen.getByLabelText("选择全部可见任务") as HTMLInputElement;
+  const checkedRows = () => document.querySelectorAll(".task-card-inner input[type=checkbox]:checked");
+  const bulkCount = () => document.querySelector(".bulk-count");
+
+  it("D19 唯一勾选任务终态后默认工具栏恢复", async () => {
+    await renderWithTasks([task(1), task(2)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    expect(bulkCount()).toHaveTextContent("已选 1 个任务");
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "task_update", task: task(1, "completed", { updated_at_ms: 500 }) }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+    expect(document.querySelector(".toolbar-default")).not.toHaveAttribute("hidden");
+    expect(screen.queryByRole("button", { name: "取消下载" })).not.toBeInTheDocument();
+  });
+
+  it("D19 部分勾选任务终态后计数与确认框只保留剩余任务", async () => {
+    await renderWithTasks([task(1), task(2), task(3)]);
+    fireEvent.click(screen.getByLabelText("选择 task-1.bin"));
+    fireEvent.click(screen.getByLabelText("选择 task-2.bin"));
+    expect(bulkCount()).toHaveTextContent("已选 2 个任务");
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "failed", { error_code: "download_error", updated_at_ms: 500 }),
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(bulkCount()).toHaveTextContent("已选 1 个任务");
+    expect(checkedRows()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "取消下载" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("确定要取消选中的 1 个任务吗？");
+  });
+
+  it("D19 权威快照丢弃本地任务后选择同步清理，进度帧不影响其余选择", async () => {
+    let snapshot: TaskResponse[] = [task(1, "active"), task(2, "active")];
+    await renderWithTasks([], (url) => {
+      if (url.startsWith("/api/v2/tasks?")) {
+        return { items: snapshot, total: snapshot.length, page: 1, page_size: 100 };
+      }
+      return undefined;
+    });
+    fireEvent.click(header());
+    expect(bulkCount()).toHaveTextContent("已选 2 个任务");
+
+    // 进度帧只更新字段、任务仍在列表：两条选择保持不变。
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "task_update",
+          task: task(1, "active", { download_speed: 10, updated_at_ms: 500 }),
+        }),
+      });
+    });
+    const firstCard = () => screen.getByText("task-1.bin").closest(".task-card-inner") as HTMLElement;
+    await waitFor(() => expect(firstCard()).toHaveTextContent("10.0 B/s"));
+    expect(checkedRows()).toHaveLength(2);
+    expect(bulkCount()).toHaveTextContent("已选 2 个任务");
+
+    // 重连快照只含 task-1：task-2 的选择随之清理，task-1 保持选中且表头勾选。
+    snapshot = [task(1, "active", { updated_at_ms: 600 })];
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument());
+    expect(bulkCount()).toHaveTextContent("已选 1 个任务");
+    expect(checkedRows()).toHaveLength(1);
+    expect(header()).toBeChecked();
+  });
+});
+
+describe("任务页：WS 终态版本与 REST 请求序号守卫", () => {
+  /** 后续列表请求全部挂起，按发起顺序手动放行；返回放行函数队列。 */
+  function pendingListRequests(): Array<(value: unknown) => void> {
+    const resolvers: Array<(value: unknown) => void> = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
+      if (url.startsWith("/api/v2/tasks?")) {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return json(404, { error: { code: "not_found", message: "未找到" } });
+    });
+    return resolvers;
+  }
+
+  const sendFrame = (socket: PageSocket, frame: TaskResponse) => {
+    act(() => {
+      socket.onmessage?.({ data: JSON.stringify({ type: "task_update", task: frame }) });
+    });
+  };
+  const cardOf = (name: string) => screen.getByText(name).closest(".task-card-inner") as HTMLElement;
+
+  it("E6 WS 终态先到而旧 REST 后到时任务不复活", async () => {
+    await renderWithTasks([task(1)]);
+    const resolvers = pendingListRequests();
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onopen?.();
+    });
+    // onopen 只由 hook 发起一次权威重读，页面不再重复请求。
+    await waitFor(() => expect(resolvers.length).toBe(1));
+
+    sendFrame(socket, task(1, "completed", { updated_at_ms: 500 }));
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    expect(screen.getByText("task-1.bin 下载完成")).toBeInTheDocument();
+
+    // 快照里 task-1 还是 active 且版本更旧：不能把它复活成进行中的卡片。
+    await act(async () => {
+      resolvers.forEach((resolve) => resolve(json(200, tasksEnvelope([task(1)]))));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument();
+  });
+
+  it("E6 旧 REST 晚于新 REST 时不覆盖新结果", async () => {
+    const resolvers = pendingListRequests();
+    renderPage();
+    await waitFor(() => expect(resolvers.length).toBe(1));
+    await waitFor(() => expect(pageSockets.length).toBeGreaterThan(0));
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(resolvers.length).toBe(2));
+
+    // 最后发出的请求（连接后的重读）先到：只有 task-1，速度 20。
+    await act(async () => {
+      resolvers[1](
+        json(200, tasksEnvelope([task(1, "active", { download_speed: 20, updated_at_ms: 20 })])),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => expect(cardOf("task-1.bin")).toHaveTextContent("20.0 B/s"));
+
+    // 更早发出的初始请求后到：task-1 版本更旧，还额外带着本地已没有的 task-2，两者都不能落地。
+    const olderSnapshot = json(200, tasksEnvelope([
+      task(1, "active", { download_speed: 10, updated_at_ms: 10 }),
+      task(2, "active", { updated_at_ms: 10 }),
+    ]));
+    await act(async () => {
+      resolvers[0](olderSnapshot);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument();
+    expect(cardOf("task-1.bin")).toHaveTextContent("20.0 B/s");
+  });
+
+  it("E6 较新可见 WS 帧解除版本遮挡", async () => {
+    await renderWithTasks([task(1)]);
+    const resolvers = pendingListRequests();
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(resolvers.length).toBe(1));
+
+    // 终态帧记录版本 500，快照里的旧版本不能复活任务。
+    sendFrame(socket, task(1, "completed", { updated_at_ms: 500 }));
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    await act(async () => {
+      resolvers.forEach((resolve) => resolve(json(200, tasksEnvelope([task(1, "active", { updated_at_ms: 100 })]))));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument();
+
+    // 较新可见帧（600）让任务回到列表，并清除该 id 的版本记录。
+    sendFrame(socket, task(1, "active", { updated_at_ms: 600 }));
+    await waitFor(() => expect(screen.getByText("task-1.bin")).toBeInTheDocument());
+
+    // 快照不再包含它：任务被移出列表（不是终态帧，也不进 deletedTaskIds）。
+    const beforeEmpty = resolvers.length;
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(resolvers.length).toBeGreaterThan(beforeEmpty));
+    await act(async () => {
+      for (let index = beforeEmpty; index < resolvers.length; index += 1) {
+        resolvers[index](json(200, tasksEnvelope([])));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+
+    // 遮挡已解除：后来的快照（450，早于曾记录的 500）可以把它带回列表。
+    const beforeLate = resolvers.length;
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(resolvers.length).toBeGreaterThan(beforeLate));
+    await act(async () => {
+      for (let index = beforeLate; index < resolvers.length; index += 1) {
+        resolvers[index](json(200, tasksEnvelope([task(1, "active", { updated_at_ms: 450 })])));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByText("task-1.bin")).toBeInTheDocument();
+  });
+
+  it("E6 取消与完成叠加时旧快照不复活任务", async () => {
+    await renderWithTasks([task(1)]);
+    const resolvers = pendingListRequests();
+    let resolveCancel: (value: unknown) => void = () => undefined;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
+      if (url === "/api/v2/tasks/cancel" && init?.method === "POST") {
+        return new Promise((resolve) => {
+          resolveCancel = resolve;
+        });
+      }
+      if (url.startsWith("/api/v2/tasks?")) {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return json(404, { error: { code: "not_found", message: "未找到" } });
+    });
+    const socket = pageSockets[pageSockets.length - 1];
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消下载" }));
+    await waitFor(() => expect(mockFetch.mock.calls.some(([url]) => url === "/api/v2/tasks/cancel")).toBe(true));
+
+    // 取消请求在途时任务先完成：卡片移出，随后取消被后端拒绝（不记 deletedTaskIds）。
+    sendFrame(socket, task(1, "completed", { updated_at_ms: 500 }));
+    await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
+    await act(async () => {
+      resolveCancel(json(200, {
+        items: [{ accepted: false, task: null, outcome: null, error: { code: "denied", message: "任务已完成" }, stop_confirmed: null }],
+        accepted_count: 0,
+        rejected_count: 1,
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByText("取消失败：任务已完成")).toBeInTheDocument();
+
+    // 之后的旧快照同样不能把它复活。
+    act(() => {
+      socket.onopen?.();
+    });
+    await waitFor(() => expect(resolvers.length).toBeGreaterThan(0));
+    await act(async () => {
+      resolvers.forEach((resolve) => resolve(json(200, tasksEnvelope([task(1, "active", { updated_at_ms: 100 })]))));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument();
+  });
+
+  it("E6 卸载后迟到的列表响应不提示加载失败", async () => {
+    function UnmountablePage() {
+      const [shown, setShown] = useState(true);
+      return (
+        <>
+          {shown && <TasksPage />}
+          <button type="button" onClick={() => setShown(false)}>卸载任务页</button>
+        </>
+      );
+    }
+    const resolvers = pendingListRequests();
+    render(
+      <MemoryRouter initialEntries={["/tasks"]}>
+        <AppProviders>
+          <UnmountablePage />
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(resolvers.length).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "卸载任务页" }));
+    await act(async () => {
+      resolvers[0](json(500, { error: { code: "internal", message: "迟到失败" } }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("加载任务失败: 迟到失败")).not.toBeInTheDocument();
+  });
+});
+
+
+describe("A1 follow 任务卡片", () => {
+  const followBase = {
+    info_hash: "ab".repeat(20),
+    source_task_id: null,
+    source_uri: "https://example.com/source",
+  };
+
+  it("待选择卡片显示标注并打开选择视图", async () => {
+    await renderWithTasks([task(1, "paused", {
+      follow: { ...followBase, state: "pending_selection", bt_task_id: 1 },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+      ],
+    })]);
+    expect(screen.getByText("待选择文件")).toBeInTheDocument();
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    expect(await screen.findByRole("dialog", { name: "选择种子文件" })).toBeInTheDocument();
+  });
+
+  it("已跟随卡片链接到任务页对应 BT 任务", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: 99 },
+    })]);
+    const link = screen.getByRole("link", { name: "查看 BT 任务" });
+    expect(link).toHaveAttribute("href", "/tasks?task=99");
+  });
+
+  it("已跟随卡片的 BT 链接在任务名按钮外，点击不复制且按钮名称只含任务名", async () => {
+    const copySpy = jest.spyOn(clipboardLib, "copyText").mockResolvedValue(true);
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: 99 },
+    })]);
+    const nameButton = document.querySelector(".task-name-button");
+    expect(nameButton).not.toContainElement(screen.getByRole("link", { name: "查看 BT 任务" }));
+    expect(nameButton).toHaveAccessibleName("task-1.bin");
+    fireEvent.click(screen.getByRole("link", { name: "查看 BT 任务" }));
+    expect(copySpy).not.toHaveBeenCalled();
+    copySpy.mockRestore();
+  });
+
+  it("已跟随但 BT 任务记录已删除时不渲染链接", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: null },
+    })]);
+    expect(screen.getByText("已跟随")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看 BT 任务" })).toBeNull();
+  });
+
+  it("未识别种子显示明确标注", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "not_torrent", bt_task_id: null },
+    })]);
+    expect(screen.getByText("未识别为有效种子，未跟随")).toBeInTheDocument();
+  });
+
+  it("普通任务点击仍复制原链接", async () => {
+    const copySpy = jest.spyOn(clipboardLib, "copyText").mockResolvedValue(true);
+    await renderWithTasks([task(1)]);
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    await waitFor(() => expect(copySpy).toHaveBeenCalledWith("https://example.com/1.bin"));
+    copySpy.mockRestore();
+  });
+});
+
+describe("A1 selection dialog", () => {
+  function selectionTask(): TaskResponse {
+    return task(1, "paused", {
+      follow: {
+        state: "pending_selection",
+        info_hash: "ab".repeat(20),
+        bt_task_id: 1,
+        source_task_id: null,
+        source_uri: "https://example.com/source.torrent",
+      },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+      ],
+    });
+  }
+
+  function openSelection() {
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    return screen.findByRole("dialog", { name: "选择种子文件" });
+  }
+
+  function selectionResponse() {
+    return {
+      accepted: true,
+      task: task(1, "queued"),
+      outcome: null,
+      error: null,
+      stop_confirmed: null,
+    };
+  }
+
+  it("selection dialog 空选时禁用确认", async () => {
+    await renderWithTasks([selectionTask()]);
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(screen.getByRole("button", { name: "确认下载" })).toBeDisabled();
+  });
+
+  it("selection dialog 确认只调用 API 一次并关闭", async () => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return selectionResponse();
+      return undefined;
+    });
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+    const calls = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection");
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ selected_file_indexes: [1, 2] });
+  });
+
+  it("selection dialog 重复点击不重复提交", async () => {
+    let resolveSelection: ((value: unknown) => void) | undefined;
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") {
+        return {
+          status: 200,
+          ok: true,
+          json: () => new Promise((resolve) => { resolveSelection = resolve; }),
+        };
+      }
+      return undefined;
+    });
+    await openSelection();
+    const confirmButton = screen.getByRole("button", { name: "确认下载" });
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+    expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection")).toHaveLength(1);
+    await waitFor(() => expect(resolveSelection).toBeDefined());
+    await act(async () => {
+      resolveSelection?.(selectionResponse());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+  });
+
+  it("selection dialog 提交成功后经统一退出动画关闭", async () => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return selectionResponse();
+      return undefined;
+    });
+    const dialog = await openSelection();
+    const requestClose = jest.fn();
+    dialog.addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    await waitFor(() => expect(requestClose).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+  });
+
+  it.each<[string, unknown, string]>([
+    ["409 已确认", json(409, { error: { code: "invalid_state", message: "文件选择已确认" } }), "文件选择已确认"],
+    ["422 空选", json(422, { error: { code: "invalid_input", message: "请选择至少一个有效文件" } }), "请选择至少一个有效文件"],
+    ["422 越界", json(422, { error: { code: "invalid_input", message: "种子文件选择无效" } }), "种子文件选择无效"],
+    ["200 未受理且无文案", { accepted: false, task: null, outcome: null, error: null, stop_confirmed: null }, "文件选择失败"],
+  ])("selection dialog 提交失败（%s）时显示后端文案并恢复按钮", async (_label, response, message) => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return response;
+      return undefined;
+    });
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("button", { name: "确认下载" })).toBeEnabled();
+    expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection")).toHaveLength(1);
+  });
+
+  it("selection dialog 已确认任务只读且只显示已选文件", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { state: "following", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: 2, source_uri: "https://example.com/source.torrent" },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true },
+        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: false },
+      ],
+    })]);
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    expect(await screen.findByRole("dialog", { name: "查看已选种子文件" })).toBeInTheDocument();
+    expect(screen.getByText("a.bin")).toBeInTheDocument();
+    expect(screen.queryByText("b.bin")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认下载" })).not.toBeInTheDocument();
+  });
+
+  it("selection dialog 头部显示来源 URI", async () => {
+    await renderWithTasks([selectionTask()]);
+    await openSelection();
+    expect(screen.getByText("来源 https://example.com/source.torrent")).toBeInTheDocument();
   });
 });

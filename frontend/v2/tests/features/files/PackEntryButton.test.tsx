@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { renderToString } from "react-dom/server";
 
@@ -163,6 +164,12 @@ async function openPopover(): Promise<HTMLElement> {
 
 function packCalls(): number {
   return mockFetch.mock.calls.filter(([url]) => url === "/api/v2/packs?limit=50").length;
+}
+
+/** 清空已结束先走危险确认：点「清空已结束」后在确认框里再点「清空」。 */
+async function confirmClear() {
+  const dialog = await screen.findByRole("dialog", { name: "清空打包记录" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "清空" }));
 }
 
 describe("PackEntryButton 入口与记录展示", () => {
@@ -512,6 +519,66 @@ describe("PackRecordsPopover 关闭与焦点", () => {
   });
 });
 
+describe("PackRecordsPopover 初始焦点", () => {
+  it("F10 鼠标打开后焦点在浮层根节点，Tab 进入第一个控件，Escape 后回到入口", async () => {
+    const user = userEvent.setup();
+    mockFetch.mockResolvedValue(json(200, listEnvelope([pack()])));
+    renderEntry();
+    const entry = await screen.findByRole("button", { name: /打包记录/ });
+    await user.click(entry);
+    const popover = await screen.findByRole("dialog", { name: "打包记录" });
+    expect(popover).toHaveAttribute("tabindex", "-1");
+    expect(popover).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "下载 archive.zip" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "打包记录" })).not.toBeInTheDocument());
+    expect(entry).toHaveFocus();
+  });
+
+  it("F10 键盘打开后焦点同样进入浮层根节点", async () => {
+    const user = userEvent.setup();
+    mockFetch.mockResolvedValue(json(200, listEnvelope([])));
+    renderEntry();
+    const entry = await screen.findByRole("button", { name: /打包记录/ });
+    entry.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog", { name: "打包记录" })).toHaveFocus();
+    expect(await screen.findByText("还没有打包记录")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+  });
+
+  it("F10 从加载中切换到列表时焦点仍在根节点", async () => {
+    let resolveFetch: ((value: unknown) => void) | undefined;
+    mockFetch.mockReturnValue(new Promise((resolve) => { resolveFetch = resolve; }));
+    renderEntry();
+    await openPopover();
+    expect(screen.getByRole("status", { name: "" })).toHaveTextContent("正在读取打包记录...");
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+    await act(async () => {
+      resolveFetch?.(json(200, listEnvelope([pack()])));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("archive.zip")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+  });
+
+  it("F10 空列表与加载失败状态下焦点同样在根节点", async () => {
+    mockFetch.mockResolvedValueOnce(json(200, listEnvelope([])));
+    const first = renderEntry();
+    await openPopover();
+    expect(await screen.findByText("还没有打包记录")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+    first.unmount();
+
+    mockFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+    renderEntry();
+    await openPopover();
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载失败：网络异常，请检查连接后重试");
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toHaveFocus();
+  });
+});
+
 describe("PackEntryButton 真实操作", () => {
   const doneTask = pack({
     output_name: "record.zip",
@@ -718,6 +785,7 @@ describe("PackEntryButton 真实操作", () => {
     renderEntry();
     await openPopover();
     fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    await confirmClear();
     expect(await screen.findByRole("button", { name: "清空中..." })).toBeDisabled();
     const beforeReload = packCalls();
     await act(async () => {
@@ -737,7 +805,50 @@ describe("PackEntryButton 真实操作", () => {
     renderEntry();
     await openPopover();
     fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    await confirmClear();
     expect(await screen.findByText("清空失败: 服务器错误")).toBeInTheDocument();
+  });
+  it("F09 清空已结束先弹危险确认，写明全部已结束记录不可恢复，确认后一次请求", async () => {
+    let clearCalls = 0;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/packs?limit=50") return json(200, listEnvelope([pack()]));
+      if (url === "/api/v2/packs/records" && init?.method === "DELETE") {
+        clearCalls += 1;
+        return json(200, { cleared_count: 1 });
+      }
+      return json(404, {});
+    });
+    renderEntry();
+    await openPopover();
+    fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    const dialog = await screen.findByRole("dialog", { name: "清空打包记录" });
+    expect(dialog.textContent).toContain("确定要清空全部已结束的打包记录吗？");
+    expect(dialog.textContent).toContain("包括未显示在浮层里的记录");
+    expect(dialog.textContent).toContain("此操作不可恢复");
+    expect(clearCalls).toBe(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "清空" }));
+    expect(await screen.findByText("已清空 1 条记录")).toBeInTheDocument();
+    expect(clearCalls).toBe(1);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "清空打包记录" })).not.toBeInTheDocument());
+  });
+
+  it("F09 清空确认被驳回时不发请求，浮层保持打开", async () => {
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === "/api/v2/packs?limit=50") return json(200, listEnvelope([pack()]));
+      return json(404, {});
+    });
+    renderEntry();
+    await openPopover();
+    fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+    const dialog = await screen.findByRole("dialog", { name: "清空打包记录" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "清空打包记录" })).not.toBeInTheDocument());
+    expect(
+      mockFetch.mock.calls.some(([, init]) => (init as { method?: string } | undefined)?.method === "DELETE"),
+    ).toBe(false);
+    expect(screen.getByRole("dialog", { name: "打包记录" })).toBeInTheDocument();
+    expect(screen.getByText("archive.zip")).toBeInTheDocument();
   });
 });
 
@@ -973,6 +1084,7 @@ describe("PackEntryButton 轮询与完成刷新", () => {
       }
       if (operation === "clear") {
         fireEvent.click(screen.getByRole("button", { name: "清空已结束" }));
+        await confirmClear();
       }
       await waitFor(() => expect(requests).toBe(3));
       await waitFor(() => expect(screen.queryByText("finished.zip")).not.toBeInTheDocument());
@@ -1092,5 +1204,145 @@ describe("PackEntryButton WS 订阅与轮询兜底", () => {
     openSocket();
     await act(async () => { await Promise.resolve(); });
     expect(packCalls()).toBe(baseline + 1);
+  });
+});
+
+describe("PackEntryButton createdTask 驱动的完成刷新", () => {
+  function deferred() {
+    let resolve!: (value: unknown) => void;
+    const promise = new Promise((resolvePromise) => {
+      resolve = resolvePromise;
+    });
+    return { promise, resolve };
+  }
+
+  function wrap(task: PackViewResponse | null, onTaskComplete?: () => void) {
+    return (
+      <ToastProvider>
+        <PackEntryButton createdTask={task} onTaskComplete={onTaskComplete} />
+      </ToastProvider>
+    );
+  }
+
+  it("createdTask 为 pending 时先登记前态，读取到 done 只回调一次", async () => {
+    jest.useFakeTimers();
+    try {
+      const onTaskComplete = jest.fn();
+      mockFetch.mockResolvedValueOnce(json(200, listEnvelope([])));
+      const view = render(wrap(null, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      expect(onTaskComplete).not.toHaveBeenCalled();
+
+      // 创建后的权威读取已 done：登记的 pending 前态命中，文件页刷新一次。
+      mockFetch.mockResolvedValue(json(200, listEnvelope([pack({ id: 7, output_name: "archive.zip" })])));
+      view.rerender(wrap(pack({ id: 7, status: "pending", output: null }), onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      expect(packCalls()).toBe(2);
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(6000);
+        await Promise.resolve();
+      });
+      expect(packCalls()).toBe(2);
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("createdTask 已 done 时立即回调一次，后续读取与帧不再回调", async () => {
+    const onTaskComplete = jest.fn();
+    const other = pack({ id: 3, status: "packing", output: null });
+    mockFetch.mockResolvedValueOnce(json(200, listEnvelope([other])));
+    const view = render(wrap(null, onTaskComplete));
+    await settleSockets();
+    const socket = openSocket();
+    await act(async () => { await Promise.resolve(); });
+    expect(onTaskComplete).not.toHaveBeenCalled();
+
+    // B8 挂接：创建响应已是 done，产物此刻已在库中，文件页立即刷新。
+    const reused = pack({ id: 9, output_name: "reused.zip" });
+    mockFetch.mockResolvedValue(json(200, listEnvelope([other, reused])));
+    view.rerender(wrap(reused, onTaskComplete));
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await Promise.resolve(); });
+    const afterRead = packCalls();
+    act(() => socket.onmessage?.({ data: packUpdateFrame("done") }));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(afterRead + 1);
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("连续创建 A、B 时 A 的迟到读取不产生额外刷新", async () => {
+    jest.useFakeTimers();
+    const onTaskComplete = jest.fn();
+    const taskA = pack({ id: 1, status: "pending", output: null, output_name: "a.zip" });
+    const taskB = pack({ id: 2, status: "pending", output: null, output_name: "b.zip" });
+    const doneA = pack({ id: 1, output_name: "a.zip" });
+    const latePoll = deferred();
+    let requests = 0;
+    mockFetch.mockImplementation((url: string) => {
+      if (url !== "/api/v2/packs?limit=50") return Promise.resolve(json(404, {}));
+      requests += 1;
+      if (requests === 1) return Promise.resolve(json(200, listEnvelope([])));
+      if (requests === 2) return Promise.resolve(json(200, listEnvelope([taskA])));
+      if (requests === 3) return latePoll.promise;
+      if (requests === 4) return Promise.resolve(json(200, listEnvelope([taskA, taskB])));
+      return Promise.resolve(json(200, listEnvelope([doneA, taskB])));
+    });
+    try {
+      const view = render(wrap(null, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      view.rerender(wrap(taskA, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+        await Promise.resolve();
+      });
+      expect(requests).toBe(3);
+
+      view.rerender(wrap(taskB, onTaskComplete));
+      await act(async () => { await Promise.resolve(); });
+      expect(onTaskComplete).toHaveBeenCalledTimes(0);
+      await act(async () => {
+        latePoll.resolve(json(200, listEnvelope([doneA])));
+        await Promise.resolve();
+      });
+      expect(onTaskComplete).toHaveBeenCalledTimes(0);
+
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+        await Promise.resolve();
+      });
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(4000);
+        await Promise.resolve();
+      });
+      expect(onTaskComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("createdTask 引用不变时不重复读取或回调", async () => {
+    const onTaskComplete = jest.fn();
+    mockFetch.mockResolvedValueOnce(json(200, listEnvelope([])));
+    const view = render(wrap(null, onTaskComplete));
+    await act(async () => { await Promise.resolve(); });
+    const created = pack({ id: 7 });
+    mockFetch.mockResolvedValue(json(200, listEnvelope([created])));
+    view.rerender(wrap(created, onTaskComplete));
+    await act(async () => { await Promise.resolve(); });
+    const reads = packCalls();
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
+
+    view.rerender(wrap(created, onTaskComplete));
+    view.rerender(wrap(created, onTaskComplete));
+    await act(async () => { await Promise.resolve(); });
+    expect(packCalls()).toBe(reads);
+    expect(onTaskComplete).toHaveBeenCalledTimes(1);
   });
 });

@@ -31,8 +31,6 @@ async def check_deployment(config: Settings) -> str:
         await database.close()
     client = Aria2SubmissionClient(
         settings=lambda: settings,
-        credentials=credentials,
-        internal_base_url=config.internal_base_url,
         download_directory=config.download_directory,
         timeout_seconds=5,
     )

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
+import { AppRouter } from "@/app/router";
 import { UsersPage } from "@/features/users/UsersPage";
 import {
   formatQuotaForForm,
@@ -63,19 +64,15 @@ function json(status: number, body: unknown): unknown {
 
 type Init = { method?: string; body?: string };
 
-/** mock 只打 fetch 边界；Authorization/headers 由共享 client 负责，不在断言范围。 */
+/** mock 只打 fetch 边界；Authorization/headers 由共享 client 负责，不在断言范围。withRouter 渲染完整路由以观察登出后的跳转。 */
 function setup(
   handler: (url: string, init?: Init) => unknown,
   me: UserResponse = ME,
-  refreshedMe?: UserResponse,
+  withRouter = false,
 ) {
-  let authRequests = 0;
   mockFetch.mockReset();
   mockFetch.mockImplementation(async (url: string, init?: Init) => {
-    if (url === "/api/v2/auth/me") {
-      authRequests += 1;
-      return json(200, authRequests === 1 ? me : (refreshedMe ?? me));
-    }
+    if (url === "/api/v2/auth/me") return json(200, me);
     if (url === "/api/v2/public/site-info") {
       return json(200, {
         site_title: "Aria2Deck",
@@ -83,6 +80,9 @@ function setup(
         ws_reconnect_jitter_seconds: 1,
         ws_reconnect_factor: 2,
       });
+    }
+    if (url === "/api/v2/system/status") {
+      return json(200, { download_backend: { status: "ok", message: "" } });
     }
     const result = handler(url, init);
     if (
@@ -96,9 +96,7 @@ function setup(
   });
   return render(
     <MemoryRouter initialEntries={["/users"]}>
-      <AppProviders>
-        <UsersPage />
-      </AppProviders>
+      <AppProviders>{withRouter ? <AppRouter /> : <UsersPage />}</AppProviders>
     </MemoryRouter>,
   );
 }
@@ -509,32 +507,44 @@ describe("UsersPage 编辑用户（Demo 弹窗 + V2 局部更新）", () => {
     }, SLOW);
     expect(await screen.findByText("alice-neu")).toBeInTheDocument();
     expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/me")).toHaveLength(1);
+    expect(await screen.findByText("用户信息已更新")).toBeInTheDocument();
+    expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/logout")).toHaveLength(0);
   });
 
-  it("refreshes auth after the current admin renames themselves", async () => {
-    const renamed = { ...ME, username: "admin-new" };
+  it.each([
+    { title: "仅改自己密码", renamed: false },
+    { title: "同时改自己用户名和密码", renamed: true },
+  ])("D25 管理员$title 时明确提示、调用 logout 并进入登录页，不再请求 /auth/me", async ({ renamed }) => {
     setup((url, init) => {
-      if (init?.method === "PATCH") return renamed;
+      if (init?.method === "PATCH") return renamed ? { ...ME, username: "admin-new" } : ME;
+      if (url === "/api/v2/auth/logout") return { ok: true };
       return list([ME, user(2)]);
-    }, ME, renamed);
+    }, ME, true);
     await screen.findByText("admin");
     const dialog = openEdit("admin");
-    fireEvent.change(within(dialog).getByLabelText("用户名"), { target: { value: "admin-new" } });
+    if (renamed) {
+      fireEvent.change(within(dialog).getByLabelText("用户名"), { target: { value: "admin-new" } });
+    }
     fireEvent.change(within(dialog).getByLabelText("新密码"), { target: { value: "adminpass" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
 
+    expect(await screen.findByText("密码已修改，请重新登录")).toBeInTheDocument();
     await waitFor(() => {
-      expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/auth/me")).toHaveLength(2);
-      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
     }, SLOW);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("用户信息已更新")).not.toBeInTheDocument();
+    const calls = mockFetch.mock.calls.map(([url, init]) => [String(url), init?.method]);
+    expect(calls.filter(([url]) => url === "/api/v2/auth/me")).toHaveLength(1);
+    expect(calls.filter(([url, method]) => url === "/api/v2/auth/logout" && method === "POST")).toHaveLength(1);
     const patch = mockFetch.mock.calls.find(([, init]) => init?.method === "PATCH");
-    expect(JSON.parse(patch![1].body as string)).toEqual({
-      username: "admin-new",
-      password: expect.any(String),
-      is_initial_password: false,
-    });
-    expect(await screen.findByText("admin-new")).toBeInTheDocument();
-    expect(await screen.findByText("用户信息已更新")).toBeInTheDocument();
+    const body = JSON.parse(patch![1].body as string) as Record<string, unknown>;
+    expect(body.is_initial_password).toBe(false);
+    if (renamed) {
+      expect(body.username).toBe("admin-new");
+    } else {
+      expect(body).not.toHaveProperty("username");
+    }
   });
 
   it("does not mark the initial password when an admin resets their own password", async () => {

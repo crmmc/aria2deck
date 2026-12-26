@@ -994,3 +994,84 @@ def test_session_revocation_requires_reason() -> None:
     """reason 无默认值：新增发布点漏填会直接 TypeError，而不是默默不清链接。"""
     with pytest.raises(TypeError):
         SessionRevocation(user_id=1)  # type: ignore[call-arg]
+
+
+async def _create_second_admin(service: AccountService, admin: Principal) -> tuple[Principal, Principal]:
+    """第二个管理员及其已认证快照（模拟它在状态变化前就已通过认证的请求）。"""
+    other = await service.create_user(
+        admin,
+        username="other-admin",
+        password_hash=OTHER_PASSWORD,
+        is_admin=True,
+        is_initial_password=False,
+        quota_bytes=None,
+    )
+    return other, Principal(other.user, CredentialKind.SESSION, "other-session")
+
+
+async def test_concurrent_mutual_deletion_keeps_one_active_admin(tmp_path: Path) -> None:
+    """两个管理员并发互删：写事务串行化后，后到者只剩一名可用管理员，被 LAST_ADMIN 拒绝。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    other, other_admin = await _create_second_admin(service, admin)
+
+    outcomes = await asyncio.gather(
+        service.delete_user(admin, user_id=other.user.id),
+        service.delete_user(other_admin, user_id=admin.user.id),
+        return_exceptions=True,
+    )
+
+    errors = [outcome for outcome in outcomes if isinstance(outcome, DomainError)]
+    assert [error.code for error in errors] == [ErrorCode.LAST_ADMIN]
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        pending = sorted(
+            [(await repository.get_user(user_id)).pending_delete for user_id in (admin.user.id, other.user.id)]
+        )
+        assert await repository.count_active_admins() == 1
+    assert pending == [False, True]
+
+
+async def test_demoting_the_only_active_admin_is_rejected(tmp_path: Path) -> None:
+    """另一管理员已待删除时，给唯一仍可用的管理员降权按最后一名可用管理员拒绝。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    other, _other_admin = await _create_second_admin(service, admin)
+    async with service.uow_factory() as uow:
+        await service.repository_factory(uow).mark_pending_delete(user_id=admin.user.id, now_ms=1)
+
+    with pytest.raises(DomainError) as caught:
+        await service.update_user(admin, user_id=other.user.id, changes={"is_admin": False})
+
+    assert caught.value.code is ErrorCode.LAST_ADMIN
+
+
+@pytest.mark.parametrize("unavailable", ["pending_delete", "frozen", "locked"])
+async def test_unavailable_other_admins_do_not_count_towards_the_last_admin_guard(
+    tmp_path: Path, unavailable: str
+) -> None:
+    """另一管理员已待删除、冻结或锁定时不计入可用数量：删除唯一可用管理员被拒绝。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    other, other_admin = await _create_second_admin(service, admin)
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        if unavailable == "pending_delete":
+            await repository.mark_pending_delete(user_id=other.user.id, now_ms=1)
+        else:
+            await repository.update_user(
+                user_id=other.user.id,
+                username="other-admin",
+                username_key="other-admin",
+                password_hash=OTHER_PASSWORD,
+                is_admin=True,
+                quota_bytes=100,
+                is_initial_password=False,
+                status=AccountStatus(unavailable),
+                now_ms=1,
+            )
+
+    with pytest.raises(DomainError) as caught:
+        await service.delete_user(other_admin, user_id=admin.user.id)
+
+    assert caught.value.code is ErrorCode.LAST_ADMIN

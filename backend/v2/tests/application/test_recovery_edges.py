@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,13 +18,21 @@ from aria2deck.application.downloads.models import (
     Submission,
     TaskProjection,
 )
+from aria2deck.application.downloads.preflight import HttpPreflight
 from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
-from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
+from aria2deck.domain.downloads import AttemptStatus, FollowState, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.schema import content_objects, user_files
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.application.test_download_command_edges import (
+    pending_selection,
+)
+from tests.application.test_download_command_edges import (
+    runtime as command_runtime,
+)
 from tests.application.test_download_lifecycle import (
     make_lifecycle,
     manifest_files,
@@ -31,7 +41,11 @@ from tests.application.test_download_lifecycle import (
     read,
     runtime,
 )
-from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
+from tests.download_fakes import (
+    FakePreflightClient,
+    FakeSubmissionBackend,
+    FakeTrackers,
+)
 
 
 def submission(gid: str = "0000000000000001") -> Submission:
@@ -42,16 +56,55 @@ def submission(gid: str = "0000000000000001") -> Submission:
     )
 
 
+def legacy_http_submission(
+    gid: str = "000000000000000a", *, preflighted: bool = False
+) -> Submission:
+    """升级前登记的 HTTP 来源：原始地址、镜像在键里，payload 无预检标记。"""
+    payload: dict[str, object] = {
+        "uris": ["https://origin.example/file.bin", "https://mirror.example/file.bin"]
+    }
+    if preflighted:
+        payload["preflighted"] = True
+    return Submission(
+        2,
+        gid,
+        SourceRecord(2, "http", "http:legacy", payload, {"headers": {"x-auth": "secret"}}, None, "file.bin", None, None),
+    )
+
+
+def follow_recovery(commands, backend, clock_ms: Callable[[], int]) -> DownloadRecoveryService:
+    return DownloadRecoveryService(
+        uow_factory=commands.uow_factory,
+        read_factory=commands.uow_factory,
+        repository_factory=commands.repository_factory,
+        backend=backend,
+        trackers=commands.trackers,
+        clock_ms=clock_ms,
+        lifecycle=None,
+        follow=commands.attempt_broadcast.follow,
+        settings=commands.settings,
+        preflight=commands.preflight,
+    )
+
+
 class Repository:
-    def __init__(self, submissions: list[Submission], stops: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        submissions: list[Submission],
+        stops: list[str] | None = None,
+        submitted_http: list[Submission] | None = None,
+    ) -> None:
         self.submissions = submissions
         self.stops = stops or []
+        self.submitted_http = submitted_http or []
         self.submitted: list[int] = []
         self.uncertain: list[int] = []
         self.failed: list[int] = []
         self.failure_codes: list[str] = []
         self.failure_gids: list[str | None] = []
         self.confirmed_stops: list[str] = []
+        self.rewritten: list[tuple[int, str]] = []
+        self.planned: list[int] = []
         self.attempts = {
             item.attempt_id: AttemptRecord(
                 id=item.attempt_id,
@@ -66,11 +119,25 @@ class Repository:
                 physical_reserved_bytes=0,
                 created_at_ms=item.created_at_ms,
             )
-            for item in submissions
+            for item in [*submissions, *self.submitted_http]
         }
 
     async def list_recovery_submissions(self) -> list[Submission]:
         return list(self.submissions)
+
+    async def list_submitted_http(self) -> list[Submission]:
+        return list(self.submitted_http)
+
+    async def rewrite_http_payload(self, source_id: int, payload_json: str) -> None:
+        self.rewritten.append((source_id, payload_json))
+
+    async def mark_planned(self, attempt_id: int) -> None:
+        self.planned.append(attempt_id)
+        self.attempts[attempt_id] = replace(
+            self.attempts[attempt_id], submission_state="planned"
+        )
+        candidate = next(item for item in self.submitted_http if item.attempt_id == attempt_id)
+        self.submissions.append(candidate)
 
     async def list_uncertain_stops(self) -> list[str]:
         return list(self.stops)
@@ -109,6 +176,7 @@ def service(
     *,
     lifecycle: RecordingLifecycle | None = None,
     quota: RecordingQuota | None = None,
+    preflight: FakePreflightClient | None = None,
 ) -> DownloadRecoveryService:
     return DownloadRecoveryService(
         uow_factory=lambda: UoW(),
@@ -118,6 +186,8 @@ def service(
         trackers=FakeTrackers(("udp://tracker.example:80",)),
         clock_ms=lambda: 100,
         lifecycle=lifecycle,
+        settings=SystemSettings,
+        preflight=HttpPreflight(client=preflight or FakePreflightClient()),
         quota_repository_factory=(lambda _uow: quota) if quota is not None else None,
     )
 
@@ -132,6 +202,249 @@ class UoW:
 
     async def __aexit__(self, *args: object) -> None:
         return None
+
+
+async def test_follow_recover_applying_selection_replays_options(tmp_path: Path) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, _attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        backend.change_option_error = None
+        backend.selection_operations.clear()
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        assert backend.selection_operations == ["change_option", "unpause"]
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.FOLLOWED
+
+
+@pytest.mark.parametrize("status", ["active", "waiting", "complete"])
+async def test_follow_recover_treats_resumed_task_as_followed_without_unpause(
+    tmp_path: Path, status: str
+) -> None:
+    """unpause 已到达 aria2 但置 followed 前中断：aria2 对非 paused 任务拒绝 unpause（code=1），
+    恢复必须先看状态，已恢复的直接收口，不重做两步 RPC。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.unpause_error_after_call = DomainError(ErrorCode.RPC_UNAVAILABLE, "crash")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        backend.unpause_error_after_call = None
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.APPLYING_SELECTION
+        backend.selection_operations.clear()
+        backend.snapshots[attempt.gid] = replace(backend.snapshots[attempt.gid], status=status)
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.FOLLOWED
+
+
+async def test_follow_recover_isolates_rpc_failure_and_converges_next_round(
+    tmp_path: Path,
+) -> None:
+    """一条 follow 的 RPC 失败只影响它自己：其他候选照常收口，recover 不抛，下一轮重试收敛。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+        async with commands.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        first, follow, first_attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.unpause_error_after_call = DomainError(ErrorCode.RPC_UNAVAILABLE, "crash")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=first.task_id, selected_file_indexes=[1]
+            )
+        backend.unpause_error_after_call = None
+        second, _follow, _attempt, _payload = await pending_selection(commands, other_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=other_id, task_id=second.task_id, selected_file_indexes=[2]
+            )
+        backend.snapshots[first_attempt.gid] = replace(
+            backend.snapshots[first_attempt.gid], status="active"
+        )
+        backend.selection_operations.clear()
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == ["change_option"], "第一条跳过，第二条改选项失败"
+        async with commands.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            first_record = await repository.get_follow_for_task(first.task_id)
+            second_record = await repository.get_follow_for_task(second.task_id)
+        assert first_record.state is FollowState.FOLLOWED
+        assert second_record.state is FollowState.APPLYING_SELECTION
+
+        backend.change_option_error = None
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == ["change_option", "change_option", "unpause"]
+        async with commands.uow_factory() as uow:
+            second_record = await DownloadRepository(uow.connection).get_follow_for_task(
+                second.task_id
+            )
+        assert second_record.state is FollowState.FOLLOWED
+
+
+@pytest.mark.parametrize(
+    ("attempt_status", "expected_state", "expected_error"),
+    [
+        ("completed", FollowState.FOLLOWED, None),
+        ("failed", FollowState.FAILED, "follow_apply_failed"),
+        ("cancelled", FollowState.FAILED, "follow_apply_failed"),
+    ],
+)
+async def test_follow_recover_closes_follow_when_task_already_terminal(
+    tmp_path: Path, attempt_status: str, expected_state: FollowState, expected_error: str | None
+) -> None:
+    """unpause 之后任务已跑完或被判定终态：follow 分别收口为 followed / failed，不再调 RPC。"""
+    from sqlalchemy import update
+
+    from aria2deck.infrastructure.sqlite.schema import download_attempts
+
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.unpause_error_after_call = DomainError(ErrorCode.RPC_UNAVAILABLE, "crash")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        async with commands.uow_factory() as uow:
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == attempt.id)
+                .values(status=attempt_status)
+            )
+        backend.selection_operations.clear()
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is expected_state
+        assert record.error_code == expected_error
+
+
+@pytest.mark.parametrize("snapshot_status", [None, "error", "removed"])
+async def test_follow_recover_leaves_follow_open_when_task_unreadable_or_broken(
+    tmp_path: Path, snapshot_status: str | None
+) -> None:
+    """GID 缺失或 aria2 报 error/removed：不动 follow 行、不调 RPC，等 lifecycle 判定终态后收口。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        backend.change_option_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        with pytest.raises(DomainError):
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        backend.change_option_error = None
+        if snapshot_status is None:
+            del backend.snapshots[attempt.gid]
+        else:
+            backend.snapshots[attempt.gid] = replace(
+                backend.snapshots[attempt.gid], status=snapshot_status
+            )
+        backend.selection_operations.clear()
+
+        await follow.recover_incomplete()
+
+        assert backend.selection_operations == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.APPLYING_SELECTION
+
+
+async def test_follow_recover_creating_with_terminal_source_marks_failed(
+    tmp_path: Path,
+) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        from aria2deck.application.downloads.models import UriDownloadInput
+
+        source = await commands.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("https://example.com/source")],
+        )
+        async with commands.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            await repository.create_follow(
+                source_attempt_id=source[0].attempt_id,
+                user_id=user_id,
+                state=FollowState.CREATING,
+                info_hash="ab" * 20,
+                source_uri=None,
+                file_count=1,
+                source_content_id=None,
+                requires_selection=False,
+                source_delivered=False,
+                error_code=None,
+                now_ms=1,
+            )
+            await repository.fail_attempt(
+                source[0].attempt_id, error_code="aria2_error", now_ms=2
+            )
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow(
+                source_attempt_id=source[0].attempt_id, user_id=user_id
+            )
+        assert record.state is FollowState.FAILED
+
+
+async def test_follow_recover_expired_pending_cancels_and_stops(tmp_path: Path) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, _follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+
+        await follow_recovery(commands, backend, lambda: 2000).recover()
+
+        assert backend.stop_calls == [attempt.gid]
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.EXPIRED
+
+
+async def test_follow_recover_unexpired_pending_is_untouched(tmp_path: Path) -> None:
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, _follow, _attempt, _payload = await pending_selection(commands, user_id, backend)
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        assert backend.stop_calls == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.PENDING_SELECTION
 
 
 async def test_empty_recovery_is_a_noop() -> None:
@@ -457,6 +770,8 @@ async def test_submission_timeout_defers_to_persisted_ingestion_and_settles_once
             trackers=FakeTrackers(),
             clock_ms=lambda: 60_100,
             lifecycle=state.lifecycle,
+            settings=SystemSettings,
+            preflight=HttpPreflight(client=FakePreflightClient()),
         )
 
         report = await recovery.recover_pending()
@@ -549,3 +864,143 @@ async def test_broadcast_entry_waits_for_the_attempt_lock_and_publishes_once(
 
         await lifecycle.broadcast_attempt(state.attempt_id)
         assert list(sink.queue) == [], "去重窗口内再次广播不重复推送"
+
+
+# --- A3：升级前登记的 HTTP 来源在恢复路径预检后直连 ---
+
+ORIGIN = "https://origin.example/file.bin"
+MIRROR = "https://mirror.example/file.bin"
+
+
+def _resubmitting_backend() -> FakeSubmissionBackend:
+    # 第一次 confirm（恢复前）为 false 触发预检，提交后 confirm 为 true 完成状态机。
+    backend = FakeSubmissionBackend()
+    backend.confirm_default = False
+    backend.mark_confirmed_on_submit = True
+    return backend
+
+
+async def test_planned_preflight_rewrites_payload_then_submits_final_url() -> None:
+    """aria2 无该 gid 的旧候选：先预检改写载荷，再按预检后的最终地址提交，写入键不变。"""
+    candidate = legacy_http_submission()
+    repository = Repository([candidate])
+    backend = _resubmitting_backend()
+    preflight = FakePreflightClient()
+    preflight.final_urls = {ORIGIN: "https://cdn.example/file.bin?v=2"}
+    preflight.sizes = {ORIGIN: 4096}
+
+    result = await service(repository, backend, preflight=preflight).recover_pending()
+
+    assert result.recovered == 1
+    assert [url for url, _ in preflight.calls] == [ORIGIN, MIRROR]
+    assert preflight.calls[0][1] == {"x-auth": "secret"}
+    assert len(repository.rewritten) == 1
+    payload = json.loads(repository.rewritten[0][1])
+    assert payload == {
+        "uris": ["https://cdn.example/file.bin?v=2", MIRROR],
+        "original_uris": [ORIGIN, MIRROR],
+        "preflighted": True,
+        "declared_size": 4096,
+    }
+    submitted = backend.submit_calls[0][0]
+    assert submitted.attempt_id == candidate.attempt_id
+    assert submitted.source.resource_key == "http:legacy"
+    assert submitted.source.payload["uris"][0] == "https://cdn.example/file.bin?v=2"
+    assert repository.submitted == [2]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_code"),
+    [
+        (DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址"), "permission_denied"),
+        (DomainError(ErrorCode.UPSTREAM_FAILURE, "上游预检超时"), "upstream_failure"),
+    ],
+)
+async def test_planned_preflight_failure_fails_attempt_without_submission(
+    error: DomainError, expected_code: str
+) -> None:
+    """预检风控拒绝与超时都让 attempt 失败，不提交 aria2，也不改写载荷。"""
+    repository = Repository([legacy_http_submission()])
+    backend = FakeSubmissionBackend()
+    backend.confirm_default = False
+    preflight = FakePreflightClient()
+    preflight.errors = {ORIGIN: error}
+
+    result = await service(repository, backend, preflight=preflight).recover_pending()
+
+    assert result.failed == 1
+    assert repository.failure_codes == [expected_code]
+    assert repository.failure_gids == ["000000000000000a"]
+    assert repository.uncertain == []
+    assert backend.submit_calls == []
+    assert repository.rewritten == []
+
+
+async def test_planned_preflight_is_skipped_when_gid_already_in_aria2() -> None:
+    """aria2 已有同 gid 时不预检：对已在下载的任务预检会白白消耗一次上游请求。"""
+    repository = Repository([legacy_http_submission()])
+    backend = FakeSubmissionBackend()
+    preflight = FakePreflightClient()
+
+    result = await service(repository, backend, preflight=preflight).recover_pending()
+
+    assert result.recovered == 1
+    assert preflight.calls == []
+    assert repository.rewritten == []
+    assert backend.submit_calls == []
+    assert repository.submitted == [2]
+
+
+async def test_submitted_requeue_stops_then_preflights_and_resubmits_same_gid() -> None:
+    """升级前已提交到 aria2 的 HTTP 任务：stop → planned → 预检改写 → 同 gid 重提续传。
+
+    aria2 客户端把 missing_gid 也归为停止成功（既有 test_stop_treats_missing_gid_as_stopped），
+    恢复层看到的是同一条路径。
+    """
+    candidate = legacy_http_submission("000000000000000b")
+    repository = Repository([], submitted_http=[candidate])
+    backend = _resubmitting_backend()
+    preflight = FakePreflightClient()
+    preflight.final_urls = {ORIGIN: "https://cdn.example/file.bin"}
+
+    result = await service(repository, backend, preflight=preflight).recover()
+
+    assert backend.stop_calls == ["000000000000000b"]
+    assert repository.planned == [2]
+    assert json.loads(repository.rewritten[0][1])["preflighted"] is True
+    assert [item.gid for item in backend.submit_calls[0]] == ["000000000000000b"]
+    assert backend.submit_calls[0][0].source.payload["uris"][0] == "https://cdn.example/file.bin"
+    assert result.recovered == 1
+
+
+async def test_submitted_requeue_keeps_attempt_submitted_when_stop_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """aria2 不可达时保持 submitted，不中断启动，用户手动重试会走预检路径。"""
+    repository = Repository([], submitted_http=[legacy_http_submission("000000000000000c")])
+    backend = FakeSubmissionBackend()
+    backend.stop_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "aria2 暂时不可用")
+    preflight = FakePreflightClient()
+
+    with caplog.at_level("WARNING", logger="aria2deck.application.downloads.recovery"):
+        result = await service(repository, backend, preflight=preflight).recover()
+
+    assert result == RecoveryReport()
+    assert repository.planned == []
+    assert repository.rewritten == []
+    assert backend.submit_calls == []
+    assert preflight.calls == []
+    assert "升级前 HTTP 任务停止失败" in caplog.text
+
+
+async def test_submitted_requeue_skips_already_preflighted_http() -> None:
+    repository = Repository(
+        [], submitted_http=[legacy_http_submission("000000000000000d", preflighted=True)]
+    )
+    backend = FakeSubmissionBackend()
+
+    await service(repository, backend).recover()
+
+    assert backend.stop_calls == []
+    assert repository.planned == []
+    assert repository.submissions == []

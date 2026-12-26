@@ -53,6 +53,12 @@ class TrackerService:
         self.settings = settings
         self.clock_ms = clock_ms
         self._refresh_lock = asyncio.Lock()
+        # 刷新间隔变更后置位：worker 醒来按当前间隔和上次刷新时间重算到期，不沿用旧睡眠。
+        self._wake = asyncio.Event()
+
+    def wake(self) -> None:
+        """刷新间隔变更后调用，让后台刷新按新间隔重算到期；必须在事件循环线程内调用。"""
+        self._wake.set()
 
     async def current(self) -> tuple[str, ...]:
         async with self.uow_factory() as uow:
@@ -140,9 +146,32 @@ class TrackerService:
         authorize_admin_session(principal.user.role, principal.kind, Permission.MANAGE_SETTINGS)
         return await self.refresh()
 
+    async def _last_refresh_at_ms(self) -> int | None:
+        async with self.uow_factory() as uow:
+            return (await self.repository_factory(uow).get()).last_refresh_at_ms
+
+    async def _wait_for_wake(self, timeout: float | None) -> bool:
+        """等到 wake() 返回 True，等到超时返回 False；外部取消直接传播。"""
+        if self._wake.is_set():
+            self._wake.clear()
+            return True
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout)
+        except TimeoutError:
+            return False
+        self._wake.clear()
+        return True
+
     async def run_worker(self) -> None:
         while True:
             minutes = self.settings().tracker_refresh_interval_minutes
-            await asyncio.sleep(minutes * 60 if minutes else 60)
-            if minutes:
-                await self.refresh()
+            if not minutes:
+                await self._wait_for_wake(None)
+                continue
+            last_refresh_ms = await self._last_refresh_at_ms()
+            now_ms = self.clock_ms()
+            # 从未刷新过时从现在起算，保持「启动后先等满一个间隔」。
+            due_ms = (now_ms if last_refresh_ms is None else last_refresh_ms) + minutes * 60_000
+            if now_ms < due_ms and await self._wait_for_wake((due_ms - now_ms) / 1000):
+                continue
+            await self.refresh()

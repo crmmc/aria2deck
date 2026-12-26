@@ -355,6 +355,36 @@ def test_compression_threads_round_trip(client: TestClient, threads: int) -> Non
     assert client.get("/api/v2/settings").json()["pack_compression_threads"] == threads
 
 
+def test_tracker_interval_change_keeps_remote_cache_without_refetch(client: TestClient) -> None:
+    """只改刷新间隔不重建缓存：不抓取、不清空已缓存的远程条目。"""
+    create_admin(client)
+    login(client)
+    urls: list[str] = []
+
+    class RecordingFetcher:
+        async def fetch_text(self, url: str) -> str:
+            urls.append(url)
+            return "udp://remote.example:80"
+
+    client.app.state.tracker_service.fetcher = RecordingFetcher()
+    assert client.patch(
+        "/api/v2/settings", json={"tracker_remote_urls": ["https://example.com/trackers.txt"]}
+    ).status_code == 200
+    before = client.get("/api/v2/trackers").json()
+    assert before["items"] == ["udp://remote.example:80"]
+    urls.clear()
+
+    for minutes in (10080, 5, 0):
+        response = client.patch(
+            "/api/v2/settings", json={"tracker_refresh_interval_minutes": minutes}
+        )
+        assert response.status_code == 200
+        assert response.json()["tracker_refresh_interval_minutes"] == minutes
+
+    assert urls == []
+    assert client.get("/api/v2/trackers").json() == before
+
+
 def test_failed_settings_save_is_not_reported_as_success(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

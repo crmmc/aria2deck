@@ -23,8 +23,8 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 8
-SCHEMA_MINOR_VERSION = 2
+SCHEMA_VERSION = 11
+SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
@@ -268,7 +268,6 @@ content_objects = Table(
     Column("created_at_ms", BigInteger, nullable=False),
     Column("updated_at_ms", BigInteger, nullable=False),
     Column("deleted_at_ms", BigInteger),
-    UniqueConstraint("content_key", name="uq_content_objects_key"),
     UniqueConstraint("storage_path", name="uq_content_objects_path"),
     CheckConstraint("kind IN ('file', 'directory')", name="ck_content_objects_kind"),
     CheckConstraint("length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'", name="ck_content_digest"),
@@ -286,6 +285,56 @@ content_objects = Table(
     CheckConstraint(
         "(deletion_state = 'tombstoned') = (tombstone_path IS NOT NULL)",
         name="ck_content_tombstone",
+    ),
+)
+
+download_preferences = Table(
+    "download_preferences",
+    metadata,
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("auto_follow_bt", Boolean, nullable=False, default=True),
+    Column("select_files_before_follow", Boolean, nullable=False, default=False),
+    Column("keep_follow_source_torrent", Boolean, nullable=False, default=False),
+    Column("updated_at_ms", BigInteger, nullable=False),
+)
+
+torrent_follows = Table(
+    "torrent_follows",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column(
+        "source_attempt_id",
+        Integer,
+        ForeignKey("download_attempts.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False),
+    Column("state", Text, nullable=False),
+    Column("info_hash", Text),
+    Column("source_uri", Text),
+    Column("file_count", Integer),
+    Column(
+        "bt_task_id",
+        Integer,
+        ForeignKey("task_subscriptions.id", ondelete="SET NULL"),
+    ),
+    Column(
+        "source_content_id",
+        Integer,
+        ForeignKey("content_objects.id", ondelete="SET NULL"),
+    ),
+    Column("requires_selection", Boolean, nullable=False, default=False),
+    Column("source_delivered", Boolean, nullable=False, default=False),
+    Column("error_code", Text),
+    Column("created_at_ms", BigInteger, nullable=False),
+    Column("updated_at_ms", BigInteger, nullable=False),
+    Column("expires_at_ms", BigInteger),
+    UniqueConstraint("source_attempt_id", "user_id", name="uq_torrent_follows_source_user"),
+    UniqueConstraint("bt_task_id", "source_attempt_id", name="uq_torrent_follows_bt_source"),
+    CheckConstraint(
+        "state IN ('creating', 'followed', 'pending_selection', 'applying_selection', "
+        "'not_torrent', 'deliver_only', 'failed', 'cancelled', 'expired')",
+        name="ck_torrent_follows_state",
     ),
 )
 
@@ -409,6 +458,9 @@ pack_jobs = Table(
     Column("created_at_ms", BigInteger, nullable=False),
     Column("updated_at_ms", BigInteger, nullable=False),
     Column("finished_at_ms", BigInteger),
+    # 打包签名（来源内容与包内路径、格式、压缩参数、writer 语义版本的摘要）；升级前的行为 NULL，
+    # 不参与活跃复用与完成后挂接。排在表尾：ALTER TABLE ADD COLUMN 只能追加。
+    Column("signature", Text),
     CheckConstraint("status IN ('pending', 'packing', 'done', 'failed', 'cancelled')", name="ck_pack_status"),
     CheckConstraint("step IS NULL OR step IN ('validating', 'compressing', 'verifying')", name="ck_pack_step"),
     CheckConstraint("step_progress BETWEEN 0 AND 100", name="ck_pack_step_progress"),
@@ -492,6 +544,14 @@ Index(
 )
 Index("ix_task_subscriptions_attempt", task_subscriptions.c.attempt_id, task_subscriptions.c.status)
 Index(
+    "ix_torrent_follows_open",
+    torrent_follows.c.state,
+    torrent_follows.c.expires_at_ms,
+    sqlite_where=torrent_follows.c.state.in_(
+        ("creating", "pending_selection", "applying_selection")
+    ),
+)
+Index(
     "uq_task_subscriptions_live_user_attempt",
     task_subscriptions.c.user_id,
     task_subscriptions.c.attempt_id,
@@ -514,6 +574,14 @@ Index(
     sqlite_where=share_links.c.revoked_at_ms.is_(None),
 )
 Index("ix_share_members_user_file", share_members.c.user_file_id)
+# 同一内容键允许多行，但最多一行 ACTIVE：标记删除的旧代际立即退出去重，同键新对象可立即创建。
+# 部分索引谓词必须与查询 WHERE 精确匹配（见 database-guidelines）。
+Index(
+    "uq_content_objects_active_key",
+    content_objects.c.content_key,
+    unique=True,
+    sqlite_where=content_objects.c.deletion_state == "active",
+)
 Index(
     "ix_content_objects_pending_delete",
     content_objects.c.next_delete_attempt_at_ms,
@@ -533,6 +601,8 @@ Index(
     pack_jobs.c.next_attempt_at_ms,
     sqlite_where=pack_jobs.c.status.in_(("pending", "packing")),
 )
+# 准入按签名找同用户活跃任务与可挂接的 DONE 输出；旧行签名为 NULL，等值查询天然不命中。
+Index("ix_pack_jobs_signature", pack_jobs.c.signature)
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
 Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
 Index(

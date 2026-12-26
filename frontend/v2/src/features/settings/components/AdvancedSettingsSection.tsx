@@ -20,7 +20,7 @@ export function AdvancedSettingsSection({ children }: { children: ReactNode }) {
         <span className="settings-advanced-copy">
           <span className="settings-advanced-title">系统高级设置</span>
           <span className="settings-advanced-description">
-            其余九项接口限流与六项下载连接限制，按需展开调整。
+            其余九项接口限流与六项下载连接限制，按需展开调整；下载连接限制由 Nginx 网关执行。
           </span>
         </span>
         <span className="settings-advanced-meta">
