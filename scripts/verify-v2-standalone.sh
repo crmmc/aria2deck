@@ -30,8 +30,11 @@ cleanup() {
         fi
         # 只清理本次验收专用项目的容器与卷
         (cd "${WORK_DIR}" && docker compose -p "${COMPOSE_PROJECT}" ${COMPOSE_FILES[@]+"${COMPOSE_FILES[@]}"} down -v --remove-orphans) >&2 || true
+        # 容器以 uid 1000 写入 data/，Linux 宿主当前用户删不掉；先用一次性 root 容器归还属主
+        docker run --rm --user 0:0 -v "${WORK_DIR}:/w" alpine:3.20 chown -R "$(id -u):$(id -g)" /w >/dev/null 2>&1 || true
     fi
-    rm -rf -- "${WORK_DIR}"
+    # 清理失败不改变验收退出码
+    rm -rf -- "${WORK_DIR}" 2>/dev/null || printf '提示：%s 内有容器以其他 UID 写入的文件未能清理，可用 sudo rm -rf 删除\n' "${WORK_DIR}" >&2
     exit "${status}"
 }
 trap cleanup EXIT
