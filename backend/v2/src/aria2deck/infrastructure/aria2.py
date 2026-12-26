@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ..domain.errors import DomainError, ErrorCode
@@ -87,11 +88,21 @@ class Aria2DownloadControl:
             method="POST",
         )
         # SystemSettings 已限制为 HTTP(S)，此处固定 POST RPC，不支持 file:// 读取。
+        rejected = False
         try:
             with urlopen(  # noqa: S310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
                 request, timeout=self.timeout_seconds
             ) as response:
                 body = response.read()
+        except HTTPError as rejection:
+            # aria2 对 JSON-RPC 方法级错误（如 GID 不存在）也返回非 200：响应体仍是协议对象，
+            # 按协议解析 error 让 missing_gid 生效，不误判为传输故障。HTTPError 是 OSError 子类，
+            # 必须先于 OSError 捕获。
+            try:
+                body = rejection.read()
+            except OSError:
+                raise _stop_failed() from None
+            rejected = True
         except OSError:
             raise _stop_failed() from None
         try:
@@ -105,6 +116,6 @@ class Aria2DownloadControl:
         error = payload.get("error")
         if isinstance(error, dict):
             raise _RpcRejected(error.get("code"), error.get("message"))
-        if "error" in payload or "result" not in payload:
+        if rejected or "error" in payload or "result" not in payload:
             raise _stop_failed()
         return payload["result"]
