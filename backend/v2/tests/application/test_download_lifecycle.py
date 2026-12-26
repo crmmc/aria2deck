@@ -3620,3 +3620,72 @@ async def test_selection_paused_observation_keeps_aria2_file_indexes(tmp_path: P
             observations=state.observations, clock_ms=lambda: 100
         ).project(task)
         assert [item.index for item in projection.files] == [1, 2]
+
+
+async def test_unknown_length_active_polls_keep_progress_without_degraded(tmp_path: Path) -> None:
+    async with runtime(tmp_path, total=None) as state:
+        state.backend.snapshots[GID] = observation(status="active", total=None, completed=2)
+        await state.lifecycle.reconcile(state.backend.snapshots[GID])
+        state.backend.snapshots[GID] = observation(status="active", total=None, completed=4)
+        await state.lifecycle.reconcile(state.backend.snapshots[GID])
+        attempt, task, quota = await read(state)
+        assert attempt.status is AttemptStatus.ACTIVE
+        assert attempt.total_length is None
+        assert attempt.completed_length == 4
+        assert task.completed_bytes == 4
+        assert quota.reserved_bytes == 4
+        assert state.connectivity.status(is_admin=True).status == "ok"
+
+
+async def test_unknown_length_paused_resume_keeps_null_and_visible_progress(tmp_path: Path) -> None:
+    async with runtime(tmp_path, total=None) as state:
+        state.backend.snapshots[GID] = observation(status="paused", total=None, completed=2)
+        original_unpause = state.backend.unpause
+
+        async def unpause_unknown(*, gid: str) -> None:
+            await original_unpause(gid=gid)
+            state.backend.snapshots[gid] = observation(
+                gid, status="active", total=None, completed=2,
+                files=manifest_files(("file.bin", 2)),
+            )
+
+        state.backend.unpause = unpause_unknown
+        await state.lifecycle.reconcile(state.backend.snapshots[GID])
+        attempt, task, _quota = await read(state)
+        projection = TaskProjector(
+            observations=state.observations, clock_ms=lambda: 100
+        ).project(task)
+        assert attempt.error_code is None
+        assert attempt.total_length is None
+        assert task.completed_bytes == 2
+        assert projection.completed_bytes == 2
+        assert [item.index for item in projection.files] == [1]
+
+
+async def test_unknown_length_zero_byte_file_completes_with_zero_usage(tmp_path: Path) -> None:
+    async with runtime(tmp_path, total=None) as state:
+        put_download(state, b"")
+        await state.lifecycle.reconcile(
+            observation(
+                status="complete", total=None, completed=0,
+                files=manifest_files(("file.bin", 0)),
+            )
+        )
+        attempt, task, quota = await read(state)
+        async with SQLiteUnitOfWork(state.database) as uow:
+            content = await ContentRepository(uow.connection).get_object(
+                attempt.completed_content_id
+            )
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert content.size == 0
+        assert quota.used_bytes == 0
+
+
+async def test_unknown_length_known_total_completed_over_total_still_fails(tmp_path: Path) -> None:
+    async with runtime(tmp_path, total=3) as state:
+        with pytest.raises(DomainError) as caught:
+            await state.lifecycle.reconcile(
+                observation(status="active", total=3, completed=4)
+            )
+        assert caught.value.code is ErrorCode.INVALID_STATE

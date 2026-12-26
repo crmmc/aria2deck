@@ -467,11 +467,12 @@ class Aria2SubmissionClient:
             following = (following_value,) if following_value else ()
         else:
             following = self._gids(following_value)
+        total_length = self._number(result.get("totalLength", "0"))
         return DownloadObservation(
             gid=gid,
             observed_at_ms=self.clock_ms(),
             status=status,
-            total_length=self._number(result.get("totalLength", "0")),
+            total_length=None if total_length == 0 else total_length,
             completed_length=self._number(result.get("completedLength", "0")),
             download_speed=self._number(result.get("downloadSpeed", "0")),
             upload_speed=self._number(result.get("uploadSpeed", "0")),
