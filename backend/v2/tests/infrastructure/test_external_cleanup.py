@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import threading
 import time
 from pathlib import Path
 from types import TracebackType
+from urllib.error import HTTPError
 from urllib.request import Request
 
 import pytest
@@ -61,6 +63,13 @@ def rpc_payload(method: str, *, result: object = None, error: object = None) -> 
     if error is not None:
         payload["error"] = error
     return json.dumps(payload).encode()
+
+
+def http_error(body: bytes, status: int = 400) -> HTTPError:
+    """aria2 以非 200 传输 JSON-RPC 方法级错误：复刻 urlopen 抛出的真实形态。"""
+    return HTTPError(
+        "http://aria2:6800/jsonrpc", status, "Bad Request", None, io.BytesIO(body)
+    )
 
 
 def install_replies(
@@ -153,6 +162,42 @@ async def test_aria2_stop_accepts_a_missing_gid_from_the_follow_up(
     assert [call["method"] for call in calls] == ["aria2.forceRemove", "aria2.tellStatus"]
 
 
+@pytest.mark.parametrize("at", ["aria2.forceRemove", "aria2.tellStatus"])
+async def test_aria2_stop_accepts_a_missing_gid_carried_by_a_non_200_response(
+    monkeypatch: pytest.MonkeyPatch, at: str
+) -> None:
+    """真实 aria2 以非 200 传输方法级错误：HTTPError 的响应体仍按 JSON-RPC 协议解析。"""
+    replies: list[bytes | OSError] = [http_error(rpc_payload(at, error=NOT_FOUND))]
+    expected = ["aria2.forceRemove"]
+    if at == "aria2.tellStatus":
+        replies.insert(0, rpc_payload("aria2.forceRemove", error=UNAVAILABLE))
+        expected.append("aria2.tellStatus")
+    calls = install_replies(monkeypatch, replies)
+
+    await Aria2DownloadControl(settings=SystemSettings).stop(gid=GID)
+
+    assert [call["method"] for call in calls] == expected
+
+
+async def test_aria2_stop_keeps_failing_closed_on_a_non_200_unauthorized_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同为 code=1 的 Unauthorized 以非 200 传输：两跳都不算已停止。"""
+    calls = install_replies(
+        monkeypatch,
+        [
+            http_error(rpc_payload("aria2.forceRemove", error=UNAUTHORIZED)),
+            http_error(rpc_payload("aria2.tellStatus", error=UNAUTHORIZED)),
+        ],
+    )
+
+    with pytest.raises(DomainError) as caught:
+        await Aria2DownloadControl(settings=SystemSettings).stop(gid=GID)
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert [call["method"] for call in calls] == ["aria2.forceRemove", "aria2.tellStatus"]
+
+
 @pytest.mark.parametrize(
     ("first", "follow_up"),
     [
@@ -233,6 +278,17 @@ async def test_aria2_stop_rejects_a_download_that_is_still_active(
             rpc_payload("aria2.forceRemove", result=GID, error="not-an-object"),
             True,
             id="malformed-error",
+        ),
+        pytest.param(http_error(b"<html>500</html>", status=500), True, id="non-200-non-json"),
+        pytest.param(
+            http_error(rpc_payload("aria2.forceRemove", result=GID), status=500),
+            True,
+            id="non-200-result-body",
+        ),
+        pytest.param(
+            http_error(rpc_payload("aria2.tellStatus", error=NOT_FOUND)),
+            True,
+            id="non-200-id-mismatch",
         ),
     ],
 )

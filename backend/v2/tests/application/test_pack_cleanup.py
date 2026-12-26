@@ -39,7 +39,13 @@ from .test_pack_admission import (
     seed_pack_file,
     setup_pack_world,
 )
-from .test_pack_dispatcher import corrupt_quota, create_pack, get_job, make_dispatcher
+from .test_pack_dispatcher import (
+    _packing_job,
+    corrupt_quota,
+    create_pack,
+    get_job,
+    make_dispatcher,
+)
 
 OWNER_LEASE = ("content-deletion", 300_000)
 
@@ -472,35 +478,49 @@ async def test_cancel_rebuilds_a_missing_quota_account(tmp_path: Path, entry: st
     assert control.allows_resume(pack_id) is True
 
 
-async def test_cancel_rolls_back_when_mark_cancelled_does_not_land(tmp_path: Path) -> None:
-    """B10：终态 UPDATE 未命中时预留释放随事务回滚，控制记录保留待重试，不发帧。"""
+@pytest.mark.parametrize("entry", ["cancel", "failure"])
+async def test_settlement_rolls_back_when_the_terminal_update_does_not_land(
+    tmp_path: Path, entry: str
+) -> None:
+    """B10：终态 UPDATE 未命中时预留释放随事务回滚，任务保持原状态，不发帧；取消与失败结算同口径。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
     store = DownloadContentStore(root)
-    pack_id = await create_pack(database, clock, store, user_id, [first])
+    if entry == "failure":
+        pack_id = await _packing_job(database, clock, store, user_id, first)
+    else:
+        pack_id = await create_pack(database, clock, store, user_id, [first])
     frozen = await get_job(database, pack_id)
     async with SQLiteUnitOfWork(database) as uow:
         await uow.connection.execute(
             text(
-                "CREATE TRIGGER test_ignore_cancel BEFORE UPDATE OF status ON pack_jobs "
-                "WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(IGNORE); END"
+                "CREATE TRIGGER test_ignore_terminal BEFORE UPDATE OF status ON pack_jobs "
+                "WHEN NEW.status IN ('cancelled', 'failed') BEGIN SELECT RAISE(IGNORE); END"
             )
         )
     control = PackWriterControl(stop_timeout_seconds=1.0)
     events = RecordingEvents()
 
     with pytest.raises(DomainError) as caught:
-        await make_control(database, clock, store, control, events=events).cancel(user_id, pack_id)
+        if entry == "failure":
+            await make_dispatcher(
+                database, clock, store, control=control, events=events
+            )._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+        else:
+            await make_control(database, clock, store, control, events=events).cancel(
+                user_id, pack_id
+            )
 
     assert caught.value.code is ErrorCode.INVALID_STATE
     job = await get_job(database, pack_id)
-    assert job.status is PackStatus.PENDING and job.reserved_bytes == frozen.reserved_bytes
+    assert job.status is frozen.status and job.reserved_bytes == frozen.reserved_bytes
     async with SQLiteUnitOfWork(database) as uow:
         quota = await QuotaRepository(uow.connection).get(user_id)
     assert quota.reserved_bytes == frozen.reserved_bytes, "预留释放必须随终态一起回滚"
-    assert control.allows_resume(pack_id) is False, "取消请求保留待重试"
     assert events.frames == []
+    if entry == "cancel":
+        assert control.allows_resume(pack_id) is False, "取消请求保留待重试"
 
 
 async def test_stale_cancel_takeover_does_not_touch_a_reused_pack_id(tmp_path: Path) -> None:
