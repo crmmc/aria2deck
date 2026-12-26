@@ -631,8 +631,8 @@ export function FilesPage() {
       clearRootSelection();
       setPackOutputName("");
       setPackDeleteSource(false);
-      // 只有最新一次创建请求驱动入口按钮：迟到的旧响应与卸载后的响应不覆盖任务身份。
-      if (mounted && requestId === packCreateRequestIdRef.current) setCreatedPack(created);
+      // 只有最新一次创建请求驱动入口按钮，迟到的旧响应不覆盖任务身份；卸载后由入口按钮的 mountedRef 拦截读取。
+      if (requestId === packCreateRequestIdRef.current) setCreatedPack(created);
     } catch (err) {
       showToast(`创建打包任务失败: ${(err as Error).message}`, "error");
     } finally {
