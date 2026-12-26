@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -11,6 +11,11 @@ from ....domain.accounts import AccountStatus, ApiToken, Session, User, validate
 from ....domain.errors import DomainError, ErrorCode
 from ....domain.quota import Quota
 from ..schema import api_tokens, quota_accounts, sessions, users
+
+
+def _expired(now_ms: int) -> ColumnElement[bool]:
+    # worker 的只读预判与写事务内的删除共用这一份谓词。
+    return sessions.c.expires_at_ms <= now_ms
 
 
 class AccountRepository:
@@ -80,12 +85,6 @@ class AccountRepository:
 
     async def count_users(self) -> int:
         return int((await self.connection.execute(select(func.count(users.c.id)))).scalar_one())
-
-    async def count_admins(self) -> int:
-        result = await self.connection.execute(
-            select(func.count(users.c.id)).where(users.c.is_admin.is_(True))
-        )
-        return int(result.scalar_one())
 
     async def count_active_admins(self) -> int:
         result = await self.connection.execute(
@@ -209,9 +208,13 @@ class AccountRepository:
             .values(revoked_at_ms=now_ms)
         )
 
-    async def list_pending_users(self) -> list[int]:
+    async def list_pending_users(self, *, after_id: int, limit: int) -> list[int]:
         result = await self.connection.execute(
-            select(users.c.id).where(users.c.pending_delete.is_(True)).order_by(users.c.id).limit(16)
+            select(users.c.id)
+            .where(users.c.pending_delete.is_(True))
+            .where(users.c.id > after_id)
+            .order_by(users.c.id)
+            .limit(limit)
         )
         return [int(value) for value in result.scalars().all()]
 
@@ -284,6 +287,16 @@ class AccountRepository:
             .where(sessions.c.revoked_at_ms.is_(None))
             .values(revoked_at_ms=now_ms)
         )
+
+    async def count_expired_sessions(self, now_ms: int) -> int:
+        result = await self.connection.execute(
+            select(func.count()).select_from(sessions).where(_expired(now_ms))
+        )
+        return int(result.scalar_one())
+
+    async def delete_expired_sessions(self, now_ms: int) -> int:
+        result = await self.connection.execute(delete(sessions).where(_expired(now_ms)))
+        return result.rowcount
 
 
     @staticmethod

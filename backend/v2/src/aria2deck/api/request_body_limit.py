@@ -6,6 +6,8 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .errors import http_error_content
+
 # 为 14M 字符级 base64 种子字段的 JSON 外壳留出余量。
 MAX_HTTP_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 REQUEST_BODY_TOO_LARGE_MESSAGE = "请求体过大，最大支持 16 MiB"
@@ -13,7 +15,8 @@ REQUEST_BODY_TOO_LARGE_MESSAGE = "请求体过大，最大支持 16 MiB"
 
 class _RequestBodyTooLarge(HTTPException):
     """必须继承 HTTPException：FastAPI 会把 body 读取期的普通异常转成 400，
-    只有 HTTPException 子类会被原样上抛，中间件才能改写成 413。"""
+    只有 HTTPException 子类会被原样上抛，由应用级 HTTPException 处理器按
+    http_error_content(413) 产出与预检路径相同的错误体。"""
 
     def __init__(self) -> None:
         super().__init__(status_code=413, detail=REQUEST_BODY_TOO_LARGE_MESSAGE)
@@ -21,10 +24,7 @@ class _RequestBodyTooLarge(HTTPException):
 
 def _reject_response() -> JSONResponse:
     return JSONResponse(
-        status_code=413,
-        content={
-            "error": {"code": "task_too_large", "message": REQUEST_BODY_TOO_LARGE_MESSAGE}
-        },
+        status_code=413, content=http_error_content(413, REQUEST_BODY_TOO_LARGE_MESSAGE)
     )
 
 
@@ -56,7 +56,6 @@ class RequestBodyLimitMiddleware:
                 pass
 
         received_bytes = 0
-        response_started = False
 
         async def limited_receive() -> Message:
             nonlocal received_bytes
@@ -67,20 +66,4 @@ class RequestBodyLimitMiddleware:
                     raise _RequestBodyTooLarge
             return message
 
-        async def tracked_send(message: Message) -> None:
-            nonlocal response_started
-            if message["type"] == "http.response.start":
-                response_started = True
-            await send(message)
-
-        try:
-            await self.app(scope, limited_receive, tracked_send)
-        except _RequestBodyTooLarge:
-            # 覆盖豁免：response_started=True 的分支不可稳定触发——现有端点都在读完
-            # 请求体之后才开始写响应，超限异常必然先于 response.start 抛出；
-            # 本分支只防御未来边流式读体边写响应的端点（此时已无法补发 413）。
-            # 相邻可观测边界（未开始响应即超限 → 413）由
-            # tests/api/test_request_body_limit.py 的分块传输用例锁定。
-            if response_started:
-                raise
-            await _reject_response()(scope, receive, send)
+        await self.app(scope, limited_receive, send)

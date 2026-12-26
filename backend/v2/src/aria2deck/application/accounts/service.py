@@ -44,6 +44,7 @@ from .models import CleanupReport, LoginResult, Principal, RpcAccess, UserView
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 2.0
+PENDING_USERS_PAGE_SIZE = 16
 
 # 与 hash_password 同格式的固定假哈希：verify_password 对它会跑满 120000 次后返回 False。
 _DUMMY_PASSWORD_HASH = "pbkdf2_sha256" + "$120000$" + "0" * 32 + "$" + "0" * 64
@@ -375,7 +376,7 @@ class AccountService:
                 actor_role=principal.user.role,
                 current_is_admin=user.is_admin,
                 new_is_admin=new_is_admin,
-                admin_count=await repository.count_admins(),
+                admin_count=await repository.count_active_admins(),
             )
             quota = await repository.get_quota(user.id)
             new_quota_bytes = int(cast(int, changes.get("quota_bytes", user.quota_bytes)))
@@ -503,7 +504,7 @@ class AccountService:
                 target_id=user.id,
                 actor_role=principal.user.role,
                 target_is_admin=user.is_admin,
-                admin_count=await repository.count_admins(),
+                admin_count=await repository.count_active_admins(),
             )
             await repository.mark_pending_delete(user_id=user.id, now_ms=self.clock_ms())
         self._publish_revocation(
@@ -593,34 +594,55 @@ class AccountService:
             self.revocation_bus.publish(revocation)
 
     async def cleanup_pending_users(self) -> CleanupReport:
-        async with self.read_factory() as read:
-            pending = await self.repository_factory(read).list_pending_users()
         deleted = 0
         busy = 0
         failed = 0
-        for user_id in pending:
-            try:
-                for cleanup in self.cleanup_ports:
-                    await cleanup.cleanup_user(user_id)
-                async with self.uow_factory() as uow:
-                    if await self.repository_factory(uow).hard_delete_user(user_id):
-                        deleted += 1
-            except DomainError as error:
-                if error.code is ErrorCode.CONTENT_BUSY:
-                    busy += 1
-                else:
+        after_id = 0
+        # 键集分页：失败或已被别处删除的用户也推进游标，空页结束本轮，下一轮从 0 重试。
+        while page := await self._pending_users_page(after_id):
+            for user_id in page:
+                try:
+                    for cleanup in self.cleanup_ports:
+                        await cleanup.cleanup_user(user_id)
+                    async with self.uow_factory() as uow:
+                        if await self.repository_factory(uow).hard_delete_user(user_id):
+                            deleted += 1
+                except DomainError as error:
+                    if error.code is ErrorCode.CONTENT_BUSY:
+                        busy += 1
+                    else:
+                        failed += 1
+                        logger.warning(
+                            "用户清理未完成 user_id=%s error_code=%s", user_id, error.code
+                        )
+                except Exception as error:  # noqa: BLE001  # 单个用户失败不能阻断其他清理
                     failed += 1
-                    logger.warning("用户清理未完成 user_id=%s error_code=%s", user_id, error.code)
-            except Exception as error:  # noqa: BLE001  # 单个用户失败不能阻断其他清理
-                failed += 1
-                logger.warning(
-                    "用户清理异常 user_id=%s error_type=%s", user_id, type(error).__name__
-                )
+                    logger.warning(
+                        "用户清理异常 user_id=%s error_type=%s", user_id, type(error).__name__
+                    )
+            after_id = page[-1]
         return CleanupReport(deleted, busy, failed)
+
+    async def _pending_users_page(self, after_id: int) -> list[int]:
+        # 只读会话在处理本页之前归还，不与写事务嵌套。
+        async with self.read_factory() as read:
+            return await self.repository_factory(read).list_pending_users(
+                after_id=after_id, limit=PENDING_USERS_PAGE_SIZE
+            )
+
+    async def cleanup_expired_sessions(self) -> None:
+        now_ms = self.clock_ms()
+        # 只读预判：没有过期会话就不开写事务。
+        async with self.read_factory() as read:
+            if not await self.repository_factory(read).count_expired_sessions(now_ms):
+                return
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).delete_expired_sessions(now_ms)
 
     async def run_deletion_worker(self) -> None:
         while True:
             await self.cleanup_pending_users()
+            await self.cleanup_expired_sessions()
             await self.sleep(self.poll_interval_seconds)
 
     @staticmethod

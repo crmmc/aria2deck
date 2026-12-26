@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -75,3 +76,20 @@ def test_missing_frontend_build_is_explicit(tmp_path: Path) -> None:
 
     assert response.status_code == 503
     assert response.json() == {"error": {"code": "http_error", "message": "前端页面尚未构建"}}
+
+
+@pytest.mark.parametrize("path", ["/%00", "/assets/%00"])
+def test_null_byte_path_is_an_explicit_404(
+    tmp_path: Path, path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """含 NUL 的路径在静态文件查找处抛 ValueError：转成 404 JSON，不回退 SPA，不进未处理异常日志。"""
+    (tmp_path / "index.html").write_text("<main>V2 home</main>", encoding="utf-8")
+    (tmp_path / "assets").mkdir()
+    client = TestClient(create_app(static_dir=tmp_path))
+
+    with caplog.at_level(logging.ERROR, logger="aria2deck.api.errors"):
+        response = client.get(path)
+
+    assert response.status_code == 404
+    assert response.json() == {"error": {"code": "not_found", "message": "接口不存在"}}
+    assert "未处理请求异常" not in caplog.text

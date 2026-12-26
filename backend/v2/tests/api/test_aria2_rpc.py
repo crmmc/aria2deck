@@ -1399,10 +1399,49 @@ def test_addtorrent_valid_select_file_preserves_selection(
     assert tasks["items"][0]["total_bytes"] == 7
 
 
-def test_get_405_has_allow_header(client: TestClient) -> None:
-    response = client.get("/aria2/jsonrpc")
+@pytest.mark.parametrize(
+    ("cors", "origin", "expected_headers"),
+    [
+        pytest.param(
+            SimpleCors(allow_all=False, allowed_origins=frozenset({"https://ariang.example"})),
+            "https://ariang.example",
+            {
+                "access-control-allow-origin": "https://ariang.example",
+                "access-control-allow-credentials": "true",
+                "vary": "Origin",
+            },
+            id="whitelist",
+        ),
+        pytest.param(
+            SimpleCors(allow_all=True, allowed_origins=frozenset()),
+            "https://anywhere.example",
+            {"access-control-allow-origin": "*"},
+            id="allow-all",
+        ),
+        pytest.param(
+            SimpleCors(allow_all=False, allowed_origins=frozenset({"https://ariang.example"})),
+            "https://evil.example",
+            {},
+            id="foreign-origin",
+        ),
+    ],
+)
+def test_get_405_carries_the_same_cors_headers_as_other_responses(
+    client: TestClient, app: FastAPI, cors: SimpleCors, origin: str, expected_headers: dict[str, str]
+) -> None:
+    """白名单浏览器要能读到 405：Allow 保留，CORS 头与 OPTIONS/JSON 响应一致，非白名单仍不放行。"""
+    app.state.rpc_cors = cors
+
+    response = client.get("/aria2/jsonrpc", headers={"Origin": origin})
+
     assert response.status_code == 405
     assert response.headers.get("allow") == "POST, OPTIONS"
+    for name, value in expected_headers.items():
+        assert response.headers.get(name) == value
+    if "access-control-allow-origin" not in expected_headers:
+        assert "access-control-allow-origin" not in response.headers
+    if expected_headers.get("access-control-allow-origin") == "*":
+        assert "access-control-allow-credentials" not in response.headers
 
 
 def test_rpc_isolation_from_other_users(rpc_client: TestClient, settings) -> None:

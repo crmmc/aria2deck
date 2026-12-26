@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from aria2deck.application.accounts.models import CleanupReport, Principal
 from aria2deck.application.accounts.service import AccountService
 from aria2deck.application.downloads.cleanup import DownloadControlPort, DownloadUserCleanup
+from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
 from aria2deck.application.packs.cleanup import PackControlPort, PackUserCleanup
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
@@ -21,6 +22,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.packs import PackSourceSnapshot, PackStatus
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.archive_writer import ArchiveWriter
+from aria2deck.infrastructure.aria2 import Aria2DownloadControl
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.pack_writer import PackWriterControl
@@ -35,11 +37,19 @@ from aria2deck.infrastructure.sqlite.schema import (
     content_objects,
     download_attempts,
     pack_jobs,
+    sessions,
     task_subscriptions,
     user_files,
     users,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.download_fakes import FakeSubmissionBackend, FakeTrackers
+from tests.infrastructure.test_external_cleanup import (
+    NOT_FOUND,
+    UNAUTHORIZED,
+    install_replies,
+    rpc_payload,
+)
 
 from .test_library_services import FakeClock
 from .test_pack_admission import make_admission, seed_pack_file
@@ -457,6 +467,59 @@ async def test_deletion_worker_lets_failure_reach_supervisor(tmp_path: Path) -> 
         await service.run_deletion_worker()
 
 
+async def _seed_sessions(service: AccountService, user_id: int, *, now_ms: int) -> None:
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        for session_id, expires_at_ms in (("fresh", now_ms + 60_000), ("expired", now_ms - 1)):
+            await repository.create_session(
+                session_id=session_id,
+                user_id=user_id,
+                credential_generation=1,
+                now_ms=now_ms - 60_000,
+                expires_at_ms=expires_at_ms,
+            )
+
+
+async def test_deletion_worker_removes_expired_sessions_every_round(tmp_path: Path) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    await _seed_sessions(service, admin.user.id, now_ms=service.clock_ms())
+    rounds = 0
+
+    async def stop_after_second_round(_delay: float) -> None:
+        nonlocal rounds
+        rounds += 1
+        if rounds == 2:
+            raise RuntimeError("stop test worker")
+
+    service.sleep = stop_after_second_round
+    with pytest.raises(RuntimeError, match="stop test worker"):
+        await service.run_deletion_worker()
+
+    async with service.uow_factory() as uow:
+        remaining = (await uow.connection.execute(select(sessions.c.id))).scalars().all()
+    assert remaining == ["fresh"], "首轮删掉过期会话，次轮无待办且未过期会话不受影响"
+
+
+@pytest.mark.parametrize("failing", ["count_expired_sessions", "delete_expired_sessions"])
+async def test_expired_session_cleanup_failure_reaches_supervisor_and_keeps_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    result = await service.login(username="admin", password_hash=PASSWORD)
+    await _seed_sessions(service, admin.user.id, now_ms=service.clock_ms())
+
+    async def fail(self: AccountRepository, now_ms: int) -> int:
+        raise RuntimeError("模拟过期会话清理失败")
+
+    monkeypatch.setattr(AccountRepository, failing, fail)
+    with pytest.raises(RuntimeError, match="模拟过期会话清理失败"):
+        await service.run_deletion_worker()
+    principal = await service.authenticate_session(result.session_id)
+    assert principal.user.id == admin.user.id
+
+
 async def test_service_guards_invalid_pagination_and_missing_session_id(tmp_path: Path) -> None:
     _app, service = await make_service(tmp_path)
     admin = await create_admin(service)
@@ -572,6 +635,361 @@ async def test_download_stop_failure_keeps_pending_state_until_retry(tmp_path: P
     assert retried == CleanupReport(deleted=1, busy=0, failed=0)
     assert settled == CleanupReport(deleted=0, busy=0, failed=0)
     assert control.gids == ["0123456789abcdef", "0123456789abcdef"]
+
+
+async def _use_real_aria2_control(
+    service: AccountService, monkeypatch: pytest.MonkeyPatch, replies: list[bytes]
+) -> list[dict[str, object]]:
+    download_cleanup = service.cleanup_ports[0]
+    assert isinstance(download_cleanup, DownloadUserCleanup)
+    download_cleanup.control = Aria2DownloadControl(settings=SystemSettings)
+    return install_replies(monkeypatch, replies)
+
+
+async def _seed_active_attempt(service: AccountService, user_id: int, gid: str) -> None:
+    async with service.uow_factory() as uow:
+        downloads = DownloadRepository(uow.connection)
+        source = await downloads.create_source(
+            kind="http",
+            resource_key=f"http:{gid}",
+            payload_json="{}",
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name="task",
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt = await downloads.create_attempt(
+            source_id=source,
+            resource_key=f"http:{gid}",
+            gid=gid,
+            status=AttemptStatus.ACTIVE,
+            total_length=50,
+            physical_reserved_bytes=50,
+            now_ms=1,
+        )
+        await downloads.create_subscription(
+            attempt_id=attempt,
+            user_id=user_id,
+            reserved_bytes=10,
+            display_name="task",
+            display_uri=None,
+            now_ms=1,
+        )
+
+
+GID = "0123456789abcdef"
+
+
+async def test_account_cleanup_finishes_the_round_when_aria2_reports_the_gid_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """aria2 明确 not found 的下载不再拖住账户删除：当轮完成，且不发起额外回查。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    await _seed_active_attempt(service, user.user.id, GID)
+    await service.delete_user(admin, user_id=user.user.id)
+    calls = await _use_real_aria2_control(
+        service, monkeypatch, [rpc_payload("aria2.forceRemove", error=NOT_FOUND)]
+    )
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=1, busy=0, failed=0)
+    assert [call["method"] for call in calls] == ["aria2.forceRemove"]
+    async with service.uow_factory() as uow:
+        with pytest.raises(DomainError) as caught:
+            await service.repository_factory(uow).get_user(user.user.id)
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_account_cleanup_keeps_the_user_pending_when_aria2_rejects_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无权限不是 not found：账户保持待删除，下一轮重试成功。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    await _seed_active_attempt(service, user.user.id, GID)
+    await service.delete_user(admin, user_id=user.user.id)
+    calls = await _use_real_aria2_control(
+        service,
+        monkeypatch,
+        [
+            rpc_payload("aria2.forceRemove", error=UNAUTHORIZED),
+            rpc_payload("aria2.tellStatus", error=UNAUTHORIZED),
+            rpc_payload("aria2.forceRemove", result=GID),
+        ],
+    )
+
+    failed = await service.cleanup_pending_users()
+
+    assert failed == CleanupReport(deleted=0, busy=0, failed=1)
+    async with service.uow_factory() as uow:
+        assert (await service.repository_factory(uow).get_user(user.user.id)).pending_delete
+    assert [call["method"] for call in calls] == ["aria2.forceRemove", "aria2.tellStatus"]
+
+    retried = await service.cleanup_pending_users()
+
+    assert retried == CleanupReport(deleted=1, busy=0, failed=0)
+    assert [call["method"] for call in calls] == [
+        "aria2.forceRemove",
+        "aria2.tellStatus",
+        "aria2.forceRemove",
+    ]
+
+
+async def _seed_submitted_attempt(
+    service: AccountService, *, gid: str, subscriber_ids: list[int]
+) -> tuple[int, list[int]]:
+    """已提交到 aria2 的活跃 attempt，由给定用户共同订阅；返回 attempt id 与各自的订阅行 id。"""
+    async with service.uow_factory() as uow:
+        downloads = DownloadRepository(uow.connection)
+        source = await downloads.create_source(
+            kind="http",
+            resource_key=f"http:{gid}",
+            payload_json="{}",
+            options_json="{}",
+            selected_file_indexes_json=None,
+            display_name="task",
+            display_uri=None,
+            now_ms=1,
+        )
+        attempt = await downloads.create_attempt(
+            source_id=source,
+            resource_key=f"http:{gid}",
+            gid=gid,
+            status=AttemptStatus.ACTIVE,
+            total_length=50,
+            physical_reserved_bytes=50,
+            now_ms=1,
+        )
+        await downloads.mark_submitted(attempt)
+        subscriptions = [
+            await downloads.create_subscription(
+                attempt_id=attempt,
+                user_id=user_id,
+                reserved_bytes=10,
+                display_name="task",
+                display_uri=None,
+                now_ms=1,
+            )
+            for user_id in subscriber_ids
+        ]
+    return attempt, subscriptions
+
+
+async def _attempt_state(service: AccountService, attempt_id: int) -> tuple[str, str]:
+    async with service.uow_factory() as uow:
+        return (
+            await uow.connection.execute(
+                select(
+                    download_attempts.c.status, download_attempts.c.submission_state
+                ).where(download_attempts.c.id == attempt_id)
+            )
+        ).one()
+
+
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [("planned", "planned"), ("submitted", "uncertain"), ("uncertain", "uncertain")],
+)
+async def test_cleanup_user_marks_a_stopped_attempt_uncertain_like_cancel_does(
+    tmp_path: Path, initial: str, expected: str
+) -> None:
+    """与 cancel_subscription 同一状态机：提交过的停止交给恢复器确认，planned 从未到达 aria2 不写。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    attempt, _subscriptions = await _seed_submitted_attempt(
+        service, gid="aaaaaaaaaaaaaaaa", subscriber_ids=[user.user.id]
+    )
+    async with service.uow_factory() as uow:
+        await uow.connection.execute(
+            text("UPDATE download_attempts SET submission_state = :state WHERE id = :id"),
+            {"state": initial, "id": attempt},
+        )
+        await DownloadRepository(uow.connection).cleanup_user(user_id=user.user.id, now_ms=2)
+
+    assert await _attempt_state(service, attempt) == (AttemptStatus.CANCELLED, expected)
+
+
+class CancelSharedTaskDuringStop(RecordingDownloadControl):
+    """A 的清理停在独占任务的 RPC 时，B 取消共享任务：A 的订阅仍在，B 不会停 aria2。"""
+
+    service: AccountService
+    other_user_id: int
+    other_task_id: int
+
+    async def stop(self, *, gid: str) -> None:
+        await super().stop(gid=gid)
+        async with self.service.uow_factory() as uow:
+            await DownloadRepository(uow.connection).cancel_subscription(
+                user_id=self.other_user_id, task_id=self.other_task_id, now_ms=3
+            )
+
+
+async def test_account_cleanup_interleaved_with_another_subscriber_cancel_still_stops_the_gid(
+    tmp_path: Path,
+) -> None:
+    """两个清理事务之间共享 attempt 被另一订阅者取消：必须留下 uncertain，由恢复器停止并确认。"""
+    control = CancelSharedTaskDuringStop()
+    _app, service = await make_service(tmp_path, download_control=control)
+    admin = await create_admin(service)
+    owner = await service.create_user(
+        admin,
+        username="owner",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    other = await service.create_user(
+        admin,
+        username="other",
+        password_hash=THIRD_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=1000,
+    )
+    exclusive_gid = "bbbbbbbbbbbbbbbb"
+    shared_gid = "cccccccccccccccc"
+    await _seed_submitted_attempt(service, gid=exclusive_gid, subscriber_ids=[owner.user.id])
+    shared_attempt, subscriptions = await _seed_submitted_attempt(
+        service, gid=shared_gid, subscriber_ids=[owner.user.id, other.user.id]
+    )
+    control.service = service
+    control.other_user_id = other.user.id
+    control.other_task_id = subscriptions[1]
+    await service.delete_user(admin, user_id=owner.user.id)
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=1, busy=0, failed=0)
+    assert control.gids == [exclusive_gid], "共享任务在第一个事务时不需要停，交错后交给恢复器"
+    assert await _attempt_state(service, shared_attempt) == (AttemptStatus.CANCELLED, "uncertain")
+
+    backend = FakeSubmissionBackend()
+    recovery = DownloadRecoveryService(
+        uow_factory=service.uow_factory,
+        read_factory=service.read_factory,
+        repository_factory=lambda uow: DownloadRepository(uow.connection),
+        backend=backend,
+        trackers=FakeTrackers(),
+        clock_ms=service.clock_ms,
+    )
+
+    assert await recovery.recover_pending() == RecoveryReport(
+        recovered=0, uncertain=0, stopped=2, failed=0
+    )
+    # 账户清理停止过的独占任务与交错后被取消的共享任务都经恢复器确认，顺序按 attempt id。
+    assert backend.stop_calls == [exclusive_gid, shared_gid]
+    assert await _attempt_state(service, shared_attempt) == (AttemptStatus.CANCELLED, "submitted")
+
+
+async def _seed_pending_users(service: AccountService, count: int) -> list[int]:
+    """直接用仓储造 count 个待删除用户（跳过 PBKDF2），按 id 升序返回。"""
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        ids = []
+        for index in range(count):
+            user_id = await repository.create_user(
+                username=f"pending-{index}",
+                password_hash=OTHER_PASSWORD,
+                is_admin=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await repository.mark_pending_delete(user_id=user_id, now_ms=2)
+            ids.append(user_id)
+    return ids
+
+
+async def _remaining_users(service: AccountService, ids: list[int]) -> list[int]:
+    async with service.uow_factory() as uow:
+        rows = await uow.connection.execute(
+            select(users.c.id).where(users.c.id.in_(ids)).order_by(users.c.id)
+        )
+    return [int(value) for value in rows.scalars().all()]
+
+
+async def test_cleanup_pages_past_users_that_keep_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """前 16 个持续失败时第 17 个仍被处理；下一轮从 0 重新开始再次尝试失败的用户。"""
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    ids = await _seed_pending_users(service, 17)
+    stuck = set(ids[:16])
+    original = AccountRepository.hard_delete_user
+
+    async def fail_the_first_sixteen(self: AccountRepository, user_id: int) -> bool:
+        if user_id in stuck:
+            raise RuntimeError("模拟持续失败")
+        return await original(self, user_id)
+
+    monkeypatch.setattr(AccountRepository, "hard_delete_user", fail_the_first_sixteen)
+
+    first = await service.cleanup_pending_users()
+
+    assert first == CleanupReport(deleted=1, busy=0, failed=16)
+    assert await _remaining_users(service, ids) == ids[:16]
+
+    second = await service.cleanup_pending_users()
+
+    assert second == CleanupReport(deleted=0, busy=0, failed=16)
+
+
+async def test_cleanup_advances_the_cursor_when_a_user_is_deleted_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """分页间用户被他人硬删除：hard_delete_user 返回 False，游标照常推进到下一页。"""
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    ids = await _seed_pending_users(service, 17)
+    taken_elsewhere: list[int] = []
+    download_cleanup = service.cleanup_ports[0]
+    original_cleanup = download_cleanup.cleanup_user
+
+    async def delete_the_next_one_elsewhere(user_id: int) -> None:
+        # 页面已读出、尚未处理到 ids[1] 时，别处硬删除它；此处不在账户清理的写事务内。
+        if not taken_elsewhere:
+            async with service.uow_factory() as uow:
+                await uow.connection.execute(
+                    text("DELETE FROM users WHERE id = :id"), {"id": ids[1]}
+                )
+            taken_elsewhere.append(ids[1])
+        await original_cleanup(user_id)
+
+    monkeypatch.setattr(download_cleanup, "cleanup_user", delete_the_next_one_elsewhere)
+
+    report = await service.cleanup_pending_users()
+
+    assert report == CleanupReport(deleted=16, busy=0, failed=0)
+    assert taken_elsewhere == [ids[1]]
+    assert await _remaining_users(service, ids) == []
 
 
 async def test_pack_stop_failure_keeps_pending_state_until_retry(tmp_path: Path) -> None:
