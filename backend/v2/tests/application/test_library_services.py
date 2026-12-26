@@ -1096,3 +1096,114 @@ async def test_content_key_is_released_after_finalize(tmp_path: Path) -> None:
         record = await repository.get_object(recreated)
     assert new_file > 0
     assert record.content_key == f"file:{_digest(1)}"
+
+
+# ---------- B5：后台删除只处理旧代际，新代际与新引用保持可用 ----------
+
+
+async def _seed_generation_pair(
+    database: SQLiteDatabase, root: Path, *, user_id: int, tombstone: bool
+) -> tuple[int, int, str]:
+    """同摘要两行：旧代际（已认领删除）+ 新 ACTIVE 及其用户引用，返回 (旧 id, 新 id, 新用户文件 id)。"""
+    digest = _digest(9)
+    legacy = f"objects/file-{digest}"
+    generation = f"{legacy}-a7"
+    _write_store_file(root, legacy, b"abc")
+    _write_store_file(root, generation, b"abc")
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = ContentRepository(uow.connection)
+        retired_id = await repository.create_object(
+            kind="file", digest=digest, size=3, storage_path=legacy, now_ms=1
+        )
+        assert await repository.claim_orphan_delete(
+            retired_id, now_ms=1, lease_owner=DELETE_LEASE_OWNER, lease_ttl_ms=DELETE_LEASE_TTL_MS
+        )
+        if tombstone:
+            assert await repository.write_tombstone(
+                retired_id, owner=DELETE_LEASE_OWNER, now_ms=2
+            )
+        fresh_id = await repository.create_object(
+            kind="file", digest=digest, size=3, storage_path=generation, now_ms=3
+        )
+        fresh_file = await repository.add_user_file(
+            user_id=user_id, content_id=fresh_id, display_name="fresh.bin", now_ms=3
+        )
+    return retired_id, fresh_id, fresh_file
+
+
+def _make_deletion_worker(database: SQLiteDatabase, clock: FakeClock, store: FakeStore) -> ContentDeletionWorker:
+    return ContentDeletionWorker(
+        uow_factory=lambda: SQLiteUnitOfWork(database),
+        read_factory=lambda: SQLiteReadSession(database),
+        repository_factory=lambda uow: ContentRepository(uow.connection),
+        content_store=store,
+        clock_ms=clock,
+        owner=DELETE_LEASE_OWNER,
+        lease_ttl_ms=DELETE_LEASE_TTL_MS,
+    )
+
+
+async def test_deletion_worker_removes_only_the_retired_generation(tmp_path: Path) -> None:
+    """物理删除连续失败按退避重试、行保持 tombstoned；成功后只删旧路径，新引用仍可下载。"""
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    root = tmp_path / "downloads"
+    retired_id, fresh_id, fresh_file = await _seed_generation_pair(
+        database, root, user_id=user_id, tombstone=True
+    )
+    store = FakeStore(root)
+    store.fail_deletes = True
+    worker = _make_deletion_worker(database, clock, store)
+
+    for failures in (1, 2):
+        await worker.step_once()
+        assert worker.failure_counts[retired_id] == failures
+        assert store.deleted == [f"objects/file-{_digest(9)}"] * failures, "只尝试旧代际路径"
+        async with SQLiteUnitOfWork(database) as uow:
+            record = await ContentRepository(uow.connection).get_object(retired_id)
+            assert record.deletion_state is ContentDeletionState.TOMBSTONED
+        assert (root / f"objects/file-{_digest(9)}-a7").read_bytes() == b"abc", "新代际不受影响"
+        clock.advance((1 if failures == 1 else 5) * 1000)  # 1 秒、5 秒退避后才允许再试
+
+    store.fail_deletes = False
+    await worker.step_once()
+
+    assert not (root / f"objects/file-{_digest(9)}").exists()
+    assert (root / f"objects/file-{_digest(9)}-a7").read_bytes() == b"abc"
+    async with SQLiteUnitOfWork(database) as uow:
+        with pytest.raises(DomainError) as caught:
+            await ContentRepository(uow.connection).get_object(retired_id)
+        assert caught.value.code is ErrorCode.NOT_FOUND, "物理删除成功后才 finalize"
+        assert (
+            await ContentRepository(uow.connection).get_object(fresh_id)
+        ).deletion_state is ContentDeletionState.ACTIVE
+    _, _, download = _make_services(database, clock, store)
+    target = await download.open_download(user_id=user_id, file_id=fresh_file)
+    assert target.storage_path == f"objects/file-{_digest(9)}-a7"
+    assert (root / target.storage_path).read_bytes() == b"abc"
+
+
+async def test_deletion_worker_finalizes_when_the_retired_path_is_already_gone(
+    tmp_path: Path,
+) -> None:
+    """旧路径已不存在视为该次删除已满足：直接 finalize，不重复报错，也不动新代际。"""
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    root = tmp_path / "downloads"
+    retired_id, fresh_id, _ = await _seed_generation_pair(
+        database, root, user_id=user_id, tombstone=True
+    )
+    store = FakeStore(root)
+    (root / f"objects/file-{_digest(9)}").unlink()  # 崩溃在物理删除之后、finalize 之前
+    worker = _make_deletion_worker(database, clock, store)
+
+    await worker.step_once()
+
+    assert worker.failure_counts == {}
+    async with SQLiteUnitOfWork(database) as uow:
+        with pytest.raises(DomainError):
+            await ContentRepository(uow.connection).get_object(retired_id)
+        assert (
+            await ContentRepository(uow.connection).get_object(fresh_id)
+        ).deletion_state is ContentDeletionState.ACTIVE
+    assert (root / f"objects/file-{_digest(9)}-a7").read_bytes() == b"abc"

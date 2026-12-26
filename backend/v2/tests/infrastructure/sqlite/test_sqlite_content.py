@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import text
 
-from aria2deck.domain.content import ContentKind
+from aria2deck.domain.content import ContentDeletionState, ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
@@ -16,6 +16,62 @@ from .test_accounts_quota import HASH, create_user
 async def object_id(database: SQLiteDatabase, digest: str = HASH) -> int:
     async with SQLiteUnitOfWork(database) as uow:
         return await ContentRepository(uow.connection).create_object(kind="file", digest=digest, size=10, storage_path="objects/" + digest[:4], now_ms=1)
+
+
+async def test_retired_object_allows_a_new_active_object_with_the_same_key(
+    database: SQLiteDatabase,
+) -> None:
+    """标记删除的旧代际立即退出去重：同键新对象可以立即创建，两行并存且路径不同。"""
+    retired_id = await object_id(database)
+    key = "file:" + HASH
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        assert await repo.claim_orphan_delete(
+            retired_id, now_ms=1, lease_owner="content-deletion", lease_ttl_ms=1000
+        )
+        assert await repo.find_object_by_key(key) is None, "非 ACTIVE 行不再参与去重"
+        assert await repo.has_retired_object(key)
+
+        fresh_id = await repo.create_object(
+            kind="file", digest=HASH, size=10, storage_path=f"objects/file-{HASH}-a2", now_ms=2
+        )
+
+        assert fresh_id != retired_id
+        active = await repo.find_object_by_key(key)
+        assert active is not None and active.id == fresh_id
+        assert active.storage_path == f"objects/file-{HASH}-a2"
+        retired = await repo.get_object(retired_id)
+        assert retired.deletion_state is ContentDeletionState.PENDING_DELETE
+        assert retired.storage_path == "objects/" + HASH[:4]
+        # 部分唯一索引只放行「一个 ACTIVE + 若干非 ACTIVE」：第二个 ACTIVE 同键仍拒绝。
+        with pytest.raises(DomainError) as caught:
+            await repo.create_object(
+                kind="file", digest=HASH, size=10, storage_path=f"objects/file-{HASH}-a3", now_ms=3
+            )
+        assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+        # 路径全表唯一不因代际而放松。
+        with pytest.raises(DomainError) as caught:
+            await repo.create_object(
+                kind="file", digest="e" * 64, size=1, storage_path=f"objects/file-{HASH}-a2", now_ms=3
+            )
+        assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+
+
+async def test_has_retired_object_covers_pending_and_tombstoned_only(database: SQLiteDatabase) -> None:
+    content_id = await object_id(database)
+    key = "file:" + HASH
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        assert not await repo.has_retired_object(key)
+        assert await repo.claim_orphan_delete(
+            content_id, now_ms=1, lease_owner="worker", lease_ttl_ms=1000
+        )
+        assert await repo.has_retired_object(key)
+        assert await repo.write_tombstone(content_id, owner="worker", now_ms=2)
+        assert await repo.has_retired_object(key)
+        assert await repo.finalize_tombstoned(content_id)
+        assert not await repo.has_retired_object(key), "旧行 finalize 后不再阻塞"
+        assert not await repo.has_retired_object("file:" + "0" * 64)
 
 
 async def test_content_key_and_canonical_path_are_unique(database: SQLiteDatabase) -> None:

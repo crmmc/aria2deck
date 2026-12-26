@@ -68,7 +68,9 @@ _PACK_COMPRESSION_THREADS_COLUMN = "pack_compression_threads"
 # zlib 的 deflate 等级上限：旧契约允许 zip 存到 22，升级时钳到这个值。
 _MAX_ZIP_COMPRESSION_LEVEL = 9
 _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
+_CONTENT_OBJECTS_PENDING_DELETE_INDEX = "ix_content_objects_pending_delete"
 _USERS_PENDING_DELETE_INDEX = "ix_users_pending_delete"
+_CONTENT_OBJECTS_ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
 _BACKUP_SUFFIX = "-pre-upgrade"
 _MAX_BACKUP_CANDIDATES = 100
 # `PRAGMA integrity_check` 每个问题返回一行，损坏严重时可能几十行：错误信息只列前几条。
@@ -91,6 +93,9 @@ class Step:
     version: tuple[int, int]
     description: str
     apply: Callable[[AsyncConnection], Awaitable[None]]
+    # 重命名被其他表外键引用的表时必须开启：事务前同时设置 legacy_alter_table=ON（RENAME 不改写
+    # 引用方的外键定义）与 foreign_keys=OFF（DROP 不做隐式 DELETE 的外键检查），两者缺一不可。
+    rebuilds_referenced_table: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +163,24 @@ async def _execute(
         await connection.exec_driver_sql(statement, parameters)
     except Exception as error:
         raise _StepFailure(operation, _original_message(error)) from error
+
+
+async def prepare_step_connection(connection: AsyncConnection, step: Step) -> None:
+    """步骤事务前的连接级 PRAGMA。
+
+    `PRAGMA foreign_keys` 在事务内赋值不生效，所以必须由调用方在 `BEGIN IMMEDIATE` 之前执行；
+    连接是一次性实例，关闭即丢弃，不会回流调用方连接池。
+    """
+    if step.rebuilds_referenced_table:
+        await _execute(connection, "关闭外键校验", "PRAGMA foreign_keys = OFF")
+        await _execute(connection, "启用旧版表重命名语义", "PRAGMA legacy_alter_table = ON")
+
+
+async def _index_exists(connection: AsyncConnection, name: str) -> bool:
+    row = await connection.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = :name", {"name": name}
+    )
+    return row.scalar() is not None
 
 
 async def _add_schema_minor_column(connection: AsyncConnection) -> None:
@@ -249,6 +272,41 @@ async def _revoke_legacy_password_shares(connection: AsyncConnection) -> None:
     )
 
 
+async def _rebuild_content_objects_active_key(connection: AsyncConnection) -> None:
+    """把表级 `UNIQUE(content_key)` 换成只约束 ACTIVE 行的部分唯一索引。
+
+    SQLite 不能删除表级约束，只能重建表。四张表（download_attempts、content_entries、
+    user_files、pack_jobs）用外键引用 content_objects，重命名旧表前必须已由调用方设置
+    legacy_alter_table=ON 与 foreign_keys=OFF（见 `Step.rebuilds_referenced_table`），
+    否则 SQLite 会把引用方的外键目标改成临时表名。复制保留主键，引用关系与数据不变；
+    随旧表一起消失的两条部分索引与新唯一索引都在同一事务内重建。
+    """
+    if await _index_exists(connection, _CONTENT_OBJECTS_ACTIVE_KEY_INDEX):
+        return
+    for operation, statement in (
+        ("暂存旧内容对象表", "ALTER TABLE content_objects RENAME TO content_objects_v8"),
+        ("创建内容对象表", create_table_statement("content_objects")),
+        (
+            "复制现有内容对象",
+            "INSERT INTO content_objects (id, content_key, kind, digest, size, storage_path, "
+            "deletion_state, delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms) "
+            "SELECT id, content_key, kind, digest, size, storage_path, deletion_state, "
+            "delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms "
+            "FROM content_objects_v8",
+        ),
+        ("移除旧内容对象表", "DROP TABLE content_objects_v8"),
+        ("重建待删除候选索引", index_statement(_CONTENT_OBJECTS_PENDING_DELETE_INDEX)),
+        ("重建墓碑索引", index_statement(_CONTENT_OBJECTS_TOMBSTONED_INDEX)),
+        (
+            "创建 ACTIVE 内容键唯一索引",
+            index_statement(_CONTENT_OBJECTS_ACTIVE_KEY_INDEX),
+        ),
+    ):
+        await _execute(connection, operation, statement)
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -256,6 +314,12 @@ STEPS: tuple[Step, ...] = (
     Step((8, 0), "支持多文件分享成员", _add_share_members),
     Step((8, 1), "BT 停止超时旧默认值改为两天", _update_bt_stop_timeout_default),
     Step((8, 2), "撤销旧格式分享密码的分享", _revoke_legacy_password_shares),
+    Step(
+        (9, 0),
+        "内容键唯一性限定为 ACTIVE 对象",
+        _rebuild_content_objects_active_key,
+        rebuilds_referenced_table=True,
+    ),
 )
 
 
@@ -371,6 +435,7 @@ async def _run_step(path: Path, step: Step, backup: Path) -> None:
     label = f"步骤 {_version_label(step.version)} {step.description}"
     try:
         async with _disposable(path) as database, database.connection() as connection:
+            await prepare_step_connection(connection, step)
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 await step.apply(connection)

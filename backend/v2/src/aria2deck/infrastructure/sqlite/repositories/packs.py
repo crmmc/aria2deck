@@ -28,6 +28,9 @@ from ....application.packs.models import (
 from ....domain.content import (
     ContentDeletionState,
     ContentKind,
+    canonical_storage_path,
+    content_identity,
+    pack_generation,
     validate_display_name,
 )
 from ....domain.errors import DomainError, ErrorCode
@@ -503,19 +506,42 @@ class PackRepository:
             await self.mark_sources_kept(pack_id)
         return result.rowcount == 1
 
-    async def content_object_exists(self, content_key: str) -> bool:
-        """只读查询：输出是否仍被活跃内容对象登记（安装后回收的安全前提，删除态记录不算）。"""
-        existing = await ContentRepository(self.connection).find_object_by_key(content_key)
+    async def output_storage_path(self, digest: str, pack_id: int) -> str:
+        """决定打包产物的安装目标：复用 ACTIVE 对象路径，或为旧代际仍在场时的本任务代际位。
+
+        产物登记必须与安装指向同一路径，所以调用方把这个决策结果一路传到
+        install_prepared 与 complete_job；complete_job 登记的是实际安装的路径。
+        """
+        content = ContentRepository(self.connection)
+        identity = content_identity(ContentKind.FILE, digest)
+        existing = await content.find_object_by_key(identity.key)
+        if existing is not None:
+            return existing.storage_path
+        if await content.has_retired_object(identity.key):
+            # shortcut: pack 主键被复用且上一代际尚未 finalize 时，路径唯一约束让建行以
+            # DUPLICATE_RESOURCE 失败并确定性收尾，上一代际删除后重试即成功。
+            return canonical_storage_path(
+                ContentKind.FILE, digest, generation=pack_generation(pack_id)
+            )
+        return canonical_storage_path(ContentKind.FILE, digest)
+
+    async def content_registered_at(self, storage_path: str) -> bool:
+        """该物理路径是否被 ACTIVE 内容行引用（安装后回收的安全前提，删除态记录不算）。"""
+        existing = await ContentRepository(self.connection).find_by_storage_path(storage_path)
         return existing is not None and existing.deletion_state is ContentDeletionState.ACTIVE
 
-    async def complete_job(self, pack_id: int, *, now_ms: int) -> int:
-        """Atomically install the output reference and convert reservation to used bytes."""
+    async def complete_job(self, pack_id: int, *, now_ms: int, storage_path: str) -> int:
+        """Atomically install the output reference and convert reservation to used bytes.
+
+        `storage_path` 必须是实际安装结果（或补登记时探测命中的规范位）：登记路径与安装路径
+        不一致会把行写到没有字节的地方。ACTIVE 同键对象直接复用（含不同代际路径的去重），
+        不再等待删除态旧对象。
+        """
         job = await self.get_job(pack_id)
         if job.status is not PackStatus.PACKING or job.prepared is None:
             raise DomainError(ErrorCode.INVALID_STATE, "打包任务尚未完成最终验收")
         require_pack_output_within_budget(job.prepared.size, job.reserved_bytes)
         digest = job.prepared.digest
-        storage_path = f"objects/file-{digest}"
         content = ContentRepository(self.connection)
         existing = await content.find_object_by_key(f"file:{digest}")
         if existing is None:
@@ -527,10 +553,7 @@ class PackRepository:
                 now_ms=now_ms,
             )
         else:
-            if existing.deletion_state is not ContentDeletionState.ACTIVE:
-                # 删除中的对象不能建立新引用：交给 dispatcher 暂态重排，等删除 worker 收尾后重新安装。
-                raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "产物内容仍在删除中")
-            if existing.size != job.prepared.size or existing.storage_path != storage_path:
+            if existing.size != job.prepared.size:
                 raise DomainError(ErrorCode.INVALID_STATE, "输出内容身份与现有对象冲突")
             content_id = existing.id
         already_owned = (

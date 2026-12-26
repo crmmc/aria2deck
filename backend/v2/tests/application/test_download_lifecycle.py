@@ -26,7 +26,12 @@ from aria2deck.application.downloads.models import (
 from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.rpc_projection import slice_window, tell_status_payload
 from aria2deck.application.system.connectivity import BackendConnectivity
-from aria2deck.domain.content import ContentKind
+from aria2deck.domain.content import (
+    ContentIdentity,
+    ContentKind,
+    canonical_storage_path,
+    download_generation,
+)
 from aria2deck.domain.downloads import (
     ADMISSION_PAUSED,
     EXTERNAL_PAUSED,
@@ -2809,3 +2814,169 @@ async def test_magnet_name_adoption_allocates_per_subscriber(tmp_path: Path) -> 
             "Movie (3).mkv",
         ]
         assert {row.status for row in subscriptions} == {SubscriptionStatus.COMPLETED}
+
+
+# ---------- B5：标记删除的旧代际不阻塞新下载入库 ----------
+
+
+def _generation_file(identity: ContentIdentity, attempt_id: int) -> str:
+    return canonical_storage_path(
+        identity.kind, identity.digest, generation=download_generation(attempt_id)
+    )
+
+
+def _content_bytes(root: Path, storage_path: str) -> bytes:
+    target = root / storage_path
+    if target.is_dir():
+        return (target / "bundle" / "file.bin").read_bytes()
+    return target.read_bytes()
+
+
+async def seed_retired_predecessor(
+    state: Runtime, identity: ContentIdentity, *, tombstone: bool
+) -> int:
+    """在无代际规范位放一份同身份旧内容并认领删除，模拟“引用删光后删除尚未完成”。"""
+    kind = identity.kind
+    digest = identity.digest
+    legacy = canonical_storage_path(kind, digest)
+    target = state.root / legacy
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if kind is ContentKind.FILE:
+        target.write_bytes(b"abc")
+    else:
+        (target / "bundle").mkdir(parents=True)
+        (target / "bundle" / "file.bin").write_bytes(b"abc")
+    async with SQLiteUnitOfWork(state.database) as uow:
+        content = ContentRepository(uow.connection)
+        old_id = await content.create_object(
+            kind=kind.value, digest=digest, size=3, storage_path=legacy, now_ms=1
+        )
+        assert await content.claim_orphan_delete(
+            old_id, now_ms=1, lease_owner="content-deletion", lease_ttl_ms=300_000
+        )
+        if tombstone:
+            assert await content.write_tombstone(old_id, owner="content-deletion", now_ms=2)
+        # 下载交接期限推到一小时后：pending_delete 期间删除 worker 不会推进物理删除。
+        await uow.connection.execute(
+            text(
+                "UPDATE content_objects SET next_delete_attempt_at_ms = :deadline WHERE id = :id"
+            ),
+            {"deadline": 4_000_000, "id": old_id},
+        )
+    return old_id
+
+
+async def content_rows_by_digest(state: Runtime, digest: str) -> list[tuple[str, str]]:
+    async with SQLiteUnitOfWork(state.database) as uow:
+        rows = (
+            await uow.connection.execute(
+                select(
+                    content_objects.c.storage_path, content_objects.c.deletion_state
+                ).where(content_objects.c.digest == digest)
+            )
+        ).all()
+    return sorted((str(row.storage_path), str(row.deletion_state)) for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("kind", "tombstone"), [("http", False), ("http", True), ("torrent", False)]
+)
+async def test_pending_delete_predecessor_does_not_block_ingestion(
+    tmp_path: Path, kind: str, tombstone: bool
+) -> None:
+    """旧对象处于 pending_delete/tombstoned 且删除被推迟：新下载仍收集、安装、完成，不超时。"""
+    async with runtime(tmp_path, kind=kind) as state:
+        manifest = (("bundle/file.bin", 3),) if kind == "torrent" else (("file.bin", 3),)
+        if kind == "torrent":
+            directory = state.root / str(state.attempt_id) / "bundle"
+            directory.mkdir(parents=True)
+            (directory / "file.bin").write_bytes(b"abc")
+        else:
+            put_download(state)
+        entries = tuple(ManifestEntry(path, size) for path, size in manifest)
+        identity = (await state.store.collect(state.attempt_id, entries)).identity
+        old_id = await seed_retired_predecessor(state, identity, tombstone=tombstone)
+        now = [100]
+        state.lifecycle.clock_ms = lambda: now[0]
+        state.backend.snapshots[GID] = observation(
+            status="complete", completed=3, files=manifest_files(*manifest)
+        )
+        async with SQLiteUnitOfWork(state.database) as uow:
+            await DownloadRepository(uow.connection).start_ingestion(
+                state.attempt_id, expected_gid=GID, now_ms=100
+            )
+
+        for _ in range(3):
+            # 每轮都已超过 ingestion_timeout_ms（60 秒）：旧代际未删完也不得判死。
+            now[0] += 30_000
+            assert await state.lifecycle.recover_ingestions() is True
+
+        attempt, task, quota = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        generation = _generation_file(identity, state.attempt_id)
+        assert _content_bytes(state.root, generation) == b"abc"
+        assert _content_bytes(state.root, canonical_storage_path(identity.kind, identity.digest)) == b"abc", "旧代际字节仍在"
+        retired_state = "tombstoned" if tombstone else "pending_delete"
+        assert await content_rows_by_digest(state, identity.digest) == [
+            (canonical_storage_path(identity.kind, identity.digest), retired_state),
+            (generation, "active"),
+        ]
+        assert attempt.completed_content_id != old_id
+        # 机器口径按磁盘实际占用计两份；用户配额只按新引用结算一份。
+        assert state.store.download_used_bytes() == 6
+        assert (quota.used_bytes, quota.reserved_bytes) == (3, 0)
+
+
+@pytest.mark.parametrize("stop_after", ["create_object", "install"])
+async def test_ingestion_resumes_the_persisted_generation_path_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after: str
+) -> None:
+    """建行后、安装后两个重启点：新实例沿持久化的代际路径恢复，不重复建行、不留新路径。"""
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        entries = (ManifestEntry("file.bin", 3),)
+        identity = (await state.store.collect(state.attempt_id, entries)).identity
+        await seed_retired_predecessor(state, identity, tombstone=False)
+        generation = _generation_file(identity, state.attempt_id)
+        snapshot = observation(
+            status="complete", completed=3, files=manifest_files(("file.bin", 3))
+        )
+        if stop_after == "create_object":
+            real_install = state.store.install
+
+            async def crashed_install(*args: object, **kwargs: object) -> None:
+                raise RuntimeError("crash before install")
+
+            monkeypatch.setattr(state.store, "install", crashed_install)
+        else:
+            real_finalize = DownloadRepository.finalize_completion
+
+            async def crashed_finalize(self: DownloadRepository, *args: object, **kwargs: object) -> bool:
+                raise RuntimeError("crash after install")
+
+            monkeypatch.setattr(DownloadRepository, "finalize_completion", crashed_finalize)
+        with pytest.raises(RuntimeError):
+            await state.lifecycle.reconcile(snapshot)
+        if stop_after == "create_object":
+            assert not (state.root / generation).exists()
+            monkeypatch.setattr(state.store, "install", real_install)
+        else:
+            assert (state.root / generation).read_bytes() == b"abc"
+            monkeypatch.setattr(DownloadRepository, "finalize_completion", real_finalize)
+
+        await state.database.close()
+        state.database = SQLiteDatabase(tmp_path / "v2.db")
+        restarted = make_lifecycle(state)
+        assert await restarted.recover_ingestions() is True
+
+        attempt, task, _ = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert await content_rows_by_digest(state, identity.digest) == [
+            (canonical_storage_path(identity.kind, identity.digest), "pending_delete"),
+            (generation, "active"),
+        ]
+        assert sorted(
+            path.relative_to(state.root).as_posix() for path in (state.root / "objects").iterdir()
+        ) == [canonical_storage_path(identity.kind, identity.digest), generation]

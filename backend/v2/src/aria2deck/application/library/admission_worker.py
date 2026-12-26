@@ -129,6 +129,10 @@ class DiskAdmissionWorker:
                 or current.modified_at_ns != measured.modified_at_ns
             ):
                 raise DomainError(ErrorCode.INVALID_STATE, "校验期间条目发生变化，请重新扫描")
+            # 管理员删除同一路径的标记在其写事务内落下：这里在同一事务内复核，命中就让路，
+            # 否则会留下一行指向已被删除字节的内容记录。
+            if self.store.is_deleting(entry.storage_path):
+                raise DomainError(ErrorCode.CONTENT_BUSY, "该路径正在删除，请稍后重新加入队列")
             content_id = await repository.create_object(
                 kind=measured.kind.value,
                 digest=measured.digest,

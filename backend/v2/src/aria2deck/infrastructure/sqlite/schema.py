@@ -23,8 +23,8 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 8
-SCHEMA_MINOR_VERSION = 2
+SCHEMA_VERSION = 9
+SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
@@ -268,7 +268,6 @@ content_objects = Table(
     Column("created_at_ms", BigInteger, nullable=False),
     Column("updated_at_ms", BigInteger, nullable=False),
     Column("deleted_at_ms", BigInteger),
-    UniqueConstraint("content_key", name="uq_content_objects_key"),
     UniqueConstraint("storage_path", name="uq_content_objects_path"),
     CheckConstraint("kind IN ('file', 'directory')", name="ck_content_objects_kind"),
     CheckConstraint("length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'", name="ck_content_digest"),
@@ -514,6 +513,14 @@ Index(
     sqlite_where=share_links.c.revoked_at_ms.is_(None),
 )
 Index("ix_share_members_user_file", share_members.c.user_file_id)
+# 同一内容键允许多行，但最多一行 ACTIVE：标记删除的旧代际立即退出去重，同键新对象可立即创建。
+# 部分索引谓词必须与查询 WHERE 精确匹配（见 database-guidelines）。
+Index(
+    "uq_content_objects_active_key",
+    content_objects.c.content_key,
+    unique=True,
+    sqlite_where=content_objects.c.deletion_state == "active",
+)
 Index(
     "ix_content_objects_pending_delete",
     content_objects.c.next_delete_attempt_at_ms,

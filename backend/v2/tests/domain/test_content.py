@@ -7,9 +7,13 @@ from aria2deck.domain.content import (
     ContentKind,
     RangeFallback,
     RangeSpec,
+    canonical_storage_path,
     content_identity,
+    download_generation,
     join_relative_path,
     normalize_relative_path,
+    pack_generation,
+    parse_canonical_storage_path,
     parse_range_header,
     plan_reference_removal,
     require_physical_deletable,
@@ -173,4 +177,45 @@ def test_parse_range_header_rejects_unsatisfiable_ranges(header: str, total_size
 def test_parse_range_header_rejects_negative_total_size() -> None:
     with pytest.raises(DomainError) as caught:
         parse_range_header("bytes=0-1", -1)
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize("kind", list(ContentKind))
+@pytest.mark.parametrize("generation", [None, "a12", "p7"])
+def test_canonical_storage_path_round_trips(
+    kind: ContentKind, generation: str | None
+) -> None:
+    digest = "ab" * 32
+    path = canonical_storage_path(kind, digest, generation=generation)
+    suffix = f"-{generation}" if generation else ""
+    assert path == f"objects/{kind.value}-{digest}{suffix}"
+    assert parse_canonical_storage_path(path) == (kind, digest, generation)
+
+
+def test_canonical_storage_path_normalizes_the_digest_case() -> None:
+    path = canonical_storage_path(ContentKind.FILE, "AB" * 32, generation="a3")
+    assert path == f"objects/file-{'ab' * 32}-a3"
+
+
+def test_generation_helpers_name_their_operation_identity() -> None:
+    assert download_generation(12) == "a12"
+    assert pack_generation(7) == "p7"
+
+
+@pytest.mark.parametrize(
+    "storage_path",
+    [
+        "objects/file-" + "a" * 64 + "-g12",  # 未知来源前缀
+        "objects/file-" + "a" * 64 + "-a",  # 缺编号
+        "objects/file-" + "a" * 64 + "-a-1",  # 负号
+        "objects/file-" + "a" * 64 + "-A12",  # 大写前缀
+        "objects/file-" + "a" * 64 + "-a12-p3",  # 双后缀
+        "objects/file-" + "a" * 64 + "-a12/child",
+        "objects/file-" + "a" * 64 + "-",
+        "objects/file-" + "A" * 64 + "-a12",  # 大写摘要
+    ],
+)
+def test_parse_canonical_storage_path_rejects_malformed_generations(storage_path: str) -> None:
+    with pytest.raises(DomainError) as caught:
+        parse_canonical_storage_path(storage_path)
     assert caught.value.code is ErrorCode.INVALID_INPUT

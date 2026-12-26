@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -7,8 +8,10 @@ from typing import Any
 import pytest
 
 from aria2deck.application.library.admission_worker import DiskAdmissionWorker
+from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.library.disk_scan import (
     DiskAdmissionQueue,
+    DiskOrphanService,
     ProgressCallback,
     QueueEntry,
     QueueState,
@@ -18,7 +21,12 @@ from aria2deck.domain.errors import ErrorCode
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
-from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+from aria2deck.infrastructure.sqlite.repositories.content import (
+    DELETE_LEASE_OWNER,
+    DELETE_LEASE_TTL_MS,
+    ContentRepository,
+)
+from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
 MIB = 1024 * 1024
@@ -412,3 +420,127 @@ async def test_run_worker_polls_with_the_configured_interval(harness: Harness) -
         await worker.run_worker()
 
     assert sleeps == [1.0, 1.0]
+
+
+# ---------- E1：队列状态写入幂等与准入事务内复核删除标记 ----------
+
+
+class GatedStore(DownloadContentStore):
+    """在校验读完、在删除标记提交后的字节删除前各设一道闸门，固定两条路径的先后顺序。"""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.verify_entered = asyncio.Event()
+        self.verify_gate = asyncio.Event()
+        self.delete_entered = asyncio.Event()
+        self.delete_gate = asyncio.Event()
+
+    async def verify_canonical(self, storage_path: str, *, on_progress=None):
+        measured = await super().verify_canonical(storage_path, on_progress=on_progress)
+        self.verify_entered.set()
+        await self.verify_gate.wait()
+        return measured
+
+    async def physical_delete(self, storage_path: str) -> None:
+        self.delete_entered.set()
+        await self.delete_gate.wait()
+        await super().physical_delete(storage_path)
+
+
+def _make_orphan_service(harness: Harness, store: DownloadContentStore) -> DiskOrphanService:
+    return DiskOrphanService(
+        store=store,
+        uow_factory=lambda: SQLiteUnitOfWork(harness.database),
+        repository_factory=lambda uow: ContentRepository(uow.connection),
+        queue=harness.queue,
+        library_commands=LibraryCommandService(
+            uow_factory=lambda: SQLiteUnitOfWork(harness.database),
+            repository_factory=lambda uow: ContentRepository(uow.connection),
+            quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
+            clock_ms=harness.clock,
+            lease_owner=DELETE_LEASE_OWNER,
+            lease_ttl_ms=DELETE_LEASE_TTL_MS,
+        ),
+        clock_ms=harness.clock,
+    )
+
+
+async def test_step_once_survives_an_entry_removed_mid_flight(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """校验期间条目被移除：收尾写入对缺失条目直接返回，worker 不以 KeyError 退出。"""
+    storage_path = harness.write_file(b"payload")
+    await harness.enqueue(storage_path)
+    harness.queue.start()
+    real_verify = harness.store.verify_canonical
+
+    async def verify_then_remove(storage_path: str, *, on_progress=None):
+        measured = await real_verify(storage_path, on_progress=on_progress)
+        assert harness.queue.remove(storage_path) is not None
+        return measured
+
+    monkeypatch.setattr(harness.store, "verify_canonical", verify_then_remove)
+
+    assert await harness.worker().step_once() is True
+
+    assert harness.queue.get(storage_path) is None
+    assert len(await harness.content_rows()) == 1, "字节仍在、未在删除：准入照常登记"
+
+
+async def test_delete_mark_committed_first_makes_admission_busy_without_a_row(
+    harness: Harness,
+) -> None:
+    """删除先提交标记：准入以 CONTENT_BUSY 收尾且不产生内容行，删除完成后 worker 仍存活。"""
+    storage_path = harness.write_file(b"payload")
+    store = GatedStore(harness.downloads)
+    await harness.enqueue(storage_path)
+    harness.queue.start()
+    service = _make_orphan_service(harness, store)
+    worker = harness.worker(store=store)
+
+    stepping = asyncio.create_task(worker.step_once())
+    await asyncio.wait_for(store.verify_entered.wait(), timeout=5)
+    # 管理员删除已通过“不是处理中”的检查：写事务里落下删除标记并提交，字节删除尚未执行。
+    deleting = asyncio.create_task(service._immediate_delete(storage_path))
+    await asyncio.wait_for(store.delete_entered.wait(), timeout=5)
+    assert store.is_deleting(storage_path)
+    store.verify_gate.set()
+
+    assert await asyncio.wait_for(stepping, timeout=5) is True
+
+    item = harness.queue.get(storage_path)
+    assert item is not None
+    assert (item.state, item.error_code, item.message) == (
+        QueueState.FAILED,
+        ErrorCode.CONTENT_BUSY.value,
+        "该路径正在删除，请稍后重新加入队列",
+    )
+    assert await harness.content_rows() == [], "不得留下指向已删字节的内容行"
+
+    store.delete_gate.set()
+    outcome = await asyncio.wait_for(deleting, timeout=5)
+
+    assert (outcome.accepted, outcome.mode) == (True, "immediate")
+    assert harness.queue.get(storage_path) is None, "删除收尾移除条目"
+    assert not (harness.downloads / storage_path).exists()
+    assert not store.is_deleting(storage_path)
+    assert await worker.step_once() is False, "队列已空，worker 正常返回"
+
+
+async def test_admission_committed_first_keeps_bytes_and_rejects_the_delete(
+    harness: Harness,
+) -> None:
+    """登记先提交：随后的磁盘删除返回 CONTENT_BUSY，字节与内容行都保留。"""
+    storage_path = harness.write_file(b"payload")
+    await harness.enqueue(storage_path)
+    harness.queue.start()
+    service = _make_orphan_service(harness, harness.store)
+
+    assert await harness.worker().step_once() is True
+
+    assert harness.queue.get(storage_path) is not None
+    assert harness.queue.get(storage_path).state is QueueState.DONE  # type: ignore[union-attr]
+    outcome = await service._immediate_delete(storage_path)
+    assert (outcome.accepted, outcome.error_code) == (False, ErrorCode.CONTENT_BUSY.value)
+    assert (harness.downloads / storage_path).read_bytes() == b"payload"
+    assert len(await harness.content_rows()) == 1
