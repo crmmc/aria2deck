@@ -968,3 +968,62 @@ async def test_case_variant_attaches_completed_attempt(tmp_path: Path) -> None:
                     user_id=other_id, content_id=content_id
                 )
             ) is not None
+
+
+async def test_retry_of_legacy_magnet_source_joins_the_new_key_live_attempt(
+    tmp_path: Path,
+) -> None:
+    """升级前 magnet:<sha256> 旧键来源的重试：写入键保持旧键，去重查询命中升级后的新键 live attempt。"""
+    import hashlib
+    import json
+
+    from sqlalchemy import update
+
+    from aria2deck.infrastructure.sqlite.schema import download_attempts, task_subscriptions
+
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        info_hash = "ab" * 20
+        magnet_uri = f"magnet:?xt=urn:btih:{info_hash}"
+        legacy = "magnet:" + hashlib.sha256(f"magnet\0{magnet_uri}".encode()).hexdigest()
+        new_key = f"bt:v1:{info_hash}:all"
+        async with service.uow_factory() as uow:
+            repo = DownloadRepository(uow.connection)
+            legacy_source = await repo.create_source(
+                kind="magnet", resource_key=legacy, payload_json=json.dumps({"uri": magnet_uri}),
+                options_json="{}", selected_file_indexes_json=None, display_name=info_hash,
+                display_uri=magnet_uri, now_ms=1,
+            )
+            legacy_attempt = await repo.create_attempt(
+                source_id=legacy_source, resource_key=legacy, gid="0123456789abcdef", now_ms=1
+            )
+            await repo.mark_submitted(legacy_attempt)
+            legacy_task = await repo.create_subscription(
+                attempt_id=legacy_attempt, user_id=user_id, reserved_bytes=0,
+                display_name=info_hash, display_uri=magnet_uri, now_ms=1,
+            )
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == legacy_attempt)
+                .values(status=AttemptStatus.FAILED, finished_at_ms=2)
+            )
+            await uow.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == legacy_task)
+                .values(status="failed", finished_at_ms=2)
+            )
+            new_source = await repo.create_source(
+                kind="torrent", resource_key=new_key,
+                payload_json=json.dumps({"torrent": make_torrent([("Movie.mkv", 3)], name="Movie.mkv")}),
+                options_json="{}", selected_file_indexes_json=None, display_name="Movie.mkv",
+                display_uri=f"torrent:{info_hash}", now_ms=3,
+            )
+            new_attempt = await repo.create_attempt(
+                source_id=new_source, resource_key=new_key, gid="fedcba0987654321", now_ms=3
+            )
+            await repo.mark_submitted(new_attempt)
+
+        result = await service.retry(user_id=user_id, task_id=legacy_task)
+
+        assert result.outcome is RegistrationOutcome.JOINED_LIVE
+        assert result.attempt_id == new_attempt
+        assert backend.submit_calls == []

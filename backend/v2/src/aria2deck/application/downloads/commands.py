@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import replace
 from typing import Protocol, cast
@@ -16,8 +16,10 @@ from ...domain.downloads import (
     RegistrationOutcome,
     SubscriptionStatus,
     allocate_download_display_name,
+    bt_lookup_keys,
     decide_registration,
     effective_task_status,
+    magnet_missing_name_fallback,
     normalize_download_options,
     normalize_resource,
     parse_allow_rename_policy,
@@ -56,16 +58,20 @@ class ContentView(Protocol):
 
 class CommandRepository(Protocol):
     async def find_latest_subscription(
-        self, *, resource_key: str, user_id: int
+        self, *, resource_keys: Sequence[str], user_id: int
     ) -> DownloadRecord | None: ...
 
-    async def find_live_attempt(self, resource_key: str) -> AttemptRecord | None: ...
+    async def find_live_attempt(self, resource_keys: Sequence[str]) -> AttemptRecord | None: ...
 
     async def list_active_physical(self) -> list[PhysicalDownload]: ...
 
-    async def find_completed_attempt(self, resource_key: str) -> AttemptRecord | None: ...
+    async def find_completed_attempt(
+        self, resource_keys: Sequence[str]
+    ) -> AttemptRecord | None: ...
 
-    async def list_occupied_display_names(self, user_id: int) -> set[str]: ...
+    async def list_occupied_display_names(
+        self, user_id: int, *, exclude_task_id: int | None = None
+    ) -> set[str]: ...
 
     async def find_source(self, resource_key: str) -> SourceRecord | None: ...
 
@@ -236,6 +242,7 @@ def prepare_uri_download(
         display_name=display_name,
         display_uri=resource.display_uri,
         allow_rename=allow_rename,
+        lookup_keys=(resource_key,) if resource.kind == "http" else bt_lookup_keys("magnet", str(resource.info_hash), None),
     )
 
 
@@ -253,6 +260,7 @@ def prepare_torrent_download(
         display_uri=f"torrent:{metadata.info_hash}",
         total_bytes=metadata.selected_size,
         allow_rename=allow_rename,
+        lookup_keys=bt_lookup_keys("torrent", metadata.info_hash, metadata.selected_file_indexes),
     )
 
 
@@ -268,6 +276,13 @@ def _from_source(source: SourceRecord) -> PreparedDownload:
         raise DomainError(ErrorCode.INVALID_STATE, "下载来源类型无效")
     if not source.payload:
         raise DomainError(ErrorCode.INVALID_STATE, "历史下载载荷已清理，不能重试")
+    # 升级前的旧键来源：写入键仍是旧键（attempt 复合外键要求与 source 行一致），
+    # 去重查询同时带上新键，重试能加入升级后创建的同资源任务。
+    lookup_keys: tuple[str, ...] = (source.resource_key,)
+    if source.kind == "magnet":
+        uri = source.payload.get("uri")
+        if isinstance(uri, str):
+            lookup_keys = bt_lookup_keys("magnet", magnet_missing_name_fallback(uri), None)
     return PreparedDownload(
         kind=source.kind,
         resource_key=source.resource_key,
@@ -276,6 +291,7 @@ def _from_source(source: SourceRecord) -> PreparedDownload:
         selected_file_indexes=source.selected_file_indexes,
         display_name=source.display_name,
         display_uri=source.display_uri,
+        lookup_keys=lookup_keys,
     )
 
 
@@ -317,11 +333,12 @@ class DownloadCommandService:
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
+            lookup_keys = prepared.lookup_keys or (prepared.resource_key,)
             latest = await repository.find_latest_subscription(
-                resource_key=prepared.resource_key, user_id=user_id
+                resource_keys=lookup_keys, user_id=user_id
             )
-            live = await repository.find_live_attempt(prepared.resource_key)
-            completed = await repository.find_completed_attempt(prepared.resource_key)
+            live = await repository.find_live_attempt(lookup_keys)
+            completed = await repository.find_completed_attempt(lookup_keys)
             subscription_status = (
                 None
                 if latest is None
@@ -432,7 +449,13 @@ class DownloadCommandService:
                     display_uri=prepared.display_uri,
                     now_ms=now_ms,
                 )
-            elif source.detached_at_ms is not None or not source.payload:
+            elif (
+                source.kind != prepared.kind
+                or source.detached_at_ms is not None
+                or not source.payload
+            ):
+                # 磁力与默认种子共享一个资源键，但首次 RPC 与元数据生命周期按 kind 区分：
+                # 来源载荷必须跟随最近一次创建请求的 kind，不能让种子请求按磁力来源提交。
                 await repository.rebuild_source(
                     source_id=source.id,
                     resource_key=prepared.resource_key,

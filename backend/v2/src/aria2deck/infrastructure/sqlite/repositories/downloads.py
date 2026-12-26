@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
@@ -31,6 +32,7 @@ from ....domain.downloads import (
     AttemptStatus,
     SubscriptionStatus,
     TaskCursor,
+    allocate_download_display_name,
     effective_task_status,
     plan_cancellation,
     reconciled_total_length,
@@ -268,12 +270,14 @@ class DownloadRepository:
             raise DomainError(ErrorCode.NOT_FOUND, "下载尝试不存在")
         return self._attempt(row)
 
-    async def find_live_attempt(self, resource_key: str) -> AttemptRecord | None:
+    async def find_live_attempt(self, resource_keys: Sequence[str]) -> AttemptRecord | None:
+        """按键序列（新键 + 升级前旧键）找 live attempt；两代键同时命中时取最早的一条。"""
         row = (
             await self.connection.execute(
                 select(download_attempts)
-                .where(download_attempts.c.resource_key == resource_key)
+                .where(download_attempts.c.resource_key.in_(tuple(resource_keys)))
                 .where(download_attempts.c.status.in_(LIVE_ATTEMPT_STATUSES))
+                .order_by(download_attempts.c.id)
             )
         ).first()
         return None if row is None else self._attempt(row)
@@ -763,12 +767,12 @@ class DownloadRepository:
         return await self.get_source(attempt.source_id)
 
     async def find_latest_subscription(
-        self, *, resource_key: str, user_id: int
+        self, *, resource_keys: Sequence[str], user_id: int
     ) -> DownloadRecord | None:
         row = (
             await self.connection.execute(
                 self._task_query()
-                .where(download_attempts.c.resource_key == resource_key)
+                .where(download_attempts.c.resource_key.in_(tuple(resource_keys)))
                 .where(task_subscriptions.c.user_id == user_id)
                 .order_by(task_subscriptions.c.id.desc())
                 .limit(1)
@@ -776,7 +780,9 @@ class DownloadRepository:
         ).mappings().first()
         return None if row is None else self._task(row)
 
-    async def find_completed_attempt(self, resource_key: str) -> AttemptRecord | None:
+    async def find_completed_attempt(
+        self, resource_keys: Sequence[str]
+    ) -> AttemptRecord | None:
         row = (
             await self.connection.execute(
                 select(download_attempts)
@@ -784,7 +790,7 @@ class DownloadRepository:
                     content_objects,
                     content_objects.c.id == download_attempts.c.completed_content_id,
                 )
-                .where(download_attempts.c.resource_key == resource_key)
+                .where(download_attempts.c.resource_key.in_(tuple(resource_keys)))
                 .where(download_attempts.c.status == AttemptStatus.COMPLETED)
                 .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
                 .order_by(download_attempts.c.id.desc())
@@ -793,20 +799,27 @@ class DownloadRepository:
         ).first()
         return None if row is None else self._attempt(row)
 
-    async def list_occupied_display_names(self, user_id: int) -> set[str]:
-        """同用户已占用的显示名：全部用户文件 + 所有 live 任务订阅（注册 UoW 内调用）。"""
+    async def list_occupied_display_names(
+        self, user_id: int, *, exclude_task_id: int | None = None
+    ) -> set[str]:
+        """同用户已占用的显示名：全部用户文件 + 所有 live 任务订阅（注册 UoW 内调用）。
+
+        exclude_task_id 把指定订阅自己的名字排除在占用集之外，供名称交接使用；
+        用户文件与其他订阅的占用不受影响。
+        """
         file_names = (
             await self.connection.execute(
                 select(user_files.c.display_name).where(user_files.c.user_id == user_id)
             )
         ).scalars().all()
-        live_names = (
-            await self.connection.execute(
-                select(task_subscriptions.c.display_name)
-                .where(task_subscriptions.c.user_id == user_id)
-                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
-            )
-        ).scalars().all()
+        live = (
+            select(task_subscriptions.c.display_name)
+            .where(task_subscriptions.c.user_id == user_id)
+            .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+        )
+        if exclude_task_id is not None:
+            live = live.where(task_subscriptions.c.id != exclude_task_id)
+        live_names = (await self.connection.execute(live)).scalars().all()
         return {str(name) for name in [*file_names, *live_names]}
 
     async def set_planned_gid(self, attempt_id: int, gid: str) -> None:
@@ -1272,18 +1285,35 @@ class DownloadRepository:
     async def adopt_display_name(
         self, attempt_id: int, *, fallback_name: str, display_name: str, now_ms: int
     ) -> None:
-        """把仍停在兜底名（info hash）的活动订阅改成观测到的真名。
+        """把仍停在兜底名（info hash）的活动订阅改成观测到的真名，按用户分配无冲突名。
 
-        改名条件写进 WHERE：用户自定义名、dn 名、已分配后缀的名字都不等于兜底名，
-        因此永远不会被覆写；重复观测同一名字也是天然幂等的。
+        只选中 display_name 仍等于兜底名的订阅：用户自定义名、dn 名、已分配后缀的名字都不
+        等于兜底名，不会被覆写；重复观测时订阅已改名，查询为空，天然幂等。同一用户内新名
+        立即计入占用集，共享 attempt 的多个订阅者各自得到可用名，不靠入库唯一约束兜底。
         """
-        await self.connection.execute(
-            update(task_subscriptions)
-            .where(task_subscriptions.c.attempt_id == attempt_id)
-            .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
-            .where(task_subscriptions.c.display_name == fallback_name)
-            .values(display_name=display_name, updated_at_ms=now_ms)
-        )
+        rows = (
+            await self.connection.execute(
+                select(task_subscriptions.c.id, task_subscriptions.c.user_id)
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+                .where(task_subscriptions.c.display_name == fallback_name)
+                .order_by(task_subscriptions.c.id)
+            )
+        ).all()
+        occupied_by_user: dict[int, set[str]] = {}
+        for row in rows:
+            user_id = int(row.user_id)
+            if user_id not in occupied_by_user:
+                occupied_by_user[user_id] = await self.list_occupied_display_names(user_id)
+            occupied = occupied_by_user[user_id]
+            allocated = allocate_download_display_name(display_name, occupied)
+            occupied.add(allocated)
+            await self.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == row.id)
+                .where(task_subscriptions.c.display_name == fallback_name)
+                .values(display_name=allocated, updated_at_ms=now_ms)
+            )
 
     async def handoff_attempt(
         self, attempt_id: int, *, expected_gid: str, new_gid: str, now_ms: int
