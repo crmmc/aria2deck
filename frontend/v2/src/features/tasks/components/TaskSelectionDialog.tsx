@@ -10,7 +10,8 @@ import { TorrentSelectionSummary } from "./TorrentSelectionSummary";
 type TaskSelectionDialogProps = {
   task: TaskResponse;
   onClose: () => void;
-  onConfirmed: (indexes: number[]) => Promise<void>;
+  /** 提交成功后由调用方拿 trigger 走 requestModalClose，与取消、Escape 同一条退出动画。 */
+  onConfirmed: (indexes: number[], trigger: Element) => Promise<void>;
 };
 
 export function TaskSelectionDialog({
@@ -21,13 +22,11 @@ export function TaskSelectionDialog({
   const readonly = !isSelectionPending(task);
   const files = useMemo<TorrentFilePreviewResponse[]>(
     () =>
-      (readonly ? selectedFilesOf(task) : task.files)
-        .filter((file) => file.index !== undefined)
-        .map((file) => ({
-          index: file.index as number,
-          path: file.name,
-          size: file.total_bytes,
-        })),
+      (readonly ? selectedFilesOf(task) : task.files).map((file) => ({
+        index: file.index,
+        path: file.name,
+        size: file.total_bytes,
+      })),
     [task, readonly],
   );
   const [selectedIndexes, setSelectedIndexes] = useState<Set<number>>(
@@ -66,13 +65,13 @@ export function TaskSelectionDialog({
     });
   };
 
-  const confirm = async () => {
+  const confirm = async (trigger: Element) => {
     if (readonly || selectedIndexes.size === 0 || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
-      await onConfirmed([...selectedIndexes].sort((a, b) => a - b));
+      await onConfirmed([...selectedIndexes].sort((a, b) => a - b), trigger);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "文件选择失败");
       submittingRef.current = false;
@@ -140,7 +139,7 @@ export function TaskSelectionDialog({
               type="button"
               className="button shadow-none"
               disabled={selectedIndexes.size === 0 || submitting}
-              onClick={() => void confirm()}
+              onClick={(event) => void confirm(event.currentTarget)}
             >
               {submitting ? "提交中" : "确认下载"}
             </button>

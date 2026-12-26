@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { AppProviders } from "@/app/providers";
 import { taskCommands } from "@/shared/lib/commands";
 import * as clipboardLib from "@/shared/lib/clipboard";
+import { MODAL_REQUEST_CLOSE_EVENT } from "@/shared/ui/modalClose";
 import { TasksPage } from "@/features/tasks/TasksPage";
 import type { TaskResponse, TaskStatsResponse, UserResponse } from "@/shared/api/types";
 
@@ -1589,6 +1590,27 @@ describe("A1 follow 任务卡片", () => {
     expect(link).toHaveAttribute("href", "/tasks?task=99");
   });
 
+  it("已跟随卡片的 BT 链接在任务名按钮外，点击不复制且按钮名称只含任务名", async () => {
+    const copySpy = jest.spyOn(clipboardLib, "copyText").mockResolvedValue(true);
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: 99 },
+    })]);
+    const nameButton = document.querySelector(".task-name-button");
+    expect(nameButton).not.toContainElement(screen.getByRole("link", { name: "查看 BT 任务" }));
+    expect(nameButton).toHaveAccessibleName("task-1.bin");
+    fireEvent.click(screen.getByRole("link", { name: "查看 BT 任务" }));
+    expect(copySpy).not.toHaveBeenCalled();
+    copySpy.mockRestore();
+  });
+
+  it("已跟随但 BT 任务记录已删除时不渲染链接", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: null },
+    })]);
+    expect(screen.getByText("已跟随")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看 BT 任务" })).toBeNull();
+  });
+
   it("未识别种子显示明确标注", async () => {
     await renderWithTasks([task(1, "active", {
       follow: { ...followBase, state: "not_torrent", bt_task_id: null },
@@ -1680,6 +1702,36 @@ describe("A1 selection dialog", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+  });
+
+  it("selection dialog 提交成功后经统一退出动画关闭", async () => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return selectionResponse();
+      return undefined;
+    });
+    const dialog = await openSelection();
+    const requestClose = jest.fn();
+    dialog.addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    await waitFor(() => expect(requestClose).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+  });
+
+  it.each<[string, unknown, string]>([
+    ["409 已确认", json(409, { error: { code: "invalid_state", message: "文件选择已确认" } }), "文件选择已确认"],
+    ["422 空选", json(422, { error: { code: "invalid_input", message: "请选择至少一个有效文件" } }), "请选择至少一个有效文件"],
+    ["422 越界", json(422, { error: { code: "invalid_input", message: "种子文件选择无效" } }), "种子文件选择无效"],
+    ["200 未受理且无文案", { accepted: false, task: null, outcome: null, error: null, stop_confirmed: null }, "文件选择失败"],
+  ])("selection dialog 提交失败（%s）时显示后端文案并恢复按钮", async (_label, response, message) => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return response;
+      return undefined;
+    });
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("button", { name: "确认下载" })).toBeEnabled();
+    expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection")).toHaveLength(1);
   });
 
   it("selection dialog 已确认任务只读且只显示已选文件", async () => {

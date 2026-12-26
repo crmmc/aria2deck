@@ -259,10 +259,11 @@ export function TasksPage() {
     }
   }, [refreshTasks, showToast]);
 
-  const handleConfirmSelection = useCallback(async (indexes: number[]) => {
+  const handleConfirmSelection = useCallback(async (indexes: number[], trigger: Element) => {
     if (selectionTask === null) return;
     await confirmTaskSelection(selectionTask.id, indexes);
-    setSelectionTask(null);
+    // 提交成功与取消、Escape 同一条反向退出：动画完成后 onClose 才卸载弹窗。
+    requestModalClose(trigger);
     await refreshAfterSubmit();
   }, [selectionTask, refreshAfterSubmit]);
 
@@ -273,11 +274,13 @@ export function TasksPage() {
   const targetTask = targetTaskId === null
     ? undefined
     : tasks.find((task) => task.id === targetTaskId);
+  // 依赖写稳定标量：WS 帧逐帧换新任务对象，不能让它们重新拉回滚动。
+  const targetTaskVisible = targetTaskId !== null && filteredTasks.some((task) => task.id === targetTaskId);
 
   useEffect(() => {
-    if (targetTask === undefined) return;
-    document.getElementById(`task-${targetTask.id}`)?.scrollIntoView?.({ block: "center" });
-  }, [targetTask]);
+    if (targetTaskId === null || !targetTaskVisible) return;
+    document.getElementById(`task-${targetTaskId}`)?.scrollIntoView?.({ block: "center" });
+  }, [targetTaskId, targetTaskVisible]);
 
   const createTask = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {

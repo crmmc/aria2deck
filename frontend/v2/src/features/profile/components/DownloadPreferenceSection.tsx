@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage } from "@/shared/api/client";
 import type { DownloadPreferences } from "@/shared/api/types";
+import { Icon } from "@/shared/components/Icon";
 import { fetchDownloadPreferences, updateDownloadPreferences } from "@/features/tasks/api";
 
 const OPTIONS: {
@@ -28,23 +29,32 @@ const OPTIONS: {
 
 export function DownloadPreferenceSection() {
   const [preferences, setPreferences] = useState<DownloadPreferences | null>(null);
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(true);
 
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const value = await fetchDownloadPreferences();
+      if (!mounted.current) return;
+      setPreferences(value);
+      setError(null);
+    } catch (reason: unknown) {
+      if (mounted.current) setError(errorMessage(reason, "加载下载偏好失败"));
+    } finally {
+      if (mounted.current) setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
-    void fetchDownloadPreferences()
-      .then((value) => {
-        if (mounted.current) setPreferences(value);
-      })
-      .catch((reason: unknown) => {
-        if (mounted.current) setError(errorMessage(reason, "加载下载偏好失败"));
-      });
+    void load();
     return () => {
       mounted.current = false;
     };
-  }, []);
+  }, [load]);
 
   const update = async (key: keyof DownloadPreferences, value: boolean) => {
     if (preferences === null || saving) return;
@@ -69,9 +79,15 @@ export function DownloadPreferenceSection() {
     <section className="card" aria-labelledby="download-preferences-title">
       <h2 id="download-preferences-title">下载偏好</h2>
       {error && <div className="form-error" role="alert">{error}</div>}
-      {preferences === null ? (
-        <p className="muted">加载中...</p>
-      ) : (
+      {preferences === null && error === null && <p className="muted">加载中...</p>}
+      {preferences === null && error !== null && (
+        <div className="profile-actions">
+          <button type="button" className="button secondary btn-sm" onClick={() => void load()} disabled={loading}>
+            <Icon name="refresh" className="icon-sm" />重试
+          </button>
+        </div>
+      )}
+      {preferences !== null && (
         <div className="settings-options">
           {OPTIONS.map((option) => (
             <label key={option.key} className="settings-option">

@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -355,14 +358,32 @@ describe("A1 task query", () => {
     delete (global as unknown as { WebSocket?: unknown }).WebSocket;
   });
 
-  it("task query 命中当前任务时高亮并滚动", async () => {
+  it("task query 命中当前任务时高亮并只滚动一次，WS 帧不重复滚动", async () => {
     const scroll = jest.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
     setup([task(7)]);
     renderPageAt("/tasks?task=7");
     await waitFor(() => expect(document.getElementById("task-7")).toHaveClass("follow-target"));
-    expect(scroll).toHaveBeenCalled();
+    expect(scroll).toHaveBeenCalledTimes(1);
+    const socket = pageSockets[pageSockets.length - 1];
+    // 连发 3 帧进度更新：任务对象逐帧换新引用，滚动不重复。
+    for (const updated_at_ms of [101, 102, 103]) {
+      act(() => {
+        socket.onmessage?.({
+          data: JSON.stringify({ type: "task_update", task: task(7, "active", { updated_at_ms }) }),
+        });
+      });
+    }
+    await waitFor(() => expect(document.getElementById("task-7")).toHaveClass("follow-target"));
+    expect(scroll).toHaveBeenCalledTimes(1);
     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  });
+
+  it("follow-target 类有可见的高亮样式规则", () => {
+    const css = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const rule = css.match(/(?:^|\n)\.task-card-inner\.follow-target\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toMatch(/outline:\s*2px solid var\(--primary\);/);
+    expect(rule).toMatch(/outline-offset:\s*-2px;/);
   });
 
   it("task query 未命中时提示 BT 任务已结束", async () => {

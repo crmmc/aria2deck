@@ -1231,4 +1231,47 @@ describe("A1 下载偏好", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
     await waitFor(() => expect(keep).not.toBeChecked());
   });
+
+  it("加载失败显示后端错误且不渲染开关", async () => {
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") return json(500, { error: { code: "internal", message: "偏好服务不可用" } });
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("偏好服务不可用");
+    expect(screen.queryByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeNull();
+  });
+
+  it("加载失败时不显示加载中，重试期间按钮禁用，成功后显示开关并清掉错误", async () => {
+    let resolveRetry!: (value: unknown) => void;
+    let reads = 0;
+    setup((url) => {
+      if (url === "/api/v2/tasks/preferences") {
+        reads += 1;
+        if (reads === 1) return json(500, { error: { code: "internal", message: "偏好服务不可用" } });
+        return { status: 200, ok: true, json: () => new Promise((resolve) => { resolveRetry = resolve; }) };
+      }
+      if (url === "/api/v2/credentials/rpc") return RPC_OFF;
+      return undefined;
+    });
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("偏好服务不可用");
+    expect(screen.queryByText("加载中...")).toBeNull();
+
+    const retry = screen.getByRole("button", { name: "重试" });
+    fireEvent.click(retry);
+    expect(retry).toBeDisabled();
+    expect(screen.queryByText("加载中...")).toBeNull();
+
+    await waitFor(() => expect(resolveRetry).toBeDefined());
+    await act(async () => {
+      resolveRetry(DOWNLOAD_PREFERENCES);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeChecked();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    expect(reads).toBe(2);
+  });
 });

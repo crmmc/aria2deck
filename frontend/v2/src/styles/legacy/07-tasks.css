@@ -43,6 +43,12 @@
   background: rgba(0, 113, 227, 0.055);
 }
 
+/* ?task= 跳转落点：与文件页 .file-locate-highlight 同款描边，负偏移让描边画在行内不被容器裁掉。 */
+.task-card-inner.follow-target {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
 .share-card-item {
   cursor: default;
 }
