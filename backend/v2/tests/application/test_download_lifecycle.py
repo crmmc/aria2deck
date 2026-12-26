@@ -3799,3 +3799,86 @@ async def test_admission_failure_keeps_pause_reason(
         assert state.backend.unpause_calls == []
         assert state.backend.stop_calls == [GID]
         assert task.subscription_status is SubscriptionStatus.QUEUED
+
+
+async def test_f01_ingestion_errors_do_not_degrade_connectivity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        async def failing_install(*args: object, **kwargs: object) -> None:
+            raise OSError("模拟入库失败")
+
+        monkeypatch.setattr(state.store, "install", failing_install)
+        state.backend.snapshots[GID] = observation(
+            status="complete", completed=3, files=manifest_files(("file.bin", 3))
+        )
+        with pytest.raises(OSError):
+            await state.lifecycle.reconcile(state.backend.snapshots[GID])
+        assert state.connectivity.status(is_admin=True).status == "ok"
+        assert await state.lifecycle.recover_ingestions() is False
+        assert state.connectivity.status(is_admin=True).status == "ok"
+        await state.lifecycle._on_gid(GID)
+        assert state.connectivity.status(is_admin=True).status == "ok"
+
+
+async def test_f01_snapshot_rpc_failures_degrade_after_two_rounds(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        state.backend.snapshot_errors[GID] = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        assert await state.lifecycle.reconcile_live() is False
+        assert state.connectivity.status(is_admin=True).status == "ok"
+        assert await state.lifecycle.reconcile_live() is False
+        assert state.connectivity.status(is_admin=True).status == "degraded"
+
+
+async def test_f01_snapshot_failure_counts_once_per_round(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        calls: list[int] = []
+        original = state.connectivity.record_failure
+
+        def record_failure() -> None:
+            calls.append(1)
+            original()
+
+        state.connectivity.record_failure = record_failure
+        state.backend.snapshot_errors[GID] = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        assert await state.lifecycle.reconcile_live() is False
+        assert len(calls) == 1
+
+
+async def test_f01_missing_gid_snapshot_is_reachable(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        assert await state.lifecycle.reconcile_live() is False
+        assert state.connectivity.status(is_admin=True).status == "ok"
+
+
+async def test_f01_slow_probe_failure_still_degrades(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        async with SQLiteUnitOfWork(state.database) as uow:
+            await DownloadRepository(uow.connection).fail_attempt(
+                state.attempt_id, error_code="aria2_error", now_ms=2
+            )
+        state.backend.version_error = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        now = 100
+        rounds = 0
+        state.lifecycle.clock_ms = lambda: now
+
+        async def stop(delay: float) -> None:
+            nonlocal now, rounds
+            rounds += 1
+            now += 60_001
+            if rounds == 2:
+                raise asyncio.CancelledError
+
+        state.lifecycle.sleep = stop
+        with pytest.raises(asyncio.CancelledError):
+            await state.lifecycle.run_polling()
+        assert state.connectivity.status(is_admin=True).status == "degraded"
+
+
+async def test_f01_on_gid_snapshot_failure_degrades(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as state:
+        state.backend.snapshot_errors[GID] = DomainError(ErrorCode.RPC_UNAVAILABLE, "offline")
+        await state.lifecycle._on_gid(GID)
+        await state.lifecycle._on_gid(GID)
+        assert state.connectivity.status(is_admin=True).status == "degraded"

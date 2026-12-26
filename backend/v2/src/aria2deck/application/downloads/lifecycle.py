@@ -854,9 +854,13 @@ class DownloadLifecycleService:
                     await self._ingest(current, None)
                     self._missing_since.pop(attempt.id, None)
                     return
-                confirmed = await self.backend.snapshot(
-                    gid=current.gid, attempt_id=current.id
-                )
+                try:
+                    confirmed = await self.backend.snapshot(
+                        gid=current.gid, attempt_id=current.id
+                    )
+                except DomainError:
+                    self.connectivity.record_failure()
+                    raise
                 if confirmed is not None:
                     self._missing_since.pop(attempt.id, None)
                     await self._reconcile(confirmed, current.id)
@@ -876,6 +880,17 @@ class DownloadLifecycleService:
                 snapshot = await self.backend.snapshot(
                     gid=attempt.gid, attempt_id=attempt.id
                 )
+            except Exception as error:  # noqa: BLE001  # 快照 RPC 失败才计入连通性
+                complete = False
+                self.observations.discard(attempt.gid)
+                self.connectivity.record_failure()
+                logger.warning(
+                    "生命周期快照失败 error_type=%s code=%s",
+                    type(error).__name__,
+                    getattr(error, "code", None),
+                )
+                continue
+            try:
                 if snapshot is None:
                     self.observations.discard(attempt.gid)
                     complete = False
@@ -885,7 +900,7 @@ class DownloadLifecycleService:
                     continue
                 self._missing_since.pop(attempt.id, None)
                 await self.reconcile(snapshot)
-            except Exception as error:  # noqa: BLE001  # 单轮单任务故障必须隔离
+            except Exception as error:  # noqa: BLE001  # 入库故障不计入 aria2 连通性
                 complete = False
                 self.observations.discard(attempt.gid)
                 logger.warning(
@@ -992,16 +1007,25 @@ class DownloadLifecycleService:
                 return
             # 观测文件的相对路径需要 attempt 上下文（目录前缀），所以先定位归属再取快照。
             snapshot = await self.backend.snapshot(gid=gid, attempt_id=attempt.id)
-            if snapshot is None:
-                self.observations.discard(gid)
-                return
-            await self.reconcile(snapshot)
-            self.connectivity.record_success()
-        except Exception as error:  # noqa: BLE001  # 单个通知不得中断监听连接
+        except Exception as error:  # noqa: BLE001  # 快照 RPC 失败计入连通性
             self.observations.discard(gid)
             self.connectivity.record_failure()
             logger.warning(
-                "生命周期通知单项失败 error_type=%s code=%s",
+                "生命周期通知快照失败 error_type=%s code=%s",
+                type(error).__name__,
+                getattr(error, "code", None),
+            )
+            return
+        if snapshot is None:
+            self.observations.discard(gid)
+            return
+        try:
+            await self.reconcile(snapshot)
+            self.connectivity.record_success()
+        except Exception as error:  # noqa: BLE001  # 入库异常不计入连通性
+            self.observations.discard(gid)
+            logger.warning(
+                "生命周期通知入库失败 error_type=%s code=%s",
                 type(error).__name__,
                 getattr(error, "code", None),
             )
@@ -1040,8 +1064,7 @@ class DownloadLifecycleService:
                     await self._probe_backend()
                 elif ingestions_complete and result is not False:
                     self.connectivity.record_success()
-                else:
-                    self.connectivity.record_failure()
+                # 入库失败只保持待重试；真实快照失败已在调用点计数，这里不重复记失败。
                 await self.cleanup_terminal()
             elif self._probe_overdue():
                 # 慢速模式：无 live 任务、无未清理终态、无待入库时，连通性最多每 60 秒探测一次。
