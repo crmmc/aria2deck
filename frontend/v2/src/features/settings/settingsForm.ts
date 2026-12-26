@@ -50,8 +50,8 @@ export const RATE_LIMIT_FIELDS: RateLimitField[] = [
   {
     id: "settings-rate-public-api",
     key: "public_api_rate_limit",
-    label: "普通匿名公开 API 限流",
-    description: "每分钟最大匿名公开请求次数",
+    label: "匿名公开与认证失败限流",
+    description: "每分钟按来源 IP 的最大匿名公开请求与认证失败次数，已登录请求按用户单独计数",
   },
   {
     id: "settings-rate-share-access",

@@ -467,8 +467,8 @@ def test_ws_service_cannot_be_built_without_limiter() -> None:
         WebSocketTaskService(authenticator=FakeAuthenticator(), broadcast=TaskBroadcast())
 
 
-async def test_handshake_rate_limited_before_authentication() -> None:
-    """同一 IP 连续 4 次随机 Cookie 握手：前 3 次 4401、第 4 次 4429，且第 4 次在认证之前就被挡住。"""
+async def test_invalid_handshakes_are_rate_limited_per_ip_after_authentication() -> None:
+    """同一 IP 连续 4 次随机 Cookie 握手：每次先查库识别再计入失败桶，前 3 次 4401、第 4 次 4429。"""
     limiter = RateLimiter(
         settings=lambda: SystemSettings(public_api_rate_limit=3), clock_ms=lambda: 0
     )
@@ -478,4 +478,20 @@ async def test_handshake_rate_limited_before_authentication() -> None:
         await service.handle(socket, session_id=f"random-{index}", origin=None, ip="5.6.7.8")
     assert [socket.closed for socket in sockets] == [4401, 4401, 4401, 4429]
     assert not any(socket.accepted for socket in sockets)
-    assert auth.calls == 3
+    assert auth.calls == 4
+
+
+async def test_valid_handshake_ignores_exhausted_public_ip_bucket() -> None:
+    """同 IP 公共桶耗尽不影响有效会话握手；只有无效会话才消耗认证失败桶。"""
+    limiter = RateLimiter(
+        settings=lambda: SystemSettings(public_api_rate_limit=1), clock_ms=lambda: 0
+    )
+    service, _, _ = _service(limiter=limiter)
+    limiter.check_public("1.2.3.4")  # 打满握手来源 IP 的公共桶（_handle 的默认 ip）
+
+    socket = FakeSocket()
+    handle = asyncio.create_task(_handle(service, socket))
+    await asyncio.wait_for(socket.inbox.put("ping"), timeout=1)
+    await asyncio.wait_for(handle, timeout=1)
+    assert socket.accepted
+    assert socket.sent[0] == "pong"

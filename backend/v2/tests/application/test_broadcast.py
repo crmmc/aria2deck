@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -16,9 +17,11 @@ from aria2deck.application.downloads.broadcast import (
 )
 from aria2deck.application.downloads.lifecycle import DownloadLifecycleService
 from aria2deck.application.downloads.models import TaskProjection
+from aria2deck.bootstrap import create_app
 from aria2deck.domain.downloads import SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
+from aria2deck.infrastructure.config import Settings
 
 from .test_rpc_projection import TASK
 
@@ -152,6 +155,21 @@ async def test_terminal_frame_published_exactly_once() -> None:
         messages.append(sink.queue.popleft())
     assert len(messages) == 1, "终态帧只推送一次"
     assert messages[0].status == "failed"
+
+
+def test_bootstrap_wires_cancel_settlement_to_the_public_broadcast_entry(tmp_path: Path) -> None:
+    """命令服务持生命周期的公开带锁入口；生命周期与 WS 共用同一条任务总线。"""
+    app = create_app(
+        settings=Settings(
+            database_path=tmp_path / "v2.db",
+            download_directory=tmp_path / "downloads",
+            static_directory=tmp_path / "static",
+            debug=True,
+        )
+    )
+
+    assert app.state.download_commands.attempt_broadcast is app.state.download_lifecycle
+    assert app.state.download_lifecycle.broadcast is app.state.ws_service.broadcast
 
 
 def _projection(task_id: int, status: SubscriptionStatus) -> TaskProjection:

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import socket
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -35,6 +36,24 @@ def install_backend(client: TestClient) -> FakeSubmissionBackend:
     client.app.state.download_commands.backend = backend
     client.app.state.download_recovery.backend = backend
     return backend
+
+
+def record_terminal_broadcasts(client: TestClient) -> list[int]:
+    """包装命令服务的广播端口，记录取消结算后扇出终态的 attempt_id（仍转发给真实入口）。"""
+    commands = client.app.state.download_commands
+    original = commands.attempt_broadcast.broadcast_attempt
+    attempts: list[int] = []
+
+    async def record(attempt_id: int) -> None:
+        attempts.append(attempt_id)
+        await original(attempt_id)
+
+    commands.attempt_broadcast = SimpleNamespace(broadcast_attempt=record)
+    return attempts
+
+
+def _frames(sink) -> list[tuple[int, str]]:
+    return [(message.task_id, message.status) for message in sink.queue]
 
 
 def test_batch_create_deduplicates_http_and_magnet_but_rejects_ftp_per_item(
@@ -217,14 +236,17 @@ def test_torrent_preview_selection_create_and_definite_rejection_release_quota(
 def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
     client: TestClient,
 ) -> None:
-    create_admin(client)
+    admin = create_admin(client)
     login(client)
     create_user(client)
     backend = install_backend(client)
+    broadcasts = record_terminal_broadcasts(client)
     first = client.post(
         "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/shared"}]}
     ).json()["items"][0]
     first_id = first["task"]["id"]
+    # 管理员的另一个标签页：只订阅任务总线，不发起任何请求。
+    admin_frames = client.app.state.ws_service.broadcast.subscribe(int(admin["id"]))
 
     login(client, "user", OTHER_PASSWORD)
     joined = client.post(
@@ -235,13 +257,18 @@ def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
     cancelled_other = client.post("/api/v2/tasks/cancel", json={"task_ids": [joined["task"]["id"]]})
     assert cancelled_other.json()["items"][0]["accepted"] is True
     assert backend.stop_calls == []
+    assert broadcasts == []  # 还有订阅者，attempt 未停止，没有终态可扇出
 
     login(client)
     cancelled_admin = client.post("/api/v2/tasks/cancel", json={"task_ids": [first_id]})
     assert cancelled_admin.json()["items"][0]["stop_confirmed"] is True
     assert len(backend.stop_calls) == 1
+    assert len(broadcasts) == 1  # 最后一个订阅者取消后经公开广播端口扇出终态
+    assert _frames(admin_frames) == [(first_id, "cancelled")]
     repeated = client.post("/api/v2/tasks/cancel", json={"task_ids": [first_id]})
     assert repeated.json()["items"][0]["accepted"] is False
+    assert len(broadcasts) == 1
+    assert _frames(admin_frames) == [(first_id, "cancelled")]
 
     retry = client.post(f"/api/v2/tasks/{first_id}/retry")
     assert retry.status_code == 200
@@ -250,18 +277,27 @@ def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
 
 
 def test_cancel_stop_failure_is_reported_unconfirmed_and_recoverable(client: TestClient) -> None:
-    create_admin(client)
+    admin = create_admin(client)
     login(client)
     backend = install_backend(client)
+    broadcasts = record_terminal_broadcasts(client)
     task_id = client.post(
         "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/a"}]}
     ).json()["items"][0]["task"]["id"]
+    frames = client.app.state.ws_service.broadcast.subscribe(int(admin["id"]))
     backend.stop_error = DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "offline")
 
     result = client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]}).json()["items"][0]
     assert result["accepted"] is True
     assert result["stop_confirmed"] is False
     assert result["task"]["status"] == "cancelled"
+    assert len(broadcasts) == 1  # 停止失败也广播库里的取消终态
+    assert _frames(frames) == [(task_id, "cancelled")]
+
+    repeated = client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]})
+    assert repeated.json()["items"][0]["accepted"] is False
+    assert len(broadcasts) == 1  # 重复终态不重复发帧
+    assert _frames(frames) == [(task_id, "cancelled")]
 
 
 def test_completed_content_attaches_to_another_user_and_same_user_is_idempotent(

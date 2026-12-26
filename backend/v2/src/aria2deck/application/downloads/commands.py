@@ -186,6 +186,10 @@ class SubmissionBackend(Protocol):
     async def stop(self, *, gid: str) -> None: ...
 
 
+class AttemptBroadcast(Protocol):
+    async def broadcast_attempt(self, attempt_id: int) -> None: ...
+
+
 class TrackerProvider(Protocol):
     async def current(self) -> tuple[str, ...]: ...
 
@@ -291,6 +295,7 @@ class DownloadCommandService:
         settings: Callable[[], SystemSettings],
         clock_ms: Callable[[], int],
         planned_gid: Callable[[int], str],
+        attempt_broadcast: AttemptBroadcast,
         submission_lock: asyncio.Lock | None = None,
     ) -> None:
         self.uow_factory = uow_factory
@@ -305,6 +310,7 @@ class DownloadCommandService:
         self.settings = settings
         self.clock_ms = clock_ms
         self.planned_gid = planned_gid
+        self.attempt_broadcast = attempt_broadcast
         self.submission_lock = submission_lock or asyncio.Lock()
 
     async def _register(self, *, user_id: int, prepared: PreparedDownload) -> RegistrationResult:
@@ -703,6 +709,8 @@ class DownloadCommandService:
                     await repository.mark_stop_confirmed(cancellation.attempt_id)
                 else:
                     await repository.mark_stop_uncertain(cancellation.attempt_id)
+            # 结算落库后经公开带锁入口扇出终态：停止失败也广播库里的取消终态，其他标签页不再显示进行中。
+            await self.attempt_broadcast.broadcast_attempt(cancellation.attempt_id)
             return DownloadWriteResult(
                 accepted=True, task_id=cancellation.task_id, stop_confirmed=stop_confirmed
             )

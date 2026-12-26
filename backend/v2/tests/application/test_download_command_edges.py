@@ -247,6 +247,29 @@ async def _torrent_duplicate_shared_join_cancel_and_retry_create_new_attempt(tmp
         await service._submit({retried.attempt_id: DownloadWriteResult(True, attempt_id=retried.attempt_id)})
 
 
+async def test_cancel_stop_failure_fans_out_the_cancelled_frame_through_the_public_entry(
+    tmp_path: Path,
+) -> None:
+    """停止失败仍经公开带锁入口扇出库里的取消终态，总线上的帧与取消的任务对应。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        lifecycle = service.attempt_broadcast
+        sink = lifecycle.broadcast.subscribe(user_id)
+        created = (
+            await service.create_uris(
+                user_id=user_id, items=[UriDownloadInput("https://example.com/a")]
+            )
+        )[0]
+        backend.stop_error = DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "offline")
+
+        results = await service.cancel(user_id=user_id, task_ids=[created.task_id])
+
+        assert results[0].accepted is True and results[0].stop_confirmed is False
+        assert backend.stop_calls
+        assert [(message.task_id, message.status) for message in sink.queue] == [
+            (created.task_id, "cancelled")
+        ]
+
+
 def test_source_retry_rejects_detached_or_corrupt_payloads() -> None:
     base = SourceRecord(
         id=1,

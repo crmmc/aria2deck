@@ -87,6 +87,7 @@ async def test_rate_limit_reads_the_latest_settings() -> None:
         ("check_create_user", "account_security_rate_limit", {"ip": "192.0.2.1"}, 300),
         ("check_authenticated", "authenticated_api_rate_limit", {"user_id": 1}, 60),
         ("check_public", "public_api_rate_limit", {"ip": "192.0.2.1"}, 60),
+        ("check_auth_failure", "public_api_rate_limit", {"ip": "192.0.2.1"}, 60),
         ("check_share_access", "share_access_rate_limit", {"ip": "192.0.2.1"}, 60),
         ("check_create_task", "create_task_rate_limit", {"user_id": 1}, 60),
         ("check_create_torrent", "create_torrent_rate_limit", {"user_id": 1}, 60),
@@ -126,6 +127,21 @@ async def test_public_and_share_access_limits_use_independent_ip_buckets() -> No
         limiter.check_public("192.0.2.1")
     with pytest.raises(DomainError):
         limiter.check_share_access("192.0.2.1")
+
+
+async def test_auth_failure_limit_uses_own_ip_bucket_at_the_public_limit() -> None:
+    settings = SystemSettings(public_api_rate_limit=1)
+    limiter = RateLimiter(settings=lambda: settings, clock_ms=lambda: 0)
+
+    limiter.check_public("192.0.2.1")
+    limiter.check_auth_failure("192.0.2.1")  # 与同 IP 的匿名公开桶隔离
+    limiter.check_auth_failure("192.0.2.2")  # 按 IP 隔离
+
+    with pytest.raises(DomainError) as caught:
+        limiter.check_auth_failure("192.0.2.1")
+    assert caught.value.code is ErrorCode.RATE_LIMITED
+    assert caught.value.retry_after_seconds == 60
+    limiter.check_authenticated(user_id=1)  # 认证失败桶不计入用户额度
 
 
 async def test_expired_buckets_are_reclaimed_after_sweep() -> None:
@@ -199,6 +215,7 @@ SCOPE_SWEEP_CASES = [
     ("check_create_user", {"ip": "192.0.2.1"}, 300),
     ("check_authenticated", {"user_id": 1}, 60),
     ("check_public", {"ip": "192.0.2.1"}, 60),
+    ("check_auth_failure", {"ip": "192.0.2.1"}, 60),
     ("check_create_task", {"user_id": 1}, 60),
     ("check_create_torrent", {"user_id": 1}, 60),
     ("check_create_pack", {"user_id": 1}, 60),

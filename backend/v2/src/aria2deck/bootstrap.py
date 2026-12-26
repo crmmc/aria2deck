@@ -246,28 +246,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         clock_ms=_clock_ms,
     )
     submission_lock = asyncio.Lock()
-    download_commands = DownloadCommandService(
-        uow_factory=uow_factory,
-        repository_factory=download_repository,
-        content_repository_factory=content_repository,
-        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
-        pack_repository_factory=pack_repository,
-        backend=submission_backend,
-        trackers=tracker_service,
-        rate_limiter=rate_limiter,
-        machine_space=content_store,
-        settings=settings_service.current,
-        clock_ms=_clock_ms,
-        planned_gid=credentials.derive_download_gid,
-        submission_lock=submission_lock,
-    )
-    download_history = HistoryService(
-        uow_factory=uow_factory,
-        repository_factory=download_repository,
-        projector=task_projector,
-        clock_ms=_clock_ms,
-        retention_days=lambda: settings_service.current().history_retention_days,
-    )
     connectivity = BackendConnectivity()
     machine_stats = MachineStatsService(content_store)
     task_broadcast = TaskBroadcast()
@@ -287,6 +265,29 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         poll_interval_seconds=(
             poll_override if poll_override is not None else download_lifecycle_poll_default
         ),
+    )
+    download_commands = DownloadCommandService(
+        uow_factory=uow_factory,
+        repository_factory=download_repository,
+        content_repository_factory=content_repository,
+        quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
+        pack_repository_factory=pack_repository,
+        backend=submission_backend,
+        trackers=tracker_service,
+        rate_limiter=rate_limiter,
+        machine_space=content_store,
+        settings=settings_service.current,
+        clock_ms=_clock_ms,
+        planned_gid=credentials.derive_download_gid,
+        attempt_broadcast=download_lifecycle,
+        submission_lock=submission_lock,
+    )
+    download_history = HistoryService(
+        uow_factory=uow_factory,
+        repository_factory=download_repository,
+        projector=task_projector,
+        clock_ms=_clock_ms,
+        retention_days=lambda: settings_service.current().history_retention_days,
     )
     download_recovery = DownloadRecoveryService(
         uow_factory=uow_factory,
