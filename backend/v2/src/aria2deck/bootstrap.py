@@ -36,12 +36,12 @@ from .application.accounts.service import AccountService
 from .application.downloads.broadcast import TaskBroadcast
 from .application.downloads.cleanup import DownloadUserCleanup
 from .application.downloads.commands import DownloadCommandService
-from .application.downloads.gateway import DownloadGatewayService
 from .application.downloads.history import HistoryService
 from .application.downloads.lifecycle import (
     POLL_INTERVAL_SECONDS as download_lifecycle_poll_default,
 )
 from .application.downloads.lifecycle import DownloadLifecycleService
+from .application.downloads.preflight import HttpPreflight
 from .application.downloads.projection import TaskProjector
 from .application.downloads.queries import DownloadQueryService
 from .application.downloads.recovery import (
@@ -188,8 +188,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     submission_backend = Aria2SubmissionClient(
         settings=lambda: settings_service.current(),
-        credentials=credentials,
-        internal_base_url=config.internal_base_url,
         download_directory=config.download_directory,
     )
     settings_service = SettingsService(
@@ -238,6 +236,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     )
     rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     safe_http = SafeHttpClient()
+    http_preflight = HttpPreflight(client=safe_http)
     tracker_service = TrackerService(
         uow_factory=uow_factory,
         repository_factory=tracker_repository,
@@ -280,6 +279,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         clock_ms=_clock_ms,
         planned_gid=credentials.derive_download_gid,
         attempt_broadcast=download_lifecycle,
+        preflight=http_preflight,
         submission_lock=submission_lock,
     )
     download_history = HistoryService(
@@ -297,23 +297,12 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         trackers=tracker_service,
         clock_ms=_clock_ms,
         lifecycle=download_lifecycle,
+        settings=settings_service.current,
+        preflight=http_preflight,
         quota_repository_factory=lambda uow: QuotaRepository(cast(AsyncConnection, uow.connection)),
         submission_lock=submission_lock,
         poll_interval_seconds=(
             poll_override if poll_override is not None else download_recovery_poll_default
-        ),
-    )
-    download_gateway = DownloadGatewayService(
-        uow_factory=uow_factory,
-        repository_factory=download_repository,
-        upstream=safe_http,
-        machine_space=content_store,
-        settings=settings_service.current,
-        clock_ms=_clock_ms,
-        verify_capability=lambda attempt_id, source_index, capability: (
-            credentials.verify_download_fetch(
-                attempt_id=attempt_id, source_index=source_index, capability=capability
-            )
         ),
     )
     supervisor = WorkerSupervisor()
@@ -537,7 +526,6 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     app.state.download_history = download_history
     app.state.download_recovery = download_recovery
     app.state.download_lifecycle = download_lifecycle
-    app.state.download_gateway = download_gateway
     app.state.library_queries = library_queries
     app.state.library_commands = library_commands
     app.state.library_download = library_download

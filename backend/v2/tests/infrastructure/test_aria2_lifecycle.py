@@ -10,7 +10,6 @@ import pytest
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient, _RpcRejected
-from aria2deck.infrastructure.security import CredentialManager
 
 GID = "0123456789abcdef"
 # 清单用的相对路径靠 `{下载根}/{attempt_id}/` 前缀裁剪出来，测试里的文件项都挂在这个目录下。
@@ -20,8 +19,6 @@ ATTEMPT_ID = 5
 def client(tmp_path: Path, *, url: str = "https://aria2.example/jsonrpc") -> Aria2SubmissionClient:
     return Aria2SubmissionClient(
         settings=lambda: SystemSettings(aria2_rpc_url=url),
-        credentials=CredentialManager(pepper=None, debug=True),
-        internal_base_url="http://app:8001",
         download_directory=tmp_path,
         clock_ms=lambda: 100,
     )

@@ -1,24 +1,26 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Protocol, cast
 
 from ...domain.downloads import (
     ADMISSION_PAUSED,
     LIVE_ATTEMPT_STATUSES,
     METADATA_ADMISSION_PAUSED,
+    NormalizedResource,
     RegistrationOutcome,
     SubscriptionStatus,
     allocate_download_display_name,
     bt_lookup_keys,
     decide_registration,
     effective_task_status,
+    http_resource_key,
+    legacy_http_resource_key,
     magnet_missing_name_fallback,
     normalize_download_options,
     normalize_resource,
@@ -45,6 +47,7 @@ from .models import (
     Submission,
     UriDownloadInput,
 )
+from .preflight import HttpPreflight, http_payload_uris, payload_json
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +102,8 @@ class CommandRepository(Protocol):
         display_name: str,
         display_uri: str | None,
     ) -> None: ...
+
+    async def rewrite_http_payload(self, source_id: int, payload_json: str) -> None: ...
 
     async def create_attempt(
         self,
@@ -206,43 +211,68 @@ QuotaRepositoryFactory = Callable[[UnitOfWork], QuotaCommands]
 PackRepositoryFactory = Callable[[UnitOfWork], PackPhysicalRepository]
 
 
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+@dataclass(frozen=True, slots=True)
+class UriPlan:
+    """URI 条目的同步规划结果：限流在预检前按 charge_key 去重扣减。"""
+
+    resource: NormalizedResource
+    options: dict[str, object]
+    allow_rename: bool
+    display_name: str
+    charge_key: str
 
 
-def prepare_uri_download(
-    uri: str, options: Mapping[str, object]
-) -> PreparedDownload:
+def plan_uri_download(uri: str, options: Mapping[str, object]) -> UriPlan:
     resource = normalize_resource(uri)
     allow_rename = parse_allow_rename_policy(options.get("allow_rename"))
     # 策略只服务本次注册：不进入资源身份、不持久化到共享 source、不交给 aria2。
-    normalized_options, resource_key = normalize_download_options(
+    normalized_options, _placeholder = normalize_download_options(
         resource, {key: value for key, value in options.items() if key != "allow_rename"}
     )
-    payload: dict[str, object]
-    if resource.kind == "http":
-        payload = {
-            "uris": [
-                resource.canonical_uri,
-                *cast(list[str], normalized_options["mirrors"]),
-            ]
-        }
-    else:
-        # Magnet identity and submission deliberately discard user-supplied trackers.
-        payload = {"uri": resource.canonical_uri}
     display_name = resource_display_name(resource, uri.strip())
     if isinstance(normalized_options.get("out"), str):
         # 用户显式指定的输出名优先（A9）；display_name 是 V2 文件命名的唯一来源。
         display_name = str(normalized_options["out"])
+    charge_key = (
+        legacy_http_resource_key(resource.canonical_uri, normalized_options)
+        if resource.kind == "http"
+        else resource.resource_key
+    )
+    return UriPlan(resource, normalized_options, allow_rename, display_name, charge_key)
+
+
+async def prepare_uri_download(
+    plan: UriPlan, *, preflight: HttpPreflight, max_bytes: int
+) -> PreparedDownload:
+    resource, options = plan.resource, plan.options
+    if resource.kind != "http":
+        # Magnet identity and submission deliberately discard user-supplied trackers.
+        return PreparedDownload(
+            kind=resource.kind,
+            resource_key=resource.resource_key,
+            payload={"uri": resource.canonical_uri},
+            options=options,
+            display_name=plan.display_name,
+            display_uri=resource.display_uri,
+            allow_rename=plan.allow_rename,
+            lookup_keys=bt_lookup_keys("magnet", str(resource.info_hash), None),
+        )
+    mirrors = cast(list[str], options["mirrors"])
+    originals = (resource.canonical_uri, *mirrors)
+    result = await preflight.payload(
+        uris=originals, options=options, max_bytes=max_bytes, original_uris=originals
+    )
     return PreparedDownload(
-        kind=resource.kind,
-        resource_key=resource_key,
-        payload=payload,
-        options=normalized_options,
-        display_name=display_name,
+        kind="http",
+        resource_key=http_resource_key(result.uris, options),
+        # 任务身份以预检后的最终 URL 为准；用户提交的原始 URL 键只用于升级前记录回查。
+        lookup_keys=(http_resource_key(result.uris, options), plan.charge_key),
+        payload=result.as_payload(),
+        options=options,
+        display_name=plan.display_name,
         display_uri=resource.display_uri,
-        allow_rename=allow_rename,
-        lookup_keys=(resource_key,) if resource.kind == "http" else bt_lookup_keys("magnet", str(resource.info_hash), None),
+        total_bytes=result.declared_size,
+        allow_rename=plan.allow_rename,
     )
 
 
@@ -312,6 +342,7 @@ class DownloadCommandService:
         clock_ms: Callable[[], int],
         planned_gid: Callable[[int], str],
         attempt_broadcast: AttemptBroadcast,
+        preflight: HttpPreflight,
         submission_lock: asyncio.Lock | None = None,
     ) -> None:
         self.uow_factory = uow_factory
@@ -327,6 +358,7 @@ class DownloadCommandService:
         self.clock_ms = clock_ms
         self.planned_gid = planned_gid
         self.attempt_broadcast = attempt_broadcast
+        self.preflight = preflight
         self.submission_lock = submission_lock or asyncio.Lock()
 
     async def _register(self, *, user_id: int, prepared: PreparedDownload) -> RegistrationResult:
@@ -438,12 +470,12 @@ class DownloadCommandService:
                 source_id = await repository.create_source(
                     kind=prepared.kind,
                     resource_key=prepared.resource_key,
-                    payload_json=_json(prepared.payload),
-                    options_json=_json(prepared.options),
+                    payload_json=payload_json(prepared.payload),
+                    options_json=payload_json(prepared.options),
                     selected_file_indexes_json=(
                         None
                         if prepared.selected_file_indexes is None
-                        else _json(prepared.selected_file_indexes)
+                        else payload_json(prepared.selected_file_indexes)
                     ),
                     display_name=prepared.display_name,
                     display_uri=prepared.display_uri,
@@ -459,12 +491,12 @@ class DownloadCommandService:
                 await repository.rebuild_source(
                     source_id=source.id,
                     resource_key=prepared.resource_key,
-                    payload_json=_json(prepared.payload),
-                    options_json=_json(prepared.options),
+                    payload_json=payload_json(prepared.payload),
+                    options_json=payload_json(prepared.options),
                     selected_file_indexes_json=(
                         None
                         if prepared.selected_file_indexes is None
-                        else _json(prepared.selected_file_indexes)
+                        else payload_json(prepared.selected_file_indexes)
                     ),
                     display_name=prepared.display_name,
                     display_uri=prepared.display_uri,
@@ -586,10 +618,14 @@ class DownloadCommandService:
             seen: set[str] = set()
             for item in items:
                 try:
-                    prepared = prepare_uri_download(item.uri, item.options)
-                    if prepared.resource_key not in seen:
+                    plan = plan_uri_download(item.uri, item.options)
+                    if plan.charge_key not in seen:
+                        # 限流在预检前扣：预检是真实上游请求，不得绕过每用户创建配额。
                         self.rate_limiter.check_create_task(user_id=user_id)
-                        seen.add(prepared.resource_key)
+                        seen.add(plan.charge_key)
+                    prepared = await prepare_uri_download(
+                        plan, preflight=self.preflight, max_bytes=self.settings().max_task_size
+                    )
                     registered = await self._register(user_id=user_id, prepared=prepared)
                     result = DownloadWriteResult(
                         accepted=True,
@@ -663,6 +699,9 @@ class DownloadCommandService:
             total_bytes=record.total_bytes,
             allow_rename=allow_rename,
         )
+        if prepared.kind == "http" and prepared.payload.get("preflighted") is not True:
+            # 升级前的 HTTP 来源：重提前预检并改写共享来源的载荷，否则 aria2 直连拿不到预检后的最终地址。
+            prepared = await self._preflight_legacy_http(source, prepared)
         async with self.submission_lock:
             registered = await self._register(user_id=user_id, prepared=prepared)
             result = DownloadWriteResult(
@@ -676,6 +715,29 @@ class DownloadCommandService:
                 await self._submit_locked(pending)
                 return pending[registered.attempt_id]
             return result
+
+    async def _preflight_legacy_http(
+        self, source: SourceRecord, prepared: PreparedDownload
+    ) -> PreparedDownload:
+        uris = http_payload_uris(prepared.payload)
+        original = prepared.payload.get("original_uris")
+        result = await self.preflight.payload(
+            uris=uris,
+            options=prepared.options,
+            max_bytes=self.settings().max_task_size,
+            original_uris=cast(list[str], original) if isinstance(original, list) else uris,
+        )
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).rewrite_http_payload(
+                source.id, payload_json(result.as_payload())
+            )
+        # 写入键仍是旧键（attempt 复合外键要求与 source 行一致），去重查询同时带上新键。
+        return replace(
+            prepared,
+            payload=result.as_payload(),
+            total_bytes=result.declared_size,
+            lookup_keys=(http_resource_key(result.uris, prepared.options), prepared.resource_key),
+        )
 
     async def cancel(
         self, *, user_id: int, task_ids: list[int]

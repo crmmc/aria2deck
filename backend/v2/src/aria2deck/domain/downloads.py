@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import overload
@@ -69,10 +69,6 @@ ADMISSION_PAUSED = "admission_paused"
 METADATA_ADMISSION_PAUSED = "metadata_admission_paused"
 EXTERNAL_PAUSED = "external_paused"
 SYSTEM_PAUSE_CODES = frozenset({ADMISSION_PAUSED, METADATA_ADMISSION_PAUSED})
-
-# 内部下载网关的能力头：aria2 回源时携带，用户请求头里禁止同名。
-FETCH_CAPABILITY_HEADER = "X-Mjiz-Fetch-Capability"
-
 
 LIVE_ATTEMPT_STATUSES = frozenset(
     {
@@ -545,14 +541,50 @@ def submission_pause_options(kind: str) -> dict[str, str]:
     raise DomainError(ErrorCode.INVALID_INPUT, "下载类型无效")
 
 
+def _identity_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def http_resource_key(final_uris: Sequence[str], options: Mapping[str, object]) -> str:
+    """HTTP 资源身份以预检后的最终 URL 列表为准；headers / http-user / http-passwd 参与身份。
+
+    out 与 max-connection-per-server 不参与：同一资源换名或换连接数仍是同一下载。
+    """
+    identity = _identity_json(
+        {
+            "uris": list(final_uris),
+            "headers": options.get("headers", {}),
+            "http-user": options.get("http-user"),
+            "http-passwd": options.get("http-passwd"),
+        }
+    )
+    return f"http:{hashlib.sha256(identity.encode()).hexdigest()}"
+
+
+def legacy_http_resource_key(
+    canonical_uri: str, options: Mapping[str, object]
+) -> str:
+    """升级前的 HTTP 键（原始 URI 加原始镜像列表）：一个任务只有一个，供旧键回查。"""
+    identity = _identity_json(
+        {
+            "uri": canonical_uri,
+            "headers": options.get("headers", {}),
+            "mirrors": options.get("mirrors", []),
+            "http-user": options.get("http-user"),
+            "http-passwd": options.get("http-passwd"),
+        }
+    )
+    return f"http:{hashlib.sha256(identity.encode()).hexdigest()}"
+
+
 def normalize_download_options(
     resource: NormalizedResource, options: Mapping[str, object]
 ) -> tuple[dict[str, object], str]:
-    """Validate the small write-option contract and include it in HTTP identity.
+    """Validate the small write-option contract.
 
     白名单与旧版对齐：headers / mirrors / out / http-user / http-passwd /
-    max-connection-per-server（A9）。http-user/http-passwd 参与资源身份；
-    out 与 max-connection-per-server 不参与（同一资源换名仍是同一下载）。
+    max-connection-per-server（A9）。HTTP 资源键由调用方在预检后用
+    `http_resource_key` 重算，这里对 HTTP 只返回占位。
     """
     allowed = {
         "headers",
@@ -575,13 +607,7 @@ def normalize_download_options(
     if len(raw_headers) > 50 or len(raw_mirrors) > 10:
         raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头或镜像数量过多")
     headers: dict[str, str] = {}
-    forbidden = {
-        "host",
-        "content-length",
-        "connection",
-        "transfer-encoding",
-        FETCH_CAPABILITY_HEADER.lower(),
-    }
+    forbidden = {"host", "content-length", "connection", "transfer-encoding"}
     for raw_name, raw_value in raw_headers.items():
         if not isinstance(raw_name, str) or not isinstance(raw_value, str):
             raise DomainError(ErrorCode.INVALID_INPUT, "下载请求头格式无效")
@@ -617,21 +643,7 @@ def normalize_download_options(
         normalized["http-passwd"] = password
     if connections is not None:
         normalized["max-connection-per-server"] = connections
-    if resource.kind != "http":
-        return normalized, resource.resource_key
-    identity = json.dumps(
-        {
-            "uri": resource.canonical_uri,
-            "headers": headers,
-            "mirrors": mirrors,
-            "http-user": username,
-            "http-passwd": password,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return normalized, f"http:{hashlib.sha256(identity.encode()).hexdigest()}"
+    return normalized, resource.resource_key
 
 
 def _normalize_out_option(value: object) -> str | None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import re
 import socket
 from collections.abc import AsyncIterator, Mapping
@@ -11,14 +12,18 @@ import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 
 from ..application.downloads.models import UpstreamResponse
+from ..application.downloads.preflight import PreflightLimits, PreflightOutcome
 from ..domain.errors import DomainError, ErrorCode
 
+logger = logging.getLogger(__name__)
+
 _REDIRECTS = {301, 302, 303, 307, 308}
-_RangeRequest = tuple[int, int | None] | int
 # RFC 4291 已废弃的 IPv4 兼容地址 ::a.b.c.d。Python 3.12 的 is_global 不把它判为非公网。
 _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
 # RFC 6052 知名 NAT64 前缀，末 32 位是内嵌 IPv4；is_global 同样不看内嵌地址。
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_MAX_REDIRECTS = 10
+_READ_CHUNK = 64 * 1024
 
 
 def _upstream_error(message: str = "上游下载服务请求失败") -> DomainError:
@@ -118,7 +123,8 @@ def _content_length(value: str | None) -> int | None:
     return parsed
 
 
-def _content_range(value: str) -> tuple[int, int, int | None]:
+def _content_range_total(value: str) -> int | None:
+    """206 的 Content-Range 只取实体总大小；`*` 表示上游没有可信总长。"""
     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", value)
     if match is None:
         raise _upstream_error("上游 Content-Range 无效")
@@ -126,39 +132,77 @@ def _content_range(value: str) -> tuple[int, int, int | None]:
     total = None if match.group(3) == "*" else int(match.group(3))
     if end < start or total is not None and (total <= start or end >= total):
         raise _upstream_error("上游 Content-Range 无效")
-    return start, end, total
+    return total
 
 
-def _request_range(value: str) -> _RangeRequest:
-    match = re.fullmatch(r"bytes=(?:(\d+)-(\d*)|-(\d+))", value)
-    if match is None:
-        raise DomainError(ErrorCode.RANGE_NOT_SATISFIABLE, "下载范围无效")
-    if match.group(3) is not None:
-        suffix = int(match.group(3))
-        if suffix == 0:
-            raise DomainError(ErrorCode.RANGE_NOT_SATISFIABLE, "下载范围无效")
-        return suffix
-    start = int(match.group(1))
-    end = int(match.group(2)) if match.group(2) else None
-    if end is not None and end < start:
-        raise DomainError(ErrorCode.RANGE_NOT_SATISFIABLE, "下载范围无效")
-    return start, end
+def _redirect_rejected(strict: bool, message: str) -> DomainError:
+    # 预检把无效重定向归为风控拒绝（用户看到「被风控拒绝添加的任务」）；
+    # Tracker 列表抓取保持上游故障语义，不伪装成安全风险。
+    if strict:
+        return DomainError(ErrorCode.PERMISSION_DENIED, "重定向无效")
+    return _upstream_error(message)
 
 
 class SafeHttpClient:
     def __init__(self, *, timeout_seconds: float = 15.0) -> None:
         self.timeout_seconds = timeout_seconds
 
-    async def open(
+    @staticmethod
+    def _session(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(resolver=PublicResolver()),
+            timeout=timeout,
+            # 逐字读取线缆字节：自动解压会让读到的字节数与上游声明的（压缩后）
+            # Content-Length 不一致；预检累计的实际字节数必须是 aria2 将写盘的字节数。
+            # shortcut: 无视 Accept-Encoding 强推压缩的源按压缩原样计数，需要透明解压时再升级。
+            auto_decompress=False,
+        )
+
+    async def _follow(
         self,
-        *,
+        session: aiohttp.ClientSession,
         url: str,
         headers: Mapping[str, str],
-        range_header: str | None,
-        total_timeout: bool = False,
+        *,
+        max_redirects: int,
+        strict: bool,
+    ) -> tuple[aiohttp.ClientResponse, str]:
+        """逐跳校验重定向，返回 (最终响应, 最终 URL)；调用方负责关闭响应与会话。"""
+        current = url
+        current_headers = dict(headers)
+        visited = {current}
+        redirect_count = 0
+        while True:
+            validate_public_url(current)
+            request_headers = dict(current_headers)
+            if not any(name.lower() == "accept-encoding" for name in request_headers):
+                # 请求原始字节；用户自带的编码偏好优先。
+                request_headers["Accept-Encoding"] = "identity"
+            response = await session.get(
+                current, headers=request_headers, allow_redirects=False
+            )
+            if response.status not in _REDIRECTS:
+                return response, current
+            location = response.headers.get("Location")
+            response.release()
+            if location is None:
+                raise _redirect_rejected(strict, "上游重定向缺少目标")
+            following = urljoin(current, location)
+            validate_public_url(following)
+            if _origin(following) != _origin(current):
+                # Source headers are authentication context, not redirect payloads.
+                current_headers = {}
+            current = following
+            redirect_count += 1
+            if current in visited:
+                raise _redirect_rejected(strict, "上游重定向循环")
+            visited.add(current)
+            if redirect_count > max_redirects:
+                raise _redirect_rejected(strict, "上游重定向次数过多")
+
+    async def open(
+        self, *, url: str, headers: Mapping[str, str], total_timeout: bool = False
     ) -> UpstreamResponse:
-        requested_range = None if range_header is None else _request_range(range_header)
-        resolver = PublicResolver()
         timeout = (
             aiohttp.ClientTimeout(total=self.timeout_seconds)
             if total_timeout
@@ -168,49 +212,17 @@ class SafeHttpClient:
                 sock_read=self.timeout_seconds,
             )
         )
-        session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(resolver=resolver),
-            timeout=timeout,
-            # 逐字转发线缆字节：自动解压会让流出字节数超过上游声明的
-            # （压缩后）Content-Length，触发网关中途杀流；Range 偏移也随解压失真。
-            # shortcut: 无视 Accept-Encoding 强推压缩的源按压缩原样转发，需要透明解压时再升级。
-            auto_decompress=False,
-        )
-        current = url
-        current_headers = dict(headers)
+        session = self._session(timeout)
         try:
-            redirect_count = 0
-            while True:
-                validate_public_url(current)
-                request_headers = dict(current_headers)
-                if range_header is not None:
-                    request_headers["Range"] = range_header
-                if not any(name.lower() == "accept-encoding" for name in request_headers):
-                    # 请求原始字节，让声明长度与转发字节天然一致；用户自带的编码偏好优先。
-                    request_headers["Accept-Encoding"] = "identity"
-                response = await session.get(current, headers=request_headers, allow_redirects=False)
-                if response.status in _REDIRECTS:
-                    location = response.headers.get("Location")
-                    response.release()
-                    if location is None:
-                        raise _upstream_error("上游重定向缺少目标")
-                    following = urljoin(current, location)
-                    validate_public_url(following)
-                    if _origin(following) != _origin(current):
-                        # Source headers are authentication context, not redirect payloads.
-                        current_headers = {}
-                    current = following
-                    redirect_count += 1
-                    if redirect_count > 10:
-                        raise _upstream_error("上游重定向次数过多")
-                    continue
-                if response.status == 416:
-                    raise DomainError(ErrorCode.RANGE_NOT_SATISFIABLE, "下载范围无效")
-                if response.status == 413:
-                    raise DomainError(ErrorCode.TASK_TOO_LARGE, "上游内容超过大小限制")
-                if response.status not in {200, 206}:
-                    raise _upstream_error()
-                return self._response(session, response, requested_range)
+            response, _final_url = await self._follow(
+                session, url, headers, max_redirects=_MAX_REDIRECTS, strict=False
+            )
+            if response.status == 413:
+                response.release()
+                raise DomainError(ErrorCode.TASK_TOO_LARGE, "上游内容超过大小限制")
+            if response.status not in {200, 206}:
+                raise _upstream_error()
+            return self._response(session, response)
         except DomainError:
             await session.close()
             raise
@@ -219,63 +231,13 @@ class SafeHttpClient:
             raise _upstream_error() from None
 
     def _response(
-        self,
-        session: aiohttp.ClientSession,
-        response: aiohttp.ClientResponse,
-        requested_range: _RangeRequest | None,
+        self, session: aiohttp.ClientSession, response: aiohttp.ClientResponse
     ) -> UpstreamResponse:
         try:
             length = _content_length(response.headers.get("Content-Length"))
-            offset = 0
             total = length
-            body_bytes = length
-            if response.status == 200 and requested_range is not None:
-                if isinstance(requested_range, int):
-                    full_entity = length is not None and requested_range >= length
-                else:
-                    requested_start, requested_end = requested_range
-                    full_entity = requested_start == 0 and (
-                        requested_end is None
-                        or length is not None
-                        and requested_end >= length - 1
-                    )
-                if not full_entity:
-                    raise _upstream_error("上游未按请求返回下载范围")
             if response.status == 206:
-                offset, end, total = _content_range(
-                    response.headers.get("Content-Range", "")
-                )
-                if requested_range is not None:
-                    if isinstance(requested_range, int):
-                        if total is None:
-                            raise _upstream_error("上游后缀范围缺少实体总大小")
-                        suffix_length = min(requested_range, total)
-                        if (offset, end) != (total - suffix_length, total - 1):
-                            raise _upstream_error("上游后缀范围与请求不一致")
-                    else:
-                        requested_start, requested_end = requested_range
-                        if offset != requested_start:
-                            raise _upstream_error("上游范围起点与请求不一致")
-                        elif requested_end is None:
-                            if total is not None and end != total - 1:
-                                raise _upstream_error("上游开放范围终点与请求不一致")
-                        else:
-                            expected_end = (
-                                requested_end
-                                if total is None
-                                else min(requested_end, total - 1)
-                            )
-                            if end != expected_end:
-                                raise _upstream_error("上游范围终点与请求不一致")
-                range_length = end - offset + 1
-                if length is not None and length != range_length:
-                    raise _upstream_error("上游范围响应长度不一致")
-                body_bytes = range_length
-            headers = {
-                key: response.headers[key]
-                for key in ("Content-Length", "Content-Range")
-                if key in response.headers
-            }
+                total = _content_range_total(response.headers.get("Content-Range", ""))
         except DomainError:
             response.close()
             raise
@@ -286,23 +248,86 @@ class SafeHttpClient:
 
         async def body() -> AsyncIterator[bytes]:
             try:
-                async for chunk in response.content.iter_chunked(64 * 1024):
+                async for chunk in response.content.iter_chunked(_READ_CHUNK):
                     yield chunk
             finally:
                 await close()
 
         return UpstreamResponse(
             status=response.status,
-            headers=headers,
+            headers={
+                key: response.headers[key]
+                for key in ("Content-Length", "Content-Range")
+                if key in response.headers
+            },
             body=body(),
             total_bytes=total,
-            body_bytes=body_bytes,
+            body_bytes=length,
             close=close,
-            content_offset=offset,
         )
 
+    async def preflight(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        max_bytes: int,
+        limits: PreflightLimits,
+    ) -> PreflightOutcome:
+        """一次 GET 预检：逐跳校验重定向，按声明或实际读取判定大小，记录最终 URL 与可信大小。
+
+        有可信长度时不读 body；没有时读到 EOF 或上限加一字节，超限立即终止。
+        所有退出路径都关闭响应与会话。
+        """
+        session = self._session(
+            aiohttp.ClientTimeout(
+                total=None,
+                sock_connect=limits.connect_timeout_seconds,
+                sock_read=limits.read_timeout_seconds,
+            )
+        )
+        try:
+            response, final_url = await self._follow(
+                session, url, headers, max_redirects=limits.max_redirects, strict=True
+            )
+            if response.status == 413:
+                response.release()
+                raise DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限")
+            if response.status not in {200, 206}:
+                logger.warning("预检上游返回状态码 status=%s", response.status)
+                response.release()
+                raise _upstream_error(f"上游返回状态码 {response.status}")
+            declared: int | None = None
+            if response.status == 206:
+                declared = _content_range_total(response.headers.get("Content-Range", ""))
+            else:
+                declared = _content_length(response.headers.get("Content-Length"))
+            if declared is not None:
+                response.close()
+                self._require_within(declared, max_bytes)
+                return PreflightOutcome(final_url, declared)
+            received = 0
+            async for chunk in response.content.iter_chunked(_READ_CHUNK):
+                received += len(chunk)
+                if max_bytes > 0 and received > max_bytes:
+                    break
+            response.close()
+            self._require_within(received, max_bytes)
+            return PreflightOutcome(final_url, received)
+        except DomainError:
+            raise
+        except (TimeoutError, aiohttp.ClientError, OSError, UnicodeError):
+            raise _upstream_error() from None
+        finally:
+            await session.close()
+
+    @staticmethod
+    def _require_within(size: int, max_bytes: int) -> None:
+        if max_bytes > 0 and size > max_bytes:
+            raise DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限")
+
     async def fetch_text(self, url: str) -> str:
-        response = await self.open(url=url, headers={}, range_header=None, total_timeout=True)
+        response = await self.open(url=url, headers={}, total_timeout=True)
         chunks: list[bytes] = []
         size = 0
         try:

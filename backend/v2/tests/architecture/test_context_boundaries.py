@@ -256,9 +256,9 @@ def test_infrastructure_does_not_import_outer_layers_or_use_case_services() -> N
     assert _infrastructure_application_violations() == []
 
 
-def test_standalone_verification_starts_aria2_and_sets_internal_base_url() -> None:
-    # B2 后独立验收改为 Compose 完整部署：aria2 与网关的内部地址由 docker-compose.yml 配置，
-    # 脚本只负责起停与清理，不再直接调用 aria2/start.sh 或设置环境变量。
+def test_standalone_verification_uses_compose_deployment_without_internal_gateway() -> None:
+    # B2 后独立验收改为 Compose 完整部署：aria2 地址由 docker-compose.yml 配置，
+    # 脚本只负责起停与清理；A3 删除了内部文件中转，Compose 与脚本都不再有内部网关地址。
     repo_root = BACKEND_ROOT.parents[1]
     script = (repo_root / "scripts" / "verify-v2-standalone.sh").read_text(encoding="utf-8")
     compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
@@ -266,4 +266,5 @@ def test_standalone_verification_starts_aria2_and_sets_internal_base_url() -> No
     assert "COMPOSE_PROJECT_NAME" in script
     assert "down -v" in script
     assert "http://aria2:6800/jsonrpc" in compose
-    assert "ARIA2DECK_INTERNAL_BASE_URL=http://gateway:8001" in compose
+    assert "INTERNAL_BASE_URL" not in compose
+    assert "INTERNAL_BASE_URL" not in script

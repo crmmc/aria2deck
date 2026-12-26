@@ -235,21 +235,12 @@ def test_compose_aria2_configuration_seeds_and_is_read_from_a_new_database(
     assert persisted.aria2_rpc_secret == RPC_SECRET
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["http://127.0.0.1:bad", "ftp://localhost", "http://user@localhost", "http://localhost/?query=1"],
-)
-def test_internal_gateway_url_must_be_a_plain_http_url(value: str) -> None:
-    with pytest.raises(DomainError) as caught:
-        Settings.from_env({"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INTERNAL_BASE_URL": value})
-    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
-
-
-def test_internal_gateway_url_is_configurable() -> None:
+def test_leftover_internal_base_url_env_is_ignored() -> None:
+    """A3 删除了内部网关：环境里残留该变量时不读取、不报错，Settings 上也没有这个字段。"""
     settings = Settings.from_env(
-        {"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INTERNAL_BASE_URL": "http://app:8001/"}
+        {"ARIA2DECK_DEBUG": "true", "ARIA2DECK_INTERNAL_BASE_URL": "not a url"}
     )
-    assert settings.internal_base_url == "http://app:8001"
+    assert not hasattr(settings, "internal_base_url")
 
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes "])

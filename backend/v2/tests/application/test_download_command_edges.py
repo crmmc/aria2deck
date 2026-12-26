@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import base64
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from aria2deck.application.accounts.models import Principal
 from aria2deck.application.downloads.commands import (
     DownloadCommandService,
     _from_source,
+    plan_uri_download,
     prepare_torrent_download,
     prepare_uri_download,
 )
@@ -21,17 +23,32 @@ from aria2deck.application.downloads.models import (
     SourceRecord,
     UriDownloadInput,
 )
+from aria2deck.application.downloads.preflight import (
+    HttpPreflight,
+    PreflightLimits,
+    PreflightOutcome,
+    payload_json,
+)
 from aria2deck.application.downloads.recovery import DownloadRecoveryService
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
-from aria2deck.domain.downloads import AttemptStatus, RegistrationOutcome
+from aria2deck.domain.downloads import (
+    AttemptStatus,
+    RegistrationOutcome,
+    legacy_http_resource_key,
+)
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import parse_torrent
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
-from tests.download_fakes import FakeSubmissionBackend, make_torrent
+from tests.download_fakes import (
+    FakePreflightClient,
+    FakeSubmissionBackend,
+    install_offline_preflight,
+    make_torrent,
+)
 
 
 class FixedMachineSpace:
@@ -65,6 +82,7 @@ async def runtime(tmp_path: Path) -> AsyncIterator[tuple[DownloadCommandService,
         principal = Principal(view.user, CredentialKind.SESSION, "session")
         backend = FakeSubmissionBackend()
         app.state.download_commands.backend = backend
+        install_offline_preflight(app.state.download_commands.preflight)
         yield app.state.download_commands, view.user.id, principal, backend
 
 
@@ -90,6 +108,7 @@ async def recovery_runtime(
             is_initial_password=False,
             quota_bytes=None,
         )
+        install_offline_preflight(app.state.download_commands.preflight)
         yield app.state.download_commands, app.state.download_recovery, view.user.id
 
 
@@ -98,7 +117,11 @@ async def seed_recovery_candidate(
 ) -> RegistrationResult:
     registered = await commands._register(
         user_id=user_id,
-        prepared=prepare_uri_download("https://example.com/cancel-race", {}),
+        prepared=await prepare_uri_download(
+            plan_uri_download("https://example.com/cancel-race", {}),
+            preflight=commands.preflight,
+            max_bytes=commands.settings().max_task_size,
+        ),
     )
     if submission_state == "uncertain":
         async with commands.uow_factory() as uow:
@@ -631,6 +654,7 @@ async def test_initial_submission_and_recovery_share_one_lock(tmp_path: Path) ->
             quota_bytes=None,
         )
         await app.state.supervisor.stop()
+        install_offline_preflight(app.state.download_commands.preflight)
 
         class BlockingBackend(FakeSubmissionBackend):
             def __init__(self) -> None:
@@ -861,17 +885,25 @@ async def test_join_and_completed_attach_add_no_new_physical_commitment(
 
 
 # --- 回归（D7/D1）：allow_rename 是每次调用策略，进入 PreparedDownload 而不进共享 options ---
-def test_prepare_uri_download_carries_allow_rename_without_persisting_it() -> None:
-    strict = prepare_uri_download(
-        "https://example.com/policy.bin", {"out": "policy.bin", "allow_rename": False}
-    )
-    assert strict.allow_rename is False
-    assert "allow_rename" not in strict.options
-    auto = prepare_uri_download("https://example.com/policy.bin", {"out": "policy.bin"})
-    assert auto.allow_rename is True
-    with pytest.raises(DomainError) as caught:
-        prepare_uri_download("https://example.com/policy.bin", {"allow_rename": "yes"})
-    assert caught.value.code is ErrorCode.INVALID_INPUT
+async def test_prepare_uri_download_carries_allow_rename_without_persisting_it(
+    tmp_path: Path,
+) -> None:
+    async with runtime(tmp_path) as (service, _user_id, _principal, _backend):
+        async def prepare(uri: str, options: dict[str, object]):
+            return await prepare_uri_download(
+                plan_uri_download(uri, options),
+                preflight=service.preflight,
+                max_bytes=service.settings().max_task_size,
+            )
+
+        strict = await prepare("https://example.com/policy.bin", {"out": "policy.bin", "allow_rename": False})
+        assert strict.allow_rename is False
+        assert "allow_rename" not in strict.options
+        auto = await prepare("https://example.com/policy.bin", {"out": "policy.bin"})
+        assert auto.allow_rename is True
+        with pytest.raises(DomainError) as caught:
+            plan_uri_download("https://example.com/policy.bin", {"allow_rename": "yes"})
+        assert caught.value.code is ErrorCode.INVALID_INPUT
 
 
 async def test_attach_completed_rejects_overdraft_user_without_changing_usage(
@@ -1027,3 +1059,564 @@ async def test_retry_of_legacy_magnet_source_joins_the_new_key_live_attempt(
         assert result.outcome is RegistrationOutcome.JOINED_LIVE
         assert result.attempt_id == new_attempt
         assert backend.submit_calls == []
+
+
+# --- A3：HTTP 预检编排 ---
+
+
+class HangingPreflightClient:
+    """永远挂起的预检客户端：记录在途数，用于超时、取消与并发上限。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.inflight = 0
+        self.max_inflight = 0
+
+    async def preflight(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        max_bytes: int,
+        limits: PreflightLimits,
+    ) -> PreflightOutcome:
+        self.calls += 1
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.inflight -= 1
+
+
+async def _source(preflight: HttpPreflight, url: str = "https://example.com/a") -> PreflightOutcome:
+    return await preflight.source(
+        url=url, headers={}, credentials=(None, None), max_bytes=0
+    )
+
+
+async def test_preflight_source_total_timeout_is_upstream_failure() -> None:
+    """总时长超时归为上游故障（不是风控拒绝），超时后并发槽位归还。"""
+    preflight = HttpPreflight(
+        client=HangingPreflightClient(),
+        limits=PreflightLimits(total_timeout_seconds=0.01),
+    )
+    with pytest.raises(DomainError) as caught:
+        await _source(preflight)
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert str(caught.value) == "上游预检超时"
+    # 槽位已归还：换成立即返回的客户端后不再被信号量卡住。
+    preflight.client = FakePreflightClient()
+    assert (await asyncio.wait_for(_source(preflight), timeout=1)).final_url == "https://example.com/a"
+
+
+async def test_preflight_source_cancellation_releases_slot() -> None:
+    """调用方取消时 CancelledError 原样传播，且不占住并发槽位。"""
+    preflight = HttpPreflight(client=HangingPreflightClient(), limits=PreflightLimits(concurrency=1))
+    task = asyncio.create_task(_source(preflight))
+    while preflight.client.calls == 0:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    preflight.client = FakePreflightClient()
+    await asyncio.wait_for(_source(preflight), timeout=1)
+
+
+async def test_preflight_source_respects_concurrency_limit() -> None:
+    """进程级并发上限：concurrency=1 时后续来源排队等待，不并发打上游。"""
+    client = HangingPreflightClient()
+    preflight = HttpPreflight(client=client, limits=PreflightLimits(concurrency=1))
+    tasks = [
+        asyncio.create_task(_source(preflight, f"https://example.com/{index}"))
+        for index in range(3)
+    ]
+    await asyncio.sleep(0.05)
+    assert (client.calls, client.max_inflight) == (1, 1)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_preflight_source_adds_basic_auth_unless_user_supplies_authorization() -> None:
+    """http-user/http-passwd 转成 Basic 认证；用户已给 Authorization 时不覆盖。"""
+    client = FakePreflightClient()
+    preflight = HttpPreflight(client=client)
+    await preflight.source(
+        url="https://example.com/a", headers={}, credentials=("alice", "pw"), max_bytes=0
+    )
+    await preflight.source(
+        url="https://example.com/b",
+        headers={"Authorization": "Bearer t"},
+        credentials=("alice", None),
+        max_bytes=0,
+    )
+    expected = "Basic " + base64.b64encode(b"alice:pw").decode()
+    assert client.calls == [
+        ("https://example.com/a", {"Authorization": expected}),
+        ("https://example.com/b", {"Authorization": "Bearer t"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_message"),
+    [
+        (
+            DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址"),
+            "被风控拒绝添加的任务：目标地址不是公网地址（第 1 个镜像）",
+        ),
+        (
+            DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限"),
+            "被风控拒绝添加的任务：下载超过系统单任务大小上限（第 1 个镜像）",
+        ),
+        (
+            DomainError(ErrorCode.UPSTREAM_FAILURE, "上游预检超时"),
+            "上游预检超时（第 1 个镜像）",
+        ),
+    ],
+)
+async def test_preflight_payload_labels_failed_source_and_separates_risk_control(
+    error: DomainError, expected_message: str
+) -> None:
+    """失败 message 带来源序号；只有风控类带「被风控拒绝添加的任务」前缀。"""
+    client = FakePreflightClient()
+    client.errors = {"https://mirror.example/a": error}
+    preflight = HttpPreflight(client=client)
+    with pytest.raises(DomainError) as caught:
+        await preflight.payload(
+            uris=("https://example.com/a", "https://mirror.example/a"),
+            options={},
+            max_bytes=0,
+        )
+    assert (caught.value.code, str(caught.value)) == (error.code, expected_message)
+
+
+async def test_preflight_payload_rejects_whole_task_when_any_mirror_fails() -> None:
+    """任一镜像违规即整条拒绝：不剔除单个镜像后部分提交。"""
+    client = FakePreflightClient()
+    client.errors = {"https://bad.example/a": DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址")}
+    preflight = HttpPreflight(client=client)
+    with pytest.raises(DomainError):
+        await preflight.payload(
+            uris=("https://example.com/a", "https://ok.example/a", "https://bad.example/a"),
+            options={},
+            max_bytes=0,
+        )
+    assert [url for url, _ in client.calls] == [
+        "https://example.com/a",
+        "https://ok.example/a",
+        "https://bad.example/a",
+    ]
+
+
+# --- A3：旧键回查与同一最终 URL 去重 ---
+
+
+LEGACY_OPTIONS = {"headers": {}, "mirrors": []}
+
+
+async def _seed_legacy_completed(
+    service: DownloadCommandService, *, uri: str, mirrors: list[str]
+) -> int:
+    """升级前以原始 URL 为键完成的 HTTP 任务：旧键 source + completed attempt。"""
+    from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+
+    legacy_key = legacy_http_resource_key(uri, {**LEGACY_OPTIONS, "mirrors": mirrors})
+    async with service.uow_factory() as uow:
+        repo = DownloadRepository(uow.connection)
+        content_id = await ContentRepository(uow.connection).create_object(
+            kind="file", digest="ab" * 32, size=10, storage_path="objects/legacy", now_ms=1
+        )
+        source_id = await repo.create_source(
+            kind="http",
+            resource_key=legacy_key,
+            payload_json='{"uris":["' + uri + '"]}',
+            options_json=payload_json({**LEGACY_OPTIONS, "mirrors": mirrors}),
+            selected_file_indexes_json=None,
+            display_name="legacy.bin",
+            display_uri=uri,
+            now_ms=1,
+        )
+        attempt_id = await repo.create_attempt(
+            source_id=source_id, resource_key=legacy_key, gid="fedcba9876543210", now_ms=1
+        )
+        attempt = await repo.get_attempt(attempt_id)
+        await repo.begin_completion(
+            attempt_id, expected_gid=attempt.gid, content_id=content_id, now_ms=2
+        )
+        await repo.finalize_completion(attempt_id, expected_gid=attempt.gid, now_ms=2)
+    return attempt_id
+
+
+async def test_legacy_key_completed_attempt_is_attached_without_redownload(tmp_path: Path) -> None:
+    """升级前以原始 URL 完成的任务再次添加：新键未命中后按 lookup_keys 回查旧键挂接。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        attempt_id = await _seed_legacy_completed(
+            service, uri="https://example.com/legacy.zip", mirrors=["https://mirror.example/legacy.zip"]
+        )
+        result = await service.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput(
+                "https://example.com/legacy.zip",
+                {"mirrors": ["https://mirror.example/legacy.zip"]},
+            )],
+        )
+        assert result[0].accepted is True
+        assert result[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert result[0].attempt_id == attempt_id
+        assert backend.submit_calls == []
+
+
+async def test_legacy_key_without_match_creates_new_key_task(tmp_path: Path) -> None:
+    """旧键无命中且新键无命中：按新键创建，提交的载荷带预检标记与原始地址。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        result = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/fresh.zip")]
+        )
+        assert result[0].outcome is RegistrationOutcome.CREATED
+        submitted = backend.submit_calls[0][0]
+        assert submitted.source.resource_key != legacy_http_resource_key(
+            "https://example.com/fresh.zip", LEGACY_OPTIONS
+        )
+        assert submitted.source.payload == {
+            "uris": ["https://example.com/fresh.zip"],
+            "original_uris": ["https://example.com/fresh.zip"],
+            "preflighted": True,
+            "declared_size": None,
+        }
+
+
+async def test_new_key_completed_content_is_attached_before_legacy_lookup(tmp_path: Path) -> None:
+    """新键已有完成内容时直接挂接新键，不去旧键找。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+        from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
+
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/new.zip")]
+        )
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+            downloads = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file", digest="cd" * 32, size=10, storage_path="objects/new", now_ms=2
+            )
+            attempt = await downloads.get_attempt(created[0].attempt_id)
+            await downloads.begin_completion(
+                attempt.id, expected_gid=attempt.gid, content_id=content_id, now_ms=2
+            )
+            await downloads.finalize_completion(attempt.id, expected_gid=attempt.gid, now_ms=2)
+
+        again = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("https://example.com/new.zip")]
+        )
+        assert again[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert again[0].attempt_id == created[0].attempt_id
+        assert len(backend.submit_calls) == 1
+
+
+async def test_legacy_key_live_attempt_is_joined_without_new_download(tmp_path: Path) -> None:
+    """升级前仍在下载的旧键任务：新键注册按 lookup_keys 命中旧键 live attempt 并加入，不重复下载。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        legacy_key = legacy_http_resource_key("https://example.com/live.zip", LEGACY_OPTIONS)
+        async with service.uow_factory() as uow:
+            from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+            repo = DownloadRepository(uow.connection)
+            source_id = await repo.create_source(
+                kind="http", resource_key=legacy_key,
+                payload_json='{"uris":["https://example.com/live.zip"]}',
+                options_json=payload_json(LEGACY_OPTIONS), selected_file_indexes_json=None,
+                display_name="live.zip", display_uri="https://example.com/live.zip", now_ms=1,
+            )
+            attempt_id = await repo.create_attempt(
+                source_id=source_id, resource_key=legacy_key, gid="0123456789abcdef", now_ms=1
+            )
+            await repo.mark_submitted(attempt_id)
+            legacy_task = await repo.create_subscription(
+                attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+                display_name="live.zip", display_uri="https://example.com/live.zip", now_ms=1,
+            )
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        assert legacy_task > 0
+
+        joined = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("https://example.com/live.zip")]
+        )
+        assert joined[0].outcome is RegistrationOutcome.JOINED_LIVE
+        assert joined[0].attempt_id == attempt_id
+        assert backend.submit_calls == []
+
+
+async def test_retry_of_legacy_http_source_preflights_before_resubmitting(tmp_path: Path) -> None:
+    """升级前失败的旧键 HTTP 任务重试：先预检改写载荷再提交，写入键保持旧键，去重带上新键。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        legacy_key = legacy_http_resource_key("https://example.com/old.zip", LEGACY_OPTIONS)
+        async with service.uow_factory() as uow:
+            from sqlalchemy import update
+
+            from aria2deck.infrastructure.sqlite.schema import download_attempts, task_subscriptions
+
+            repo = DownloadRepository(uow.connection)
+            source_id = await repo.create_source(
+                kind="http", resource_key=legacy_key,
+                payload_json='{"uris":["https://example.com/old.zip"]}',
+                options_json=payload_json(LEGACY_OPTIONS), selected_file_indexes_json=None,
+                display_name="old.zip", display_uri="https://example.com/old.zip", now_ms=1,
+            )
+            attempt_id = await repo.create_attempt(
+                source_id=source_id, resource_key=legacy_key, gid="0123456789abcdef", now_ms=1
+            )
+            task_id = await repo.create_subscription(
+                attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+                display_name="old.zip", display_uri="https://example.com/old.zip", now_ms=1,
+            )
+            await uow.connection.execute(
+                update(download_attempts).where(download_attempts.c.id == attempt_id)
+                .values(status=AttemptStatus.FAILED, finished_at_ms=2)
+            )
+            await uow.connection.execute(
+                update(task_subscriptions).where(task_subscriptions.c.id == task_id)
+                .values(status="failed", finished_at_ms=2)
+            )
+
+        client = service.preflight.client
+        assert isinstance(client, FakePreflightClient)
+        client.final_urls = {"https://example.com/old.zip": "https://cdn.example/old.zip"}
+        client.sizes = {"https://example.com/old.zip": 42}
+
+        result = await service.retry(user_id=user_id, task_id=task_id)
+
+        assert result.outcome is RegistrationOutcome.CREATED
+        submitted = backend.submit_calls[-1][0]
+        assert submitted.source.resource_key == legacy_key
+        assert submitted.source.payload["preflighted"] is True
+        assert submitted.source.payload["uris"] == ["https://cdn.example/old.zip"]
+        assert submitted.source.payload["original_uris"] == ["https://example.com/old.zip"]
+        assert submitted.source.payload["declared_size"] == 42
+
+
+async def test_retry_of_legacy_http_source_surfaces_preflight_rejection(tmp_path: Path) -> None:
+    """旧键任务重试时来源已变成私网：预检拒绝以风控语义返回，不提交 aria2。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        legacy_key = legacy_http_resource_key("https://example.com/bad.zip", LEGACY_OPTIONS)
+        async with service.uow_factory() as uow:
+            from sqlalchemy import update
+
+            from aria2deck.infrastructure.sqlite.schema import task_subscriptions
+
+            repo = DownloadRepository(uow.connection)
+            source_id = await repo.create_source(
+                kind="http", resource_key=legacy_key,
+                payload_json='{"uris":["https://example.com/bad.zip"]}',
+                options_json=payload_json(LEGACY_OPTIONS), selected_file_indexes_json=None,
+                display_name="bad.zip", display_uri="https://example.com/bad.zip", now_ms=1,
+            )
+            attempt_id = await repo.create_attempt(
+                source_id=source_id, resource_key=legacy_key, gid="0123456789abcdef", now_ms=1
+            )
+            task_id = await repo.create_subscription(
+                attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+                display_name="bad.zip", display_uri="https://example.com/bad.zip", now_ms=1,
+            )
+            await uow.connection.execute(
+                update(task_subscriptions).where(task_subscriptions.c.id == task_id)
+                .values(status="failed", finished_at_ms=2)
+            )
+
+        client = service.preflight.client
+        assert isinstance(client, FakePreflightClient)
+        client.errors = {
+            "https://example.com/bad.zip": DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址")
+        }
+
+        with pytest.raises(DomainError) as caught:
+            await service.retry(user_id=user_id, task_id=task_id)
+        assert caught.value.code is ErrorCode.PERMISSION_DENIED
+        assert str(caught.value).startswith("被风控拒绝添加的任务：")
+        assert backend.submit_calls == []
+
+
+# --- A3：预检拒绝在命令层的可见结果 ---
+
+
+@pytest.mark.parametrize(
+    ("item", "code", "is_risk_control", "label"),
+    [
+        (
+            UriDownloadInput("http://127.0.0.1/private"),
+            "permission_denied",
+            True,
+            "主地址",
+        ),
+        (
+            UriDownloadInput(
+                "https://example.com/a", {"mirrors": ["https://ok.example/a", "http://10.0.0.1/x"]}
+            ),
+            "permission_denied",
+            True,
+            "第 2 个镜像",
+        ),
+        (
+            UriDownloadInput("https://example.com/a", {"mirrors": ["https://big.example/a"]}),
+            "task_too_large",
+            True,
+            "第 1 个镜像",
+        ),
+        (UriDownloadInput("https://slow.example/a"), "upstream_failure", False, "主地址"),
+    ],
+)
+async def test_preflight_reject_is_per_item_failure_without_attempt_or_submission(
+    tmp_path: Path,
+    item: UriDownloadInput,
+    code: str,
+    is_risk_control: bool,
+    label: str,
+) -> None:
+    """风控拒绝与预检超时都是逐项失败：无 attempt/source/订阅行，不提交 aria2。
+
+    私网字面量在真实客户端里由 validate_public_url 拒绝；这里用替身按 URL 注入同一错误，
+    只验证命令层对预检失败的处置。
+    """
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from sqlalchemy import func, select
+
+        from aria2deck.infrastructure.sqlite.schema import (
+            download_attempts,
+            download_sources,
+            task_subscriptions,
+        )
+
+        client = service.preflight.client
+        assert isinstance(client, FakePreflightClient)
+        client.errors = {
+            "http://127.0.0.1/private": DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址"),
+            "http://10.0.0.1/x": DomainError(ErrorCode.PERMISSION_DENIED, "目标地址不是公网地址"),
+            "https://slow.example/a": DomainError(ErrorCode.UPSTREAM_FAILURE, "上游预检超时"),
+        }
+        client.sizes = {"https://big.example/a": 10**12}
+
+        results = await service.create_uris(
+            user_id=user_id, items=[item, UriDownloadInput("https://example.com/other")]
+        )
+
+        rejected = results[0]
+        assert rejected.accepted is False
+        assert (rejected.task_id, rejected.attempt_id, rejected.outcome) == (None, None, None)
+        assert rejected.error_code == code
+        assert rejected.message is not None
+        assert rejected.message.endswith(f"（{label}）")
+        assert rejected.message.startswith("被风控拒绝添加的任务：") is is_risk_control
+        # 同批其余条目照常提交；被拒绝项没有留下任何行。
+        assert results[1].accepted is True
+        assert len(backend.submit_calls) == 1
+        async with service.uow_factory() as uow:
+            sources = await uow.connection.execute(select(func.count()).select_from(download_sources))
+            attempts = await uow.connection.execute(select(func.count()).select_from(download_attempts))
+            subscriptions = await uow.connection.execute(
+                select(func.count()).select_from(task_subscriptions)
+            )
+        assert (sources.scalar(), attempts.scalar(), subscriptions.scalar()) == (1, 1, 1)
+
+
+async def test_declared_size_reserves_quota_and_is_capped_by_max_task_size(tmp_path: Path) -> None:
+    """预检的可信大小进入 total_bytes：参与配额预留与单任务上限。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from dataclasses import replace as dc_replace
+
+        from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+        client = service.preflight.client
+        assert isinstance(client, FakePreflightClient)
+        client.sizes = {"https://example.com/sized.bin": 500}
+
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/sized.bin")]
+        )
+        assert created[0].outcome is RegistrationOutcome.CREATED
+        async with service.uow_factory() as uow:
+            attempt = await DownloadRepository(uow.connection).get_attempt(created[0].attempt_id)
+            quota = await QuotaRepository(uow.connection).get(user_id)
+        assert (attempt.total_length, attempt.physical_reserved_bytes) == (500, 500)
+        assert quota.reserved_bytes == 500
+
+        limited = dc_replace(service.settings(), max_task_size=100)
+        service.settings = lambda: limited
+        backend.submit_calls.clear()
+        oversized = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/sized.bin", {"out": "sized"})]
+        )
+        assert oversized[0].accepted is False
+        assert oversized[0].error_code == "task_too_large"
+        assert oversized[0].message is not None
+        assert oversized[0].message.startswith("被风控拒绝添加的任务：")
+        assert backend.submit_calls == []
+
+
+async def test_final_url_identity_shares_task_across_original_urls(tmp_path: Path) -> None:
+    """不同原始 URL 预检到同一最终 URL：共享同一任务，各自显示自己的原始地址。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        client = service.preflight.client
+        assert isinstance(client, FakePreflightClient)
+        client.final_urls = {
+            "https://example.com/a": "https://cdn.example/x?v=2",
+            "https://example.net/b": "https://cdn.example/x?v=2",
+        }
+
+        first = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/a")]
+        )
+        second = await service.create_uris(
+            user_id=other_id, items=[UriDownloadInput("https://example.net/b")]
+        )
+        same_user = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.net/b")]
+        )
+
+        assert first[0].outcome is RegistrationOutcome.CREATED
+        assert second[0].outcome is RegistrationOutcome.JOINED_LIVE
+        assert second[0].attempt_id == first[0].attempt_id
+        assert same_user[0].outcome is RegistrationOutcome.DUPLICATE
+        assert same_user[0].task_id == first[0].task_id
+        assert len(backend.submit_calls) == 1
+        submitted = backend.submit_calls[0][0]
+        assert submitted.source.payload["uris"] == ["https://cdn.example/x?v=2"]
+        assert submitted.source.payload["original_uris"] == ["https://example.com/a"]
+        async with service.uow_factory() as uow:
+            repo = DownloadRepository(uow.connection)
+            own = await repo.get_task(user_id=user_id, task_id=first[0].task_id)
+            other = await repo.get_task(user_id=other_id, task_id=second[0].task_id)
+        assert (own.display_uri, other.display_uri) == ("https://example.com/a", "https://example.net/b")
+
+
+async def test_preflight_carries_user_headers_and_basic_auth(tmp_path: Path) -> None:
+    """预检请求带用户头；http-user/http-passwd 转成 Basic 认证发给上游。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        client = service.preflight.client
+        assert isinstance(client, FakePreflightClient)
+        await service.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput(
+                "https://example.com/authed",
+                {"headers": {"X-Auth": "t"}, "http-user": "alice", "http-passwd": "pw"},
+            )],
+        )
+        assert client.calls == [
+            (
+                "https://example.com/authed",
+                {"x-auth": "t", "Authorization": "Basic " + base64.b64encode(b"alice:pw").decode()},
+            )
+        ]

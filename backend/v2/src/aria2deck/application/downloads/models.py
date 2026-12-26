@@ -239,14 +239,6 @@ class UpstreamResponse:
     total_bytes: int | None
     body_bytes: int | None
     close: Callable[[], Awaitable[None]]
-    content_offset: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class GatewayResponse:
-    status: int
-    headers: Mapping[str, str]
-    body: AsyncIterator[bytes]
 
 
 @dataclass(frozen=True, slots=True)

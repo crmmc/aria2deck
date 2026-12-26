@@ -2,13 +2,11 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Body, Depends, Header, Path, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Body, Depends, Path, Query
 
 from ..application.accounts.models import Principal
 from ..application.downloads.broadcast import task_message
 from ..application.downloads.commands import DownloadCommandService
-from ..application.downloads.gateway import DownloadGatewayService
 from ..application.downloads.history import HistoryService
 from ..application.downloads.models import (
     DownloadWriteResult,
@@ -18,7 +16,6 @@ from ..application.downloads.models import (
 )
 from ..application.downloads.queries import DownloadQueryService
 from ..domain.downloads import (
-    FETCH_CAPABILITY_HEADER,
     SubscriptionStatus,
     public_error_code,
 )
@@ -46,7 +43,6 @@ from .contracts import (
 )
 from .dependencies import (
     download_commands,
-    download_gateway,
     download_history,
     download_queries,
     required_principal,
@@ -337,21 +333,3 @@ async def delete_history(
     results = await service.delete(user_id=principal.user.id, task_ids=payload.task_ids)
     return await _batch_response(results, queries, user_id=principal.user.id, include_task=False)
 
-
-@router.get("/internal/fetch/{attempt_id}/{source_index}", include_in_schema=False)
-async def internal_fetch(
-    attempt_id: int = Path(ge=1),
-    source_index: int = Path(ge=0),
-    capability: str | None = Header(default=None, alias=FETCH_CAPABILITY_HEADER),
-    range_header: str | None = Header(default=None, alias="Range"),
-    service: DownloadGatewayService = Depends(download_gateway),
-) -> StreamingResponse:
-    result = await service.open(
-        attempt_id=attempt_id,
-        source_index=source_index,
-        capability=capability,
-        range_header=range_header,
-    )
-    return StreamingResponse(
-        result.body, status_code=result.status, headers=dict(result.headers)
-    )

@@ -15,6 +15,9 @@ from aria2deck.domain.downloads import (
     bt_v1_resource_key,
     decide_registration,
     derive_planned_gid,
+    http_resource_key,
+    legacy_http_resource_key,
+    normalize_download_options,
     normalize_resource,
     parse_task_cursor,
     plan_cancellation,
@@ -635,3 +638,52 @@ def test_task_cursor_rejects_invalid_values(raw: str) -> None:
         parse_task_cursor(raw)
     assert caught.value.code is ErrorCode.INVALID_INPUT
     assert str(caught.value) == "任务游标无效"
+
+
+# --- A3：HTTP 资源键以预检后的最终 URL 为准，旧键供升级前记录回查 ---
+
+
+def test_http_resource_key_follows_final_urls_not_original_ones() -> None:
+    """不同原始 URL 预检到同一最终 URL 列表得到同一个新键；镜像集合不同得到不同键。"""
+    options = normalize_download_options(
+        normalize_resource("https://example.com/a"), {"headers": {"X-Auth": "one"}}
+    )[0]
+    shared = ("https://cdn.example/file.iso", "https://mirror.example/file.iso")
+    assert http_resource_key(shared, options) == http_resource_key(shared, options)
+    assert http_resource_key(shared, options) != http_resource_key(shared[:1], options)
+    # 原始镜像列表不参与新键（预检后镜像已在最终 URL 列表里）。
+    with_legacy_mirrors = {**options, "mirrors": ["https://old.example/file.iso"]}
+    assert http_resource_key(shared, with_legacy_mirrors) == http_resource_key(shared, options)
+    # out 与连接数不参与；凭据参与。
+    assert http_resource_key(shared, {**options, "out": "x"}) == http_resource_key(shared, options)
+    assert http_resource_key(shared, {**options, "http-user": "alice"}) != http_resource_key(shared, options)
+
+
+def test_legacy_http_resource_key_matches_pre_a3_algorithm_verbatim() -> None:
+    """旧键与 A3 前 normalize_download_options 的 HTTP 分支逐字相同：含两个镜像的固定输入对应固定 hex。"""
+    resource = normalize_resource("https://example.com/file.iso")
+    options = normalize_download_options(
+        resource,
+        {
+            "headers": {"X-Auth": "one"},
+            "mirrors": ["https://mirror.example/file.iso", "https://mirror2.example/file.iso"],
+            "http-user": "alice",
+            "http-passwd": "secret",
+        },
+    )[0]
+    assert legacy_http_resource_key(resource.canonical_uri, options) == (
+        "http:6396b02b91e964d51888c58c65a45f6f87ab705b3b12772b7466e34480a6276e"
+    )
+    # mirrors 字段在键里：少一个镜像就是另一个旧键。
+    fewer = {**options, "mirrors": options["mirrors"][:1]}
+    assert legacy_http_resource_key(resource.canonical_uri, fewer) != legacy_http_resource_key(
+        resource.canonical_uri, options
+    )
+
+
+def test_http_new_key_is_distinct_from_legacy_key() -> None:
+    canonical = "https://example.com/file.iso"
+    options = normalize_download_options(normalize_resource(canonical), {})[0]
+    assert http_resource_key((canonical,), options) != legacy_http_resource_key(
+        canonical, options
+    )
