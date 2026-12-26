@@ -115,15 +115,7 @@ class PackRepository:
         name = validate_display_name(output_name)
         if min(source_size, reserved_bytes, physical_reserved_bytes) < 0:
             raise DomainError(ErrorCode.INVALID_INPUT, "打包大小或预留不能为负数")
-        owner = (
-            await self.connection.execute(
-                select(users.c.pending_delete).where(users.c.id == owner_id)
-            )
-        ).first()
-        if owner is None:
-            raise DomainError(ErrorCode.NOT_FOUND, "打包任务的用户不存在")
-        if bool(owner.pending_delete):
-            raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "账号正在删除，不能创建打包任务")
+        await self._require_active_owner(owner_id)
         result = await self.connection.execute(
             pack_jobs.insert().values(
                 owner_id=owner_id,
@@ -139,6 +131,18 @@ class PackRepository:
             )
         )
         return int(result.inserted_primary_key[0])
+
+    async def _require_active_owner(self, owner_id: int) -> None:
+        """新建与挂接两条创建路径共用：账号不存在或正在删除时拒绝在事务内新增引用与配额结算。"""
+        owner = (
+            await self.connection.execute(
+                select(users.c.pending_delete).where(users.c.id == owner_id)
+            )
+        ).first()
+        if owner is None:
+            raise DomainError(ErrorCode.NOT_FOUND, "打包任务的用户不存在")
+        if bool(owner.pending_delete):
+            raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "账号正在删除，不能创建打包任务")
 
     def _job(self, row: Row[Any]) -> PackJobRecord:
         return PackJobRecord(
@@ -321,6 +325,7 @@ class PackRepository:
         该用户已有同 content 的 user_files 行时沿用该文件的显示名、不再 add_user_file；
         尚无此内容时按下载注册同一份占用定义分配名后新增引用，不再迟到撞唯一约束。
         """
+        await self._require_active_owner(owner_id)
         content = ContentRepository(self.connection)
         existing_file_id = await content.find_user_file(
             user_id=owner_id, content_id=output.content_id

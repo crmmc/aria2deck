@@ -432,6 +432,15 @@ class ContentRepository:
                     .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
                     .exists()
                 )
+                .where(
+                    # 活跃打包的输出名同样占用：与 DownloadRepository.list_occupied_display_names 同一份
+                    # 占用定义，否则改名能在压缩期间抢占输出名，完成时撞唯一约束让整次压缩作废。
+                    ~select(pack_jobs.c.id)
+                    .where(pack_jobs.c.owner_id == user_id)
+                    .where(pack_jobs.c.output_name == name)
+                    .where(pack_jobs.c.status.in_((PackStatus.PENDING, PackStatus.PACKING)))
+                    .exists()
+                )
                 .values(display_name=name)
             )
         except IntegrityError:  # pragma: no cover -- 写事务内 NOT EXISTS 已排除并发同名，兜底不可达

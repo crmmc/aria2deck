@@ -324,6 +324,7 @@ _TASK_FAILURE_MESSAGES: dict[str, str] = {
     "external_paused": "任务被外部暂停",
     "selection_paused": "等待选择文件",
     "follow_create_failed": "跟随 BT 下载创建失败",
+    "follow_apply_failed": "跟随 BT 下载应用文件选择失败",
 }
 
 

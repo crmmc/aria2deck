@@ -1100,6 +1100,36 @@ async def test_attach_requires_quota_headroom(tmp_path: Path) -> None:
     assert (await get_job_rows(database, done_id)).output_content_id == output_id
 
 
+async def test_attach_rejects_pending_delete_owner_without_leaving_rows(tmp_path: Path) -> None:
+    """挂接与新建同口径：账号正在删除时拒绝，不新增 user_files 引用与 DONE 记录。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    signature = signature_of(await admission_sources(database, user_id, [source]))
+    done_id, output_id = await seed_done_job(
+        database, root, user_id, [source], signature=signature, output_name="done.zip"
+    )
+    await drop_output_reference(database, user_id, output_id)
+    async with SQLiteUnitOfWork(database) as uow:
+        await AccountRepository(uow.connection).mark_pending_delete(user_id=user_id, now_ms=5)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    with pytest.raises(DomainError) as caught:
+        await service.create(
+            user_id, user_file_ids=[source], output_name="again.zip", delete_source=False
+        )
+
+    assert caught.value.code is ErrorCode.CONTENT_PENDING_DELETE
+    assert await count_jobs(database) == 1
+    async with SQLiteUnitOfWork(database) as uow:
+        assert (
+            await ContentRepository(uow.connection).find_user_file(
+                user_id=user_id, content_id=output_id
+            )
+            is None
+        )
+
+
 # --- B4：准入分配最终输出名 ---
 
 
@@ -1248,3 +1278,52 @@ async def test_attach_keeps_existing_name_when_already_owned(tmp_path: Path) -> 
     # already_owned=True：不重复计已用，只新增这条 DONE 历史。
     assert after.used_bytes == before.used_bytes
     assert pack_id != done_id
+
+
+@pytest.mark.parametrize(
+    ("variant", "allowed"),
+    [("pending", False), ("packing", False), ("cancelled", True), ("other_owner_pending", True)],
+)
+async def test_rename_rejects_output_name_held_by_this_users_live_packs(
+    tmp_path: Path, variant: str, allowed: bool
+) -> None:
+    """改名占用集含本用户 PENDING/PACKING 打包的输出名：压缩期间被抢占会让 complete_job 迟到撞名作废。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, first = await seed_pack_file(database, root, user_id, 1, name="keep.bin")
+    store = DownloadContentStore(root)
+    service = make_admission(database, clock, store)
+    if variant == "other_owner_pending":
+        other_id = await create_pack_user(database, "second")
+        _, other_file = await seed_pack_file(database, root, other_id, 2, name="other.bin")
+        pack_id = await service.create(
+            other_id, user_file_ids=[other_file], output_name="busy.zip", delete_source=False
+        )
+    else:
+        pack_id = await service.create(
+            user_id, user_file_ids=[first], output_name="busy.zip", delete_source=False
+        )
+    if variant == "packing":
+        async with SQLiteUnitOfWork(database) as uow:
+            assert await PackRepository(uow.connection).claim_next_pending(now_ms=clock()) == pack_id
+    elif variant == "cancelled":
+        async with SQLiteUnitOfWork(database) as uow:
+            await uow.connection.execute(
+                text("UPDATE pack_jobs SET status = 'cancelled' WHERE id = :id"), {"id": pack_id}
+            )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        if allowed:
+            await ContentRepository(uow.connection).rename_user_file(
+                user_id=user_id, file_id=first, new_name="busy.zip"
+            )
+            renamed = await ContentRepository(uow.connection).get_user_file(
+                user_id=user_id, file_id=first
+            )
+            assert renamed.display_name == "busy.zip"
+            return
+        with pytest.raises(DomainError) as caught:
+            await ContentRepository(uow.connection).rename_user_file(
+                user_id=user_id, file_id=first, new_name="busy.zip"
+            )
+        assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE

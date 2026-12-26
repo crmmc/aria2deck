@@ -21,7 +21,7 @@ from tests.pack_fakes import RecordingEvents
 
 from .test_pack_admission import create_pack_user, seed_pack_file, setup_pack_world
 from .test_pack_cleanup import make_cleanup_worker, make_control
-from .test_pack_dispatcher import create_pack, get_job, make_dispatcher
+from .test_pack_dispatcher import create_pack, force_output_name_conflict, get_job, make_dispatcher
 from .test_pack_recovery import _prepare_real_output
 
 
@@ -342,6 +342,7 @@ async def test_resume_failure_is_dispositioned_not_fatal(tmp_path: Path) -> None
     _, clash = await seed_pack_file(database, root, user_id, 2, payload=b"k" * 3, name="clash.zip")
     store = DownloadContentStore(root)
     pack_id = await create_pack(database, clock, store, user_id, [first], output_name="clash.zip")
+    await force_output_name_conflict(database, pack_id, "clash.zip")
     await _prepare_real_output(database, clock, store, user_id, pack_id, first)
 
     dispatcher = make_dispatcher(database, clock, store)

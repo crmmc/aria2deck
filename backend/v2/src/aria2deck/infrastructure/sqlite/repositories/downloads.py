@@ -388,6 +388,50 @@ class DownloadRepository:
         if source_update.rowcount != 1:
             raise DomainError(ErrorCode.STALE_EVENT, "待选择来源已变化")
 
+    async def attach_pending_selection(
+        self,
+        *,
+        attempt_id: int,
+        source_id: int,
+        target_source_id: int,
+        new_key: str,
+        selected_json: str,
+        payload_json: str,
+        options_json: str,
+        display_name: str,
+        display_uri: str | None,
+    ) -> None:
+        """待选择 attempt 挂接到已占住 new_key 的 source 行，不改写该行下的历史 attempt。
+
+        download_sources.resource_key 全局唯一，同选择集曾创建过的任务（attempt 已终态，
+        或 completed 内容已进删除链）永久占着该键，改键必然撞约束；挂接让 attempt 直接指向
+        既有 source 行，复合外键立即满足，不需要 defer_foreign_keys。既有 source 行的载荷
+        刷成本次待选择来源的值，重试与元数据生命周期按最近一次请求走。
+        """
+        attempt_update = await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == attempt_id)
+            .where(download_attempts.c.source_id == source_id)
+            .values(source_id=target_source_id, resource_key=new_key, error_code=None)
+        )
+        if attempt_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择任务已变化")
+        source_update = await self.connection.execute(
+            update(download_sources)
+            .where(download_sources.c.id == target_source_id)
+            .where(download_sources.c.resource_key == new_key)
+            .values(
+                payload_json=payload_json,
+                options_json=options_json,
+                selected_file_indexes_json=selected_json,
+                display_name=display_name,
+                display_uri=display_uri,
+                detached_at_ms=None,
+            )
+        )
+        if source_update.rowcount != 1:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择来源已变化")
+
     async def resize_reservation(
         self, *, attempt_id: int, target_bytes: int, now_ms: int
     ) -> None:
