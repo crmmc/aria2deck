@@ -2250,6 +2250,148 @@ async def test_confirm_selection_change_option_failure_stays_applying(
         assert changed.resource_key.endswith(":selected:1")
 
 
+def _late_seeing_factory(unseen: list[int]) -> Callable[..., DownloadRepository]:
+    """前两次 live/completed 查询看不到目标：模拟事务外查询与改键事务之间的窗口。"""
+
+    def factory(uow) -> DownloadRepository:
+        repository = DownloadRepository(uow.connection)
+        live = repository.find_live_attempt
+        completed = repository.find_completed_attempt
+
+        async def blind_live(resource_keys):
+            if unseen:
+                unseen.pop()
+                return None
+            return await live(resource_keys)
+
+        async def blind_completed(resource_keys):
+            if unseen:
+                unseen.pop()
+                return None
+            return await completed(resource_keys)
+
+        repository.find_live_attempt = blind_live  # type: ignore[method-assign]
+        repository.find_completed_attempt = blind_completed  # type: ignore[method-assign]
+        return repository
+
+    return factory
+
+
+async def test_confirm_selection_attaches_to_source_holding_target_key_after_cancel(
+    tmp_path: Path,
+) -> None:
+    """同选择集曾创建后被取消：target_key 仍被旧 source 行占着，确认不得撞唯一约束。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        target = await service.create_torrent(
+            user_id=user_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        assert (await service.cancel(user_id=user_id, task_ids=[target.task_id]))[0].accepted
+        async with service.uow_factory() as uow:
+            old_attempt = await DownloadRepository(uow.connection).get_attempt(target.attempt_id)
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+
+        assert result.accepted is True and result.task_id == pending.task_id
+        assert backend.selection_operations == ["change_option", "unpause"]
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            changed = await repository.get_attempt(attempt.id)
+            source = await repository.get_source_for_attempt(attempt.id)
+            old = await repository.get_attempt(target.attempt_id)
+            record = await repository.get_follow_for_task(pending.task_id)
+        assert changed.resource_key == old_attempt.resource_key
+        assert changed.source_id == old_attempt.source_id == source.id
+        assert changed.error_code is None
+        assert source.selected_file_indexes == (1,)
+        assert old.status is AttemptStatus.CANCELLED
+        assert (old.source_id, old.resource_key) == (old_attempt.source_id, old_attempt.resource_key)
+        assert record.state is FollowState.FOLLOWED
+
+
+async def test_confirm_selection_attaches_to_source_whose_completed_content_is_deleting(
+    tmp_path: Path,
+) -> None:
+    """同选择集曾完成但内容已进删除链：find_completed_attempt 不命中，改键同样会撞。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from sqlalchemy import update
+
+        from aria2deck.domain.content import ContentDeletionState
+        from aria2deck.infrastructure.sqlite.schema import content_objects
+
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        target = await service.create_torrent(
+            user_id=user_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        content_id = await complete_selected_target(service, user_id, target, owned=False)
+        async with service.uow_factory() as uow:
+            await uow.connection.execute(
+                update(content_objects)
+                .where(content_objects.c.id == content_id)
+                .values(deletion_state=ContentDeletionState.PENDING_DELETE)
+            )
+            old_attempt = await DownloadRepository(uow.connection).get_attempt(target.attempt_id)
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+
+        assert result.accepted is True and result.task_id == pending.task_id
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            changed = await repository.get_attempt(attempt.id)
+            source = await repository.get_source_for_attempt(attempt.id)
+            old = await repository.get_attempt(target.attempt_id)
+            record = await repository.get_follow_for_task(pending.task_id)
+        assert changed.source_id == source.id == old_attempt.source_id
+        assert changed.resource_key == source.resource_key == old_attempt.resource_key
+        assert source.selected_file_indexes == (1,)
+        assert old.status is AttemptStatus.COMPLETED and old.completed_content_id == content_id
+        assert record.state is FollowState.FOLLOWED
+
+
+async def test_confirm_selection_rejects_live_attempt_appearing_inside_the_window(
+    tmp_path: Path,
+) -> None:
+    """事务外查询后才出现的同键 live 任务：抛 STALE_EVENT 而非 IntegrityError，重试即加入。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        async with service.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        target = await service.create_torrent(
+            user_id=other_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        follow.repository_factory = _late_seeing_factory([2])
+
+        with pytest.raises(DomainError) as caught:
+            await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        assert caught.value.code is ErrorCode.STALE_EVENT
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            unchanged = await repository.get_attempt(attempt.id)
+            record = await repository.get_follow_for_task(pending.task_id)
+        assert ":pending:" in unchanged.resource_key and unchanged.error_code == "selection_paused"
+        assert record.state is FollowState.PENDING_SELECTION
+
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+        assert result.outcome is RegistrationOutcome.JOINED_LIVE
+        assert result.attempt_id == target.attempt_id
+
+
 async def test_inherited_name_excludes_source_http_subscription(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, _backend):
         source = await service.create_uris(

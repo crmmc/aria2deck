@@ -110,6 +110,8 @@ class FollowRepository(Protocol):
 
     async def get_source_for_attempt(self, attempt_id: int) -> SourceRecord: ...
 
+    async def find_source(self, resource_key: str) -> SourceRecord | None: ...
+
     async def find_live_attempt(
         self, resource_keys: Sequence[str]
     ) -> AttemptRecord | None: ...
@@ -138,6 +140,20 @@ class FollowRepository(Protocol):
         source_id: int,
         new_key: str,
         selected_json: str,
+    ) -> None: ...
+
+    async def attach_pending_selection(
+        self,
+        *,
+        attempt_id: int,
+        source_id: int,
+        target_source_id: int,
+        new_key: str,
+        selected_json: str,
+        payload_json: str,
+        options_json: str,
+        display_name: str,
+        display_uri: str | None,
     ) -> None: ...
 
     async def resize_reservation(
@@ -448,12 +464,33 @@ class TorrentFollowService:
             )
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
-            await repository.retarget_pending_selection(
-                attempt_id=attempt.id,
-                source_id=source.id,
-                new_key=target_key,
-                selected_json=payload_json(indexes),
-            )
+            selected_json = payload_json(indexes)
+            existing_source = await repository.find_source(target_key)
+            if existing_source is None:
+                await repository.retarget_pending_selection(
+                    attempt_id=attempt.id,
+                    source_id=source.id,
+                    new_key=target_key,
+                    selected_json=selected_json,
+                )
+            else:
+                # download_sources.resource_key 全局唯一：同选择集曾创建过的任务（attempt 已终态
+                # 或 completed 内容已进删除链）永久占着 target_key，改键必撞约束，改为让 attempt
+                # 直接指向该 source 行。事务外查询之后才出现的 live attempt 不能挂接
+                # （撞 live 唯一索引），让用户重试时走加入分支。
+                if await repository.find_live_attempt((target_key,)) is not None:
+                    raise DomainError(ErrorCode.STALE_EVENT, "同选择集任务已在下载，请重试")
+                await repository.attach_pending_selection(
+                    attempt_id=attempt.id,
+                    source_id=source.id,
+                    target_source_id=existing_source.id,
+                    new_key=target_key,
+                    selected_json=selected_json,
+                    payload_json=payload_json(source.payload),
+                    options_json=payload_json(source.options),
+                    display_name=source.display_name,
+                    display_uri=source.display_uri,
+                )
             await repository.resize_reservation(
                 attempt_id=attempt.id,
                 target_bytes=selected_size,
