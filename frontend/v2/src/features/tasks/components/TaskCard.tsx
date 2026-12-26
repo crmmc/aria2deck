@@ -108,12 +108,13 @@ export const TaskCard = memo(function TaskCard({
       {followBadge(task.follow) && (
         <span className="task-follow-badge muted text-sm">{followBadge(task.follow)}</span>
       )}
-      {task.follow?.state === "followed" && task.follow.bt_task_id !== null && (
-        <Link className="text-sm" to={`/tasks?task=${task.follow.bt_task_id}`}>
-          查看 BT 任务
-        </Link>
-      )}
     </>
+  );
+  // 跳转链接不能嵌在任务名按钮里：点击会冒泡触发复制，按钮的可访问名称也会吞入链接文字。
+  const followLink = task.follow?.state === "followed" && task.follow.bt_task_id !== null && (
+    <Link className="text-sm whitespace-nowrap" to={`/tasks?task=${task.follow.bt_task_id}`}>
+      查看 BT 任务
+    </Link>
   );
 
   return (
@@ -129,12 +130,18 @@ export const TaskCard = memo(function TaskCard({
       <div className="task-main">
         <span className="file-mark"><Icon name="file" /></span>
         {task.uri || selectionView ? (
-          <button type="button" className="task-card-copy-target task-name-button" onClick={handleCardClick}>
+          <button
+            type="button"
+            className="task-card-copy-target task-name-button"
+            aria-label={displayName}
+            onClick={handleCardClick}
+          >
             {nameContent}
           </button>
         ) : (
           <div className="task-card-copy-target non-interactive task-name-button">{nameContent}</div>
         )}
+        {followLink}
       </div>
 
       <div className="progress-cell">

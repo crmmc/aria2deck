@@ -1589,6 +1589,19 @@ describe("A1 follow 任务卡片", () => {
     expect(link).toHaveAttribute("href", "/tasks?task=99");
   });
 
+  it("已跟随卡片的 BT 链接在任务名按钮外，点击不复制且按钮名称只含任务名", async () => {
+    const copySpy = jest.spyOn(clipboardLib, "copyText").mockResolvedValue(true);
+    await renderWithTasks([task(1, "active", {
+      follow: { ...followBase, state: "followed", bt_task_id: 99 },
+    })]);
+    const nameButton = document.querySelector(".task-name-button");
+    expect(nameButton).not.toContainElement(screen.getByRole("link", { name: "查看 BT 任务" }));
+    expect(nameButton).toHaveAccessibleName("task-1.bin");
+    fireEvent.click(screen.getByRole("link", { name: "查看 BT 任务" }));
+    expect(copySpy).not.toHaveBeenCalled();
+    copySpy.mockRestore();
+  });
+
   it("未识别种子显示明确标注", async () => {
     await renderWithTasks([task(1, "active", {
       follow: { ...followBase, state: "not_torrent", bt_task_id: null },
