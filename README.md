@@ -30,7 +30,7 @@
 
 **多用户隔离** — 每用户独立的任务列表、文件空间和存储配额，管理员可创建账号、分配配额、调整角色。同一资源被多人下载时自动复用已有内容，不重复占用磁盘和带宽。
 
-**系统设置** — 基础配置、aria2 后端（连通性测试与版本查询）、打包、实时连接、Tracker 列表（支持远程源刷新）、安全与限流（各类接口限流、下载连接数，以及一键作废全部 API Token 与 RPC Secret）。
+**系统设置** — 基础配置、aria2 后端（连通性测试与版本查询）、打包、实时连接、Tracker 列表（支持远程源刷新）、安全与限流（各类接口限流、下载连接数，以及一键作废全部 API Token 与 RPC Secret）。API Token 目前只有 Bearer 认证与全局作废，创建、列出和单条吊销的入口尚未开放，管理员暂时不能自助签发。
 
 **外部客户端** — 内置 aria2 JSON-RPC 兼容端点，可对接 AriaNg、Motrix 等客户端；每用户独立 RPC Secret。
 
@@ -55,51 +55,45 @@
 
 ## 快速开始
 
-### Docker Compose（推荐）
+### Docker Compose（推荐，也是唯一的完整部署方式）
+
+先取得程序文件，两种方式任选：
+
+- `git clone https://github.com/crmmc/aria2deck.git` 后进入仓库目录；
+- 从 [Releases](https://github.com/crmmc/aria2deck/releases) 下载 `aria2deck-<版本>.tar.gz`，解压后进入 `aria2deck/` 目录。发布包内含 Dockerfile、Compose 文件、`deploy/` 与前后端全部构建输入，首次启动时在本机构建镜像。
+
+然后在仓库目录或解压目录执行：
 
 ```bash
-git clone https://github.com/crmmc/aria2deck.git
-cd aria2deck
 export ARIA2DECK_ARIA2_RPC_SECRET="$(openssl rand -hex 32)"
 export ARIA2DECK_CREDENTIAL_PEPPER="$(openssl rand -hex 32)"
 read -rsp "初始管理员密码（至少 16 个字符）: " ARIA2DECK_INITIAL_ADMIN_PASSWORD
 export ARIA2DECK_INITIAL_ADMIN_PASSWORD
 printf '\n'
-make docker-up
+bash deploy/nginx/up.sh
 ```
+
+git 检出下 `make docker-up` 与 `bash deploy/nginx/up.sh` 完全等价。没有交互终端时必须显式导出 `ARIA2DECK_INITIAL_ADMIN_PASSWORD`，否则脚本拒绝自动生成密码。
 
 浏览器打开 `http://localhost`，使用账号 `admin` 和上面设置的初始密码登录。已有管理员的升级部署可省略 `ARIA2DECK_INITIAL_ADMIN_PASSWORD`。
 
 以上两个 secret 中，`ARIA2DECK_ARIA2_RPC_SECRET` 与 `ARIA2DECK_CREDENTIAL_PEPPER` 缺失时 Compose 会直接拒绝启动；`ARIA2DECK_CREDENTIAL_PEPPER` 至少 32 字节，否则后端启动即报配置错误。
 
-### 独立 Docker 运行
+### 应用镜像不能脱离 Compose 单独运行
 
-先按上文导出变量；已有管理员时可省略 `ARIA2DECK_INITIAL_ADMIN_PASSWORD`。
-
-```bash
-docker run -d \
-  --name aria2deck \
-  --network host \
-  -e ARIA2DECK_HOST=127.0.0.1 \
-  -e ARIA2DECK_ARIA2_RPC_URL=http://127.0.0.1:6800/jsonrpc \
-  -e ARIA2DECK_ARIA2_RPC_SECRET \
-  -e ARIA2DECK_CREDENTIAL_PEPPER \
-  -e ARIA2DECK_INITIAL_ADMIN_PASSWORD \
-  -e ARIA2DECK_DOWNLOAD_DIR=/Downloads/aria2deck \
-  -v /your/data:/app/backend/data \
-  -v /Downloads/aria2deck:/Downloads/aria2deck \
-  ghcr.io/crmmc/aria2deck:<tag>
-```
+文件正文由 Compose 里的 Nginx 网关代发，应用本身只做下载授权。非调试模式缺少网关配置（`ARIA2DECK_NGINX_LOCATIONS_FILE`，由 Compose 自动注入）时应用在启动阶段直接报中文配置错误并退出，不会进入健康可服务状态。因此单独启动应用镜像、直接访问 8001 或把应用挂在其他反向代理后面都不是受支持的部署方式。
 
 ### 统一入口与文件下载（Nginx）
 
 Compose 默认启动 Nginx，由它统一承接前端页面、API、WebSocket、TLS 和文件正文传输。应用只在内部提供 8001 端口，不向宿主机发布。已有临时下载链接和公开分享 URL 不变。
 
+系统设置里的六档下载连接限制同样由 Nginx 执行：修改后应用原子替换网关配置并热重载，不重启容器。没有 Nginx 就没有文件正文与连接限制，所以非调试模式启动时强制要求 `ARIA2DECK_NGINX_LOCATIONS_FILE` 指向网关的下载 location 配置文件，缺失即拒绝启动。
+
 未开启 TLS 时默认发布 `80` 端口。可通过 `ARIA2DECK_HTTP_PORT` 修改，例如：
 
 ```bash
 export ARIA2DECK_HTTP_PORT=8080
-make docker-up
+bash deploy/nginx/up.sh
 ```
 
 开启 TLS 后只发布 `ARIA2DECK_HTTPS_PORT` 指定的 HTTPS 端口，默认 `443`。开关、域名、证书和私钥缺一不可，缺项时启动会失败并列出所有缺失变量：
@@ -109,10 +103,10 @@ export ARIA2DECK_TLS_ENABLED=true
 export ARIA2DECK_DOMAIN=download.example.com
 export ARIA2DECK_TLS_CERT_FILE=/absolute/path/fullchain.pem
 export ARIA2DECK_TLS_KEY_FILE=/absolute/path/privkey.pem
-make docker-up
+bash deploy/nginx/up.sh
 ```
 
-证书与私钥使用宿主机绝对路径，以只读方式挂载，私钥权限必须为 `0400` 或 `0600`。需要修改 HTTPS 端口时，再设置 `ARIA2DECK_HTTPS_PORT`。TLS 与自定义端口统一通过 `make docker-up` 或 `deploy/nginx/up.sh` 启动，由脚本选择唯一发布端口。
+证书与私钥使用宿主机绝对路径，以只读方式挂载。网关以 UID/GID 1000 运行，私钥必须 `chown 1000:1000` 且权限为 `0400` 或 `0600`，否则网关启动时以中文错误指出文件不可读；不要放宽为所有用户可读。需要修改 HTTPS 端口时，再设置 `ARIA2DECK_HTTPS_PORT`。TLS 与自定义端口统一通过 `make docker-up` 或 `deploy/nginx/up.sh` 启动，由脚本选择唯一发布端口。
 
 TLS 入口在同一端口同时支持 HTTP/2 与 HTTP/3（QUIC），并通过 `Alt-Svc` 向客户端宣告。默认桥接模式为该端口同时发布 TCP 与 UDP 映射，host 网络模式由 Nginx 直接监听宿主机端口。除在宿主机防火墙放行同一端口的 TCP 与 UDP 之外，不需要其他应用配置；UDP 未放行时客户端自动继续使用 HTTP/2 或 HTTP/1.1。
 
@@ -133,6 +127,12 @@ bash deploy/nginx/restart.sh
 host 模式执行时，在上述脚本后追加同样的两个 `-f` 参数。系统设置中的六档下载连接限制由 Nginx 热重载生效，不重启容器。
 
 升级时 aria2 同时保留旧 `/downloads` 挂载，进行中的任务可以继续使用旧会话里保存的绝对路径。
+
+### 进程用户与所有权迁移
+
+应用与网关都以 UID/GID 1000 运行，共享同一 PID 命名空间，应用保存下载连接限制时向同 UID 的 Nginx master 发送 SIGHUP 热重载，不需要 `CAP_KILL`。两个容器都 `cap_drop: ALL`，网关只额外保留 `NET_BIND_SERVICE` 用于监听 80/443。root 只出现在一次性的 `aria2-init`：它把 `data/app`、网关共享配置卷、Nginx 与 aria2 日志目录和下载目录的属主迁移为 1000 后退出，重复执行幂等，不改文件内容。升级前由 root 持有的数据卷因此可以直接沿用；`aria2-init` 未成功退出时网关不会启动。
+
+网关监控日志由 Nginx 直接写入 `data/logs/nginx/current`，每 5 分钟检查一次，超过 10 MiB 轮转为 `current.0` 到 `current.2` 三份。
 
 <br>
 
@@ -236,6 +236,7 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_DATABASE_PATH` | 数据库文件路径 | `<数据根目录>/v2.db` |
 | `ARIA2DECK_DOWNLOAD_DIR` | 下载文件存放目录 | `<数据根目录>/downloads` |
 | `ARIA2DECK_STATIC_DIR` | 前端静态文件目录 | `static` |
+| `ARIA2DECK_NGINX_LOCATIONS_FILE` | Nginx 下载 location 配置文件，应用保存下载连接限制时原子替换并热重载；非调试模式必填，Compose 自动注入 | - |
 | `ARIA2DECK_INTERNAL_BASE_URL` | 交给 aria2 的内部回源地址前缀，HTTP 下载经此网关做校验 | `http://127.0.0.1:8001` |
 | `ARIA2DECK_BIND_ADDRESS` | Nginx 对外发布地址，host 网络模式下不起作用 | `0.0.0.0` |
 | `ARIA2DECK_HTTP_PORT` | 未开启 TLS 时的对外 HTTP 端口 | `80` |
@@ -246,7 +247,7 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_TLS_KEY_FILE` | 宿主机私钥绝对路径，开启 TLS 时必填 | - |
 | `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节 | - |
 | `ARIA2DECK_INITIAL_ADMIN_PASSWORD` | 首次创建管理员时使用，至少 16 个字符 | - |
-| `ARIA2DECK_DEBUG` | 调试模式：允许不配凭证密钥、Cookie 关闭 Secure、首次启动不强制初始管理员密码；生产必须保持 `false` | `false` |
+| `ARIA2DECK_DEBUG` | 调试模式：允许不配凭证密钥与 Nginx 配置、Cookie 关闭 Secure、首次启动不强制初始管理员密码；生产必须保持 `false` | `false` |
 | `ARIA2C_RPC_ALLOW_ALL_ORIGINS` | 允许任意来源跨域访问 `/aria2/jsonrpc`（AriaNg、Motrix 等前端部署在其他域名时需要）；RPC 密钥认证仍必需，响应不带 Cookie 凭据 | `false` |
 | `ARIA2C_RPC_ALLOWED_ORIGINS` | 额外允许的 RPC 跨域来源，逗号分隔精确匹配 | - |
 
@@ -285,6 +286,7 @@ Docker 部署时需要挂载两个目录：
   2. 配置新的 `ARIA2DECK_CREDENTIAL_PEPPER`（至少 32 字节）。旧 `data/.deploy/credentials.env` 中的 `ARIA2DECK_SHARE_JWT_SECRET` 行会被忽略，可保留也可手工删除
   3. 启动服务后，管理员在「系统设置 → 安全与限流」点击作废全部 API Token / RPC Secret
   4. 通知用户重新启用外部访问以获取新的 RPC Secret
+- API Token 的认证链路和全局作废已可用，但没有任何创建入口：不要把 Bearer 认证可用理解为已经能自助创建 Token，完整的自助管理（创建、分页列出、按 ID 吊销）另行立项。
 - Compose 默认通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。
 - 远程访问必须使用提供 TLS 的反向代理；客户端 PBKDF2 结果仍是可重放的密码等价物，不能替代传输加密。
 - 定期备份 `data/` 目录。
@@ -319,16 +321,17 @@ make dev-back
 make dev-front
 ```
 
-后端在 `8001` 提供完整服务（含前端构建产物）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。直连 8001 仅用于界面和 API 开发，文件下载验收需通过 Compose 的 Nginx 入口。
+后端在 `8001` 提供界面与 API（开发模式）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。开发模式不含文件下载：直连 8001 的下载链接只返回授权头，没有文件正文，系统设置里的下载连接限制也不生效。文件下载验收必须走 Compose 的 Nginx 入口。
 
 本地运行产生的数据默认落在 `~/.local/share/aria2deck`（`v2.db` 与 `downloads/`），需要放在项目内时用 `ARIA2DECK_DATA_DIR` 指定。
 
 常用命令与测试：
 
 ```bash
-make run                      # 构建前端并在 8001 端口启动完整服务
+make run                      # 开发模式启动后端（ARIA2DECK_DEBUG=true，不含文件下载验收）
 make build                    # 前端改动后重新构建并部署静态文件到后端
 make check                    # lint + 类型检查 + 测试
+make verify-v2-standalone     # 临时目录重建并以 Compose 完整部署验收，经 Nginx 真实下载非空文件（需要 Docker）
 cd backend/v2 && uv run pytest   # 后端测试
 cd frontend/v2 && bun run test   # 前端测试
 ```

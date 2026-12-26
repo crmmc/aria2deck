@@ -76,6 +76,14 @@ class Settings:
                 ErrorCode.CONFIGURATION_INVALID,
                 "生产环境必须配置至少 32 字节的凭证密钥",
             )
+        nginx_locations = env.get("ARIA2DECK_NGINX_LOCATIONS_FILE", "").strip()
+        # 文件由 gateway 入口脚本写入共享卷，depends_on 不保证先于应用启动，这里只校验变量。
+        if not debug and not nginx_locations:
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID,
+                "非调试模式必须配置 ARIA2DECK_NGINX_LOCATIONS_FILE"
+                "（Nginx 下载 location 配置文件），文件下载依赖 Nginx 网关",
+            )
         aria2_rpc_url = env.get(
             "ARIA2DECK_ARIA2_RPC_URL", "http://127.0.0.1:6800/jsonrpc"
         )
@@ -118,11 +126,7 @@ class Settings:
             debug=debug,
             aria2_rpc_url=aria2_rpc_url,
             internal_base_url=internal_base_url,
-            nginx_locations_file=(
-                Path(env["ARIA2DECK_NGINX_LOCATIONS_FILE"]).expanduser()
-                if env.get("ARIA2DECK_NGINX_LOCATIONS_FILE")
-                else None
-            ),
+            nginx_locations_file=Path(nginx_locations).expanduser() if nginx_locations else None,
             aria2_rpc_secret=aria2_rpc_secret,
             credential_pepper=pepper,
             initial_admin_password=_initial_password(env),

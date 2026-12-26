@@ -286,6 +286,40 @@ async def test_origin_same_host_allowed_and_proxy_header() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("origin", "host", "forwarded_proto", "expected"),
+    [
+        # 自定义 HTTP 端口：Nginx 以 $http_host 透传带端口的 Host，与浏览器 Origin 同源
+        ("http://nas:8080", "nas:8080", "http", True),
+        # 外层 TLS 终止代理：Nginx 白名单透传 https，内层明文监听不影响判断
+        ("https://nas:8443", "nas:8443", "https", True),
+        ("https://nas", "nas", "https", True),
+        ("https://nas:443", "nas", "https", True),
+        # 逗号列表不合法：即便代理层漏掉回退，应用也不放行
+        ("https://nas:8443", "nas:8443", "https, http", False),
+        # 回退后的本层协议是 http，伪造的 https Origin 不是同源
+        ("https://nas:8080", "nas:8080", "http", False),
+        ("https://nas:8080", "nas:8080", None, False),
+        # 端口不同不是同源
+        ("http://nas", "nas:8080", "http", False),
+        # IPv6 Host 原样透传
+        ("http://[::1]:8080", "[::1]:8080", "http", True),
+        # 无 Host 头（HTTP/1.0 客户端）：跳过同源推导，空白名单下有 Origin 即拒绝
+        ("http://nas:8080", None, "http", False),
+    ],
+)
+def test_origin_check_with_proxied_host_and_forwarded_proto(
+    origin: str, host: str | None, forwarded_proto: str | None, expected: bool
+) -> None:
+    """B7：代理修复后应用收到的 Host 与 XFP 形状，固定同源判断的输入边界。"""
+    from aria2deck.application.downloads.ws_service import origin_allowed
+
+    assert (
+        origin_allowed(origin, host=host, forwarded_proto=forwarded_proto, allowed_origins=frozenset())
+        is expected
+    )
+
+
 async def test_same_origin_connection_accepted() -> None:
     service, _, _ = _service()
     socket = FakeSocket()

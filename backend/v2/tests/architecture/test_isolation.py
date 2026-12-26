@@ -182,6 +182,32 @@ def test_nginx_preserves_request_body_and_file_error_contracts() -> None:
     assert '"code":"internal_error"' in locations
 
 
+def test_proxy_forwards_original_host_and_whitelists_forwarded_proto() -> None:
+    """WebSocket 同源判断依赖代理头：Host 必须带浏览器实际端口，XFP 只透传 http/https，其他值回退本层协议。"""
+    proxy = (
+        REPO_ROOT / "deploy" / "nginx" / "templates" / "locations" / "proxy.conf.template"
+    ).read_text(encoding="utf-8")
+    assert "proxy_set_header Host $http_host;" in proxy
+    assert "proxy_set_header Host $host;" not in proxy
+    assert "proxy_set_header X-Forwarded-Proto $aria2deck_forwarded_proto;" in proxy
+    assert "proxy_set_header X-Forwarded-Proto $scheme;" not in proxy
+    assert "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;" in proxy
+    assert "proxy_set_header Upgrade $http_upgrade;" in proxy
+    assert "proxy_set_header Connection $connection_upgrade;" in proxy
+
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    forwarded_proto = nginx.split("map $http_x_forwarded_proto $aria2deck_forwarded_proto {", 1)
+    assert len(forwarded_proto) == 2
+    body, rest = forwarded_proto[1].split("}", 1)
+    assert [line.strip() for line in body.strip().splitlines()] == [
+        "default $scheme;",
+        "http http;",
+        "https https;",
+    ]
+    # map 必须先于 conf.d 的 server 块定义，否则 include 时变量不存在
+    assert "include /etc/nginx/conf.d/*.conf;" in rest
+
+
 def _gateway_service(compose: str) -> str:
     return compose.split("\n  gateway:\n", 1)[1].split("\n  app:\n", 1)[0]
 
@@ -215,7 +241,10 @@ def test_https_entry_serves_http3_alongside_http2_on_same_port() -> None:
 
     gateway = _gateway_service(compose)
     image_digest = "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
-    assert f"    image: nginx:1.30.7-alpine@{image_digest}\n" in gateway
+    # 网关镜像由 deploy/nginx/Dockerfile 基于固定版本构建（非 root 运行），Compose 只指向该构建
+    gateway_dockerfile = (REPO_ROOT / "deploy" / "nginx" / "Dockerfile").read_text()
+    assert f"FROM nginx:1.30.7-alpine@{image_digest}\n" in gateway_dockerfile
+    assert "    build:\n      context: .\n      dockerfile: deploy/nginx/Dockerfile\n" in gateway
     listen_port_source = re.search(r"^      ARIA2DECK_LISTEN_PORT: (.+)$", gateway, re.MULTILINE)
     assert listen_port_source is not None
     assert listen_port_source.group(1) == '"${ARIA2DECK_GATEWAY_PORT:-80}"'
@@ -256,6 +285,75 @@ def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     assert "      - PGID=0" not in compose
     assert "      - ./data/downloads:/app/backend/downloads" in compose
     assert "      - ./data/downloads:/downloads" in compose
+
+
+def test_application_and_gateway_share_non_root_uid_without_kill() -> None:
+    """应用与网关同 UID/GID 1000：同 UID 的 SIGHUP 保持热重载，不授予 CAP_KILL，root 只出现在一次性初始化。"""
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    engine, services = compose.split("\n  gateway:\n")
+    gateway, app = services.split("\n  app:\n")
+
+    for name, block in (("gateway", gateway), ("app", app)):
+        assert '    user: "1000:1000"\n' in block, name
+        assert "    cap_drop:\n      - ALL\n" in block, name
+        assert "KILL" not in block, name
+    assert "    cap_add:\n      - NET_BIND_SERVICE\n" in gateway
+    assert "cap_add" not in app
+    assert "    pid: service:gateway\n" in app
+    assert "    network_mode: service:gateway\n" in app
+
+    assert '    user: "0:0"\n' in engine
+    assert '    restart: "no"\n' in engine
+    assert "KILL" not in engine
+    # 一次性所有权迁移：应用数据、网关共享配置与网关日志目录在非 root 写入前归 1000
+    assert (
+        "chown -R 1000:1000 /app/backend/data /etc/nginx/aria2deck /var/log/monitoring/nginx\n"
+        in engine
+    )
+    for mount in (
+        "./data/app:/app/backend/data",
+        "gateway-config:/etc/nginx/aria2deck",
+        "./data/logs/nginx:/var/log/monitoring/nginx",
+    ):
+        assert f"      - {mount}\n" in engine
+    # 网关的 chmod 依赖迁移完成，必须等初始化服务成功退出
+    assert "    depends_on:\n      aria2-init:\n        condition: service_completed_successfully\n" in gateway
+
+    for dockerfile in (REPO_ROOT / "Dockerfile", REPO_ROOT / "deploy" / "nginx" / "Dockerfile"):
+        assert "USER 1000:1000\n" in dockerfile.read_text(encoding="utf-8"), dockerfile
+    assert "COPY --chown=1000:1000 backend/v2/src ./src/\n" in (REPO_ROOT / "Dockerfile").read_text()
+    assert "HOME=/tmp" in (REPO_ROOT / "Dockerfile").read_text()
+
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    assert "user nginx;" not in nginx
+    assert all(not line.startswith("user ") for line in nginx.splitlines())
+    entrypoint = (REPO_ROOT / "deploy" / "nginx" / "40-aria2deck-gateway.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "su -s" not in entrypoint
+    assert "syslogd" not in entrypoint
+
+
+def test_monitor_log_rotation_does_not_need_dev_log() -> None:
+    """busybox syslogd 必须绑定 /dev/log，非 root 网关改为 Nginx 直写文件 + logrotate 轮转。"""
+    nginx = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    assert "/dev/log" not in nginx
+    assert "access_log /var/log/monitoring/nginx/current monitor if=$monitor_error;" in nginx
+
+    rotate = (REPO_ROOT / "deploy" / "nginx" / "logrotate.conf").read_text(encoding="utf-8")
+    block = rotate.split("/var/log/monitoring/nginx/current {", 1)[1]
+    for directive in ("size 10M", "start 0", "rotate 2", "copytruncate", "missingok"):
+        assert f"    {directive}\n" in block, directive
+
+    entrypoint = (REPO_ROOT / "deploy" / "nginx" / "40-aria2deck-gateway.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "/usr/sbin/logrotate -s /tmp/logrotate.status /etc/logrotate.d/monitoring.conf" in entrypoint
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    gateway = _gateway_service(compose)
+    assert "      - ./deploy/nginx/logrotate.conf:/etc/logrotate.d/monitoring.conf:ro\n" in gateway
+    gateway_dockerfile = (REPO_ROOT / "deploy" / "nginx" / "Dockerfile").read_text()
+    assert "apk add --no-cache logrotate" in gateway_dockerfile
 
 
 def test_monitoring_log_mounts_isolate_writers_and_limit_gateway_fields() -> None:
@@ -466,3 +564,104 @@ def test_dev_backend_target_explicitly_enables_debug_configuration() -> None:
     makefile = (REPO_ROOT / "Makefile").read_text()
     target = makefile.split("dev-back:\n", 1)[1].split("\n\n", 1)[0]
     assert "cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn" in target
+
+
+def test_run_target_explicitly_enables_debug_configuration() -> None:
+    """`make run` 必须显式进入开发模式：直连 8001 没有文件正文，不能伪装成非 DEBUG 的完整服务。"""
+    makefile = (REPO_ROOT / "Makefile").read_text()
+    target = makefile.split("\nrun:\n", 1)[1].split("\n\n", 1)[0]
+    assert "cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn" in target
+    assert "不含文件下载验收" in target
+
+
+@pytest.mark.parametrize("gateway_configured", [False, True], ids=["missing", "configured"])
+def test_application_refuses_to_start_without_gateway_in_production(
+    tmp_path: Path, gateway_configured: bool
+) -> None:
+    """非 DEBUG 缺网关配置时在导入期退出，端口未绑定、健康接口不会开始服务；补上即可启动。"""
+    program = "import aria2deck.main"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHONPATH": str(BACKEND_ROOT / "src"),
+            "ARIA2DECK_DEBUG": "false",
+            "ARIA2DECK_CREDENTIAL_PEPPER": "test-pepper-" + "p" * 24,
+            "ARIA2DECK_DATABASE_PATH": str(tmp_path / "v2.db"),
+            "ARIA2DECK_DOWNLOAD_DIR": str(tmp_path / "downloads"),
+            "ARIA2DECK_STATIC_DIR": str(tmp_path / "static"),
+        }
+    )
+    environment.pop("ARIA2DECK_NGINX_LOCATIONS_FILE", None)
+    if gateway_configured:
+        environment["ARIA2DECK_NGINX_LOCATIONS_FILE"] = str(tmp_path / "download-locations.conf")
+    result = subprocess.run(  # noqa: S603  # 参数固定，无 shell 或外部输入
+        [sys.executable, "-c", program],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if gateway_configured:
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode != 0
+    assert "ARIA2DECK_NGINX_LOCATIONS_FILE" in result.stderr
+    assert "文件下载依赖 Nginx 网关" in result.stderr
+    assert not (tmp_path / "downloads").exists()
+
+
+def test_release_package_is_a_compose_build_kit() -> None:
+    """发布包复用根 Dockerfile 与 Compose，不再附带只会返回空正文的纯 uvicorn 启动脚本。"""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text()
+    job = workflow.split("  build-standalone:\n", 1)[1].split("\n  create-release:\n", 1)[0]
+
+    for forbidden in (
+        "start.sh <<",
+        "uv run --no-sync uvicorn",
+        "uv sync",
+        "bun install",
+        "bun run build",
+    ):
+        assert forbidden not in job, forbidden
+
+    archive = re.search(r"git archive HEAD (?P<paths>.+?) \|\s*tar -x -C dist/aria2deck", job, re.DOTALL)
+    assert archive is not None
+    packed = archive.group("paths").replace("\\\n", " ").split()
+    assert packed == [
+        "Dockerfile",
+        ".dockerignore",
+        "docker-compose.yml",
+        "README.md",
+        "deploy",
+        "backend/v2/pyproject.toml",
+        "backend/v2/uv.lock",
+        "backend/v2/src",
+        "frontend/v2",
+    ]
+
+    # 包内清单必须覆盖根 Dockerfile 的每个 COPY 源路径
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    copy_lines = re.findall(r"^COPY (?!--from)(.+?) \S+\s*$", dockerfile, re.MULTILINE)
+    copied = {
+        source.rstrip("/")
+        for line in copy_lines
+        for source in line.split()
+        if not source.startswith("--")
+    }
+    assert copied == {
+        "frontend/v2/package.json",
+        "frontend/v2/bun.lock",
+        "frontend/v2",
+        "backend/v2/pyproject.toml",
+        "backend/v2/uv.lock",
+        "backend/v2/src",
+    }
+    assert all(
+        any(source == path or source.startswith(f"{path}/") for path in packed) for source in copied
+    )
+
+    assert "test ! -e start.sh" in job
+    assert "docker compose -p aria2deck-release-check --env-file ../compose.env config" in job
+    assert "docker compose -p aria2deck-release-check --env-file ../compose.env build" in job
+    assert "path: dist/aria2deck-${{ github.ref_name }}.tar.gz" in job
