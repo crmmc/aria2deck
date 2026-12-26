@@ -57,6 +57,7 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [passwordVisible, setPasswordVisible] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const siteTitle = useSiteTitle();
 
   useEffect(() => {
@@ -78,6 +79,9 @@ export function LoginPage() {
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // 并发提交会让后端单会话策略撤销刚建立的会话：哈希前就锁住，finally 恢复以便失败重试。
+    if (submitting) return;
+    setSubmitting(true);
     setError(null);
     try {
       const trimmed = username.trim();
@@ -116,6 +120,8 @@ export function LoginPage() {
         return;
       }
       setError("登录失败，请稍后重试");
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -167,8 +173,8 @@ export function LoginPage() {
             </div>
           ) : null}
 
-          <button className="button w-full text-md p-3" type="submit">
-            登录
+          <button className="button w-full text-md p-3" type="submit" disabled={submitting}>
+            {submitting ? "登录中..." : "登录"}
           </button>
         </form>
       </div>

@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 
+import { setUnauthorizedHandler } from "@/shared/api/client";
 import { useTaskWebSocket, type TaskUpdateFrame } from "@/shared/hooks/useTaskWebSocket";
 
 type SocketState = {
@@ -170,6 +171,40 @@ describe("useTaskWebSocket", () => {
     expect(sockets).toHaveLength(1);
     expect(pollFallback).toHaveBeenCalledTimes(1);
     expect(socket.send).not.toHaveBeenCalled();
+  });
+
+  it("未传 onUnauthorized 时 4401 触发全局未授权处理器一次且不重连、不轮询", async () => {
+    const globalHandler = jest.fn();
+    setUnauthorizedHandler(globalHandler);
+    try {
+      const pollFallback = jest.fn();
+      renderHook(() => useTaskWebSocket(() => undefined, { pollFallback }));
+      await settle();
+      const socket = connect();
+      act(() => socket.onclose?.({ code: 4401 }));
+      expect(globalHandler).toHaveBeenCalledTimes(1);
+      act(() => jest.advanceTimersByTime(60000));
+      expect(sockets).toHaveLength(1);
+      expect(pollFallback).toHaveBeenCalledTimes(1);
+      expect(socket.send).not.toHaveBeenCalled();
+    } finally {
+      setUnauthorizedHandler(null);
+    }
+  });
+
+  it("显式 onUnauthorized 存在时 4401 不再触发全局处理器，无重复登出", async () => {
+    const globalHandler = jest.fn();
+    const onUnauthorized = jest.fn();
+    setUnauthorizedHandler(globalHandler);
+    try {
+      renderHook(() => useTaskWebSocket(() => undefined, { onUnauthorized }));
+      await settle();
+      act(() => connect().onclose?.({ code: 4401 }));
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+      expect(globalHandler).not.toHaveBeenCalled();
+    } finally {
+      setUnauthorizedHandler(null);
+    }
   });
 
   it("polls every 5s while document hidden and stops on visible", async () => {

@@ -1,5 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { AppRouter } from "@/app/router";
@@ -7,6 +7,29 @@ import type { UserResponse } from "@/shared/api/types";
 
 const mockFetch = jest.fn();
 global.fetch = mockFetch as unknown as typeof fetch;
+
+const UNAUTHENTICATED = { error: { code: "unauthenticated", message: "请先登录" } };
+const SERVER_ERROR = { error: { code: "internal", message: "数据库不可用" } };
+
+function LocationProbe() {
+  const location = useLocation();
+  const from = (location.state as { from?: string } | null)?.from;
+  return (
+    <>
+      <span data-testid="pathname">{location.pathname}</span>
+      <span data-testid="search">{location.search}</span>
+      <span data-testid="from">{from ?? ""}</span>
+    </>
+  );
+}
+
+function submitLogin(username: string, password: string) {
+  fireEvent.change(screen.getByLabelText("用户名"), { target: { value: username } });
+  fireEvent.change(document.querySelector(".password-input-wrap .password-input") as HTMLInputElement, {
+    target: { value: password },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "登录" }));
+}
 
 const ME: UserResponse = {
   status: "active",
@@ -73,82 +96,95 @@ function settingsBody(): Record<string, unknown> {
 }
 
 function renderAt(path: string, me: UserResponse = ME) {
+  return renderWithMe(path, () => json(200, me));
+}
+
+/** 渲染完整 AppProviders + AppRouter，/auth/me 与登录的响应由用例控制，其余后台请求返回空数据。 */
+function renderWithAuth(path: string, meRespond: () => unknown, loginRespond: () => unknown) {
   mockFetch.mockReset();
-  mockFetch.mockImplementation(async (url: string) => {
-    if (url === "/api/v2/auth/me") return json(200, me);
-    if (url === "/api/v2/public/site-info") {
-      return json(200, {
-        site_title: "Aria2Deck", ws_reconnect_max_delay_seconds: 30,
-        ws_reconnect_jitter_seconds: 1, ws_reconnect_factor: 2,
-      });
-    }
-    if (url === "/api/v2/system/status") {
-      return json(200, { download_backend: { status: "ok", message: "" } });
-    }
-    if (url.startsWith("/api/v2/system/")) return json(403, {});
-    if (url === "/api/v2/tasks/stats") return json(200, emptyStats());
-    if (url.startsWith("/api/v2/tasks") || url.startsWith("/api/v2/history")) {
-      return json(200, { items: [], total: 0, page: 1, page_size: 20 });
-    }
-    if (url === "/api/v2/credentials/rpc") {
-      return json(200, { enabled: false, secret_prefix: null, secret: null });
-    }
-    if (url.startsWith("/api/v2/users")) return json(200, { items: [ME], total: 1, page: 1, page_size: 100 });
-    if (url === "/api/v2/settings") return json(200, settingsBody());
-    if (url === "/api/v2/stats/machine") {
-      return json(200, {
-        total_bytes: 1000, used_bytes: 500, free_bytes: 500,
-        download_used_bytes: 200, system_used_bytes: 300,
-      });
-    }
-    if (url === "/api/v2/settings/aria2/version") {
-      return json(200, { connected: true, version: "1.37.0", features: [] });
-    }
-    if (url === "/api/v2/trackers") {
-      return json(200, {
-        items: [], entry_count: 0, remote_items: [], refresh_status: "success",
-        failed_urls: [], updated_at_ms: null, last_refresh_at_ms: null,
-      });
-    }
-    if (url.startsWith("/api/v2/storage/files")) {
-      return json(200, { items: [], total: 0, page: 1, page_size: 20 });
-    }
-    if (url === "/api/v2/storage/disk-orphans/queue") {
-      return json(200, {
-        running: false, items: [], queued_count: 0, running_count: 0,
-        done_count: 0, failed_count: 0, pending_bytes: 0,
-      });
-    }
-    if (url.startsWith("/api/v2/storage/disk-orphans")) {
-      return json(200, {
-        items: [], total: 0, page: 1, page_size: 20, unrecognized_count: 0,
-      });
-    }
-    return json(200, emptyStats());
+  mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+    if (url === "/api/v2/auth/me") return meRespond();
+    if (url === "/api/v2/auth/login" && init?.method === "POST") return loginRespond();
+    return appStub(url);
   });
   return render(
     <MemoryRouter initialEntries={[path]}>
       <AppProviders>
+        <LocationProbe />
         <AppRouter />
       </AppProviders>
     </MemoryRouter>,
   );
 }
 
-describe("router guards", () => {
-  it("redirects unauthenticated users to /login", async () => {
-    mockFetch.mockReset();
-    mockFetch.mockResolvedValueOnce(json(401, { error: { code: "unauthenticated", message: "请先登录" } }));
-    render(
-      <MemoryRouter initialEntries={["/tasks"]}>
-        <AppProviders>
-          <AppRouter />
-        </AppProviders>
-      </MemoryRouter>,
-    );
-    await waitFor(() => {
-      expect(screen.getByLabelText("用户名")).toBeInTheDocument();
+function renderWithMe(path: string, meRespond: () => unknown) {
+  return renderWithAuth(path, meRespond, () => json(200, ME));
+}
+
+/** 认证端点之外，页面挂载时的后台请求一律返回空数据。 */
+function appStub(url: string): unknown {
+  if (url === "/api/v2/public/site-info") {
+    return json(200, {
+      site_title: "Aria2Deck", ws_reconnect_max_delay_seconds: 30,
+      ws_reconnect_jitter_seconds: 1, ws_reconnect_factor: 2,
     });
+  }
+  if (url === "/api/v2/system/status") {
+    return json(200, { download_backend: { status: "ok", message: "" } });
+  }
+  if (url.startsWith("/api/v2/system/")) return json(403, {});
+  if (url === "/api/v2/tasks/stats") return json(200, emptyStats());
+  if (url.startsWith("/api/v2/tasks") || url.startsWith("/api/v2/history")) {
+    return json(200, { items: [], total: 0, page: 1, page_size: 20 });
+  }
+  if (url.startsWith("/api/v2/files")) {
+    return json(200, {
+      items: [], type_options: [], total: 0, page: 1, page_size: 20,
+      space: { quota_bytes: 1, used_bytes: 0, reserved_bytes: 0, available_bytes: 1 },
+    });
+  }
+  if (url === "/api/v2/credentials/rpc") {
+    return json(200, { enabled: false, secret_prefix: null, secret: null });
+  }
+  if (url.startsWith("/api/v2/users")) return json(200, { items: [ME], total: 1, page: 1, page_size: 100 });
+  if (url === "/api/v2/settings") return json(200, settingsBody());
+  if (url === "/api/v2/stats/machine") {
+    return json(200, {
+      total_bytes: 1000, used_bytes: 500, free_bytes: 500,
+      download_used_bytes: 200, system_used_bytes: 300,
+    });
+  }
+  if (url === "/api/v2/settings/aria2/version") {
+    return json(200, { connected: true, version: "1.37.0", features: [] });
+  }
+  if (url === "/api/v2/trackers") {
+    return json(200, {
+      items: [], entry_count: 0, remote_items: [], refresh_status: "success",
+      failed_urls: [], updated_at_ms: null, last_refresh_at_ms: null,
+    });
+  }
+  if (url.startsWith("/api/v2/storage/files")) {
+    return json(200, { items: [], total: 0, page: 1, page_size: 20 });
+  }
+  if (url === "/api/v2/storage/disk-orphans/queue") {
+    return json(200, {
+      running: false, items: [], queued_count: 0, running_count: 0,
+      done_count: 0, failed_count: 0, pending_bytes: 0,
+    });
+  }
+  if (url.startsWith("/api/v2/storage/disk-orphans")) {
+    return json(200, {
+      items: [], total: 0, page: 1, page_size: 20, unrecognized_count: 0,
+    });
+  }
+  return json(200, emptyStats());
+}
+
+describe("router guards", () => {
+  it("redirects unauthenticated users to /login without the connection-failure screen", async () => {
+    renderWithMe("/tasks", () => json(401, UNAUTHENTICATED));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    expect(screen.queryByText("连接失败")).not.toBeInTheDocument();
   });
 
   it("renders tasks page for authenticated users", async () => {
@@ -192,6 +228,149 @@ describe("router guards", () => {
       expect(screen.getByText("公开文件.zip")).toBeInTheDocument();
     });
     expect(screen.queryByLabelText("用户名")).not.toBeInTheDocument(); // 不跳登录。
+  });
+});
+
+describe("auth bootstrap failures", () => {
+  const BOOTSTRAP_FAILURES = [
+    {
+      title: "network error",
+      respond: () => {
+        throw new TypeError("fetch failed");
+      },
+      message: "无法连接服务器，请检查网络连接",
+    },
+    { title: "500", respond: () => json(500, SERVER_ERROR), message: "服务器错误: 数据库不可用" },
+    {
+      title: "429",
+      respond: () => json(429, { error: { code: "rate_limited", message: "请求过于频繁" } }),
+      message: "服务器错误: 请求过于频繁",
+    },
+  ];
+
+  it.each(BOOTSTRAP_FAILURES)("shows the connection-failure screen with retry on $title instead of the login form", async ({ respond, message }) => {
+    renderWithMe("/tasks", respond);
+    expect(await screen.findByText("连接失败")).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("用户名")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/tasks");
+  });
+
+  const RETRY_OUTCOMES = [
+    {
+      title: "recovers to the original page when the retry succeeds",
+      respond: () => json(200, ME),
+      outcome: () => {
+        expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument();
+        expect(screen.getByTestId("pathname").textContent).toBe("/tasks");
+      },
+    },
+    {
+      title: "keeps the failure screen when the retry fails again",
+      respond: () => json(500, SERVER_ERROR),
+      outcome: () => {
+        expect(screen.getByText("连接失败")).toBeInTheDocument();
+        expect(screen.getByText("服务器错误: 数据库不可用")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+        expect(screen.queryByLabelText("用户名")).not.toBeInTheDocument();
+      },
+    },
+  ];
+
+  it.each(RETRY_OUTCOMES)("retry shows loading and then $title", async ({ respond, outcome }) => {
+    let meRespond: () => unknown = () => json(500, SERVER_ERROR);
+    renderWithMe("/tasks", () => meRespond());
+    expect(await screen.findByText("连接失败")).toBeInTheDocument();
+
+    let release: (value: unknown) => void = () => undefined;
+    meRespond = () => new Promise((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.getByText("正在加载")).toBeInTheDocument());
+    expect(screen.queryByText("连接失败")).not.toBeInTheDocument();
+
+    await act(async () => {
+      release(respond());
+    });
+    await waitFor(outcome);
+  });
+
+  it("keeps /login directly reachable when me returns 401", async () => {
+    renderWithMe("/login", () => json(401, UNAUTHENTICATED));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    expect(screen.queryByText("连接失败")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
+  });
+});
+
+describe("login redirect keeps the query string", () => {
+  const LOCATE = "/files?locate_id=7&locate_history_id=9";
+
+  it("stores pathname and search in state.from when redirecting to /login", async () => {
+    renderWithMe(LOCATE, () => json(401, UNAUTHENTICATED));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
+    expect(screen.getByTestId("from").textContent).toBe(LOCATE);
+  });
+
+  it("returns to the original locate URL after login and the files page consumes it", async () => {
+    renderWithAuth(LOCATE, () => json(401, UNAUTHENTICATED), () => json(200, ME));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    submitLogin("admin", "pw");
+    await waitFor(() => expect(screen.getByTestId("pathname").textContent).toBe("/files"));
+    expect(screen.getByTestId("search").textContent).toBe("?locate_id=7&locate_history_id=9");
+    await waitFor(() => {
+      const locateRequest = mockFetch.mock.calls
+        .map(([url]) => String(url))
+        .find((url) => url.startsWith("/api/v2/files?"));
+      expect(locateRequest).toContain("locate_id=7");
+      expect(locateRequest).toContain("locate_history_id=9");
+    });
+  });
+});
+
+describe("websocket 4401 wiring", () => {
+  class QuietSocket {
+    static OPEN = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: ((event: { code: number }) => void) | null = null;
+    readyState = 0;
+    send = jest.fn();
+    close = jest.fn();
+  }
+
+  let sockets: QuietSocket[] = [];
+  const OriginalWebSocket = (global as Record<string, unknown>).WebSocket;
+
+  beforeEach(() => {
+    sockets = [];
+    (global as Record<string, unknown>).WebSocket = class extends QuietSocket {
+      constructor() {
+        super();
+        sockets.push(this);
+      }
+    };
+  });
+
+  afterEach(() => {
+    (global as Record<string, unknown>).WebSocket = OriginalWebSocket;
+  });
+
+  it("clears the user and shows the login page when the tasks page socket closes with 4401", async () => {
+    renderWithMe("/tasks", () => json(200, ME));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeInTheDocument());
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    await act(async () => {
+      sockets[0].onclose?.({ code: 4401 });
+    });
+    await waitFor(() => expect(screen.getByLabelText("用户名")).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: "任务" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
+    expect(sockets).toHaveLength(1);
   });
 });
 
