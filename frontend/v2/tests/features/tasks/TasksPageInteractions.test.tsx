@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { AppProviders } from "@/app/providers";
 import { taskCommands } from "@/shared/lib/commands";
 import * as clipboardLib from "@/shared/lib/clipboard";
+import { MODAL_REQUEST_CLOSE_EVENT } from "@/shared/ui/modalClose";
 import { TasksPage } from "@/features/tasks/TasksPage";
 import type { TaskResponse, TaskStatsResponse, UserResponse } from "@/shared/api/types";
 
@@ -1692,6 +1693,19 @@ describe("A1 selection dialog", () => {
       resolveSelection?.(selectionResponse());
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+  });
+
+  it("selection dialog 提交成功后经统一退出动画关闭", async () => {
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") return selectionResponse();
+      return undefined;
+    });
+    const dialog = await openSelection();
+    const requestClose = jest.fn();
+    dialog.addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    await waitFor(() => expect(requestClose).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
   });
 

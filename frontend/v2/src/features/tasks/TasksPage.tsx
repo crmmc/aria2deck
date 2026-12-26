@@ -259,10 +259,11 @@ export function TasksPage() {
     }
   }, [refreshTasks, showToast]);
 
-  const handleConfirmSelection = useCallback(async (indexes: number[]) => {
+  const handleConfirmSelection = useCallback(async (indexes: number[], trigger: Element) => {
     if (selectionTask === null) return;
     await confirmTaskSelection(selectionTask.id, indexes);
-    setSelectionTask(null);
+    // 提交成功与取消、Escape 同一条反向退出：动画完成后 onClose 才卸载弹窗。
+    requestModalClose(trigger);
     await refreshAfterSubmit();
   }, [selectionTask, refreshAfterSubmit]);
 
