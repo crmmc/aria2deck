@@ -25,6 +25,8 @@ from aria2deck.application.downloads.models import (
 )
 from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.rpc_projection import slice_window, tell_status_payload
+from aria2deck.application.library.commands import LibraryCommandService
+from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.system.connectivity import BackendConnectivity
 from aria2deck.domain.content import (
     ContentIdentity,
@@ -53,6 +55,7 @@ from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import (
     content_entries,
     content_objects,
+    download_attempts,
     task_subscriptions,
     user_files,
 )
@@ -2879,7 +2882,8 @@ async def content_rows_by_digest(state: Runtime, digest: str) -> list[tuple[str,
 
 
 @pytest.mark.parametrize(
-    ("kind", "tombstone"), [("http", False), ("http", True), ("torrent", False)]
+    ("kind", "tombstone"),
+    [("http", False), ("http", True), ("torrent", False), ("torrent", True)],
 )
 async def test_pending_delete_predecessor_does_not_block_ingestion(
     tmp_path: Path, kind: str, tombstone: bool
@@ -2980,3 +2984,132 @@ async def test_ingestion_resumes_the_persisted_generation_path_after_restart(
         assert sorted(
             path.relative_to(state.root).as_posix() for path in (state.root / "objects").iterdir()
         ) == [canonical_storage_path(identity.kind, identity.digest), generation]
+
+
+async def test_third_user_download_after_two_users_retire_every_reference(
+    tmp_path: Path,
+) -> None:
+    """两用户先后删光同一内容的引用、物理删除未完成：第三人再下载落到新代际，配额只计第三人一份。"""
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        identity = (await state.store.collect(state.attempt_id, (ManifestEntry("file.bin", 3),))).identity
+        legacy = canonical_storage_path(identity.kind, identity.digest)
+        files = manifest_files(("file.bin", 3))
+        state.backend.snapshots[GID] = observation(status="complete", completed=3, files=files)
+        await state.lifecycle.reconcile(state.backend.snapshots[GID])
+        async with SQLiteUnitOfWork(state.database) as uow:
+            accounts = AccountRepository(uow.connection)
+            second = await accounts.create_user(
+                username="second",
+                password_hash="cd" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=100,
+                now_ms=2,
+            )
+            third = await accounts.create_user(
+                username="third",
+                password_hash="ef" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=100,
+                now_ms=3,
+            )
+            first_object = (
+                await uow.connection.execute(
+                    select(content_objects.c.id).where(content_objects.c.digest == identity.digest)
+                )
+            ).scalar_one()
+            source_id = (
+                await uow.connection.execute(
+                    select(download_attempts.c.source_id).where(
+                        download_attempts.c.id == state.attempt_id
+                    )
+                )
+            ).scalar_one()
+            first_file = (
+                await uow.connection.execute(
+                    select(user_files.c.id).where(user_files.c.user_id == state.user_id)
+                )
+            ).scalar_one()
+            second_file = await ContentRepository(uow.connection).add_user_file(
+                user_id=second, content_id=first_object, display_name="file.bin", now_ms=4
+            )
+            await QuotaRepository(uow.connection).rebuild(second)
+        commands = LibraryCommandService(
+            uow_factory=lambda: SQLiteUnitOfWork(state.database),
+            repository_factory=lambda uow: ContentRepository(uow.connection),
+            quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
+            clock_ms=lambda: 100,
+            lease_owner="content-deletion",
+            lease_ttl_ms=300_000,
+        )
+
+        await commands.delete_user_file(user_id=state.user_id, file_id=first_file)
+        assert await content_rows_by_digest(state, identity.digest) == [
+            (legacy, "active")
+        ], "还有一位引用者：不认领物理删除"
+        await commands.delete_user_file(user_id=second, file_id=second_file)
+        assert await content_rows_by_digest(state, identity.digest) == [
+            (legacy, "pending_delete")
+        ]
+
+        # 第三人再下载同一内容：旧对象已认领删除，新 attempt 入库只能落到自己的代际位。
+        async with SQLiteUnitOfWork(state.database) as uow:
+            downloads = DownloadRepository(uow.connection)
+            retry_attempt = await downloads.create_attempt(
+                source_id=source_id,
+                resource_key="http:key",
+                gid=PAYLOAD_GID,
+                total_length=3,
+                physical_reserved_bytes=3,
+                now_ms=5,
+            )
+            await downloads.mark_submitted(retry_attempt)
+            retry_task = await downloads.create_subscription(
+                attempt_id=retry_attempt,
+                user_id=third,
+                reserved_bytes=3,
+                display_name="file.bin",
+                display_uri=None,
+                now_ms=5,
+            )
+            await QuotaRepository(uow.connection).reserve(third, 3)
+        retry_directory = state.root / str(retry_attempt)
+        retry_directory.mkdir()
+        (retry_directory / "file.bin").write_bytes(b"abc")
+        state.backend.snapshots[PAYLOAD_GID] = observation(
+            PAYLOAD_GID, status="complete", completed=3, files=files
+        )
+        await state.lifecycle.reconcile(state.backend.snapshots[PAYLOAD_GID])
+
+        async with SQLiteUnitOfWork(state.database) as uow:
+            downloads = DownloadRepository(uow.connection)
+            retry_record = await downloads.get_attempt(retry_attempt)
+            retry_subscription = await downloads.get_task(user_id=third, task_id=retry_task)
+            quotas = QuotaRepository(uow.connection)
+            first_quota = await quotas.get(state.user_id)
+            second_quota = await quotas.get(second)
+            third_quota = await quotas.get(third)
+        generation = _generation_file(identity, retry_attempt)
+        assert retry_record.status is AttemptStatus.COMPLETED
+        assert retry_subscription.subscription_status is SubscriptionStatus.COMPLETED
+        assert await content_rows_by_digest(state, identity.digest) == [
+            (legacy, "pending_delete"),
+            (generation, "active"),
+        ]
+        assert (first_quota.used_bytes, second_quota.used_bytes) == (0, 0)
+        assert (third_quota.used_bytes, third_quota.reserved_bytes) == (3, 0), "配额只计第三人的引用"
+        assert state.store.download_used_bytes() == 6, "旧代际未 finalize 前机器口径计两份"
+
+        worker = ContentDeletionWorker(
+            uow_factory=lambda: SQLiteUnitOfWork(state.database),
+            read_factory=lambda: SQLiteReadSession(state.database),
+            repository_factory=lambda uow: ContentRepository(uow.connection),
+            content_store=state.store,
+            clock_ms=lambda: 100,
+        )
+        await worker.step_once()
+
+        assert await content_rows_by_digest(state, identity.digest) == [(generation, "active")]
+        assert state.store.download_used_bytes() == 3, "旧代际 finalize 后只剩新代际一份"
