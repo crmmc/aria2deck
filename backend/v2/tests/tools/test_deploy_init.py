@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.settings import DOWNLOAD_CONNECTION_LIMIT_KEYS
 from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.deployment_check import check_deployment
@@ -390,6 +391,11 @@ async def test_probe_verifies_actual_account_and_persisted_remote_engine(
     })
     with TestClient(create_app(settings=config)):
         pass
+    # 启动期必须用六个连接限制键渲染 locations 文件；热重载的进程信号部分由 test_nginx.py 覆盖。
+    apply_mock = NginxConfigReloader.apply
+    assert isinstance(apply_mock, AsyncMock)
+    assert apply_mock.await_count >= 1
+    assert set(apply_mock.call_args.args[0]) == set(DOWNLOAD_CONNECTION_LIMIT_KEYS)
     restarted = replace(config, aria2_rpc_url="http://aria2:6800/jsonrpc")
     failure: DomainError | None = None
 

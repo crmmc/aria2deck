@@ -256,7 +256,7 @@ def test_infrastructure_does_not_import_outer_layers_or_use_case_services() -> N
     assert _infrastructure_application_violations() == []
 
 
-def test_standalone_verification_starts_aria2_and_sets_internal_base_url() -> None:
+def test_standalone_verification_delegates_aria2_and_gateway_addresses_to_compose() -> None:
     # B2 后独立验收改为 Compose 完整部署：aria2 与网关的内部地址由 docker-compose.yml 配置，
     # 脚本只负责起停与清理，不再直接调用 aria2/start.sh 或设置环境变量。
     repo_root = BACKEND_ROOT.parents[1]
