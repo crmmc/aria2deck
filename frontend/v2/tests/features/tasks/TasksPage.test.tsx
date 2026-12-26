@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -374,6 +377,13 @@ describe("A1 task query", () => {
     await waitFor(() => expect(document.getElementById("task-7")).toHaveClass("follow-target"));
     expect(scroll).toHaveBeenCalledTimes(1);
     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  });
+
+  it("follow-target 类有可见的高亮样式规则", () => {
+    const css = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const rule = css.match(/(?:^|\n)\.task-card-inner\.follow-target\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toMatch(/outline:\s*2px solid var\(--primary\);/);
+    expect(rule).toMatch(/outline-offset:\s*-2px;/);
   });
 
   it("task query 未命中时提示 BT 任务已结束", async () => {
