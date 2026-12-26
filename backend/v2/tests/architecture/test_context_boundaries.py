@@ -290,3 +290,12 @@ def test_standalone_verification_uses_compose_deployment_without_internal_gatewa
     assert "http://aria2:6800/jsonrpc" in compose
     assert "INTERNAL_BASE_URL" not in compose
     assert "INTERNAL_BASE_URL" not in script
+
+
+def test_standalone_verification_host_network_overlays_base_compose_file() -> None:
+    # 回归：只传覆盖文件时 docker compose 报 "aria2" has neither an image nor a build context，
+    # 验收在 up.sh 处退出 1，trap 里的 down -v 也必须带同一组文件才能定位到项目。
+    repo_root = BACKEND_ROOT.parents[1]
+    script = (repo_root / "scripts" / "verify-v2-standalone.sh").read_text(encoding="utf-8")
+    assert "COMPOSE_FILES+=(-f docker-compose.yml -f deploy/nginx/host-network.compose.yaml)" in script
+    assert '${COMPOSE_FILES[@]+"${COMPOSE_FILES[@]}"} down -v' in script

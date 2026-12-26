@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
+from aria2deck.application.library.commands import LibraryCommandService
 from aria2deck.application.packs.cleanup import PackUserCleanup
 from aria2deck.application.packs.control import PackControlService
 from aria2deck.application.packs.progress import PackProgressService
@@ -39,7 +40,13 @@ from .test_pack_admission import (
     seed_pack_file,
     setup_pack_world,
 )
-from .test_pack_dispatcher import corrupt_quota, create_pack, get_job, make_dispatcher
+from .test_pack_dispatcher import (
+    _packing_job,
+    corrupt_quota,
+    create_pack,
+    get_job,
+    make_dispatcher,
+)
 
 OWNER_LEASE = ("content-deletion", 300_000)
 
@@ -229,8 +236,10 @@ async def test_source_cleanup_busy_conflict_retries_then_converges(tmp_path: Pat
         database, clock, store, user_id, [first], output_name="busy.zip", delete_source=True
     )
     await _run_to_done(database, clock, store, pack_id)
-    # 另一个打包任务仍以 pending 来源占用同一内容（模拟进行中的打包）。
-    blocker = await create_pack(database, clock, store, user_id, [first], output_name="block.zip")
+    # 另一个打包任务仍以 pending 来源占用同一内容（模拟进行中的打包）；多带一个来源，
+    # 签名才不同，否则 B8 会把它当作已完成输出的挂接而不是新的活动任务。
+    _, extra = await seed_pack_file(database, root, user_id, 2, payload=b"b" * 5)
+    blocker = await create_pack(database, clock, store, user_id, [first, extra], output_name="block.zip")
 
     worker = make_cleanup_worker(database, clock)
     outcomes = await worker.step_once()
@@ -251,6 +260,158 @@ async def test_source_cleanup_busy_conflict_retries_then_converges(tmp_path: Pat
     async with SQLiteUnitOfWork(database) as uow:
         state = (await ContentRepository(uow.connection).get_object(content_id)).deletion_state
     assert state is ContentDeletionState.PENDING_DELETE  # 最后引用已认领物理删除。
+
+
+async def test_terminal_delete_sources_do_not_block_each_other(tmp_path: Path) -> None:
+    """B8 活锁根因：两个 DONE 的 delete_source 任务引用同一最后引用文件，一轮清理就收敛。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    content_id, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    store = DownloadContentStore(root)
+    first = await create_pack(
+        database, clock, store, user_id, [source], output_name="one.zip", delete_source=True
+    )
+    await _run_to_done(database, clock, store, first)
+    second = await create_pack(
+        database, clock, store, user_id, [source], output_name="two.zip", delete_source=True
+    )
+    await _run_to_done(database, clock, store, second)
+    assert (await get_job(database, first)).cleanup_pending is True
+    assert (await get_job(database, second)).cleanup_pending is True
+
+    outcomes = await make_cleanup_worker(database, clock).step_once()
+
+    assert [outcome.cleanup_status for outcome in outcomes] == ["deleted", "deleted"]
+    for pack_id in (first, second):
+        assert (await get_job(database, pack_id)).cleanup_pending is False
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        state = (await content.get_object(content_id)).deletion_state
+        references = await content.count_references(content_id)
+        quota = await QuotaRepository(uow.connection).get(user_id)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(user_id)
+    assert state is ContentDeletionState.PENDING_DELETE, "第一个清理认领物理删除，第二个已缺失"
+    assert references == 0
+    assert quota == rebuilt
+
+
+async def test_overlapping_terminal_sources_converge_on_the_intersection(
+    tmp_path: Path,
+) -> None:
+    """两个 DONE 任务只在部分来源上重叠：重叠部分一方删除、另一方已缺失，其余来源照常清理。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    content_one, first = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    content_two, second = await seed_pack_file(database, root, user_id, 2, payload=b"b" * 6)
+    content_three, third = await seed_pack_file(database, root, user_id, 3, payload=b"c" * 7)
+    store = DownloadContentStore(root)
+    left = await create_pack(
+        database, clock, store, user_id, [first, second], output_name="left.zip", delete_source=True
+    )
+    await _run_to_done(database, clock, store, left)
+    right = await create_pack(
+        database, clock, store, user_id, [second, third], output_name="right.zip", delete_source=True
+    )
+    await _run_to_done(database, clock, store, right)
+
+    await make_cleanup_worker(database, clock).step_once()
+
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = PackRepository(uow.connection)
+        left_sources = {s.snapshot.user_file_id: s for s in await repository.list_sources(left)}
+        right_sources = {s.snapshot.user_file_id: s for s in await repository.list_sources(right)}
+        content = ContentRepository(uow.connection)
+        states = {
+            content_id: (await content.get_object(content_id)).deletion_state
+            for content_id in (content_one, content_two, content_three)
+        }
+    assert (left_sources[first].cleanup_status, left_sources[first].cleanup_error_code) == ("deleted", None)
+    assert (left_sources[second].cleanup_status, left_sources[second].cleanup_error_code) == ("deleted", None)
+    assert (right_sources[second].cleanup_status, right_sources[second].cleanup_error_code) == (
+        "deleted", "already_missing",
+    )
+    assert (right_sources[third].cleanup_status, right_sources[third].cleanup_error_code) == ("deleted", None)
+    assert set(states.values()) == {ContentDeletionState.PENDING_DELETE}
+    assert (await get_job(database, left)).cleanup_pending is False
+    assert (await get_job(database, right)).cleanup_pending is False
+
+
+@pytest.mark.parametrize("blocker_step", ["pending", "packing"])
+async def test_packing_blocker_still_protects_the_last_reference(
+    tmp_path: Path, blocker_step: str
+) -> None:
+    """排队或执行中的任务仍是保护者：DONE 任务的来源清理回滚，保护者终态后下一轮收敛。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    content_id, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    store = DownloadContentStore(root)
+    done = await create_pack(
+        database, clock, store, user_id, [source], output_name="done.zip", delete_source=True
+    )
+    await _run_to_done(database, clock, store, done)
+    _, extra = await seed_pack_file(database, root, user_id, 2, payload=b"b" * 5)
+    blocker = await create_pack(
+        database, clock, store, user_id, [source, extra], output_name="live.zip"
+    )
+    if blocker_step == "packing":
+        async with SQLiteUnitOfWork(database) as uow:
+            assert await PackRepository(uow.connection).claim_next_pending(now_ms=clock()) == blocker
+    worker = make_cleanup_worker(database, clock)
+
+    outcomes = await worker.step_once()
+
+    assert [(o.decision, o.cleanup_status, o.error_code) for o in outcomes] == [
+        (None, "pending", "content_busy")
+    ]
+    assert (await get_job(database, done)).cleanup_pending is True
+    async with SQLiteUnitOfWork(database) as uow:
+        state = (await ContentRepository(uow.connection).get_object(content_id)).deletion_state
+    assert state is ContentDeletionState.ACTIVE, "进行中的打包仍引用来源，不得删除最后引用"
+
+    async with SQLiteUnitOfWork(database) as uow:
+        assert await PackRepository(uow.connection).mark_cancelled(blocker, now_ms=clock())
+    outcomes = await worker.step_once()
+
+    assert [(o.decision, o.cleanup_status) for o in outcomes] == [
+        (SourceCleanupDecision.DELETE, "deleted")
+    ]
+    assert (await get_job(database, done)).cleanup_pending is False
+
+
+async def test_manual_delete_in_the_done_window_claims_the_physical_delete(
+    tmp_path: Path,
+) -> None:
+    """DONE 待清理窗口内用户手动删文件：物理删除被认领，随后来源清理以 already_missing 收敛。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    content_id, source = await seed_pack_file(database, root, user_id, 1, payload=b"a" * 10)
+    store = DownloadContentStore(root)
+    done = await create_pack(
+        database, clock, store, user_id, [source], output_name="window.zip", delete_source=True
+    )
+    await _run_to_done(database, clock, store, done)
+    commands = LibraryCommandService(
+        uow_factory=lambda: SQLiteUnitOfWork(database),
+        repository_factory=lambda uow: ContentRepository(uow.connection),
+        quota_repository_factory=lambda uow: QuotaRepository(uow.connection),
+        clock_ms=clock,
+        lease_owner=OWNER_LEASE[0],
+        lease_ttl_ms=OWNER_LEASE[1],
+    )
+
+    await commands.delete_user_file(user_id=user_id, file_id=source)  # 修复前抛 CONTENT_BUSY。
+
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        state = (await content.get_object(content_id)).deletion_state
+        references = await content.count_references(content_id)
+    assert state is ContentDeletionState.PENDING_DELETE, "零引用内容必须被认领，不留无人处理的孤儿"
+    assert references == 0
+    outcomes = await make_cleanup_worker(database, clock).step_once()
+    assert [(o.decision, o.cleanup_status) for o in outcomes] == [
+        (SourceCleanupDecision.ALREADY_MISSING, "deleted")
+    ]
+    assert (await get_job(database, done)).cleanup_pending is False
 
 
 async def test_control_delete_and_clear_record_semantics(tmp_path: Path) -> None:
@@ -472,35 +633,49 @@ async def test_cancel_rebuilds_a_missing_quota_account(tmp_path: Path, entry: st
     assert control.allows_resume(pack_id) is True
 
 
-async def test_cancel_rolls_back_when_mark_cancelled_does_not_land(tmp_path: Path) -> None:
-    """B10：终态 UPDATE 未命中时预留释放随事务回滚，控制记录保留待重试，不发帧。"""
+@pytest.mark.parametrize("entry", ["cancel", "failure"])
+async def test_settlement_rolls_back_when_the_terminal_update_does_not_land(
+    tmp_path: Path, entry: str
+) -> None:
+    """B10：终态 UPDATE 未命中时预留释放随事务回滚，任务保持原状态，不发帧；取消与失败结算同口径。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, first = await seed_pack_file(database, root, user_id, 1)
     store = DownloadContentStore(root)
-    pack_id = await create_pack(database, clock, store, user_id, [first])
+    if entry == "failure":
+        pack_id = await _packing_job(database, clock, store, user_id, first)
+    else:
+        pack_id = await create_pack(database, clock, store, user_id, [first])
     frozen = await get_job(database, pack_id)
     async with SQLiteUnitOfWork(database) as uow:
         await uow.connection.execute(
             text(
-                "CREATE TRIGGER test_ignore_cancel BEFORE UPDATE OF status ON pack_jobs "
-                "WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(IGNORE); END"
+                "CREATE TRIGGER test_ignore_terminal BEFORE UPDATE OF status ON pack_jobs "
+                "WHEN NEW.status IN ('cancelled', 'failed') BEGIN SELECT RAISE(IGNORE); END"
             )
         )
     control = PackWriterControl(stop_timeout_seconds=1.0)
     events = RecordingEvents()
 
     with pytest.raises(DomainError) as caught:
-        await make_control(database, clock, store, control, events=events).cancel(user_id, pack_id)
+        if entry == "failure":
+            await make_dispatcher(
+                database, clock, store, control=control, events=events
+            )._handle_failure(pack_id, DomainError(ErrorCode.INVALID_STATE, "来源已变"))
+        else:
+            await make_control(database, clock, store, control, events=events).cancel(
+                user_id, pack_id
+            )
 
     assert caught.value.code is ErrorCode.INVALID_STATE
     job = await get_job(database, pack_id)
-    assert job.status is PackStatus.PENDING and job.reserved_bytes == frozen.reserved_bytes
+    assert job.status is frozen.status and job.reserved_bytes == frozen.reserved_bytes
     async with SQLiteUnitOfWork(database) as uow:
         quota = await QuotaRepository(uow.connection).get(user_id)
     assert quota.reserved_bytes == frozen.reserved_bytes, "预留释放必须随终态一起回滚"
-    assert control.allows_resume(pack_id) is False, "取消请求保留待重试"
     assert events.frames == []
+    if entry == "cancel":
+        assert control.allows_resume(pack_id) is False, "取消请求保留待重试"
 
 
 async def test_stale_cancel_takeover_does_not_touch_a_reused_pack_id(tmp_path: Path) -> None:
@@ -841,3 +1016,91 @@ async def test_old_cancel_cannot_delete_a_reused_pack_id_after_account_cleanup(
     assert (await get_job(database, new_id)) == reused
     assert part.read_bytes() == payload
     assert not cleanup_finished_while_cancel_paused, "取消与账户清理必须共用同一把锁"
+
+
+async def _seed_shared_sources(
+    database: SQLiteDatabase, root: Path, owner: int, other: int
+) -> tuple[int, int, int, int]:
+    """两个用户各自拥有同两份内容，且包内路径相同：签名因此一致。"""
+    content_one, owner_one = await seed_pack_file(database, root, owner, 1, payload=b"a" * 10)
+    content_two, owner_two = await seed_pack_file(database, root, owner, 2, payload=b"b" * 5)
+    async with SQLiteUnitOfWork(database) as uow:
+        content = ContentRepository(uow.connection)
+        other_one = await content.add_user_file(
+            user_id=other, content_id=content_one, display_name="src-1", now_ms=1
+        )
+        other_two = await content.add_user_file(
+            user_id=other, content_id=content_two, display_name="src-2", now_ms=1
+        )
+        await QuotaRepository(uow.connection).rebuild(other)
+    return owner_one, owner_two, other_one, other_two
+
+
+async def test_create_attaches_the_real_output_after_the_dispatcher_finishes(
+    tmp_path: Path,
+) -> None:
+    """真实压缩完成后，另一用户提交同签名直接得到 done：没有第二次压缩，产物立即可用。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    owner = await create_pack_user(database)
+    other = await create_pack_user(database, "other")
+    owner_one, owner_two, other_one, other_two = await _seed_shared_sources(
+        database, root, owner, other
+    )
+    store = DownloadContentStore(root)
+    first = await create_pack(database, clock, store, owner, [owner_one, owner_two], output_name="mine.zip")
+    await _run_to_done(database, clock, store, first)
+    archives_before = sorted((root / "objects").glob("file-*"))
+    assert len(archives_before) == 3, "两个来源 + 一个归档"
+    events = RecordingEvents()
+    dispatcher = make_dispatcher(database, clock, store, events=events)
+
+    second = await create_pack(database, clock, store, other, [other_one, other_two], output_name="theirs.zip", delete_source=True)
+    job = await get_job(database, second)
+    await dispatcher.step_once()
+
+    assert second != first
+    assert job.status is PackStatus.DONE
+    assert job.output_content_id == (await get_job(database, first)).output_content_id
+    assert sorted((root / "objects").glob("file-*")) == archives_before, "挂接不产生新归档"
+    assert [frame for frame in events.by_user().get(other, []) if frame["id"] == second] == [], (
+        "挂接没有经过调度器，不发帧"
+    )
+    progress = PackProgressService(
+        uow_factory=lambda: SQLiteUnitOfWork(database),
+        repository_factory=lambda uow: PackRepository(uow.connection),
+        content_repository_factory=lambda uow: ContentRepository(uow.connection),
+    )
+    view = await progress.get_pack(other, second)
+    assert (view.status, view.output_name, view.output.display_name if view.output else None) == (
+        PackStatus.DONE, "theirs.zip", "theirs.zip",
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        quota = await QuotaRepository(uow.connection).get(other)
+        rebuilt = await QuotaRepository(uow.connection).rebuild(other)
+        assert job.output_content_id is not None
+        output_size = (await ContentRepository(uow.connection).get_object(job.output_content_id)).size
+    assert quota == rebuilt == Quota(100 * 1024 * 1024, 15 + output_size, 0), "自己的来源 15 + 挂接的输出"
+
+
+async def test_attach_survives_a_restart(tmp_path: Path) -> None:
+    """签名持久化在库里：关闭并用新实例重开后，另一用户仍能挂接重启前完成的输出。"""
+    database, clock, root = await setup_pack_world(tmp_path)
+    owner = await create_pack_user(database)
+    other = await create_pack_user(database, "other")
+    owner_one, owner_two, other_one, other_two = await _seed_shared_sources(
+        database, root, owner, other
+    )
+    store = DownloadContentStore(root)
+    first = await create_pack(database, clock, store, owner, [owner_one, owner_two], output_name="mine.zip")
+    await _run_to_done(database, clock, store, first)
+    signature = (await get_job(database, first)).signature
+    await database.close()
+
+    reopened = SQLiteDatabase(database.path)
+    second = await create_pack(reopened, clock, store, other, [other_one, other_two], output_name="theirs.zip")
+
+    job = await get_job(reopened, second)
+    assert job.status is PackStatus.DONE
+    assert job.signature == signature
+    assert job.output_content_id == (await get_job(reopened, first)).output_content_id
+    await reopened.close()

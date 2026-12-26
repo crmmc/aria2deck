@@ -6,6 +6,7 @@ from sqlalchemy import (
     ColumnElement,
     Exists,
     Row,
+    Select,
     String,
     and_,
     case,
@@ -77,6 +78,21 @@ def _like_pattern(term: str) -> str:
     return f"%{escaped}%"
 
 
+def _active_pack_source(content_id: ColumnElement[int] | int) -> Select[Any]:
+    """仍占用来源内容的打包来源行：来源待清理且其任务在排队或执行。
+
+    已终态任务的待清理来源不再构成占用，否则两个 DONE 的 delete_source 任务会在清理时
+    互相阻塞（各自回滚、每轮重复）。`pack_jobs` 经主键关联，状态列表不需要匹配调度部分索引。
+    """
+    return (
+        select(pack_sources.c.id)
+        .select_from(pack_sources.join(pack_jobs, pack_jobs.c.id == pack_sources.c.pack_id))
+        .where(pack_sources.c.source_content_id == content_id)
+        .where(pack_sources.c.cleanup_status == "pending")
+        .where(pack_jobs.c.status.in_([PackStatus.PENDING, PackStatus.PACKING]))
+    )
+
+
 def _orphan_delete_blockers(exclude_attempt_id: int | None = None) -> tuple[Exists, Exists, Exists]:
     content_id = content_objects.c.id
     unconsumed_attempts = select(download_attempts.c.id).where(
@@ -87,10 +103,7 @@ def _orphan_delete_blockers(exclude_attempt_id: int | None = None) -> tuple[Exis
         unconsumed_attempts = unconsumed_attempts.where(download_attempts.c.id != exclude_attempt_id)
     return (
         select(user_files.c.id).where(user_files.c.content_id == content_id).exists(),
-        select(pack_sources.c.id).where(
-            pack_sources.c.source_content_id == content_id,
-            pack_sources.c.cleanup_status == "pending",
-        ).exists(),
+        _active_pack_source(content_id).exists(),
         unconsumed_attempts.exists(),
     )
 
@@ -439,13 +452,9 @@ class ContentRepository:
         )
 
     async def has_pending_pack_sources(self, content_id: int) -> bool:
+        """是否有排队或执行中的打包任务仍以待清理来源引用该内容。"""
         row = (
-            await self.connection.execute(
-                select(pack_sources.c.id)
-                .where(pack_sources.c.source_content_id == content_id)
-                .where(pack_sources.c.cleanup_status == "pending")
-                .limit(1)
-            )
+            await self.connection.execute(_active_pack_source(content_id).limit(1))
         ).first()
         return row is not None
 

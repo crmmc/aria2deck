@@ -132,6 +132,7 @@ jobs:
           printf 'ARIA2DECK_ARIA2_RPC_SECRET=%s\nARIA2DECK_CREDENTIAL_PEPPER=%s\n' \
             "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ../compose.env
           docker compose -p aria2deck-release-check --env-file ../compose.env config > /dev/null
+          docker compose -p aria2deck-release-check --env-file ../compose.env -f docker-compose.yml -f deploy/nginx/host-network.compose.yaml config > /dev/null
           docker compose -p aria2deck-release-check --env-file ../compose.env build
 
       - name: Upload artifact

@@ -13,6 +13,11 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
 from ...domain.content import file_type_label
 
 
+def _casefold(value: str) -> str:
+    """SQLite 侧的关键词大小写折叠：与 Python `str.casefold` 同一语义（Unicode，不止 ASCII）。"""
+    return value.casefold()
+
+
 class _SyncCursor(Protocol):
     def execute(self, operation: str) -> object: ...
 
@@ -23,7 +28,7 @@ class _SyncConnection(Protocol):
     def cursor(self) -> _SyncCursor: ...
 
     def create_function(
-        self, name: str, arity: int, function: Callable[[str, str], str], *, deterministic: bool
+        self, name: str, arity: int, function: Callable[..., object], *, deterministic: bool
     ) -> None: ...
 
     def close(self) -> None: ...
@@ -36,6 +41,7 @@ def _configure_connection(
     try:
         try:
             dbapi_connection.create_function("file_type_label", 2, file_type_label, deterministic=True)
+            dbapi_connection.create_function("casefold", 1, _casefold, deterministic=True)
             cursor.execute("PRAGMA foreign_keys = ON")
             cursor.execute("PRAGMA busy_timeout = 30000")
             cursor.execute("PRAGMA journal_mode = WAL")

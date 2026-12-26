@@ -137,9 +137,18 @@ class PackJobRecord:
     cleanup_pending: bool
     output_content_id: int | None
     output_content_key: str | None
+    signature: str | None
     created_at_ms: int
     updated_at_ms: int
     finished_at_ms: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReusablePackOutput:
+    """同签名 DONE 任务留下的可挂接产物：内容身份与大小，供配额结算与用户文件引用。"""
+
+    content_id: int
+    size: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,5 +173,6 @@ __all__ = [
     "PrecomputeItemView",
     "PrecomputeResultView",
     "ProgressCallback",
+    "ReusablePackOutput",
     "SourceCleanupOutcome",
 ]

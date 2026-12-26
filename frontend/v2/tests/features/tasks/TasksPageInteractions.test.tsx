@@ -156,7 +156,7 @@ describe("TasksPage 加载与连接", () => {
     expect(await screen.findByText("加载任务失败: 服务器错误")).toBeInTheDocument();
   });
 
-  it("WS 连接后权威重读一次列表", async () => {
+  it("WS 连接后只由 hook 权威重读一次列表", async () => {
     await renderWithTasks([task(1)]);
     const before = mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/tasks?")).length;
     const socket = pageSockets[pageSockets.length - 1];
@@ -165,23 +165,8 @@ describe("TasksPage 加载与连接", () => {
     });
     await waitFor(() => {
       const after = mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/tasks?")).length;
-      expect(after).toBeGreaterThan(before);
+      expect(after).toBe(before + 1);
     });
-  });
-
-  it("连上后同步失败给出警告", async () => {
-    await renderWithTasks([task(1)]);
-    const socket = pageSockets[pageSockets.length - 1];
-    mockFetch.mockImplementation(async (url: string) => {
-      if (url === "/api/v2/auth/me") return json(200, ME);
-      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
-      if (url === "/api/v2/tasks/stats") return json(200, STATS);
-      return json(500, { error: { code: "internal", message: "同步失败" } });
-    });
-    act(() => {
-      socket.onopen?.();
-    });
-    expect(await screen.findByText("同步任务状态失败: 同步失败")).toBeInTheDocument();
   });
 
   it("忽略已删除任务的 WS 更新帧", async () => {
@@ -1396,8 +1381,8 @@ describe("任务页：WS 终态版本与 REST 请求序号守卫", () => {
     act(() => {
       socket.onopen?.();
     });
-    // onopen 同时触发 hook 的权威重读与页面 connected 副作用，两次列表请求都在途。
-    await waitFor(() => expect(resolvers.length).toBe(2));
+    // onopen 只由 hook 发起一次权威重读，页面不再重复请求。
+    await waitFor(() => expect(resolvers.length).toBe(1));
 
     sendFrame(socket, task(1, "completed", { updated_at_ms: 500 }));
     await waitFor(() => expect(screen.queryByText("task-1.bin")).not.toBeInTheDocument());
@@ -1420,25 +1405,24 @@ describe("任务页：WS 终态版本与 REST 请求序号守卫", () => {
     act(() => {
       socket.onopen?.();
     });
-    await waitFor(() => expect(resolvers.length).toBe(3));
+    await waitFor(() => expect(resolvers.length).toBe(2));
 
-    // 最后发出的请求先到：只有 task-1，速度 20。
+    // 最后发出的请求（连接后的重读）先到：只有 task-1，速度 20。
     await act(async () => {
-      resolvers[2](
+      resolvers[1](
         json(200, tasksEnvelope([task(1, "active", { download_speed: 20, updated_at_ms: 20 })])),
       );
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     await waitFor(() => expect(cardOf("task-1.bin")).toHaveTextContent("20.0 B/s"));
 
-    // 更早发出的两次请求后到：task-1 版本更旧，还额外带着本地已没有的 task-2，两者都不能落地。
-    const olderSnapshot = () => json(200, tasksEnvelope([
+    // 更早发出的初始请求后到：task-1 版本更旧，还额外带着本地已没有的 task-2，两者都不能落地。
+    const olderSnapshot = json(200, tasksEnvelope([
       task(1, "active", { download_speed: 10, updated_at_ms: 10 }),
       task(2, "active", { updated_at_ms: 10 }),
     ]));
     await act(async () => {
-      resolvers[0](olderSnapshot());
-      resolvers[1](olderSnapshot());
+      resolvers[0](olderSnapshot);
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(screen.queryByText("task-2.bin")).not.toBeInTheDocument();
@@ -1452,7 +1436,7 @@ describe("任务页：WS 终态版本与 REST 请求序号守卫", () => {
     act(() => {
       socket.onopen?.();
     });
-    await waitFor(() => expect(resolvers.length).toBe(2));
+    await waitFor(() => expect(resolvers.length).toBe(1));
 
     // 终态帧记录版本 500，快照里的旧版本不能复活任务。
     sendFrame(socket, task(1, "completed", { updated_at_ms: 500 }));

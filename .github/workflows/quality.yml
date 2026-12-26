@@ -85,7 +85,8 @@ jobs:
   standalone:
     name: V2 standalone without V1
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 脚本末尾 up --build 要构建应用与网关两个镜像并拉取基础镜像，Compose 构建无 gha 缓存
+    timeout-minutes: 35
     env:
       # 脚本末尾经 Nginx 真实下载一个文件；海外 runner 访问国内镜像不稳定，改用仓库自身的 raw 文件
       ARIA2DECK_VERIFY_SOURCE_URL: https://raw.githubusercontent.com/${{ github.repository }}/main/LICENSE

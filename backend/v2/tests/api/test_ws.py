@@ -423,21 +423,32 @@ def test_bootstrap_wiring_broadcast_shared(app: FastAPI) -> None:
     # 若未接通会抛 TypeError（publish 只迭代已注册回调），此处静默即接通。
 
 
-def _drain_pack_frames(socket, pack_id: int) -> list[dict[str, object]]:
-    """按到达顺序读到 pong 为止，收集同一打包任务的 pack_update 帧体。
+def _drain_pack_frames(
+    socket, pack_id: int, *, until: str | None = None
+) -> list[dict[str, object]]:
+    """按到达顺序收集同一打包任务的 pack_update 帧体。
 
-    WS 没有「读空」语义：推送帧可能先于 pong 到达，所以以 pong 作为本轮读取的终止标记。
+    WS 没有「读空」语义：以 ping 的 pong 作为一轮读取的终止标记，pong 之前入队的帧都已读到。
+    库内终态先于终态帧发布，done 帧可能晚于首个 pong 到达，所以指定 until 时继续发 ping
+    直到读到该状态帧；不指定时读一轮即止，用于断言某个连接没有收到帧。
     """
-    socket.send_text("ping")
     frames: list[dict[str, object]] = []
-    for _ in range(64):
-        text = socket.receive_text()
-        if text == "pong":
+    for _ in range(16):
+        socket.send_text("ping")
+        for _ in range(64):
+            text = socket.receive_text()
+            if text == "pong":
+                break
+            message = json.loads(text)
+            assert message["type"] == "pack_update", message
+            frames.append(message["pack"])
+        else:
+            raise AssertionError(f"未在 64 帧内读到 pong，已收到 {frames}")
+        if until is None or any(
+            frame["id"] == pack_id and frame["status"] == until for frame in frames
+        ):
             return [frame for frame in frames if frame["id"] == pack_id]
-        message = json.loads(text)
-        assert message["type"] == "pack_update", message
-        frames.append(message["pack"])
-    raise AssertionError(f"未在 64 帧内读到 pong，已收到 {frames}")
+    raise AssertionError(f"多轮 ping 后仍未读到任务 {pack_id} 的 {until} 帧，已收到 {frames}")
 
 
 def _session_headers(session_id: str) -> dict[str, str]:
@@ -474,7 +485,7 @@ def test_ws_pack_update_reaches_owner_only(client: TestClient, app: FastAPI, set
         pack_id = int(created.json()["id"])
         _wait_pack_status_in_db(settings, pack_id, ("done",))
 
-        frames = _drain_pack_frames(owner_socket, pack_id)
+        frames = _drain_pack_frames(owner_socket, pack_id, until="done")
 
     assert frames, "所有者必须收到本任务的 pack_update 帧"
     step_frames = [frame for frame in frames if frame["status"] == "packing"]
@@ -515,7 +526,8 @@ def test_ws_pack_update_is_not_delivered_to_another_user(
         _wait_pack_status_in_db(settings, pack_id, ("done",))
         # 所有者确实收到 done 帧，证明该帧曾发布到总线；他人连接仍只有 pong。
         assert any(
-            frame["status"] == "done" for frame in _drain_pack_frames(owner_socket, pack_id)
+            frame["status"] == "done"
+            for frame in _drain_pack_frames(owner_socket, pack_id, until="done")
         )
         assert _drain_pack_frames(outsider_socket, pack_id) == []
 

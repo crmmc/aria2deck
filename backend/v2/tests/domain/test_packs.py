@@ -441,3 +441,61 @@ def test_archive_budget_rejects_negative_accounting_and_inconsistent_summaries()
     with pytest.raises(DomainError) as caught:
         pack_domain.ArchiveEntrySummary(entry_count=1, directory_count=2)
     assert caught.value.code is ErrorCode.INVALID_INPUT
+
+
+def _signature_source(name: str, content_key: str | None = None) -> PackSourceSnapshot:
+    return PackSourceSnapshot(1, 1, content_key or f"file:{name}", name, 1, 10)
+
+
+SIGNATURE_ARGUMENTS = {"pack_format": "zip", "compression_level": 3, "compression_threads": 1}
+
+
+def test_compute_pack_signature_is_order_insensitive_and_deterministic() -> None:
+    first = [_signature_source("a.bin"), _signature_source("b.bin")]
+    reversed_order = list(reversed(first))
+
+    baseline = pack_domain.compute_pack_signature(first, **SIGNATURE_ARGUMENTS)
+
+    assert pack_domain.compute_pack_signature(reversed_order, **SIGNATURE_ARGUMENTS) == baseline
+    assert pack_domain.compute_pack_signature(first, **SIGNATURE_ARGUMENTS) == baseline
+    # user_file_id、content_id、created_at_ms 与 size 不进入签名：同内容换引用仍是同一打包。
+    other_reference = [
+        PackSourceSnapshot(99, 7, "file:a.bin", "a.bin", 12345, 999),
+        PackSourceSnapshot(98, 8, "file:b.bin", "b.bin", 12345, 999),
+    ]
+    assert pack_domain.compute_pack_signature(other_reference, **SIGNATURE_ARGUMENTS) == baseline
+
+
+def test_compute_pack_signature_changes_with_every_identity_component() -> None:
+    sources = [_signature_source("a.bin"), _signature_source("b.bin")]
+    baseline = pack_domain.compute_pack_signature(sources, **SIGNATURE_ARGUMENTS)
+
+    variants = {
+        "content_key": ([_signature_source("a.bin", "file:other"), sources[1]], SIGNATURE_ARGUMENTS),
+        "display_name": ([_signature_source("renamed.bin"), sources[1]], SIGNATURE_ARGUMENTS),
+        "pack_format": (sources, {**SIGNATURE_ARGUMENTS, "pack_format": "tar.zst"}),
+        "compression_level": (sources, {**SIGNATURE_ARGUMENTS, "compression_level": 6}),
+        "compression_threads": (sources, {**SIGNATURE_ARGUMENTS, "compression_threads": 4}),
+    }
+    signatures = {
+        label: pack_domain.compute_pack_signature(variant_sources, **arguments)
+        for label, (variant_sources, arguments) in variants.items()
+    }
+
+    assert all(signature != baseline for signature in signatures.values())
+    assert len(set(signatures.values())) == len(signatures), "各分量独立影响签名"
+
+
+def test_compute_pack_signature_is_a_sha256_hex_digest() -> None:
+    signature = pack_domain.compute_pack_signature([_signature_source("a.bin")], **SIGNATURE_ARGUMENTS)
+
+    assert len(signature) == 64 and signature == signature.lower()
+    assert all(character in "0123456789abcdef" for character in signature)
+    assert pack_domain.PACK_SIGNATURE_VERSION == 1
+    assert pack_domain.ARCHIVE_WRITER_SEMANTICS == "1"
+    with pytest.raises(DomainError) as caught:
+        pack_domain.compute_pack_signature(
+            [_signature_source("a.bin")],
+            **{**SIGNATURE_ARGUMENTS, "compression_threads": 0},
+        )
+    assert caught.value.code is ErrorCode.INVALID_INPUT
