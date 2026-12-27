@@ -4,7 +4,7 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import String, and_, bindparam, case, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row, RowMapping
 from sqlalchemy.exc import IntegrityError
@@ -87,6 +87,28 @@ _EFFECTIVE_TASK_STATUS = case(
     ],
     else_=task_subscriptions.c.status,
 )
+
+_OPEN_FOLLOW_STATES = (
+    FollowState.CREATING,
+    FollowState.PENDING_SELECTION,
+    FollowState.APPLYING_SELECTION,
+)
+
+
+def _open_states_indexed() -> ColumnElement[bool]:
+    """以字面量复述 `ix_torrent_follows_open` 的部分索引条件。
+
+    SQLite 只在查询 WHERE 与索引 WHERE 精确匹配时才用部分索引：`IN (?, ?, ?)` 绑定参数不匹配
+    `IN ('creating','pending_selection','applying_selection')`，单值等值也不做「属于列表」的推导。
+    两条 follow 查询因此都带上这个字面量列表，`find_pending_follow` 另保留等值条件做实际过滤。
+    值取自 FollowState 常量而非外部输入，转义由 SQLAlchemy 的 literal_execute 负责。
+    """
+    return torrent_follows.c.state.in_(
+        [
+            bindparam(f"follow_state_{index}", state.value, type_=String, literal_execute=True)
+            for index, state in enumerate(_OPEN_FOLLOW_STATES)
+        ]
+    )
 
 # 终态与非终态订阅的状态值：统计把计数拆成「终态覆盖索引计数」与「非终态 JOIN 计数」
 # 两段，两者按 SubscriptionStatus 互补划分，行集合互斥且合起来覆盖该用户的全部订阅行。
@@ -370,6 +392,14 @@ class DownloadRepository:
         selected_json: str,
     ) -> None:
         await self.connection.exec_driver_sql("PRAGMA defer_foreign_keys = ON")
+        # 同 source 下已终态的旧尝试仍以旧键挂着，复合外键 (source_id, resource_key) 要求它们
+        # 与 source 行一起改键；检查推迟到 COMMIT，此时 source 行已落到 new_key。
+        await self.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.source_id == source_id)
+            .where(download_attempts.c.id != attempt_id)
+            .values(resource_key=new_key)
+        )
         attempt_update = await self.connection.execute(
             update(download_attempts)
             .where(download_attempts.c.id == attempt_id)
@@ -581,7 +611,7 @@ class DownloadRepository:
             )
         elif row["bt_follow_id"] is not None:
             follow = FollowLink(
-                state=FollowState.FOLLOWING,
+                state=FollowState(row["follow_state"]),
                 info_hash=row["follow_info_hash"],
                 source_task_id=row["follow_source_task_id"],
                 source_uri=row["follow_source_uri"],
@@ -926,6 +956,7 @@ class DownloadRepository:
                 .where(torrent_follows.c.user_id == user_id)
                 .where(torrent_follows.c.info_hash == info_hash)
                 .where(torrent_follows.c.state == FollowState.PENDING_SELECTION)
+                .where(_open_states_indexed())
                 .where(torrent_follows.c.bt_task_id.is_not(None))
                 .order_by(torrent_follows.c.id)
                 .limit(1)
@@ -937,15 +968,7 @@ class DownloadRepository:
         rows = (
             await self.connection.execute(
                 select(torrent_follows)
-                .where(
-                    torrent_follows.c.state.in_(
-                        (
-                            FollowState.CREATING,
-                            FollowState.PENDING_SELECTION,
-                            FollowState.APPLYING_SELECTION,
-                        )
-                    )
-                )
+                .where(_open_states_indexed())
                 .order_by(torrent_follows.c.id)
             )
         ).mappings().all()
@@ -959,10 +982,19 @@ class DownloadRepository:
         state: FollowState,
         now_ms: int,
     ) -> None:
+        values: dict[str, object] = {
+            "bt_task_id": new_task_id,
+            "state": state,
+            "updated_at_ms": now_ms,
+        }
+        # 置 FOLLOWED 的调用点都是「选择已确定」，之后重试不得再回到等待选择；
+        # PENDING_SELECTION 等状态不动这一列，待选择任务取消后重试仍保持先选文件。
+        if state is FollowState.FOLLOWED:
+            values["requires_selection"] = False
         await self.connection.execute(
             update(torrent_follows)
             .where(torrent_follows.c.bt_task_id == old_task_id)
-            .values(bt_task_id=new_task_id, state=state, updated_at_ms=now_ms)
+            .values(**values)
         )
 
     async def list_live_subscription_owners(

@@ -11,6 +11,7 @@ from aria2deck.application.downloads.models import ManifestEntry
 from aria2deck.domain.downloads import (
     LIVE_ATTEMPT_STATUSES,
     AttemptStatus,
+    FollowState,
     SubscriptionStatus,
     TaskCursor,
 )
@@ -33,7 +34,7 @@ from aria2deck.infrastructure.sqlite.schema import (
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
-from .query_plan import capture, explain
+from .query_plan import capture, explain, full_scans, matching
 from .test_accounts_quota import create_user
 
 GID = "0123456789abcdef"
@@ -1595,10 +1596,27 @@ async def _prepare_retarget(database: SQLiteDatabase) -> tuple[int, int, int, in
     return user_id, attempt_id, source_id, task_id
 
 
+@pytest.mark.parametrize("sibling", ["none", "cancelled"])
 async def test_retarget_pending_selection_preserves_composite_foreign_key(
-    database: SQLiteDatabase,
+    database: SQLiteDatabase, sibling: str
 ) -> None:
+    """改键后同 source 下全部 attempt 的键与 source 行一致，COMMIT 时复合外键检查为空。
+
+    `cancelled` 分支留一条已取消的旧尝试在 pending 键上：只改当前 attempt 与 source 行时，
+    旧尝试的 `(source_id, 旧键)` 在父行找不到，推迟到 COMMIT 的外键检查抛 IntegrityError。
+    """
     _user_id, attempt_id, source_id, _task_id = await _prepare_retarget(database)
+    sibling_id: int | None = None
+    if sibling == "cancelled":
+        async with SQLiteUnitOfWork(database) as uow:
+            repository = DownloadRepository(uow.connection)
+            sibling_id = await repository.create_attempt(
+                source_id=source_id,
+                resource_key=(await repository.get_attempt(attempt_id)).resource_key,
+                gid="fedcba0987654321",
+                status=AttemptStatus.CANCELLED,
+                now_ms=2,
+            )
     new_key = "bt:v1:" + "ab" * 20 + ":selected:1,3"
     async with SQLiteUnitOfWork(database) as uow:
         repository = DownloadRepository(uow.connection)
@@ -1608,11 +1626,13 @@ async def test_retarget_pending_selection_preserves_composite_foreign_key(
         broken = (await uow.connection.exec_driver_sql("PRAGMA foreign_key_check")).all()
         attempt = await repository.get_attempt(attempt_id)
         source = await repository.get_source(source_id)
+        sibling_record = None if sibling_id is None else await repository.get_attempt(sibling_id)
     assert broken == []
     assert attempt.resource_key == new_key
     assert attempt.error_code is None
     assert source.resource_key == new_key
     assert source.selected_file_indexes == (1, 3)
+    assert sibling_record is None or sibling_record.resource_key == new_key
 
 
 async def test_retarget_resize_down_releases_exact_reservation(
@@ -1663,3 +1683,119 @@ async def test_occupied_release_after_failed_cancelled_and_reference_deleted(
             user_id=user_id, file_id=await content.find_user_file(user_id=user_id, content_id=content_id)
         )
         assert await repo.list_occupied_display_names(user_id) == set()
+
+
+# 规模要大到计划器确实会评估索引：行数太少时无论有没有部分索引都直接扫完全表。
+_SCALED_FOLLOWS = 203
+# 开放状态各占一行：applying_selection 排在 pending_selection 之前且与其同 info_hash，
+# find_pending_follow 若漏掉等值过滤会先命中它。
+_OPEN_FOLLOW_POSITIONS = {
+    0: FollowState.CREATING,
+    _SCALED_FOLLOWS // 2: FollowState.APPLYING_SELECTION,
+    _SCALED_FOLLOWS - 1: FollowState.PENDING_SELECTION,
+}
+_TERMINAL_FOLLOW_STATES = (
+    FollowState.FOLLOWED,
+    FollowState.NOT_TORRENT,
+    FollowState.DELIVER_ONLY,
+    FollowState.FAILED,
+    FollowState.CANCELLED,
+    FollowState.EXPIRED,
+)
+_OPEN_FOLLOW_INFO_HASH = "ff" * 20
+
+
+async def _seed_scaled_follows(database: SQLiteDatabase) -> tuple[int, list[int], int]:
+    """灌入 200 行终态 follow 与三种开放状态各一行，返回 (user_id, 开放行 id 升序, pending 行 id)。
+
+    `uq_torrent_follows_source_user` 要求每条 follow 配独立的 source attempt；开放行带真实
+    `bt_task_id`，否则 `find_pending_follow` 的 `bt_task_id IS NOT NULL` 让查询落空。
+    """
+    user_id = await create_user(database)
+    open_ids: list[int] = []
+    pending_id = 0
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = DownloadRepository(uow.connection)
+        for index in range(_SCALED_FOLLOWS):
+            key = f"follow:key:{index}"
+            source_id = await repository.create_source(
+                kind="http", resource_key=key, payload_json="{}", options_json="{}",
+                selected_file_indexes_json=None, display_name="follow", display_uri=None, now_ms=1,
+            )
+            attempt_id = await repository.create_attempt(
+                source_id=source_id, resource_key=key, gid=f"follow-gid-{index:08d}", now_ms=1,
+            )
+            state = _OPEN_FOLLOW_POSITIONS.get(index)
+            if state is None:
+                await repository.create_follow(
+                    source_attempt_id=attempt_id, user_id=user_id,
+                    state=_TERMINAL_FOLLOW_STATES[index % len(_TERMINAL_FOLLOW_STATES)],
+                    info_hash=f"{index:040x}", source_uri=None, file_count=1, bt_task_id=None,
+                    source_content_id=None, requires_selection=False, source_delivered=True,
+                    error_code=None, now_ms=1,
+                )
+                continue
+            bt_task_id = await repository.create_subscription(
+                attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+                display_name=f"bt-{index}", display_uri=None, now_ms=1,
+            )
+            follow = await repository.create_follow(
+                source_attempt_id=attempt_id, user_id=user_id, state=state,
+                info_hash=_OPEN_FOLLOW_INFO_HASH, source_uri=None, file_count=1,
+                bt_task_id=bt_task_id, source_content_id=None,
+                requires_selection=state is FollowState.PENDING_SELECTION, source_delivered=True,
+                error_code=None, now_ms=1,
+            )
+            open_ids.append(follow.id)
+            if state is FollowState.PENDING_SELECTION:
+                pending_id = follow.id
+    return user_id, open_ids, pending_id
+
+
+async def test_open_follows_uses_partial_index(database: SQLiteDatabase) -> None:
+    """恢复 worker 每轮的开放 follow 扫描走 `ix_torrent_follows_open`，且不整表扫描。
+
+    索引 WHERE 是三元素 `IN` 列表，查询的 `IN (?, ?, ?)` 绑定参数形式不匹配它，计划退化为
+    `SCAN torrent_follows`；这里对仓储真正下发的语句做 EXPLAIN，能发现只在编译期看起来对的写法。
+    """
+    _user_id, open_ids, _pending_id = await _seed_scaled_follows(database)
+    listed: list[list[int]] = []
+
+    async def list_open() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            listed.append(
+                [follow.id for follow in await DownloadRepository(uow.connection).list_open_follows()]
+            )
+
+    statements = matching(await capture(database, list_open), "torrent_follows")
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+
+    assert listed == [open_ids], listed
+    assert len(plans) == 1, [plan[0] for plan in plans]
+    for plan in plans:
+        assert any("ix_torrent_follows_open" in line for line in plan), plan
+        assert full_scans(plan) == [], plan
+
+
+async def test_pending_follow_uses_partial_index(database: SQLiteDatabase) -> None:
+    """`find_pending_follow` 以字面量 `IN` 作恒真合取项命中部分索引，语义仍只返回 pending 行。"""
+    user_id, _open_ids, pending_id = await _seed_scaled_follows(database)
+    found: list[int | None] = []
+
+    async def find_pending() -> None:
+        async with SQLiteUnitOfWork(database) as uow:
+            follow = await DownloadRepository(uow.connection).find_pending_follow(
+                user_id=user_id, info_hash=_OPEN_FOLLOW_INFO_HASH
+            )
+        found.append(None if follow is None else follow.id)
+
+    statements = matching(await capture(database, find_pending), "torrent_follows")
+    async with database.connection() as connection:
+        plans = [await explain(connection, statement) for statement in statements]
+
+    assert found == [pending_id], found
+    assert len(plans) == 1, [plan[0] for plan in plans]
+    for plan in plans:
+        assert any("ix_torrent_follows_open" in line for line in plan), plan
+        assert full_scans(plan) == [], plan

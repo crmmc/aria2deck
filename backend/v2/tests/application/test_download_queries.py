@@ -518,7 +518,7 @@ async def test_stats_subtract_download_and_pack_physical_commitments(
     assert stats.disk.available_bytes == 340
 
 
-@pytest.mark.parametrize("view", ["source", "bt", "plain"])
+@pytest.mark.parametrize("view", ["source", "bt", "bt_pending", "plain"])
 async def test_follow_link_source_bt_and_plain(
     tmp_path: Path, view: str
 ) -> None:
@@ -538,7 +538,15 @@ async def test_follow_link_source_bt_and_plain(
             repository = DownloadRepository(uow.connection)
             task_ids = {}
             attempt_ids = {}
-            for name, kind in (("source", "http"), ("bt", "torrent"), ("plain", "http")):
+            # bt_pending 的 follow 不与 source 共用 source attempt：source_follow_id 子查询是
+            # LIMIT 1 无 ORDER BY，共用会让 source 视图依赖未定义的行序。
+            for name, kind in (
+                ("source", "http"),
+                ("bt", "torrent"),
+                ("pending_origin", "http"),
+                ("bt_pending", "torrent"),
+                ("plain", "http"),
+            ):
                 source_id = await repository.create_source(
                     kind=kind, resource_key=name + ":key", payload_json="{}",
                     options_json="{}", selected_file_indexes_json=None,
@@ -560,13 +568,24 @@ async def test_follow_link_source_bt_and_plain(
                 requires_selection=False, source_delivered=False,
                 error_code=None, now_ms=1,
             )
+            await repository.create_follow(
+                source_attempt_id=attempt_ids["pending_origin"], user_id=user_id,
+                state=FollowState.PENDING_SELECTION, info_hash="cd" * 20,
+                source_uri="https://example.com/pending", file_count=2,
+                bt_task_id=task_ids["bt_pending"], source_content_id=None,
+                requires_selection=True, source_delivered=False,
+                error_code=None, now_ms=1,
+            )
             record = await repository.get_task(user_id=user_id, task_id=task_ids[view])
         if view == "source":
             assert record.follow.state is FollowState.FOLLOWED
             assert record.follow.bt_task_id == task_ids["bt"]
         elif view == "bt":
-            assert record.follow.state is FollowState.FOLLOWING
+            assert record.follow.state is FollowState.FOLLOWED
             assert record.follow.source_task_id == task_ids["source"]
+        elif view == "bt_pending":
+            assert record.follow.state is FollowState.PENDING_SELECTION
+            assert record.follow.source_task_id == task_ids["pending_origin"]
         else:
             assert record.follow is None
     finally:
