@@ -553,7 +553,8 @@ describe("TasksPage 种子上传", () => {
     fireEvent.change(input, { target: { files: [torrent] } });
 
     const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
-    expect(wizard).toHaveTextContent("选择文件");
+    expect(wizard).toHaveTextContent("a.bin");
+    expect(within(wizard).queryByRole("checkbox")).toBeNull();
 
     fireEvent.click(within(wizard).getAllByRole("button", { name: "取消" })[0]);
     expect(screen.queryByRole("dialog", { name: "取消添加任务" })).toBeNull();
@@ -607,11 +608,46 @@ describe("TasksPage 种子上传", () => {
       target: { files: [new File(["d4:infod"], "demo.torrent", { type: "application/x-bittorrent" })] },
     });
     const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
-    fireEvent.click(within(wizard).getByRole("button", { name: "下一阶段" }));
-    await waitFor(() => expect(within(wizard).getByRole("button", { name: "确认" })).toBeInTheDocument());
     fireEvent.click(within(wizard).getByRole("button", { name: "确认" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加 BT 下载任务" })).not.toBeInTheDocument());
     expect(await screen.findByText("task-21.bin")).toBeInTheDocument();
+  });
+
+  it.each<[string, TaskResponse, boolean]>([
+    ["偏好开：待选择任务创建后立即打开选择弹窗", task(22, "paused", {
+      follow: { state: "pending_selection", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: null, source_uri: null },
+      files: [
+        { name: "a.bin", index: 1, total_bytes: 2048, completed_bytes: 0, selected: true },
+        { name: "b.txt", index: 2, total_bytes: 1024, completed_bytes: 0, selected: true },
+      ],
+    }), true],
+    ["偏好关：任务直接活动，不弹窗", task(23, "queued"), false],
+  ])("test_torrent_created_pending_selection_opens_dialog（%s）", async (_label, created, expectDialog) => {
+    setup((url) => {
+      if (url === "/api/v2/tasks/torrent/preview") return PREVIEW;
+      if (url === "/api/v2/tasks/torrent") {
+        return { accepted: true, task: created, outcome: "created", error: null, stop_confirmed: null };
+      }
+      return undefined;
+    }, []);
+    renderPage();
+    await screen.findByText("管理您的下载");
+    fireEvent.change(screen.getByLabelText("上传种子文件"), {
+      target: { files: [new File(["d4:infod"], "demo.torrent", { type: "application/x-bittorrent" })] },
+    });
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    fireEvent.click(within(wizard).getByRole("button", { name: "确认" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加 BT 下载任务" })).not.toBeInTheDocument());
+    // 偏好开时任务名同时出现在卡片与选择弹窗头部，只断言至少出现一次。
+    expect((await screen.findAllByText(created.name)).length).toBeGreaterThan(0);
+    const selectionDialog = screen.queryByRole("dialog", { name: "选择种子文件" });
+    if (expectDialog) {
+      expect(selectionDialog).toBeInTheDocument();
+      expect(within(selectionDialog as HTMLElement).getByText("a.bin")).toBeInTheDocument();
+      expect(screen.getByText("待选择文件")).toBeInTheDocument();
+      return;
+    }
+    expect(selectionDialog).toBeNull();
   });
 
   it("种子向导创建被拒时错误留在向导内", async () => {
@@ -628,7 +664,6 @@ describe("TasksPage 种子上传", () => {
       target: { files: [new File(["d4:infod"], "demo.torrent", { type: "application/x-bittorrent" })] },
     });
     const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
-    fireEvent.click(within(wizard).getByRole("button", { name: "下一阶段" }));
     fireEvent.click(await within(wizard).findByRole("button", { name: "确认" }));
     await waitFor(() =>
       expect(within(wizard).getByRole("alert")).toHaveTextContent("种子任务创建失败"),
