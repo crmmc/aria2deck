@@ -23,7 +23,7 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 SCHEMA_MINOR_VERSION = 0
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
@@ -306,7 +306,7 @@ torrent_follows = Table(
         "source_attempt_id",
         Integer,
         ForeignKey("download_attempts.id", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True,
     ),
     Column("user_id", Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False),
     Column("state", Text, nullable=False),
