@@ -439,6 +439,63 @@ async def test_preflight_range_head_branches(
 
 
 @pytest.mark.parametrize(
+    ("responses", "expected_size", "expected_code", "expected_requests"),
+    [
+        (
+            [Response(200, {}), aiohttp.ClientError("offline"), Response(200, {"Content-Length": "4"})],
+            4,
+            None,
+            [("GET", False, True), ("GET", True, True), ("HEAD", False, True)],
+        ),  # Range 探测网络错误归为拿不到长度，进 HEAD
+        (
+            [Response(200, {}), TimeoutError(), Response(200, {"Content-Length": "4"})],
+            4,
+            None,
+            [("GET", False, True), ("GET", True, True), ("HEAD", False, True)],
+        ),  # Range 探测超时同样进 HEAD
+        (
+            [Response(200, {}), Response(413)],
+            None,
+            ErrorCode.TASK_TOO_LARGE,
+            [("GET", False, True), ("GET", True, True)],
+        ),  # Range 探测 413 照抛超限，不进 HEAD
+    ],
+    ids=["range-client-error", "range-timeout", "range-413"],
+)
+async def test_preflight_range_probe_failures_fall_through_or_raise(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[Response | Exception],
+    expected_size: int | None,
+    expected_code: ErrorCode | None,
+    expected_requests: list[tuple[str, bool, bool]],
+) -> None:
+    session = Session(list(responses))
+    install_session(monkeypatch, session)
+    if expected_code is not None:
+        with pytest.raises(DomainError) as caught:
+            await SafeHttpClient().preflight(
+                url="https://example.com/file",
+                headers={"Authorization": "secret"},
+                max_bytes=0,
+                limits=LIMITS,
+            )
+        assert caught.value.code is expected_code
+    else:
+        outcome = await SafeHttpClient().preflight(
+            url="https://example.com/file",
+            headers={"Authorization": "secret"},
+            max_bytes=0,
+            limits=LIMITS,
+        )
+        assert outcome.declared_size == expected_size
+    assert [
+        (method, "Range" in request_headers, "Authorization" in request_headers)
+        for method, _url, request_headers in session.requests
+    ] == expected_requests
+    assert session.closed is True
+
+
+@pytest.mark.parametrize(
     "responses",
     [
         [Response(200, {}), Response(200, {}), Response(405)],  # GET 无长度 + Range 被忽略 + HEAD 405
