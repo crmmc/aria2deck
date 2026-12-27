@@ -7,6 +7,7 @@ import aiohttp
 import pytest
 
 from aria2deck.application.downloads.preflight import PreflightLimits
+from aria2deck.domain.downloads import UPSTREAM_SIZE_UNDECLARED
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.http import (
     PublicResolver,
@@ -216,13 +217,16 @@ class Response:
 class Session:
     def __init__(self, responses: list[Response | Exception]) -> None:
         self.responses = responses
-        self.requests: list[tuple[str, dict[str, str]]] = []
+        # 每项 (method, url, headers)：三段探测的 GET / 带 Range 的 GET / HEAD 要能区分。
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.closed = False
         self.last_response: Response | None = None
         self.timeout: aiohttp.ClientTimeout | None = None
 
-    async def get(self, url: str, *, headers: dict[str, str], allow_redirects: bool) -> Response:
-        self.requests.append((url, headers))
+    async def request(
+        self, method: str, url: str, *, headers: dict[str, str], allow_redirects: bool
+    ) -> Response:
+        self.requests.append((method, url, headers))
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -240,8 +244,10 @@ class HangingSession(Session):
         super().__init__([])
         self.started = asyncio.Event()
 
-    async def get(self, url: str, *, headers: dict[str, str], allow_redirects: bool) -> Response:
-        self.requests.append((url, headers))
+    async def request(
+        self, method: str, url: str, *, headers: dict[str, str], allow_redirects: bool
+    ) -> Response:
+        self.requests.append((method, url, headers))
         self.started.set()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
@@ -288,50 +294,175 @@ async def collect(response: object) -> bytes:
 
 
 @pytest.mark.parametrize(
-    ("response", "max_bytes", "expected_size", "expect_body_read"),
+    ("responses", "max_bytes", "expected_size", "expect_body_read"),
     [
-        (Response(200, {"Content-Length": "1024"}), 0, 1024, False),
-        (Response(200, {"Content-Length": "8"}, [b"12345678"]), 10, 8, False),
-        (Response(200, {}, [b"ab", b"cd"]), 10, 4, True),
-        (Response(206, {"Content-Range": "bytes 0-3/2048", "Content-Length": "4"}), 0, 2048, False),
-        (Response(206, {"Content-Range": "bytes 0-1/*"}, [b"ab", b"cd"]), 10, 4, True),
+        ([Response(200, {"Content-Length": "1024"})], 0, 1024, False),
+        ([Response(200, {"Content-Length": "8"}, [b"12345678"])], 10, 8, False),
+        # 无长度：第一段拿不到，第二段带 Range 的 GET 取总长，两段都不读 body。
+        (
+            [Response(200, {}, [b"ab", b"cd"]), Response(206, {"Content-Range": "bytes 0-0/4"})],
+            10,
+            4,
+            False,
+        ),
+        ([Response(206, {"Content-Range": "bytes 0-3/2048", "Content-Length": "4"})], 0, 2048, False),
+        (
+            [Response(206, {"Content-Range": "bytes 0-1/*"}), Response(206, {"Content-Range": "bytes 0-0/4"})],
+            10,
+            4,
+            False,
+        ),
     ],
 )
 async def test_preflight_declared_or_measured_size(
     monkeypatch: pytest.MonkeyPatch,
-    response: Response,
+    responses: list[Response],
     max_bytes: int,
     expected_size: int,
     expect_body_read: bool,
 ) -> None:
-    outcome, session = await preflight(monkeypatch, [response], max_bytes=max_bytes)
+    outcome, session = await preflight(monkeypatch, responses, max_bytes=max_bytes)
     assert outcome.final_url == "https://example.com/file"
     assert outcome.declared_size == expected_size
-    assert (response.content.iterated > 0) is expect_body_read
-    assert response.closed is True
+    body_read = [response.content.iterated > 0 for response in responses]
+    assert body_read == [expect_body_read] * len(responses)
+    assert all(response.closed for response in responses)
     assert session.closed is True
 
 
 @pytest.mark.parametrize(
-    "response",
+    "responses",
     [
-        Response(200, {"Content-Length": "11"}),  # 声明长度超限：不读 body 立即拒绝
-        Response(200, {}, [b"12345", b"67890", b"x", b"y"]),  # 无长度：上限加一字节处停止
-        Response(413),
-        Response(206, {"Content-Range": "bytes 0-0/11"}),
+        [Response(200, {"Content-Length": "11"})],  # 声明长度超限：不读 body 立即拒绝
+        [Response(200, {}), Response(206, {"Content-Range": "bytes 0-0/11"})],  # Range 探测拿到总长超限
+        [Response(413)],
+        [Response(206, {"Content-Range": "bytes 0-0/11"})],
     ],
 )
 async def test_preflight_oversize_is_rejected_before_submitting(
-    monkeypatch: pytest.MonkeyPatch, response: Response
+    monkeypatch: pytest.MonkeyPatch, responses: list[Response]
 ) -> None:
     with pytest.raises(DomainError) as caught:
-        await preflight(monkeypatch, [response], max_bytes=10)
+        await preflight(monkeypatch, responses, max_bytes=10)
     assert caught.value.code is ErrorCode.TASK_TOO_LARGE
     assert str(caught.value) == "下载超过系统单任务大小上限"
-    if response.content.chunks:
-        # 读到 11 字节（上限加一）即停，第 4 块不再读。
-        assert response.content.yielded == 11
-    assert response.closed or response.released
+    assert all(response.content.yielded == 0 for response in responses)
+    assert all(response.closed or response.released for response in responses)
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected_size", "expected_error", "expected_requests"),
+    [
+        # expected_requests 每项是 (方法, 是否带 Range, 是否带 Authorization)。
+        (
+            [Response(206, {"Content-Range": "bytes 0-1/*"}), Response(206, {"Content-Range": "bytes 0-0/4"})],
+            4,
+            None,
+            [("GET", False, True), ("GET", True, True)],
+        ),  # 第一段 206 带 *：Range 探测取总长
+        (
+            [Response(200, {}), Response(200, {"Content-Length": "4"})],
+            4,
+            None,
+            [("GET", False, True), ("GET", True, True)],
+        ),  # Range 被忽略返回 200：取完整长度
+        (
+            [Response(200, {}), Response(416), Response(200, {"Content-Length": "4"})],
+            4,
+            None,
+            [("GET", False, True), ("GET", True, True), ("HEAD", False, True)],
+        ),  # 416：进 HEAD
+        (
+            [Response(200, {}), Response(200, {}), Response(405)],
+            None,
+            "不支持 Range 或 HEAD 探测",
+            [("GET", False, True), ("GET", True, True), ("HEAD", False, True)],
+        ),  # HEAD 405：三段都无长度，拒绝
+        (
+            [Response(200, {}), Response(416), Response(200, {})],
+            None,
+            "不支持 Range 或 HEAD 探测",
+            [("GET", False, True), ("GET", True, True), ("HEAD", False, True)],
+        ),  # HEAD 无长度：三段都无长度，拒绝
+        (
+            [Response(200, {}), Response(206, {"Content-Range": "invalid"})],
+            None,
+            "Content-Range",
+            [("GET", False, True), ("GET", True, True)],
+        ),  # 第二段 206 格式错误照抛，不退化到 HEAD
+        (
+            [
+                Response(200, {}),
+                Response(302, {"Location": "https://other.example/file"}),
+                Response(206, {"Content-Range": "bytes 0-0/4"}),
+            ],
+            4,
+            None,
+            [("GET", False, True), ("GET", True, True), ("GET", False, False)],
+        ),  # Range 探测跨源重定向：第二跳清空全部请求头（含 Range 与认证）
+    ],
+)
+async def test_preflight_range_head_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[Response],
+    expected_size: int | None,
+    expected_error: str | None,
+    expected_requests: list[tuple[str, bool, bool]],
+) -> None:
+    session = Session(list(responses))
+    install_session(monkeypatch, session)
+    if expected_error is not None:
+        with pytest.raises(DomainError) as caught:
+            await SafeHttpClient().preflight(
+                url="https://example.com/file",
+                headers={"Authorization": "secret"},
+                max_bytes=0,
+                limits=LIMITS,
+            )
+        assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+        assert expected_error in str(caught.value)
+    else:
+        outcome = await SafeHttpClient().preflight(
+            url="https://example.com/file",
+            headers={"Authorization": "secret"},
+            max_bytes=0,
+            limits=LIMITS,
+        )
+        assert outcome.final_url == "https://example.com/file"
+        assert outcome.declared_size == expected_size
+    assert [
+        (method, "Range" in request_headers, "Authorization" in request_headers)
+        for method, _url, request_headers in session.requests
+    ] == expected_requests
+    assert all(response.closed or response.released for response in responses)
+    assert session.closed is True
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [Response(200, {}), Response(200, {}), Response(405)],  # GET 无长度 + Range 被忽略 + HEAD 405
+        [Response(200, {}), Response(416), Response(200, {})],  # GET 无长度 + Range 416 + HEAD 无长度
+    ],
+    ids=["range-ignored-head-405", "range-416-head-undeclared"],
+)
+async def test_preflight_rejects_when_all_probes_undeclared(
+    monkeypatch: pytest.MonkeyPatch, responses: list[Response]
+) -> None:
+    """三段都拿不到长度的来源在添加前拒绝，body 一个字节都不读。"""
+    session = Session(list(responses))
+    install_session(monkeypatch, session)
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com/file", headers={}, max_bytes=0, limits=LIMITS
+        )
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert str(caught.value) == UPSTREAM_SIZE_UNDECLARED
+    assert "不支持 Range 或 HEAD 探测" in str(caught.value)
+    assert all(response.content.yielded == 0 for response in responses)
+    assert all(response.closed or response.released for response in responses)
+    assert [method for method, _url, _headers in session.requests] == ["GET", "GET", "HEAD"]
+    assert session.closed is True
 
 
 @pytest.mark.parametrize(
@@ -378,8 +509,8 @@ async def test_preflight_cross_origin_redirect_drops_source_headers(
         headers={"Authorization": "secret", "X-Custom": "v", "Accept-Encoding": "br"},
     )
     assert (outcome.final_url, outcome.declared_size) == ("https://other.example/final", 2)
-    assert session.requests[0][1] == {"Authorization": "secret", "X-Custom": "v", "Accept-Encoding": "br"}
-    assert session.requests[1] == ("https://other.example/final", {"Accept-Encoding": "identity"})
+    assert session.requests[0][2] == {"Authorization": "secret", "X-Custom": "v", "Accept-Encoding": "br"}
+    assert session.requests[1] == ("GET", "https://other.example/final", {"Accept-Encoding": "identity"})
     assert redirect.released is True
     assert final.closed is True
     assert session.closed is True
@@ -397,7 +528,7 @@ async def test_preflight_same_origin_redirect_keeps_authentication(
         limits=LIMITS,
     )
     assert outcome.final_url == "https://example.com/next"
-    assert session.requests[1][1]["Authorization"] == "secret"
+    assert session.requests[1][2]["Authorization"] == "secret"
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1/file", "http://10.0.0.1/file"])
@@ -514,7 +645,7 @@ async def test_preflight_detects_redirect_loop_early(monkeypatch: pytest.MonkeyP
             url="https://example.com/a", headers={}, max_bytes=0, limits=LIMITS
         )
     assert caught.value.code is ErrorCode.PERMISSION_DENIED
-    assert [url for url, _ in session.requests] == [
+    assert [url for _method, url, _headers in session.requests] == [
         "https://example.com/a",
         "https://example.com/b",
     ]

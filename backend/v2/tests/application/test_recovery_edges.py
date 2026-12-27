@@ -917,19 +917,14 @@ ORIGIN = "https://origin.example/file.bin"
 MIRROR = "https://mirror.example/file.bin"
 
 
-def _resubmitting_backend() -> FakeSubmissionBackend:
-    # 第一次 confirm（恢复前）为 false 触发预检，提交后 confirm 为 true 完成状态机。
-    backend = FakeSubmissionBackend()
-    backend.confirm_default = False
-    backend.mark_confirmed_on_submit = True
-    return backend
-
-
 async def test_planned_preflight_rewrites_payload_then_submits_final_url() -> None:
     """aria2 无该 gid 的旧候选：先预检改写载荷，再按预检后的最终地址提交，写入键不变。"""
     candidate = legacy_http_submission()
     repository = Repository([candidate])
-    backend = _resubmitting_backend()
+    # 候选是 planned 任务，从未提交到 aria2：confirm 为 false 触发预检，提交后 confirm 为 true 完成状态机。
+    backend = FakeSubmissionBackend()
+    backend.confirm_default = False
+    backend.mark_confirmed_on_submit = True
     preflight = FakePreflightClient()
     preflight.final_urls = {ORIGIN: "https://cdn.example/file.bin?v=2"}
     preflight.sizes = {ORIGIN: 4096}
@@ -1004,7 +999,9 @@ async def test_submitted_requeue_stops_then_preflights_and_resubmits_same_gid() 
     """
     candidate = legacy_http_submission("000000000000000b")
     repository = Repository([], submitted_http=[candidate])
-    backend = _resubmitting_backend()
+    # 不设 confirm_default=False：第一次 confirm 为 false 来自 stop 把 gid 标为已移除，重提后回到在途。
+    backend = FakeSubmissionBackend()
+    backend.mark_confirmed_on_submit = True
     preflight = FakePreflightClient()
     preflight.final_urls = {ORIGIN: "https://cdn.example/file.bin"}
 

@@ -13,6 +13,7 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 
 from ..application.downloads.models import UpstreamResponse
 from ..application.downloads.preflight import PreflightLimits, PreflightOutcome
+from ..domain.downloads import UPSTREAM_SIZE_UNDECLARED
 from ..domain.errors import DomainError, ErrorCode
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,8 @@ _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _MAX_REDIRECTS = 10
 _READ_CHUNK = 64 * 1024
+# 无长度来源的第二段探测：只要 1 字节，让服务器在 Content-Range 里回实体总长。
+_RANGE_PROBE = "bytes=0-0"
 
 
 def _upstream_error(message: str = "上游下载服务请求失败") -> DomainError:
@@ -164,6 +167,7 @@ class SafeHttpClient:
         url: str,
         headers: Mapping[str, str],
         *,
+        method: str,
         max_redirects: int,
         strict: bool,
     ) -> tuple[aiohttp.ClientResponse, str]:
@@ -178,8 +182,8 @@ class SafeHttpClient:
             if not any(name.lower() == "accept-encoding" for name in request_headers):
                 # 请求原始字节；用户自带的编码偏好优先。
                 request_headers["Accept-Encoding"] = "identity"
-            response = await session.get(
-                current, headers=request_headers, allow_redirects=False
+            response = await session.request(
+                method, current, headers=request_headers, allow_redirects=False
             )
             if response.status not in _REDIRECTS:
                 return response, current
@@ -215,7 +219,7 @@ class SafeHttpClient:
         session = self._session(timeout)
         try:
             response, _final_url = await self._follow(
-                session, url, headers, max_redirects=_MAX_REDIRECTS, strict=False
+                session, url, headers, method="GET", max_redirects=_MAX_REDIRECTS, strict=False
             )
             if response.status == 413:
                 response.release()
@@ -274,10 +278,11 @@ class SafeHttpClient:
         max_bytes: int,
         limits: PreflightLimits,
     ) -> PreflightOutcome:
-        """一次 GET 预检：逐跳校验重定向，按声明或实际读取判定大小，记录最终 URL 与可信大小。
+        """三段探测取可信大小：GET → 带 Range 的 GET → HEAD，任一段拿到长度即结束，全程不读 body。
 
-        有可信长度时不读 body；没有时读到 EOF 或上限加一字节，超限立即终止。
-        所有退出路径都关闭响应与会话。
+        第一段是真实 GET，与 aria2 的请求方式一致，最终 URL 只取第一段的。后两段是尽力而为的
+        探测，从原始 URL 出发：网络错误、非 2xx 与无长度落到下一段，风控拒绝、413 与格式错误照抛。
+        三段都拿不到长度时拒绝。所有退出路径都关闭响应与会话。
         """
         session = self._session(
             aiohttp.ClientTimeout(
@@ -288,7 +293,7 @@ class SafeHttpClient:
         )
         try:
             response, final_url = await self._follow(
-                session, url, headers, max_redirects=limits.max_redirects, strict=True
+                session, url, headers, method="GET", max_redirects=limits.max_redirects, strict=True
             )
             if response.status == 413:
                 response.release()
@@ -297,29 +302,55 @@ class SafeHttpClient:
                 logger.warning("预检上游返回状态码 status=%s", response.status)
                 response.release()
                 raise _upstream_error(f"上游返回状态码 {response.status}")
-            declared: int | None = None
-            if response.status == 206:
-                declared = _content_range_total(response.headers.get("Content-Range", ""))
-            else:
-                declared = _content_length(response.headers.get("Content-Length"))
-            if declared is not None:
-                response.close()
-                self._require_within(declared, max_bytes)
-                return PreflightOutcome(final_url, declared)
-            received = 0
-            async for chunk in response.content.iter_chunked(_READ_CHUNK):
-                received += len(chunk)
-                if max_bytes > 0 and received > max_bytes:
-                    break
+            declared = (
+                _content_range_total(response.headers.get("Content-Range", ""))
+                if response.status == 206
+                else _content_length(response.headers.get("Content-Length"))
+            )
             response.close()
-            self._require_within(received, max_bytes)
-            return PreflightOutcome(final_url, received)
+            if declared is None:
+                declared = await self._probe(
+                    session, url, {**headers, "Range": _RANGE_PROBE}, method="GET", limits=limits
+                )
+            if declared is None:
+                declared = await self._probe(session, url, headers, method="HEAD", limits=limits)
+            if declared is None:
+                raise _upstream_error(UPSTREAM_SIZE_UNDECLARED)
+            self._require_within(declared, max_bytes)
+            return PreflightOutcome(final_url, declared)
         except DomainError:
             raise
         except (TimeoutError, aiohttp.ClientError, OSError, UnicodeError):
             raise _upstream_error() from None
         finally:
             await session.close()
+
+    async def _probe(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        headers: Mapping[str, str],
+        *,
+        method: str,
+        limits: PreflightLimits,
+    ) -> int | None:
+        """Range / HEAD 探测：206 取 Content-Range 总长（`*` 与格式错误口径同第一段），200 取 Content-Length。"""
+        try:
+            response, _final_url = await self._follow(
+                session, url, headers, method=method, max_redirects=limits.max_redirects, strict=True
+            )
+        except (TimeoutError, aiohttp.ClientError, OSError, UnicodeError):
+            return None
+        try:
+            if response.status == 413:
+                raise DomainError(ErrorCode.TASK_TOO_LARGE, "下载超过系统单任务大小上限")
+            if response.status == 206:
+                return _content_range_total(response.headers.get("Content-Range", ""))
+            if response.status == 200:
+                return _content_length(response.headers.get("Content-Length"))
+            return None
+        finally:
+            response.close()
 
     @staticmethod
     def _require_within(size: int, max_bytes: int) -> None:
