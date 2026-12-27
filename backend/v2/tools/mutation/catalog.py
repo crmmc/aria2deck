@@ -576,6 +576,36 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
         line=903,
     ),
+    Mutant(
+        name="确认选择后无条件清requires_selection",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old="        if state is FollowState.FOLLOWED:\n",
+        new="        if True:\n",
+        tests=("tests/application/test_download_command_edges.py",),
+        rationale=(
+            "retarget_follow_task 只在置 FOLLOWED 时清 requires_selection。待选择任务取消后重试走"
+            "的是 PENDING_SELECTION，无条件清会让 on_task_retried 紧接着的 save_follow 把 False 落库，"
+            "之后再取消再重试就以全部文件直接活动，违背先选文件的偏好；"
+            "test_follow_cancel_or_retry_pending_retry_creates_new_pending 断言重试后"
+            "record.requires_selection is True。"
+        ),
+        line=992,
+    ),
+    Mutant(
+        name="BT任务follow状态写死following",
+        path="src/aria2deck/infrastructure/sqlite/repositories/downloads.py",
+        old="                state=FollowState(row[\"follow_state\"]),\n",
+        new="                state=FollowState.FOLLOWING,\n",
+        tests=("tests/application/test_download_queries.py", "tests/api/test_downloads.py"),
+        rationale=(
+            "任务投影对命中 bt_follow_id 的 BT 任务必须读 torrent_follows.state 真实值，"
+            "写死 following 会让 pending_selection 任务的前端弹窗不渲染确认按钮，"
+            "followed/failed 徽号消失。test_follow_link_source_bt_and_plain 的 bt 与 bt_pending "
+            "视图和 test_downloads.py 的 follow 字段用例断言了 followed 与 pending_selection。"
+            "同文件出现两处相同文本，必须按行号定位到 _task 的 BT 分支。"
+        ),
+        line=614,
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。

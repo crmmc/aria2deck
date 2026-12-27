@@ -1998,7 +1998,7 @@ async def test_follow_cancel_or_retry_pending_retry_creates_new_pending(
     tmp_path: Path,
 ) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
-        pending, _follow, _attempt, _payload = await pending_selection(service, user_id, backend)
+        pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
         await service.cancel(user_id=user_id, task_ids=[pending.task_id])
         retried = await service.retry(user_id=user_id, task_id=pending.task_id)
         assert retried.accepted is True
@@ -2010,43 +2010,101 @@ async def test_follow_cancel_or_retry_pending_retry_creates_new_pending(
         assert record.state is FollowState.PENDING_SELECTION
         assert record.bt_task_id == retried.task_id
         assert attempt.error_code == "selection_paused"
-
-
-async def test_follow_cancel_or_retry_failed_bt_retry_updates_link(
-    tmp_path: Path,
-) -> None:
-    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
-        payload = make_torrent([("a.bin", 3)], name="bundle")
-        target = await service.create_torrent(
-            user_id=user_id, payload_base64=payload, selected_file_indexes=None
+        # 置 PENDING_SELECTION 的 retarget 不清 requires_selection：再取消再重试仍要先选文件。
+        assert record.requires_selection is True
+        # 运行期由轮询把 aria2 侧的 paused 写回数据库；worker 已停，这里手动同步，
+        # 并把文件清单快照挂到重试后的新 GID。
+        backend.snapshots[attempt.gid] = DownloadObservation(
+            gid=attempt.gid,
+            observed_at_ms=1,
+            status="paused",
+            download_speed=0,
+            upload_speed=0,
+            peer_count=0,
+            connection_count=0,
+            total_length=8,
+            files=(
+                ObservedFile("a.bin", 3, 0, True, "bundle/a.bin", 1),
+                ObservedFile("b.bin", 5, 0, True, "bundle/b.bin", 2),
+            ),
         )
-        metadata = parse_torrent(payload)
+        from sqlalchemy import update
+
+        from aria2deck.infrastructure.sqlite.schema import download_attempts, task_subscriptions
+
         async with service.uow_factory() as uow:
-            repository = DownloadRepository(uow.connection)
-            await repository.create_follow(
-                source_attempt_id=target.attempt_id,
-                user_id=user_id,
-                state=FollowState.FOLLOWED,
-                info_hash=metadata.info_hash,
-                source_uri=None,
-                file_count=1,
-                bt_task_id=target.task_id,
-                source_content_id=None,
-                requires_selection=False,
-                source_delivered=False,
-                error_code=None,
-                now_ms=1,
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == attempt.id)
+                .values(status=AttemptStatus.PAUSED)
             )
-            await repository.fail_attempt(
-                target.attempt_id, error_code="aria2_error", now_ms=2
+            await uow.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == retried.task_id)
+                .values(status="paused")
             )
-        retried = await service.retry(user_id=user_id, task_id=target.task_id)
+        # 同 source 留着已取消的旧尝试（pending 键），确认选择改键必须把它一起带走。
+        confirmed = await follow.confirm_selection(
+            user_id=user_id, task_id=retried.task_id, selected_file_indexes=[1]
+        )
+        assert confirmed.accepted is True
+        async with service.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                retried.task_id
+            )
+        assert record.state is FollowState.FOLLOWED
+
+
+@pytest.mark.parametrize("requires_selection", [False, True])
+async def test_follow_cancel_or_retry_failed_bt_retry_updates_link(
+    tmp_path: Path, requires_selection: bool
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        if requires_selection:
+            # 先选文件的 BT 任务：确认选择走到 followed 后失败，重试以已选文件集直接提交，
+            # 不得回到等待选择。
+            pending, follow, attempt, _payload = await pending_selection(
+                service, user_id, backend
+            )
+            confirmed = await follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+            assert confirmed.accepted is True
+            failed_attempt_id, failed_task_id = attempt.id, pending.task_id
+        else:
+            payload = make_torrent([("a.bin", 3)], name="bundle")
+            target = await service.create_torrent(
+                user_id=user_id, payload_base64=payload, selected_file_indexes=None
+            )
+            metadata = parse_torrent(payload)
+            async with service.uow_factory() as uow:
+                await DownloadRepository(uow.connection).create_follow(
+                    source_attempt_id=target.attempt_id,
+                    user_id=user_id,
+                    state=FollowState.FOLLOWED,
+                    info_hash=metadata.info_hash,
+                    source_uri=None,
+                    file_count=1,
+                    bt_task_id=target.task_id,
+                    source_content_id=None,
+                    requires_selection=False,
+                    source_delivered=False,
+                    error_code=None,
+                    now_ms=1,
+                )
+            failed_attempt_id, failed_task_id = target.attempt_id, target.task_id
+        async with service.uow_factory() as uow:
+            await DownloadRepository(uow.connection).fail_attempt(
+                failed_attempt_id, error_code="aria2_error", now_ms=2
+            )
+        retried = await service.retry(user_id=user_id, task_id=failed_task_id)
         async with service.uow_factory() as uow:
             repository = DownloadRepository(uow.connection)
             record = await repository.get_follow_for_task(retried.task_id)
             attempt = await repository.get_attempt(retried.attempt_id)
         assert record.state is FollowState.FOLLOWED
         assert record.bt_task_id == retried.task_id
+        assert record.requires_selection is False
         assert attempt.error_code == "admission_paused"
 
 
@@ -2108,6 +2166,7 @@ async def test_confirm_selection_unmatched_applies_options_then_rejects_repeat(
         assert changed.resource_key.endswith(":selected:1")
         assert source.selected_file_indexes == (1,)
         assert record.state is FollowState.FOLLOWED
+        assert record.requires_selection is False
         assert task.reserved_bytes == 3
         with pytest.raises(DomainError) as caught:
             await follow.confirm_selection(
@@ -2144,6 +2203,7 @@ async def test_confirm_selection_live_match_attaches_and_stops_pending(
             record = await repository.get_follow_for_task(result.task_id)
             old = await repository.get_task(user_id=user_id, task_id=pending.task_id)
         assert record.state is FollowState.FOLLOWED
+        assert record.requires_selection is False
         assert old.subscription_status.value == "cancelled"
 
 

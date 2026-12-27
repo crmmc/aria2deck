@@ -115,7 +115,12 @@ def seed_task(
 
 
 def seed_follow(
-    settings: Settings, *, source_attempt_id: int, user_id: int, bt_task_id: int
+    settings: Settings,
+    *,
+    source_attempt_id: int,
+    user_id: int,
+    bt_task_id: int,
+    state: FollowState = FollowState.FOLLOWED,
 ) -> None:
     async def write() -> None:
         database = SQLiteDatabase(settings.database_path)
@@ -124,7 +129,7 @@ def seed_follow(
                 await DownloadRepository(uow.connection).create_follow(
                     source_attempt_id=source_attempt_id,
                     user_id=user_id,
-                    state=FollowState.FOLLOWED,
+                    state=state,
                     info_hash="ab" * 20,
                     source_uri="https://example.com/source",
                     file_count=1,
@@ -220,9 +225,41 @@ def test_follow_field_rest_contains_both_directions(
         "source_task_id": None,
         "source_uri": "https://example.com/source",
     }
-    assert items[bt_task]["follow"]["state"] == "following"
+    assert items[bt_task]["follow"]["state"] == "followed"
     assert items[bt_task]["follow"]["source_task_id"] == source_task
     assert items[plain_task]["follow"] is None
+
+
+def test_follow_field_rest_reports_pending_selection_for_bt_task(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = authenticated_admin(client)
+    user_id = int(admin["id"])
+    source_attempt, source_task = seed_task(settings, user_id=user_id, name="pending-origin")
+    _bt_attempt, bt_task = seed_task(
+        settings,
+        user_id=user_id,
+        name="bt-pending",
+        subscription_status=SubscriptionStatus.PAUSED,
+        attempt_status=AttemptStatus.PAUSED,
+    )
+    seed_follow(
+        settings,
+        source_attempt_id=source_attempt,
+        user_id=user_id,
+        bt_task_id=bt_task,
+        state=FollowState.PENDING_SELECTION,
+    )
+
+    items = {
+        item["id"]: item
+        for item in client.get("/api/v2/tasks", params={"page_size": 100}).json()["items"]
+    }
+
+    assert items[bt_task]["follow"]["state"] == "pending_selection"
+    assert items[bt_task]["follow"]["source_task_id"] == source_task
+    assert items[source_task]["follow"]["state"] == "pending_selection"
+    assert items[source_task]["follow"]["bt_task_id"] == bt_task
 
 
 def test_follow_field_history_contains_links(client: TestClient, settings: Settings) -> None:
