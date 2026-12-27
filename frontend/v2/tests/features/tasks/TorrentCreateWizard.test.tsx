@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createTorrent, fetchDownloadPreferences } from "@/features/tasks/api";
 import { TorrentCreateWizard } from "@/features/tasks/components/TorrentCreateWizard";
 import type { TorrentPreviewResponse, TaskResponse } from "@/shared/api/types";
@@ -73,48 +73,35 @@ function renderWizard() {
 }
 
 describe("TorrentCreateWizard", () => {
-  it("HTTP 跟随偏好不影响向导的默认全选", () => {
+  it("不读取下载偏好，向导内没有文件复选框", () => {
     (fetchDownloadPreferences as jest.Mock).mockResolvedValue({
       auto_follow_bt: true,
       select_files_before_follow: true,
       keep_follow_source_torrent: false,
     });
     renderWizard();
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
     expect(fetchDownloadPreferences).not.toHaveBeenCalled();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "全选" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "清空" })).not.toBeInTheDocument();
   });
 
-  it("按插入顺序构建文件树并默认全选", () => {
+  it("单阶段只读预览：头部显示种子名，文件树按插入顺序显示文件名与大小，没有阶段标签与「下一阶段」", () => {
     renderWizard();
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
+    const header = screen.getByRole("heading", { name: "添加 BT 下载任务" }).parentElement as HTMLElement;
+    expect(within(header).getByText("demo")).toBeInTheDocument();
+    expect(screen.getByText("2 个文件")).toBeInTheDocument();
     expect(screen.getByText("子目录")).toBeInTheDocument();
     expect(screen.getByText("a.bin")).toBeInTheDocument();
     expect(screen.getByText("b.txt")).toBeInTheDocument();
-  });
-
-  it("切换目录复选框联动子文件", () => {
-    renderWizard();
-    fireEvent.click(screen.getByRole("checkbox", { name: "子目录" }));
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("0 / 2");
-    fireEvent.click(screen.getByRole("checkbox", { name: "子目录" }));
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
-  });
-
-  it("单个文件复选框可独立切换选中", () => {
-    renderWizard();
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
-    fireEvent.click(screen.getByRole("checkbox", { name: "a.bin" }));
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("1 / 2");
-    fireEvent.click(screen.getByRole("checkbox", { name: "a.bin" }));
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
-  });
-
-  it("「清空」取消全部选择、「全选」恢复全部", () => {
-    renderWizard();
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("0 / 2");
-    fireEvent.click(screen.getByRole("button", { name: "全选" }));
-    expect(screen.getByText("已选文件").parentElement?.textContent).toContain("2 / 2");
+    expect(screen.getByText("2.0 KB")).toBeInTheDocument();
+    expect(screen.getByText("1.0 KB")).toBeInTheDocument();
+    expect(screen.queryByText("上传解析")).not.toBeInTheDocument();
+    expect(screen.queryByText("选择文件")).not.toBeInTheDocument();
+    expect(screen.queryByText("确认下载")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "下一阶段" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("搜索文件")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认" })).toBeEnabled();
   });
 
   it("提交失败时向导内显示错误横幅且不关闭", async () => {
@@ -129,15 +116,14 @@ describe("TorrentCreateWizard", () => {
         onError={onError}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "下一阶段" }));
-    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
     const banner = await screen.findByRole("alert");
     expect(banner).toHaveTextContent("任务已存在");
     expect(onError).toHaveBeenCalledWith("任务已存在");
     await waitFor(() => expect(screen.getByRole("button", { name: "确认" })).not.toBeDisabled());
   });
 
-  it("提交成功回调 onCreated", async () => {
+  it("提交成功回调 onCreated，创建请求不携带文件选择", async () => {
     createTorrentMock.mockResolvedValue(TASK);
     const onCreated = jest.fn();
     const onCancel = jest.fn();
@@ -150,9 +136,10 @@ describe("TorrentCreateWizard", () => {
         onError={jest.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "下一阶段" }));
-    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(TASK));
+    expect(createTorrentMock).toHaveBeenCalledTimes(1);
+    expect(createTorrentMock).toHaveBeenCalledWith("base64==");
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -215,12 +202,5 @@ describe("TorrentCreateWizard", () => {
     );
     expect(screen.queryByRole("dialog", { name: "取消添加任务" })).toBeNull();
     await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
-  });
-
-  it("文件搜索过滤", () => {
-    renderWizard();
-    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "a.bin" } });
-    expect(screen.getByText("a.bin")).toBeInTheDocument();
-    expect(screen.queryByText("b.txt")).not.toBeInTheDocument();
   });
 });

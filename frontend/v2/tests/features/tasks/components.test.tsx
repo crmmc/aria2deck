@@ -6,6 +6,7 @@ import { TaskList } from "@/features/tasks/components/TaskList";
 import { StatsWidget } from "@/features/tasks/components/StatsWidget";
 import { BatchAddTasksDialog } from "@/features/tasks/components/BatchAddTasksDialog";
 import { TorrentFileTree } from "@/features/tasks/components/TorrentFileTree";
+import { createTorrent } from "@/features/tasks/api";
 import { buildTorrentTree, fillDirectorySizes } from "@/features/tasks/model";
 import type { TaskResponse, TaskStatsResponse } from "@/shared/api/types";
 
@@ -716,6 +717,14 @@ describe("buildTorrentTree", () => {
 });
 
 describe("api client boundary", () => {
+  it("createTorrent 不传文件选择时请求体省略 selected_file_indexes，由后端按偏好决定", async () => {
+    mockFetch.mockResolvedValueOnce(json(200, { accepted: true, task: task() }));
+    await createTorrent("dGVzdA==");
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body as string)).toEqual({
+      torrent: "dGVzdA==",
+      allow_rename: true,
+    });
+  });
 });
 
 describe("TorrentFileTree 只读与部分选中", () => {
