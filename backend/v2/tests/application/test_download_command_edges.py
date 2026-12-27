@@ -82,6 +82,9 @@ class SelectionBackend(FakeSubmissionBackend):
         if self.unpause_error_after_call is not None:
             raise self.unpause_error_after_call
 
+    async def remove_result(self, *, gid: str) -> None:
+        self.snapshots.pop(gid, None)
+
 
 class FixedMachineSpace:
     def __init__(self, free_bytes: int) -> None:
@@ -2108,6 +2111,56 @@ async def test_follow_cancel_or_retry_failed_bt_retry_updates_link(
         assert attempt.error_code == "admission_paused"
 
 
+@pytest.mark.parametrize("snapshot_status", ["error", "removed"])
+async def test_follow_task_failed_error_or_removed_snapshot_closes_pending_follow(
+    tmp_path: Path, snapshot_status: str
+) -> None:
+    """待选择 BT 任务被 aria2 报错或移除：follow 当轮收口为 failed，bt_task_id 保留供重试沿用。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        lifecycle = service.attempt_broadcast
+        pending, _follow, attempt, _payload = await pending_selection(service, user_id, backend)
+
+        await lifecycle.reconcile(
+            DownloadObservation(
+                gid=attempt.gid,
+                observed_at_ms=2,
+                status=snapshot_status,
+                download_speed=0,
+                upload_speed=0,
+                peer_count=0,
+                connection_count=0,
+                total_length=8,
+            )
+        )
+
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(pending.task_id)
+            failed_attempt = await repository.get_attempt(attempt.id)
+        assert record.state is FollowState.FAILED
+        assert record.bt_task_id == pending.task_id
+        assert failed_attempt.status is AttemptStatus.FAILED
+        assert failed_attempt.error_code == f"aria2_{snapshot_status}"
+
+
+async def test_follow_task_failed_missing_gid_closes_pending_follow(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        lifecycle = service.attempt_broadcast
+        pending, _follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        del backend.snapshots[attempt.gid]
+
+        await lifecycle._confirm_missing(attempt)
+
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(pending.task_id)
+            failed_attempt = await repository.get_attempt(attempt.id)
+        assert record.state is FollowState.FAILED
+        assert record.bt_task_id == pending.task_id
+        assert failed_attempt.status is AttemptStatus.FAILED
+        assert failed_attempt.error_code == "aria2_gid_missing"
+
+
 async def test_confirm_selection_rejects_empty(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
         pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
@@ -2197,6 +2250,7 @@ async def test_confirm_selection_live_match_attaches_and_stops_pending(
         assert result.outcome is RegistrationOutcome.JOINED_LIVE
         assert result.attempt_id == target.attempt_id
         assert result.task_id != pending.task_id
+        assert result.stop_confirmed is True
         assert backend.stop_calls == [attempt.gid]
         async with service.uow_factory() as uow:
             repository = DownloadRepository(uow.connection)
@@ -2205,6 +2259,63 @@ async def test_confirm_selection_live_match_attaches_and_stops_pending(
         assert record.state is FollowState.FOLLOWED
         assert record.requires_selection is False
         assert old.subscription_status.value == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "stop_error",
+    [
+        DomainError(ErrorCode.SUBMISSION_UNCERTAIN, "连接失败"),
+        DomainError(ErrorCode.INVALID_STATE, "引擎拒绝停止"),
+    ],
+    ids=["submission_uncertain", "invalid_state"],
+)
+async def test_confirm_selection_live_match_stop_failure_keeps_committed_result(
+    tmp_path: Path, stop_error: DomainError
+) -> None:
+    """加入分支的事务已提交后引擎停止失败：不得返回与库里相反的错误，
+    attempt 留 uncertain 交给 recover_pending 下一轮重发 stop 收敛。"""
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+    async with recovery_runtime(tmp_path) as (commands, recovery, user_id):
+        backend = SelectionBackend()
+        commands.backend = backend
+        recovery.backend = backend
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        async with commands.uow_factory() as uow:
+            other_id = await AccountRepository(uow.connection).create_user(
+                username="other", password_hash="cd" * 32, is_admin=False,
+                is_initial_password=False, quota_bytes=None, now_ms=1,
+            )
+        await commands.create_torrent(
+            user_id=other_id, payload_base64=payload, selected_file_indexes=[1]
+        )
+        pending, follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        follow.backend = backend
+        backend.stop_error = stop_error
+
+        result = await follow.confirm_selection(
+            user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+        )
+
+        assert result.accepted is True
+        assert result.stop_confirmed is False
+        assert backend.stop_calls == [attempt.gid]
+        async with commands.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(result.task_id)
+            old_task = await repository.get_task(user_id=user_id, task_id=pending.task_id)
+            old_attempt = await repository.get_attempt(attempt.id)
+        assert record.state is FollowState.FOLLOWED
+        assert old_task.subscription_status.value == "cancelled"
+        assert old_attempt.submission_state == "uncertain"
+
+        backend.stop_error = None
+        await recovery.recover_pending()
+
+        assert backend.stop_calls == [attempt.gid, attempt.gid]
+        async with commands.uow_factory() as uow:
+            old_attempt = await DownloadRepository(uow.connection).get_attempt(attempt.id)
+        assert old_attempt.submission_state == "submitted"
 
 
 async def test_confirm_selection_completed_first_ownership_charges_content(
