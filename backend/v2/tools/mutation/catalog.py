@@ -705,6 +705,77 @@ MUTANTS: tuple[Mutant, ...] = (
             "test_unavailable_target_admin_is_not_protected_as_last_admin 断言领域函数不抛，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="磁力元数据到手后不清暂停码",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old="                await self._resume(attempt, snapshot, admit=False, clear_pause=True)",
+        new="                await self._resume(attempt, snapshot, admit=False, clear_pause=False)",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "新磁力 unpause 后若不清 METADATA_ADMISSION_PAUSED，complete 时落进老磁力的跳过分支不入库，"
+            "test_magnet_metadata_complete_clears_pause_and_ingests 断言 completed_content_id is not None，"
+            "test_magnet_metadata_immediate_complete_also_clears_pause 断言快照直接 complete 时也入库，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="上传种子受auto_follow_bt偏好约束",
+        path="src/aria2deck/application/downloads/follow.py",
+        old="            force_auto_follow=True,",
+        new="            force_auto_follow=False,",
+        tests=("tests/api/test_downloads.py",),
+        rationale=(
+            "用户关掉「自动跟随 BT」后主动上传种子会得到「未创建种子任务，请检查下载偏好后重试」，"
+            "test_torrent_upload_ignores_auto_follow_preference[True-paused-pending_selection] 断言 accepted=True 且"
+            "follow.state == pending_selection，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="上传种子用IS NULL命中旧follow",
+        path="src/aria2deck/application/downloads/follow.py",
+        old="            if source_attempt_id is not None:\n                follow = await repository.get_follow(",
+        new="            if True:\n                follow = await repository.get_follow(",
+        tests=("tests/api/test_downloads.py",),
+        rationale=(
+            "get_follow(source_attempt_id=None, user_id) 用 IS NULL 命中同一用户任意一次上传的 follow，"
+            "第二次上传不同种子会复用第一次的 BT 任务，test_torrent_upload_twice_creates_two_follows 断言"
+            "两次 task_id 不同且 torrent_follows 有两行，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="上传种子跳过create_torrent限流",
+        path="src/aria2deck/application/downloads/commands.py",
+        old="        if check_rate_limit:\n            self.rate_limiter.check_create_torrent(user_id=user_id)\n        follow = self.follow",
+        new="        follow = self.follow",
+        tests=("tests/api/test_downloads.py",),
+        rationale=(
+            "用户主动上传是用户发起的创建，偏好开时走 plan_uploaded 到 create_torrent(check_rate_limit=False)，"
+            "不在入口限流就完全免限流，test_torrent_upload_is_rate_limited_regardless_of_preference[True] 断言"
+            "第二次上传 429，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="plan只接受http来源",
+        path="src/aria2deck/application/downloads/follow.py",
+        old="        if source.kind not in (\"http\", \"magnet\"):",
+        new="        if source.kind != \"http\":",
+        tests=("tests/application/test_download_command_edges.py", "tests/application/test_download_lifecycle.py"),
+        rationale=(
+            "磁力元数据入库后 plan() 直接返回空计划，test_magnet_plan_creates_bt_task 断言磁力源任务产出 BT 任务，"
+            "test_magnet_metadata_complete_clears_pause_and_ingests 断言入库后对磁力调 plan()，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="resume的paused出口也清码",
+        path="src/aria2deck/application/downloads/lifecycle.py",
+        old="            await self._apply(attempt, confirmed, AttemptStatus.PAUSED)",
+        new="            await self._apply(attempt, confirmed, AttemptStatus.PAUSED, clear_pause=True)",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "unpause 尚未生效时清掉暂停码，下一轮 _reconcile 命中 target is PAUSED and error_code is None "
+            "把任务永久标成用户暂停，test_unpause_is_only_confirmed_by_a_fresh_followup_snapshot[paused] "
+            "断言保留 ADMISSION_PAUSED 供下一轮重试，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。
