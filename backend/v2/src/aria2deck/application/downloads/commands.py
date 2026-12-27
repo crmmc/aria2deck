@@ -11,7 +11,6 @@ from typing import Protocol, cast
 from ...domain.downloads import (
     ADMISSION_PAUSED,
     LIVE_ATTEMPT_STATUSES,
-    METADATA_ADMISSION_PAUSED,
     SELECTION_PAUSED,
     DownloadPreferences,
     FollowState,
@@ -585,14 +584,12 @@ class DownloadCommandService:
                 now_ms=now_ms,
                 total_length=prepared.total_bytes,
                 physical_reserved_bytes=reserved,
+                # 磁力以 bt-metadata-only 只下元数据，体量小不需要准入暂停；METADATA_ADMISSION_PAUSED
+                # 是升级前老磁力的 Legacy 标记（complete 时走跳过分支），新磁力不能带它入库。
                 error_code=(
                     SELECTION_PAUSED
                     if pause_for_selection
-                    else (
-                        METADATA_ADMISSION_PAUSED
-                        if prepared.kind == "magnet"
-                        else ADMISSION_PAUSED
-                    )
+                    else (None if prepared.kind == "magnet" else ADMISSION_PAUSED)
                 ),
             )
             gid = self.planned_gid(attempt_id)

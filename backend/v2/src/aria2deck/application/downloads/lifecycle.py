@@ -434,7 +434,7 @@ class DownloadLifecycleService:
             await self._fail(attempt, error_code, cleanup=True)
             return
         if snapshot.status == "complete":
-            # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力生效，新磁力在 _resume 已清码，待后续任务清理。
+            # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力生效，新磁力不带暂停码直接入库，待后续任务清理。
             if source.kind == "magnet" and attempt.error_code == METADATA_ADMISSION_PAUSED:
                 self.observations.put(snapshot)
                 return
@@ -447,9 +447,12 @@ class DownloadLifecycleService:
         }.get(snapshot.status)
         if target is None:
             raise DomainError(ErrorCode.INVALID_STATE, "aria2 快照状态无效")
+        # Legacy: 只对升级前用 aria2 自带跟随提交的老磁力生效：元数据到手后被 pause-metadata 暂停，
+        # 应用 unpause 后由 aria2 生成正片经 _handoff 接管。新磁力 bt-metadata-only 只有 active → complete，
+        # 不进这里；待后续任务清理。
         if source.kind == "magnet" and attempt.error_code == METADATA_ADMISSION_PAUSED:
             if target is AttemptStatus.PAUSED:
-                await self._resume(attempt, snapshot, admit=False, clear_pause=True)
+                await self._resume(attempt, snapshot, admit=False)
             else:
                 await self._apply(attempt, snapshot, target)
             return
@@ -539,12 +542,7 @@ class DownloadLifecycleService:
             )
 
     async def _resume(
-        self,
-        attempt: AttemptRecord,
-        snapshot: DownloadObservation,
-        *,
-        admit: bool,
-        clear_pause: bool = False,
+        self, attempt: AttemptRecord, snapshot: DownloadObservation, *, admit: bool
     ) -> None:
         if admit:
             failure = await self._admit(attempt, snapshot)
@@ -564,34 +562,20 @@ class DownloadLifecycleService:
             self.observations.discard(snapshot.gid)
             return
         self.connectivity.record_success()
-        clear_pause = clear_pause or admit
         if confirmed.status in {"active", "waiting"}:
             target = (
                 AttemptStatus.ACTIVE
                 if confirmed.status == "active"
                 else AttemptStatus.WAITING
             )
-            await self._apply(attempt, confirmed, target, clear_pause=clear_pause)
+            await self._apply(attempt, confirmed, target, clear_pause=admit)
         elif confirmed.status == "paused":
-            # unpause 尚未生效：保留暂停码让下一轮重新 _resume，清码会被当成用户暂停而永不自动恢复。
             await self._apply(attempt, confirmed, AttemptStatus.PAUSED)
         else:
-            # aria2 可能已把元数据写成文件并 complete：先只清码不改状态再交给 _reconcile，
-            # 否则会落进老磁力的跳过分支。
-            async with self.uow_factory() as uow:
-                await self.repository_factory(uow).apply_observation(
-                    attempt.id,
-                    expected_gid=confirmed.gid,
-                    status=attempt.status,
-                    completed_length=confirmed.completed_length,
-                    total_length=confirmed.total_length,
-                    now_ms=self.clock_ms(),
-                    clear_pause=True,
-                )
             await self._reconcile(confirmed, attempt.id)
 
     async def _handoff(self, attempt: AttemptRecord, snapshot: DownloadObservation) -> None:
-        # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力生效，新磁力以 follow-torrent=false 不再产生 followedBy，待后续任务清理。
+        # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力生效，新磁力以 bt-metadata-only 只下元数据、不产生 followedBy，待后续任务清理。
         targets = tuple(dict.fromkeys(snapshot.followed_by))
         if len(targets) != 1 or targets[0] == snapshot.gid:
             for target in targets:

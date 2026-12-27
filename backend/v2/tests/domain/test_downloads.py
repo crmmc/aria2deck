@@ -16,6 +16,7 @@ from aria2deck.domain.downloads import (
     SubscriptionStatus,
     TaskCursor,
     bt_lookup_keys,
+    bt_v1_metadata_key,
     bt_v1_resource_key,
     decide_follow,
     decide_registration,
@@ -301,8 +302,8 @@ def test_base32_magnet_is_normalized_to_the_same_info_hash() -> None:
     assert base32_magnet.resource_key == hex_magnet.resource_key
 
 
-def test_magnet_and_default_torrent_share_the_all_key() -> None:
-    """hex / Base32 / 带 dn 与 tr 的磁力与默认全部文件种子是同一个 BT v1 资源。"""
+def test_magnet_uses_metadata_key_and_torrent_uses_all_key() -> None:
+    """hex / Base32 / 带 dn 与 tr 的磁力归一到同一个 metadata 键；BT 内容任务仍是 all 键，两者是两个资源。"""
     info_hash = "ab" * 20
     base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
     keys = {
@@ -312,10 +313,14 @@ def test_magnet_and_default_torrent_share_the_all_key() -> None:
             f"magnet:?xt=urn:btih:{info_hash}&dn=Movie.mkv&tr=udp://tracker.example:6969/announce"
         ),
     }
-    assert {resource.resource_key for resource in keys} == {f"bt:v1:{info_hash}:all"}
+    assert {resource.resource_key for resource in keys} == {f"bt:v1:{info_hash}:metadata"}
     assert {resource.kind for resource in keys} == {"magnet"}
+    assert bt_v1_metadata_key(info_hash) == f"bt:v1:{info_hash}:metadata"
+    assert bt_v1_metadata_key(info_hash.upper()) == f"bt:v1:{info_hash}:metadata"
     assert bt_v1_resource_key(info_hash, None) == f"bt:v1:{info_hash}:all"
     assert bt_v1_resource_key(info_hash.upper(), None) == f"bt:v1:{info_hash}:all"
+    with pytest.raises(DomainError):
+        bt_v1_metadata_key("not-a-hash")
 
 
 @pytest.mark.parametrize(
@@ -343,7 +348,7 @@ def test_magnet_edge_inputs_have_explicit_outcomes(uri: str, accepted: bool) -> 
             normalize_resource(uri)
         assert caught.value.code is ErrorCode.INVALID_INPUT
         return
-    assert normalize_resource(uri).resource_key == f"bt:v1:{'ab' * 20}:all"
+    assert normalize_resource(uri).resource_key == f"bt:v1:{'ab' * 20}:metadata"
 
 
 def test_magnet_with_multiple_distinct_btih_is_rejected() -> None:
@@ -360,7 +365,7 @@ def test_bt_lookup_keys_put_new_key_before_legacy_key() -> None:
         f"magnet\0magnet:?xt=urn:btih:{info_hash}".encode()
     ).hexdigest()
     assert bt_lookup_keys("magnet", info_hash, None) == (
-        f"bt:v1:{info_hash}:all",
+        f"bt:v1:{info_hash}:metadata",
         legacy_magnet,
     )
     assert bt_lookup_keys("torrent", info_hash, None) == (

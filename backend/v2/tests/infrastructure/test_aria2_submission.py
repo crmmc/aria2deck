@@ -295,9 +295,11 @@ async def test_submission_multicall_uses_internal_uris_pause_and_selection(
     assert "X-Mjiz-Fetch-Capability" not in repr(calls)
     assert "internal/fetch" not in repr(calls)
     magnet = nested[1]["params"][1]
-    assert magnet["pause-metadata"] == "true"
+    assert magnet["bt-metadata-only"] == "true"
+    assert magnet["bt-save-metadata"] == "true"
     assert magnet["bt-tracker"] == "udp://tracker.example:80"
     assert "pause" not in magnet
+    assert "follow-torrent" not in magnet
     torrent = nested[2]["params"][2]
     assert torrent["pause"] == "true"
     assert torrent["select-file"] == "1,3"
@@ -1221,13 +1223,18 @@ def test_follow_off_does_not_add_http_only_options_to_torrent(tmp_path: Path):
     assert "follow-torrent" not in options
 
 
-def test_magnet_submission_disables_aria2_follow(tmp_path: Path):
-    """磁力元数据到手后由应用托管跟随：aria2 只写出种子文件并暂停，不另起 gid 自动跟随。"""
+def test_magnet_submission_downloads_metadata_only(tmp_path: Path):
+    """磁力只下元数据并由 aria2 落盘：addUri 带 bt-metadata-only 与 bt-save-metadata，
+
+    follow-torrent 只管 HTTP 下到的 .torrent，pause-metadata 暂停的是衍生下载，两者对磁力元数据都无效。
+    """
     spec = make_client(tmp_path)._call_spec(submission("magnet", "0000000000000001"), ())
     options = spec["params"][-1]
 
-    assert options["follow-torrent"] == "false"
-    assert options["pause-metadata"] == "true"
+    assert options["bt-metadata-only"] == "true"
+    assert options["bt-save-metadata"] == "true"
+    assert "follow-torrent" not in options
+    assert "pause-metadata" not in options
     assert "pause" not in options
     assert "follow-metalink" not in options
 

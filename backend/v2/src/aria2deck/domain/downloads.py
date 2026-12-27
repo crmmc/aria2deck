@@ -496,7 +496,7 @@ def _normalize_magnet(uri: str) -> NormalizedResource:
     return NormalizedResource(
         "magnet",
         canonical,
-        bt_v1_resource_key(normalized_hash, None),
+        bt_v1_metadata_key(normalized_hash),
         canonical,
         normalized_hash,
     )
@@ -520,7 +520,10 @@ def normalize_resource(uri: str) -> NormalizedResource:
 
 
 def bt_v1_resource_key(info_hash: str, selected_file_indexes: object) -> str:
-    """BT v1 资源身份：磁力与种子共用，默认全部文件为 all，精确子集按升序索引。"""
+    """BT v1 内容任务的资源身份（种子任务与磁力入库后建的 BT 任务）：默认全部文件为 all，精确子集按升序索引。
+
+    磁力元数据下载是另一个资源，见 `bt_v1_metadata_key`。
+    """
     if not re.fullmatch(r"[0-9a-fA-F]{40}", info_hash):
         raise DomainError(ErrorCode.INVALID_INPUT, "种子 info-hash 无效")
     normalized_hash = info_hash.lower()
@@ -542,13 +545,23 @@ def pending_selection_resource_key(info_hash: str, user_id: int) -> str:
     return f"{normalized}:pending:{user_id}"
 
 
+def bt_v1_metadata_key(info_hash: str) -> str:
+    """磁力元数据下载的资源身份：aria2 以 bt-metadata-only 只下元数据，与同 hash 的 BT 内容任务是两个下载。"""
+    normalized = bt_v1_resource_key(info_hash, None).removesuffix(":all")
+    return f"{normalized}:metadata"
+
+
 def bt_lookup_keys(kind: str, info_hash: str, selected_file_indexes: object) -> tuple[str, ...]:
     """BT v1 资源的查询键：新键在前，升级前的旧键（magnet:<sha256> / torrent:<hash>:...）在后。
 
     旧键行被历史 attempt 的复合外键锁定，不改写；去重查询同时命中两代键，升级前后连续。
+    磁力的新键是 metadata 后缀：升级前磁力用 all 键，不回查，重复提交建新任务，在途磁力由用户自行处理。
     """
     current = bt_v1_resource_key(info_hash, selected_file_indexes)
     if kind == "magnet":
+        # 磁力只下元数据，与同 hash 的 BT 内容任务是两个资源：同 hash 的 BT 任务在跑也不挡磁力提交，
+        # 元数据到手后由 plan() 决定加入哪个 BT 任务。
+        current = bt_v1_metadata_key(info_hash)
         legacy = _resource_key("magnet", f"magnet:?xt=urn:btih:{info_hash.lower()}")
     elif kind == "torrent":
         legacy = f"torrent:{current.removeprefix('bt:v1:')}"
@@ -586,12 +599,14 @@ def require_orphan_cleanup_safe(*, candidates_complete: bool) -> None:
 
 
 def submission_pause_options(kind: str) -> dict[str, str]:
-    """Return the only admission-pause policy allowed for each source kind."""
+    """提交时的准入策略：HTTP 与种子先暂停交给应用准入；磁力只下元数据并由 aria2 落盘。"""
     if kind == "http":
         return {"pause": "true", "pause-metadata": "true"}
     if kind == "magnet":
-        # follow-torrent=false：元数据到手后 aria2 只写出种子文件并暂停，由应用托管跟随（plan()）。
-        return {"pause-metadata": "true", "follow-torrent": "false"}
+        # bt-metadata-only：aria2 拿到元数据即完成，不生成正片；bt-save-metadata：元数据以
+        # <infohash>.torrent 落到 dir，应用 complete 后 _ingest 读到种子文件再由 plan() 建 BT 任务。
+        # follow-torrent 只管 HTTP 下到的 .torrent，pause-metadata 暂停的是衍生下载，对磁力元数据都无效。
+        return {"bt-metadata-only": "true", "bt-save-metadata": "true"}
     if kind == "torrent":
         return {"pause": "true"}
     raise DomainError(ErrorCode.INVALID_INPUT, "下载类型无效")

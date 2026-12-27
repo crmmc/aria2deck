@@ -706,18 +706,6 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
-        name="磁力元数据到手后不清暂停码",
-        path="src/aria2deck/application/downloads/lifecycle.py",
-        old="                await self._resume(attempt, snapshot, admit=False, clear_pause=True)",
-        new="                await self._resume(attempt, snapshot, admit=False, clear_pause=False)",
-        tests=("tests/application/test_download_lifecycle.py",),
-        rationale=(
-            "新磁力 unpause 后若不清 METADATA_ADMISSION_PAUSED，complete 时落进老磁力的跳过分支不入库，"
-            "test_magnet_metadata_complete_clears_pause_and_ingests 断言 completed_content_id is not None，"
-            "test_magnet_metadata_immediate_complete_also_clears_pause 断言快照直接 complete 时也入库，因此必须变红。"
-        ),
-    ),
-    Mutant(
         name="上传种子受auto_follow_bt偏好约束",
         path="src/aria2deck/application/downloads/follow.py",
         old="            force_auto_follow=True,",
@@ -761,19 +749,46 @@ MUTANTS: tuple[Mutant, ...] = (
         tests=("tests/application/test_download_command_edges.py", "tests/application/test_download_lifecycle.py"),
         rationale=(
             "磁力元数据入库后 plan() 直接返回空计划，test_magnet_plan_creates_bt_task 断言磁力源任务产出 BT 任务，"
-            "test_magnet_metadata_complete_clears_pause_and_ingests 断言入库后对磁力调 plan()，因此必须变红。"
+            "test_magnet_metadata_complete_without_pause_code_ingests 断言入库后对磁力调 plan()，因此必须变红。"
         ),
     ),
     Mutant(
-        name="resume的paused出口也清码",
-        path="src/aria2deck/application/downloads/lifecycle.py",
-        old="            await self._apply(attempt, confirmed, AttemptStatus.PAUSED)",
-        new="            await self._apply(attempt, confirmed, AttemptStatus.PAUSED, clear_pause=True)",
-        tests=("tests/application/test_download_lifecycle.py",),
+        name="磁力元数据键退回all后缀",
+        path="src/aria2deck/domain/downloads.py",
+        old="    return f\"{normalized}:metadata\"",
+        new="    return f\"{normalized}:all\"",
+        tests=("tests/application/test_download_command_edges.py", "tests/domain/test_downloads.py"),
         rationale=(
-            "unpause 尚未生效时清掉暂停码，下一轮 _reconcile 命中 target is PAUSED and error_code is None "
-            "把任务永久标成用户暂停，test_unpause_is_only_confirmed_by_a_fresh_followup_snapshot[paused] "
-            "断言保留 ADMISSION_PAUSED 供下一轮重试，因此必须变红。"
+            "磁力元数据下载与 BT 内容任务共用 all 键时，元数据 complete 后 plan() 建的 BT 任务在 _register 里"
+            "命中用户自己的磁力订阅被判 DUPLICATE，bt_task_id 指向磁力自己；"
+            "test_magnet_plan_with_selection_off_creates_separate_bt_task 断言 BT 任务键为 all 且 source.id 不同，"
+            "test_magnet_uses_metadata_key_and_torrent_uses_all_key 断言磁力键为 metadata，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="磁力提交不下元数据only",
+        path="src/aria2deck/domain/downloads.py",
+        old="        return {\"bt-metadata-only\": \"true\", \"bt-save-metadata\": \"true\"}",
+        new="        return {\"bt-save-metadata\": \"true\"}",
+        tests=("tests/infrastructure/test_aria2_submission.py",),
+        rationale=(
+            "去掉 bt-metadata-only 后 aria2 拿到元数据会生成正片（followedBy），应用走 _handoff Legacy 路径"
+            "而不对磁力调 plan()；test_magnet_submission_downloads_metadata_only 断言 addUri 参数含"
+            "bt-metadata-only=true，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="磁力提交仍写METADATA_ADMISSION_PAUSED",
+        path="src/aria2deck/application/downloads/commands.py",
+        old="                    else (None if prepared.kind == \"magnet\" else ADMISSION_PAUSED)",
+        new="                    else (METADATA_ADMISSION_PAUSED if prepared.kind == \"magnet\" else ADMISSION_PAUSED)",
+        tests=("tests/application/test_download_command_edges.py",),
+        rationale=(
+            "新磁力以 bt-metadata-only 只有 active → complete，不经 _resume 清码；若提交时仍写"
+            "METADATA_ADMISSION_PAUSED，complete 会命中老磁力的 Legacy 跳过分支永远不入库。"
+            "lifecycle 夹具直接 create_attempt(error_code=...) 不经过 _register，杀不死这条；"
+            "test_magnet_plan_with_selection_off_creates_separate_bt_task 经真实 create_uris 注册并断言"
+            "attempt.error_code is None，因此必须变红。"
         ),
     ),
 )
