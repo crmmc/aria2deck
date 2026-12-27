@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ...domain.downloads import (
+    TERMINAL_SUBSCRIPTION_STATUSES,
     AttemptStatus,
     DownloadPreferences,
     FollowAction,
@@ -68,6 +69,10 @@ class FollowCommands(Protocol):
 
 
 class FollowRepository(Protocol):
+    async def list_subscription_owners(
+        self, attempt_id: int
+    ) -> list[tuple[int, int]]: ...
+
     async def list_live_subscription_owners(
         self, attempt_id: int
     ) -> list[tuple[int, int]]: ...
@@ -169,6 +174,8 @@ class FollowRepository(Protocol):
     async def finish_terminal_cleanup(
         self, attempt_id: int, *, expected_gid: str, now_ms: int
     ) -> None: ...
+
+    async def mark_stop_uncertain(self, attempt_id: int) -> None: ...
 
 
 class FollowBackend(Protocol):
@@ -344,7 +351,9 @@ class TorrentFollowService:
                     check_rate_limit=False,
                     pause_for_selection=follow.requires_selection,
                     inherited_display_name=metadata.name,
-                    exclude_task_id=source_task_id,
+                    # 保留源种子时源任务完成会建同名 user_file，源订阅名必须留在占用集，
+                    # BT 任务才能拿到带序号的名字；不交付源文件时源订阅名可以交接给 BT 任务。
+                    exclude_task_id=None if follow.source_delivered else source_task_id,
                 )
             except DomainError as error:
                 result = DownloadWriteResult(
@@ -453,20 +462,35 @@ class TorrentFollowService:
                     state=FollowState.FOLLOWED,
                     now_ms=self.clock_ms(),
                 )
+            # 事务已提交：引擎停止失败不改变结果，attempt 留 uncertain 交给 recover_pending
+            # 重发 stop 收敛，响应与 cancel 端点同一语义（accepted 表示已提交）。
+            stop_confirmed = True
             if cancellation.stop_attempt:
-                await self.backend.stop(gid=attempt.gid)
-                await self.content_store.cleanup_attempt(attempt.id)
-                async with self.uow_factory() as uow:
-                    await self.repository_factory(uow).finish_terminal_cleanup(
+                try:
+                    await self.backend.stop(gid=attempt.gid)
+                except DomainError:
+                    stop_confirmed = False
+                    logger.warning(
+                        "文件选择已应用但引擎未确认停止 attempt_id=%s gid=%s",
                         attempt.id,
-                        expected_gid=attempt.gid,
-                        now_ms=self.clock_ms(),
+                        attempt.gid,
                     )
+                    async with self.uow_factory() as uow:
+                        await self.repository_factory(uow).mark_stop_uncertain(attempt.id)
+                if stop_confirmed:
+                    await self.content_store.cleanup_attempt(attempt.id)
+                    async with self.uow_factory() as uow:
+                        await self.repository_factory(uow).finish_terminal_cleanup(
+                            attempt.id,
+                            expected_gid=attempt.gid,
+                            now_ms=self.clock_ms(),
+                        )
             return DownloadWriteResult(
                 accepted=True,
                 task_id=result.task_id,
                 attempt_id=result.attempt_id,
                 outcome=result.outcome,
+                stop_confirmed=stop_confirmed,
             )
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
@@ -636,6 +660,31 @@ class TorrentFollowService:
                 or follow.bt_task_id in expired_tasks
             ):
                 continue
+            # 到期时 BT 任务已终态或订阅行已不在该用户名下：直接标 expired，不再取消。
+            # 终态订阅取消会抛 INVALID_STATE，旧实现每轮白开一次写事务再回滚。
+            try:
+                async with self.uow_factory() as uow:
+                    record = await self.repository_factory(uow).get_task(
+                        user_id=follow.user_id, task_id=follow.bt_task_id
+                    )
+                closed = (
+                    effective_task_status(record.subscription_status, record.attempt_status)
+                    in TERMINAL_SUBSCRIPTION_STATUSES
+                )
+            except DomainError as error:
+                if error.code is not ErrorCode.NOT_FOUND:
+                    raise
+                closed = True
+            if closed:
+                async with self.uow_factory() as uow:
+                    await self.repository_factory(uow).retarget_follow_task(
+                        follow.bt_task_id,
+                        follow.bt_task_id,
+                        state=FollowState.EXPIRED,
+                        now_ms=now_ms,
+                    )
+                expired_tasks.add(follow.bt_task_id)
+                continue
             results = await self.commands.cancel(
                 user_id=follow.user_id, task_ids=[follow.bt_task_id]
             )
@@ -649,6 +698,29 @@ class TorrentFollowService:
                     now_ms=now_ms,
                 )
             expired_tasks.add(follow.bt_task_id)
+
+    async def on_task_failed(self, *, attempt_id: int) -> None:
+        # lifecycle 写终态时经此收口 follow（_fail 与 _stop_failed 都挂在这里）：只收
+        # pending_selection，followed 由取消收口，applying_selection 由 _recover_follow 收口。
+        # bt_task_id 保留供重试沿用。
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            source = await repository.get_source_for_attempt(attempt_id)
+            if source.kind != "torrent":
+                return
+            for task_id, user_id in await repository.list_subscription_owners(attempt_id):
+                for follow in await repository.list_follows_for_task(task_id):
+                    if (
+                        follow.state is FollowState.PENDING_SELECTION
+                        and follow.user_id == user_id
+                    ):
+                        await repository.save_follow(
+                            replace(
+                                follow,
+                                state=FollowState.FAILED,
+                                updated_at_ms=self.clock_ms(),
+                            )
+                        )
 
     async def on_task_cancelled(self, *, user_id: int, task_id: int) -> None:
         async with self.uow_factory() as uow:

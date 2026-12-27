@@ -606,6 +606,42 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
         line=614,
     ),
+    Mutant(
+        name="任务失败收口不区分follow状态",
+        path="src/aria2deck/application/downloads/follow.py",
+        old=(
+            "                        follow.state is FollowState.PENDING_SELECTION\n"
+            "                        and follow.user_id == user_id\n"
+        ),
+        new="                        follow.user_id == user_id\n",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "任务失败只收口 pending_selection：followed 由取消收口，applying_selection 由 "
+            "_recover_follow 带 follow_apply_failed 收口。去掉状态守卫后 _fail 会把 followed 也置 "
+            "failed，任务页徽号与两处收口的语义都被覆盖；"
+            "test_follow_task_failed_leaves_other_open_states_untouched 的 FOLLOWED 与 "
+            "APPLYING_SELECTION 两个参数断言 state 不变，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="expire_pending终态判定恒假",
+        path="src/aria2deck/application/downloads/follow.py",
+        old=(
+            "                closed = (\n"
+            "                    effective_task_status(record.subscription_status, record.attempt_status)\n"
+            "                    in TERMINAL_SUBSCRIPTION_STATUSES\n"
+            "                )"
+        ),
+        new="                closed = False",
+        tests=("tests/application/test_recovery_edges.py",),
+        rationale=(
+            "到期 follow 的 BT 任务已终态时必须直接标 expired：判定恒假等于回到修复前，"
+            "对终态订阅调 cancel 抛 INVALID_STATE 被吞成 accepted=False，follow 永远停在 "
+            "pending_selection，每轮白开一次写事务再回滚；"
+            "test_follow_expire_pending_marks_terminal_attempt_expired 的 failed/cancelled/completed "
+            "三个参数断言 state is EXPIRED 且 stop_calls 为空，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。
