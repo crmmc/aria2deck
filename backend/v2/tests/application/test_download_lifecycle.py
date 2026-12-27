@@ -55,6 +55,8 @@ from aria2deck.domain.downloads import (
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
+from aria2deck.domain.torrents import parse_torrent
+from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.observations import InMemoryDownloadObservations
@@ -1473,6 +1475,86 @@ async def test_metadata_without_followed_by_does_not_ingest(tmp_path: Path) -> N
         attempt, _task, _quota = await read(state)
         assert attempt.status is AttemptStatus.QUEUED
         assert attempt.completed_content_id is None
+
+
+async def test_magnet_metadata_complete_without_pause_code_ingests(tmp_path: Path) -> None:
+    """新磁力以 bt-metadata-only 只下元数据：提交不带暂停码；aria2 的 complete 快照把元数据报成
+
+    "[METADATA]<infoHash>"（length 是 bencoded info 字节数），_parse_snapshot 要映射到另存的
+    {dir}/<infoHash>.torrent 并取实际大小，_ingest 才能按清单收到文件并对磁力调 plan()。
+    """
+    async with runtime(tmp_path, kind="magnet", total=None, pause_code=None) as state:
+        follow = enable_follow(state)
+        payload = make_torrent([("file.bin", 3)], name="bundle")
+        content = base64.b64decode(payload)
+        info_hash = parse_torrent(payload).info_hash
+        directory = state.root / str(state.attempt_id)
+        directory.mkdir()
+        (directory / f"{info_hash}.torrent").write_bytes(content)
+        client = Aria2SubmissionClient(settings=SystemSettings, download_directory=state.root)
+
+        snapshot = client._parse_snapshot(
+            {
+                "gid": GID,
+                "status": "complete",
+                "infoHash": info_hash,
+                "totalLength": "134",
+                "completedLength": "134",
+                "files": [
+                    {
+                        "path": f"[METADATA]{info_hash}",
+                        "length": "134",
+                        "completedLength": "134",
+                        "index": "1",
+                        "selected": "true",
+                    }
+                ],
+            },
+            GID,
+            state.attempt_id,
+        )
+
+        await state.lifecycle.reconcile(snapshot)
+
+        attempt, task, _ = await read(state)
+        assert attempt.error_code is None
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert attempt.completed_content_id is not None
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert state.backend.unpause_calls == []
+        assert follow.args != (), "入库后必须对磁力源任务调用 plan()"
+
+
+async def test_legacy_magnet_with_metadata_pause_still_skips_ingest(tmp_path: Path) -> None:
+    """升级前的老磁力：error_code 仍是 METADATA_ADMISSION_PAUSED，种子文件已在位也只重新排队观测，不入库；
+
+    被 pause-metadata 暂停时走 _resume 但不清码，之后 complete 仍交给 Legacy 跳过分支。
+    """
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        put_download(state)
+        complete = observation(status="complete", completed=3, files=manifest_files(("file.bin", 3)))
+
+        await state.lifecycle.reconcile(complete)
+
+        attempt, _, _ = await read(state)
+        assert attempt.status is AttemptStatus.QUEUED
+        assert attempt.completed_content_id is None
+        assert attempt.error_code == METADATA_ADMISSION_PAUSED
+        assert state.backend.unpause_calls == []
+        assert state.observations.get(GID) is complete
+
+        state.backend.snapshots[GID] = observation(status="paused", total=None)
+        await state.lifecycle.reconcile(observation(status="paused", total=None))
+        attempt, _, _ = await read(state)
+        assert state.backend.unpause_calls == [GID]
+        assert attempt.error_code == METADATA_ADMISSION_PAUSED
+
+        await state.lifecycle.reconcile(complete)
+        attempt, _, _ = await read(state)
+        assert attempt.completed_content_id is None
+        assert attempt.error_code == METADATA_ADMISSION_PAUSED
 
 
 async def test_failure_releases_once_and_admission_stop_failure_remains_recoverable(

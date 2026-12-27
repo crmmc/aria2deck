@@ -156,7 +156,8 @@ export function followBadge(follow: TaskFollow | null | undefined): string {
 }
 
 export function isSelectionPending(task: TaskResponse): boolean {
-  return task.status === "paused" && task.follow?.state === "pending_selection";
+  // 只看 follow.state：创建瞬间后端返回的 status 还是 queued（aria2 尚未被观测为 paused）。
+  return task.follow?.state === "pending_selection";
 }
 
 export function selectedFilesOf(task: TaskResponse): TaskFileResponse[] {

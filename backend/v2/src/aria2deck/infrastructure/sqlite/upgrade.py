@@ -324,6 +324,33 @@ async def _rebuild_content_objects_active_key(connection: AsyncConnection) -> No
         await _execute(connection, operation, statement)
 
 
+async def _rebuild_torrent_follows(connection: AsyncConnection) -> None:
+    """把 `torrent_follows.source_attempt_id` 从 NOT NULL 放宽为可空，让上传种子的跟随记录没有源 attempt。
+
+    SQLite 不能改列的 NOT NULL 约束，只能重建表。没有其他表外键引用 `torrent_follows`，
+    不需要 `Step.rebuilds_referenced_table` 的两条 PRAGMA。列集与列序不变，`SELECT *` 直接
+    拷行；两条唯一约束与 CHECK 约束随 `create_table_statement` 的新表一起回来，随旧表
+    一起消失的开放状态部分索引在同一事务内重建。
+    """
+    # 列已可空（全新库，或 (11,0) 步骤按当前 schema 建出的表）或表还不存在（单步重放）时无事可做。
+    notnull = (
+        await connection.execute(
+            text('SELECT "notnull" FROM pragma_table_info(:table_name) WHERE name = :column'),
+            {"table_name": "torrent_follows", "column": "source_attempt_id"},
+        )
+    ).scalar()
+    if notnull != 1:
+        return
+    for operation, statement in (
+        ("暂存旧跟随表", "ALTER TABLE torrent_follows RENAME TO torrent_follows_v12"),
+        ("创建跟随表", create_table_statement("torrent_follows")),
+        ("复制现有跟随记录", "INSERT INTO torrent_follows SELECT * FROM torrent_follows_v12"),
+        ("移除旧跟随表", "DROP TABLE torrent_follows_v12"),
+        ("重建开放状态索引", index_statement_if_not_exists("ix_torrent_follows_open")),
+    ):
+        await _execute(connection, operation, statement)
+
+
 async def _add_follow_tables(connection: AsyncConnection) -> None:
     for table in ("download_preferences", "torrent_follows"):
         statement = create_table_statement(table).replace(
@@ -352,6 +379,7 @@ STEPS: tuple[Step, ...] = (
     ),
     Step((10, 0), "新增打包签名列与索引", _add_pack_signature_column),
     Step((11, 0), "新增下载偏好与应用托管跟随表", _add_follow_tables),
+    Step((12, 0), "跟随来源改可空以支持上传种子", _rebuild_torrent_follows),
 )
 
 

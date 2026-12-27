@@ -624,64 +624,6 @@
   font-size: 0.875rem;
 }
 
-.torrent-wizard-shell {
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
-}
-
-.torrent-stage-tabs {
-  display: grid;
-  align-content: start;
-  gap: 8px;
-  padding: 14px 10px;
-  border-right: 1px solid rgba(0, 0, 0, 0.08);
-  background: rgba(0, 0, 0, 0.03);
-}
-
-.torrent-stage-tab {
-  min-height: 52px;
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
-  padding: 9px 10px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--muted);
-  text-align: left;
-  cursor: pointer;
-}
-
-.torrent-stage-tab span {
-  width: 24px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.86);
-  font-size: 0.75rem;
-  font-weight: 700;
-}
-
-.torrent-stage-tab-active {
-  border-color: rgba(0, 0, 0, 0.12);
-  background: white;
-  color: var(--foreground);
-}
-
-.torrent-stage-tab-active span {
-  background: var(--primary);
-  color: white;
-}
-
-.torrent-stage-tab-done span {
-  background: rgba(17, 132, 91, 0.16);
-  color: var(--success);
-}
-
 .torrent-wizard-panel {
   min-height: 0;
   display: grid;
@@ -879,17 +821,6 @@
     /* dvh follows the mobile browser chrome shrink; vh stays as the vh-capable fallback */
     height: calc(100vh - 24px);
     height: calc(100dvh - 24px);
-  }
-
-  .torrent-wizard-shell {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .torrent-stage-tabs {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    border-right: 0;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
   }
 
   /* Summary cards keep the desktop 3-column row: stacked single-column they eat

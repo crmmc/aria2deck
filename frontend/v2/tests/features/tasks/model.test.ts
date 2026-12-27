@@ -56,11 +56,13 @@ describe("A1 follow 模型", () => {
     expect(followBadge(undefined)).toBe("");
   });
 
-  it("只有 paused + pending_selection 才是待选择任务", () => {
+  it("只看 follow.state 是否为 pending_selection，不看 status", () => {
     const follow = { state: "pending_selection" as const, info_hash: null, bt_task_id: 1, source_task_id: null, source_uri: null };
     expect(isSelectionPending(task({ id: 1, status: "paused", follow }))).toBe(true);
-    expect(isSelectionPending(task({ id: 2, status: "active", follow }))).toBe(false);
+    // 创建瞬间后端返回 queued，aria2 尚未被观测为 paused，也要弹窗。
+    expect(isSelectionPending(task({ id: 2, status: "queued", follow }))).toBe(true);
     expect(isSelectionPending(task({ id: 3, status: "paused" }))).toBe(false);
+    expect(isSelectionPending(task({ id: 4, status: "paused", follow: { ...follow, state: "followed" } }))).toBe(false);
   });
 
   it("已选文件视图只保留 selected 的项", () => {

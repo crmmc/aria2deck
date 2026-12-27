@@ -416,6 +416,7 @@ class DownloadLifecycleService:
                     attempt.id,
                     snapshot.gid,
                 )
+            # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力（及升级前由 aria2 自动跟随的 HTTP 任务）生效，待后续任务清理。
             await self._handoff(attempt, snapshot)
             return
         if snapshot.status in {"error", "removed"}:
@@ -433,6 +434,7 @@ class DownloadLifecycleService:
             await self._fail(attempt, error_code, cleanup=True)
             return
         if snapshot.status == "complete":
+            # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力生效，新磁力不带暂停码直接入库，待后续任务清理。
             if source.kind == "magnet" and attempt.error_code == METADATA_ADMISSION_PAUSED:
                 self.observations.put(snapshot)
                 return
@@ -445,6 +447,9 @@ class DownloadLifecycleService:
         }.get(snapshot.status)
         if target is None:
             raise DomainError(ErrorCode.INVALID_STATE, "aria2 快照状态无效")
+        # Legacy: 只对升级前用 aria2 自带跟随提交的老磁力生效：元数据到手后被 pause-metadata 暂停，
+        # 应用 unpause 后由 aria2 生成正片经 _handoff 接管。新磁力 bt-metadata-only 只有 active → complete，
+        # 不进这里；待后续任务清理。
         if source.kind == "magnet" and attempt.error_code == METADATA_ADMISSION_PAUSED:
             if target is AttemptStatus.PAUSED:
                 await self._resume(attempt, snapshot, admit=False)
@@ -570,6 +575,7 @@ class DownloadLifecycleService:
             await self._reconcile(confirmed, attempt.id)
 
     async def _handoff(self, attempt: AttemptRecord, snapshot: DownloadObservation) -> None:
+        # Legacy: 只对升级前 error_code 仍为 METADATA_ADMISSION_PAUSED 的老磁力生效，新磁力以 bt-metadata-only 只下元数据、不产生 followedBy，待后续任务清理。
         targets = tuple(dict.fromkeys(snapshot.followed_by))
         if len(targets) != 1 or targets[0] == snapshot.gid:
             for target in targets:

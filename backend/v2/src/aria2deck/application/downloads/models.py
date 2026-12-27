@@ -114,7 +114,7 @@ class TaskProjection:
 @dataclass(frozen=True, slots=True)
 class FollowRecord:
     id: int
-    source_attempt_id: int
+    source_attempt_id: int | None
     user_id: int
     state: FollowState
     info_hash: str | None

@@ -30,6 +30,7 @@ import {
   filterInFlightTasks,
   isCurrentVisibleStatus,
   isInFlightStatus,
+  isSelectionPending,
   mergeTaskSnapshot,
   recordWsFrameVersion,
   searchTasks,
@@ -379,6 +380,8 @@ export function TasksPage() {
     if (torrentInputRef.current) {
       torrentInputRef.current.value = "";
     }
+    // 偏好「跟随前选择文件」开启时后端创建的是待选择任务，立即打开选择弹窗。
+    if (isSelectionPending(task)) setSelectionTask(task);
   }, []);
 
   const handleTorrentWizardCancel = useCallback(() => {

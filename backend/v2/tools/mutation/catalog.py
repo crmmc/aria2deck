@@ -705,6 +705,114 @@ MUTANTS: tuple[Mutant, ...] = (
             "test_unavailable_target_admin_is_not_protected_as_last_admin 断言领域函数不抛，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="上传种子受auto_follow_bt偏好约束",
+        path="src/aria2deck/application/downloads/follow.py",
+        old="            force_auto_follow=True,",
+        new="            force_auto_follow=False,",
+        tests=("tests/api/test_downloads.py",),
+        rationale=(
+            "用户关掉「自动跟随 BT」后主动上传种子会得到「未创建种子任务，请检查下载偏好后重试」，"
+            "test_torrent_upload_ignores_auto_follow_preference[True-paused-pending_selection] 断言 accepted=True 且"
+            "follow.state == pending_selection，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="上传种子用IS NULL命中旧follow",
+        path="src/aria2deck/application/downloads/follow.py",
+        old="            if source_attempt_id is not None:\n                follow = await repository.get_follow(",
+        new="            if True:\n                follow = await repository.get_follow(",
+        tests=("tests/api/test_downloads.py",),
+        rationale=(
+            "get_follow(source_attempt_id=None, user_id) 用 IS NULL 命中同一用户任意一次上传的 follow，"
+            "第二次上传不同种子会复用第一次的 BT 任务，test_torrent_upload_twice_creates_two_follows 断言"
+            "两次 task_id 不同且 torrent_follows 有两行，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="上传种子跳过create_torrent限流",
+        path="src/aria2deck/application/downloads/commands.py",
+        old="        if check_rate_limit:\n            self.rate_limiter.check_create_torrent(user_id=user_id)\n        follow = self.follow",
+        new="        follow = self.follow",
+        tests=("tests/api/test_downloads.py",),
+        rationale=(
+            "用户主动上传是用户发起的创建，偏好开时走 plan_uploaded 到 create_torrent(check_rate_limit=False)，"
+            "不在入口限流就完全免限流，test_torrent_upload_is_rate_limited_regardless_of_preference[True] 断言"
+            "第二次上传 429，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="plan只接受http来源",
+        path="src/aria2deck/application/downloads/follow.py",
+        old="        if source.kind not in (\"http\", \"magnet\"):",
+        new="        if source.kind != \"http\":",
+        tests=("tests/application/test_download_command_edges.py", "tests/application/test_download_lifecycle.py"),
+        rationale=(
+            "磁力元数据入库后 plan() 直接返回空计划，test_magnet_plan_creates_bt_task 断言磁力源任务产出 BT 任务，"
+            "test_magnet_metadata_complete_without_pause_code_ingests 断言入库后对磁力调 plan()，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="磁力元数据键退回all后缀",
+        path="src/aria2deck/domain/downloads.py",
+        old="    return f\"{normalized}:metadata\"",
+        new="    return f\"{normalized}:all\"",
+        tests=("tests/application/test_download_command_edges.py", "tests/domain/test_downloads.py"),
+        rationale=(
+            "磁力元数据下载与 BT 内容任务共用 all 键时，元数据 complete 后 plan() 建的 BT 任务在 _register 里"
+            "命中用户自己的磁力订阅被判 DUPLICATE，bt_task_id 指向磁力自己；"
+            "test_magnet_plan_with_selection_off_creates_separate_bt_task 断言 BT 任务键为 all 且 source.id 不同，"
+            "test_magnet_uses_metadata_key_and_torrent_uses_all_key 断言磁力键为 metadata，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="磁力提交不下元数据only",
+        path="src/aria2deck/domain/downloads.py",
+        old="        return {\"bt-metadata-only\": \"true\", \"bt-save-metadata\": \"true\"}",
+        new="        return {\"bt-save-metadata\": \"true\"}",
+        tests=("tests/infrastructure/test_aria2_submission.py",),
+        rationale=(
+            "去掉 bt-metadata-only 后 aria2 拿到元数据会生成正片（followedBy），应用走 _handoff Legacy 路径"
+            "而不对磁力调 plan()；test_magnet_submission_downloads_metadata_only 断言 addUri 参数含"
+            "bt-metadata-only=true，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="磁力提交仍写METADATA_ADMISSION_PAUSED",
+        path="src/aria2deck/application/downloads/commands.py",
+        old="                    else (None if prepared.kind == \"magnet\" else ADMISSION_PAUSED)",
+        new="                    else (METADATA_ADMISSION_PAUSED if prepared.kind == \"magnet\" else ADMISSION_PAUSED)",
+        tests=("tests/application/test_download_command_edges.py",),
+        rationale=(
+            "新磁力以 bt-metadata-only 只有 active → complete，不经 _resume 清码；若提交时仍写"
+            "METADATA_ADMISSION_PAUSED，complete 会命中老磁力的 Legacy 跳过分支永远不入库。"
+            "lifecycle 夹具直接 create_attempt(error_code=...) 不经过 _register，杀不死这条；"
+            "test_magnet_plan_with_selection_off_creates_separate_bt_task 经真实 create_uris 注册并断言"
+            "attempt.error_code is None，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="parse_snapshot对METADATA路径不映射",
+        path="src/aria2deck/infrastructure/aria2_submission.py",
+        old=(
+            "            if raw_path.startswith(\"[METADATA]\") and status == \"complete\":\n"
+            "                info_hash = result.get(\"infoHash\")\n"
+            "                if isinstance(info_hash, str) and re.fullmatch(r\"[0-9a-fA-F]{40}\", info_hash):\n"
+            "                    raw_path = f\"{prefix}{info_hash.lower()}.torrent\"\n"
+            "                    saved = Path(raw_path)\n"
+            "                    if saved.is_file():\n"
+            "                        total_bytes = saved.stat().st_size\n"
+        ),
+        new="",
+        tests=("tests/application/test_download_lifecycle.py", "tests/infrastructure/test_aria2_submission.py"),
+        rationale=(
+            "bt-metadata-only 的元数据 gid 在 tellStatus 里报 \"[METADATA]<infoHash>\"，不映射就会被当作不在任务目录下而剔除，"
+            "清单为空、_ingest 提前返回，磁力永远不入库也不调 plan()；"
+            "test_magnet_metadata_complete_without_pause_code_ingests 经真实 _parse_snapshot 喂真实形态快照并断言"
+            "completed_content_id is not None，test_parse_snapshot_maps_metadata_placeholder_to_saved_torrent 断言"
+            "relpath 为 <infoHash>.torrent，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。

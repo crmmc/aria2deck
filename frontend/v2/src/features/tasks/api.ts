@@ -90,13 +90,16 @@ export async function previewTorrent(base64: string): Promise<TorrentPreviewResp
 
 export async function createTorrent(
   base64: string,
-  selectedIndexes: number[],
+  selectedIndexes?: number[],
   allowRename = true,
 ): Promise<TaskResponse> {
   // 后端按单项 TaskWriteResultResponse 返回；业务拒绝留在原向导展示。
+  // 不传 selectedIndexes 时省略字段，由后端按用户偏好决定全部文件还是待选择。
   const response = await api.post<TaskWriteResultResponse>("/api/v2/tasks/torrent", {
     torrent: base64,
-    selected_file_indexes: selectedIndexes.length > 0 ? selectedIndexes : null,
+    ...(selectedIndexes === undefined
+      ? {}
+      : { selected_file_indexes: selectedIndexes.length > 0 ? selectedIndexes : null }),
     allow_rename: allowRename,
   });
   if (!response.accepted || response.task === null) {

@@ -68,7 +68,7 @@ def test_write_options_reject_ambiguous_or_unsafe_values(uri: str, options: obje
 
 def test_pause_policy_is_kind_specific_and_closed() -> None:
     assert submission_pause_options("http") == {"pause": "true", "pause-metadata": "true"}
-    assert submission_pause_options("magnet") == {"pause-metadata": "true"}
+    assert submission_pause_options("magnet") == {"bt-metadata-only": "true", "bt-save-metadata": "true"}
     assert submission_pause_options("torrent") == {"pause": "true"}
     with pytest.raises(DomainError):
         submission_pause_options("ftp")

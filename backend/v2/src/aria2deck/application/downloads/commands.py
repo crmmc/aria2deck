@@ -11,9 +11,9 @@ from typing import Protocol, cast
 from ...domain.downloads import (
     ADMISSION_PAUSED,
     LIVE_ATTEMPT_STATUSES,
-    METADATA_ADMISSION_PAUSED,
     SELECTION_PAUSED,
     DownloadPreferences,
+    FollowState,
     NormalizedResource,
     RegistrationOutcome,
     SubscriptionStatus,
@@ -38,12 +38,14 @@ from ...domain.torrents import TorrentMetadata
 from ..library.models import UserFileRecord
 from ..ports import UnitOfWork
 from ..settings.rate_limit import RateLimiter
+from .follow import FOLLOW_CREATE_FAILED
 from .models import (
     AttemptRecord,
     BackendSubmissionResult,
     CancellationResult,
     DownloadRecord,
     DownloadWriteResult,
+    FollowPlanItem,
     PreparedDownload,
     RegistrationResult,
     SourceRecord,
@@ -59,6 +61,10 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
 
 class FollowLifecycle(Protocol):
+    async def plan_uploaded(
+        self, *, user_id: int, payload_base64: str, allow_rename: bool = True
+    ) -> FollowPlanItem: ...
+
     async def on_task_cancelled(self, *, user_id: int, task_id: int) -> None: ...
 
     async def retry_requires_selection(self, task_id: int) -> bool: ...
@@ -204,6 +210,8 @@ class PackPhysicalRepository(Protocol):
 
 class MachineSpacePort(Protocol):
     def machine_free_bytes(self) -> int: ...
+
+    def ensure_attempt_directory(self, attempt_id: int) -> None: ...
 
 
 class SubmissionBackend(Protocol):
@@ -578,14 +586,12 @@ class DownloadCommandService:
                 now_ms=now_ms,
                 total_length=prepared.total_bytes,
                 physical_reserved_bytes=reserved,
+                # 磁力以 bt-metadata-only 只下元数据，体量小不需要准入暂停；METADATA_ADMISSION_PAUSED
+                # 是升级前老磁力的 Legacy 标记（complete 时走跳过分支），新磁力不能带它入库。
                 error_code=(
                     SELECTION_PAUSED
                     if pause_for_selection
-                    else (
-                        METADATA_ADMISSION_PAUSED
-                        if prepared.kind == "magnet"
-                        else ADMISSION_PAUSED
-                    )
+                    else (None if prepared.kind == "magnet" else ADMISSION_PAUSED)
                 ),
             )
             gid = self.planned_gid(attempt_id)
@@ -598,7 +604,11 @@ class DownloadCommandService:
                 display_uri=prepared.display_uri,
                 now_ms=now_ms,
             )
-            return RegistrationResult(task_id, attempt_id, gid, decision.outcome, True)
+            registered = RegistrationResult(task_id, attempt_id, gid, decision.outcome, True)
+        if prepared.kind == "magnet":
+            # aria2 的 bt-save-metadata 不建父目录，磁力元数据下载纯内存、不落其他文件：提交前先把 attempt 目录建好。
+            self.machine_space.ensure_attempt_directory(registered.attempt_id)
+        return registered
 
     async def _submit(self, pending: dict[int, DownloadWriteResult]) -> None:
         async with self.submission_lock:
@@ -762,6 +772,52 @@ class DownloadCommandService:
                 await self._submit_locked(pending)
                 return pending[registered.attempt_id]
             return result
+
+    async def create_uploaded_torrent(
+        self,
+        *,
+        user_id: int,
+        payload_base64: str,
+        allow_rename: bool = True,
+        submit: bool = True,
+        check_rate_limit: bool = True,
+    ) -> DownloadWriteResult:
+        """上传种子的入口：跟随前选文件偏好开启时建待选择的 BT 任务，关闭时建全部文件的任务。
+
+        用户主动上传是用户发起的创建，与 HTTP 跟随（系统发起，免限流）不同：两条路径都在这里
+        计一次 create_torrent 限流，偏好关闭时不再由 create_torrent 重复计。
+        """
+        if check_rate_limit:
+            self.rate_limiter.check_create_torrent(user_id=user_id)
+        follow = self.follow
+        if (
+            follow is not None
+            and (await self.preferences(user_id)).select_files_before_follow
+        ):
+            item = await follow.plan_uploaded(
+                user_id=user_id, payload_base64=payload_base64, allow_rename=allow_rename
+            )
+            if item.follow.bt_task_id is None or item.follow.state is FollowState.FAILED:
+                return DownloadWriteResult(
+                    accepted=False,
+                    error_code=item.follow.error_code or FOLLOW_CREATE_FAILED,
+                    message="未创建种子任务，请检查下载偏好后重试",
+                )
+            async with self.uow_factory() as uow:
+                record = await self.repository_factory(uow).get_task(
+                    user_id=user_id, task_id=item.follow.bt_task_id
+                )
+            return DownloadWriteResult(
+                accepted=True, task_id=item.follow.bt_task_id, attempt_id=record.attempt_id
+            )
+        return await self.create_torrent(
+            user_id=user_id,
+            payload_base64=payload_base64,
+            selected_file_indexes=None,
+            allow_rename=allow_rename,
+            submit=submit,
+            check_rate_limit=False,
+        )
 
     async def retry(
         self, *, user_id: int, task_id: int, allow_rename: bool = True

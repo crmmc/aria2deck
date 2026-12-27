@@ -824,9 +824,10 @@ class DownloadRepository:
 
     @staticmethod
     def _follow(row: RowMapping) -> FollowRecord:
+        source_attempt_id = row["source_attempt_id"]
         return FollowRecord(
             id=int(row["id"]),
-            source_attempt_id=int(row["source_attempt_id"]),
+            source_attempt_id=None if source_attempt_id is None else int(source_attempt_id),
             user_id=int(row["user_id"]),
             state=FollowState(row["state"]),
             info_hash=row["info_hash"],
@@ -845,7 +846,7 @@ class DownloadRepository:
     async def create_follow(
         self,
         *,
-        source_attempt_id: int,
+        source_attempt_id: int | None,
         user_id: int,
         state: FollowState,
         info_hash: str | None,

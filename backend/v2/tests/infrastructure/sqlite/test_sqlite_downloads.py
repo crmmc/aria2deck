@@ -139,7 +139,7 @@ async def test_legacy_key_live_and_completed_rows_are_found_by_lookup_keys(
     legacy = "magnet:" + hashlib.sha256(
         f"magnet\0magnet:?xt=urn:btih:{info_hash}".encode()
     ).hexdigest()
-    keys = (f"bt:v1:{info_hash}:all", legacy)
+    keys = (f"bt:v1:{info_hash}:metadata", legacy)
     async with SQLiteUnitOfWork(database) as uow:
         source_id = await DownloadRepository(uow.connection).create_source(
             kind="magnet", resource_key=legacy, payload_json="{}", options_json="{}",

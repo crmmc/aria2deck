@@ -148,6 +148,10 @@ class DownloadContentStore:
             raise DomainError(ErrorCode.INVALID_INPUT, "下载尝试 ID 无效")
         return self.download_directory / str(attempt_id)
 
+    def ensure_attempt_directory(self, attempt_id: int) -> None:
+        """提交前预建 attempt 目录：aria2 的 bt-save-metadata 不建父目录，磁力元数据下载纯内存、不落其他文件。"""
+        self._attempt_path(attempt_id).mkdir(parents=True, exist_ok=True)
+
     def _staging_path(self, attempt_id: int) -> Path:
         """入库暂存目录：与内容存储同盘，装好一次 rename 就位。"""
         return self.download_directory / ".ingest" / str(attempt_id)

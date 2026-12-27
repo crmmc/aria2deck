@@ -20,8 +20,10 @@ from aria2deck.application.downloads.commands import (
 )
 from aria2deck.application.downloads.models import (
     BackendSubmissionResult,
+    ContentPreparation,
     DownloadObservation,
     DownloadWriteResult,
+    ManifestEntry,
     ObservedFile,
     RegistrationResult,
     SourceRecord,
@@ -36,8 +38,11 @@ from aria2deck.application.downloads.preflight import (
 from aria2deck.application.downloads.recovery import DownloadRecoveryService
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
+from aria2deck.domain.content import ContentIdentity, ContentKind
 from aria2deck.domain.downloads import (
+    SELECTION_PAUSED,
     AttemptStatus,
+    DownloadPreferences,
     FollowState,
     RegistrationOutcome,
     legacy_http_resource_key,
@@ -46,6 +51,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import TorrentMetadata, parse_torrent
 from aria2deck.infrastructure.config import Settings
+from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from tests.download_fakes import (
@@ -1206,7 +1212,7 @@ async def test_retry_of_legacy_magnet_source_joins_the_new_key_live_attempt(
         info_hash = "ab" * 20
         magnet_uri = f"magnet:?xt=urn:btih:{info_hash}"
         legacy = "magnet:" + hashlib.sha256(f"magnet\0{magnet_uri}".encode()).hexdigest()
-        new_key = f"bt:v1:{info_hash}:all"
+        new_key = f"bt:v1:{info_hash}:metadata"
         async with service.uow_factory() as uow:
             repo = DownloadRepository(uow.connection)
             legacy_source = await repo.create_source(
@@ -1233,10 +1239,10 @@ async def test_retry_of_legacy_magnet_source_joins_the_new_key_live_attempt(
                 .values(status="failed", finished_at_ms=2)
             )
             new_source = await repo.create_source(
-                kind="torrent", resource_key=new_key,
-                payload_json=json.dumps({"torrent": make_torrent([("Movie.mkv", 3)], name="Movie.mkv")}),
-                options_json="{}", selected_file_indexes_json=None, display_name="Movie.mkv",
-                display_uri=f"torrent:{info_hash}", now_ms=3,
+                kind="magnet", resource_key=new_key,
+                payload_json=json.dumps({"uri": magnet_uri}),
+                options_json="{}", selected_file_indexes_json=None, display_name=info_hash,
+                display_uri=magnet_uri, now_ms=3,
             )
             new_attempt = await repo.create_attempt(
                 source_id=new_source, resource_key=new_key, gid="fedcba0987654321", now_ms=3
@@ -2673,3 +2679,201 @@ async def test_inherited_name_strict_conflict_is_rejected(tmp_path: Path) -> Non
                 inherited_display_name="bundle",
             )
         assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+
+
+@pytest.mark.parametrize(
+    "select_files_before_follow, expected_state, requires_selection",
+    [
+        (True, FollowState.PENDING_SELECTION, True),
+        (False, FollowState.FOLLOWED, False),
+    ],
+)
+async def test_plan_uploaded_follows_selection_preference(
+    tmp_path: Path,
+    select_files_before_follow: bool,
+    expected_state: FollowState,
+    requires_selection: bool,
+) -> None:
+    """上传种子走托管跟随：偏好开时建待选择的 BT 任务，关时直接跟随全部文件；follow 没有源 attempt。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        follow = service.attempt_broadcast.follow
+        assert follow is not None
+        async with service.uow_factory() as uow:
+            await DownloadRepository(uow.connection).set_preferences(
+                user_id,
+                DownloadPreferences(select_files_before_follow=select_files_before_follow),
+                1,
+            )
+
+        item = await follow.plan_uploaded(
+            user_id=user_id,
+            payload_base64=make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle"),
+        )
+
+        assert item.user_id == user_id
+        assert item.follow.source_attempt_id is None
+        assert item.follow.state is expected_state
+        assert item.follow.requires_selection is requires_selection
+        assert item.follow.bt_task_id is not None
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_task(user_id=user_id, task_id=item.follow.bt_task_id)
+            attempt = await repository.get_attempt(record.attempt_id)
+        assert (attempt.error_code == SELECTION_PAUSED) is requires_selection
+        assert backend.submit_calls[-1][0].source.selected_file_indexes is None
+
+
+async def test_magnet_plan_creates_bt_task(tmp_path: Path) -> None:
+    """磁力源任务入库后 plan() 与 HTTP 同路：默认偏好直接跟随，按入库的种子文件建出 BT 任务。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        follow = service.attempt_broadcast.follow
+        assert follow is not None
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        content = base64.b64decode(payload)
+        storage_path = "objects/magnet-torrent"
+        stored = follow.content_store.physical_path(storage_path)
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(content)
+        magnet = "magnet:?xt=urn:btih:" + "ab" * 20
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file",
+                digest="ab" * 32,
+                size=len(content),
+                storage_path=storage_path,
+                now_ms=1,
+            )
+            source_id = await repository.create_source(
+                kind="magnet",
+                resource_key="magnet:key",
+                payload_json=payload_json({"uri": magnet}),
+                options_json="{}",
+                selected_file_indexes_json=None,
+                display_name="bundle",
+                display_uri=magnet,
+                now_ms=1,
+            )
+            attempt_id = await repository.create_attempt(
+                source_id=source_id,
+                resource_key="magnet:key",
+                gid="magnet-gid",
+                total_length=len(content),
+                now_ms=1,
+            )
+            await repository.complete_attempt(attempt_id, content_id=content_id, now_ms=1)
+            await repository.create_subscription(
+                attempt_id=attempt_id,
+                user_id=user_id,
+                reserved_bytes=0,
+                display_name="bundle",
+                display_uri=None,
+                now_ms=1,
+            )
+            attempt = await repository.get_attempt(attempt_id)
+            source = await repository.get_source_for_attempt(attempt_id)
+        preparation = ContentPreparation(
+            ContentIdentity(ContentKind.FILE, "ab" * 32), len(content), storage_path, ()
+        )
+
+        plan = await follow.plan(
+            attempt, source, preparation, (ManifestEntry("bundle.torrent", len(content)),)
+        )
+
+        assert len(plan.items) == 1
+        item = plan.items[0]
+        assert item.user_id == user_id
+        assert item.follow.source_attempt_id == attempt_id
+        assert item.follow.state is FollowState.FOLLOWED
+        assert item.follow.bt_task_id is not None
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_task(user_id=user_id, task_id=item.follow.bt_task_id)
+            bt_source = await repository.get_source_for_attempt(record.attempt_id)
+        assert bt_source.kind == "torrent"
+        assert plan.non_delivering_user_ids == frozenset({user_id})
+
+
+async def test_magnet_plan_with_selection_off_creates_separate_bt_task(
+    tmp_path: Path,
+) -> None:
+    """磁力元数据下载与 BT 内容任务是两个资源：偏好关时 plan() 另起 bt:v1:<hash>:all 的种子任务，不并入磁力自己。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        follow = service.attempt_broadcast.follow
+        assert follow is not None
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        info_hash = parse_torrent(payload).info_hash
+        content = base64.b64decode(payload)
+        magnet = (
+            "magnet:?xt=urn:btih:"
+            + base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+        )
+        created = await service.create_uris(user_id=user_id, items=[UriDownloadInput(magnet)])
+        assert created[0].attempt_id is not None
+        from sqlalchemy import update
+
+        from aria2deck.infrastructure.sqlite.schema import download_attempts
+
+        storage_path = "objects/magnet-metadata"
+        stored = follow.content_store.physical_path(storage_path)
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(content)
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file",
+                digest="ab" * 32,
+                size=len(content),
+                storage_path=storage_path,
+                now_ms=1,
+            )
+            # 真实 _ingest 在 finalize_completion 之前调 plan()：订阅仍 live，只把内容身份挂到 attempt 上。
+            await uow.connection.execute(
+                update(download_attempts)
+                .where(download_attempts.c.id == created[0].attempt_id)
+                .values(completed_content_id=content_id)
+            )
+            attempt = await repository.get_attempt(created[0].attempt_id)
+            assert attempt.error_code is None, "磁力只下元数据，不带 METADATA_ADMISSION_PAUSED 提交"
+            source = await repository.get_source_for_attempt(attempt.id)
+        preparation = ContentPreparation(
+            ContentIdentity(ContentKind.FILE, "ab" * 32), len(content), storage_path, ()
+        )
+
+        plan = await follow.plan(
+            attempt, source, preparation, (ManifestEntry("bundle.torrent", len(content)),)
+        )
+
+        assert len(plan.items) == 1
+        bt_task_id = plan.items[0].follow.bt_task_id
+        assert bt_task_id is not None and bt_task_id != created[0].task_id
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_task(user_id=user_id, task_id=bt_task_id)
+            bt_attempt = await repository.get_attempt(record.attempt_id)
+            bt_source = await repository.get_source_for_attempt(bt_attempt.id)
+            stored_follow = await repository.get_follow(source_attempt_id=attempt.id, user_id=user_id)
+        assert bt_source.kind == "torrent"
+        assert bt_source.resource_key == f"bt:v1:{info_hash}:all"
+        assert bt_source.id != source.id
+        assert stored_follow is not None and stored_follow.bt_task_id == bt_task_id
+        assert source.resource_key == f"bt:v1:{info_hash}:metadata"
+
+
+async def test_magnet_registration_pre_creates_attempt_directory(tmp_path: Path) -> None:
+    """磁力提交前预建 attempt 目录：aria2 的 bt-save-metadata 不建父目录；种子任务不预建，aria2 写盘时自建。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        created = await service.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("magnet:?xt=urn:btih:" + "ab" * 20)],
+        )
+        assert created[0].attempt_id is not None
+        assert (tmp_path / "downloads" / str(created[0].attempt_id)).is_dir()
+
+        torrent = await service.create_torrent(
+            user_id=user_id,
+            payload_base64=make_torrent([("a.bin", 3)], name="a"),
+            selected_file_indexes=None,
+        )
+        assert torrent.attempt_id is not None
+        assert not (tmp_path / "downloads" / str(torrent.attempt_id)).exists()
