@@ -665,26 +665,40 @@ class DownloadCommandService:
     ) -> list[DownloadWriteResult]:
         """`submit=False` 只登记不提交（RPC 面“登记即返回”），提交交给恢复循环。
 
-        登记并发由数据库事务裁决，不需要提交锁；锁保护的是 aria2 提交本身。
+        预检是真实上游请求，在锁外执行：锁只保护登记与 aria2 提交，慢预检不阻塞取消、重试与恢复提交。
         """
         if not 1 <= len(items) <= 30:
             raise DomainError(ErrorCode.INVALID_INPUT, "每批必须包含 1 到 30 个下载")
+        prepared: list[PreparedDownload | DomainError] = []
+        seen: set[str] = set()
+        for item in items:
+            try:
+                plan = plan_uri_download(item.uri, item.options)
+                if plan.charge_key not in seen:
+                    # 限流在预检前扣：预检是真实上游请求，不得绕过每用户创建配额。
+                    self.rate_limiter.check_create_task(user_id=user_id)
+                    seen.add(plan.charge_key)
+                prepared.append(
+                    await prepare_uri_download(
+                        plan, preflight=self.preflight, max_bytes=self.settings().max_task_size
+                    )
+                )
+            except DomainError as error:
+                prepared.append(error)
         lock = self.submission_lock if submit else nullcontext()
         async with lock:
             results: list[DownloadWriteResult] = []
             pending: dict[int, DownloadWriteResult] = {}
-            seen: set[str] = set()
-            for item in items:
-                try:
-                    plan = plan_uri_download(item.uri, item.options)
-                    if plan.charge_key not in seen:
-                        # 限流在预检前扣：预检是真实上游请求，不得绕过每用户创建配额。
-                        self.rate_limiter.check_create_task(user_id=user_id)
-                        seen.add(plan.charge_key)
-                    prepared = await prepare_uri_download(
-                        plan, preflight=self.preflight, max_bytes=self.settings().max_task_size
+            for outcome in prepared:
+                if isinstance(outcome, DomainError):
+                    results.append(
+                        DownloadWriteResult(
+                            accepted=False, error_code=outcome.code.value, message=str(outcome)
+                        )
                     )
-                    registered = await self._register(user_id=user_id, prepared=prepared)
+                    continue
+                try:
+                    registered = await self._register(user_id=user_id, prepared=outcome)
                     result = DownloadWriteResult(
                         accepted=True,
                         task_id=registered.task_id,

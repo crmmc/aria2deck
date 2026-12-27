@@ -105,6 +105,8 @@ class FakeSubmissionBackend:
         self.confirm_results: dict[str, bool] = {}
         self.confirm_default = True
         self.mark_confirmed_on_submit = False
+        # 已被 stop 的 gid：同真实 aria2 一样，tellStatus 回 status=removed，confirm 为 False，直到同 gid 重提。
+        self.removed: set[str] = set()
 
     async def submit_many(
         self, submissions: list[Submission], *, trackers: tuple[str, ...]
@@ -115,25 +117,32 @@ class FakeSubmissionBackend:
                 self.confirm_results[item.gid] = True
         if self.submit_error is not None:
             raise self.submit_error
-        if self.replies is not None:
-            return self.replies
-        return [
-            BackendSubmissionResult(False, error_code="aria2_1")
-            if index in self.reject_indexes
-            else BackendSubmissionResult(True, gid=item.gid)
-            for index, item in enumerate(submissions)
-        ]
+        replies = self.replies
+        if replies is None:
+            replies = [
+                BackendSubmissionResult(False, error_code="aria2_1")
+                if index in self.reject_indexes
+                else BackendSubmissionResult(True, gid=item.gid)
+                for index, item in enumerate(submissions)
+            ]
+        self.removed.difference_update(
+            item.gid for reply, item in zip(replies, submissions, strict=False) if reply.accepted
+        )
+        return replies
 
     async def confirm(self, *, gid: str) -> bool:
         self.confirm_calls.append(gid)
         if self.confirm_error is not None:
             raise self.confirm_error
+        if gid in self.removed:
+            return False
         return self.confirm_results.get(gid, self.confirm_default)
 
     async def stop(self, *, gid: str) -> None:
         self.stop_calls.append(gid)
         if self.stop_error is not None:
             raise self.stop_error
+        self.removed.add(gid)
 
 
 class FakeTrackers:

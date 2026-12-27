@@ -678,6 +678,51 @@ def test_cancel_stop_runs_outside_submission_lock(tmp_path: Path) -> None:
     asyncio.run(_cancel_stop_runs_outside_submission_lock(tmp_path))
 
 
+class SlowPreflightClient:
+    """首个请求挂起到 release：模拟慢预检，用于验证预检期间提交锁空闲。"""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def preflight(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        max_bytes: int,
+        limits: PreflightLimits,
+    ) -> PreflightOutcome:
+        self.started.set()
+        await self.release.wait()
+        return PreflightOutcome(final_url=url, declared_size=None)
+
+
+async def test_slow_preflight_does_not_hold_submission_lock(tmp_path: Path) -> None:
+    """批量创建的预检在提交锁外：慢预检挂起期间，已有任务的取消仍能在 1 秒内完成。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        created = await service.create_uris(
+            user_id=user_id, items=[UriDownloadInput("https://example.com/lock-a")]
+        )
+        slow = SlowPreflightClient()
+        service.preflight.client = slow
+        creating = asyncio.create_task(
+            service.create_uris(
+                user_id=user_id, items=[UriDownloadInput("https://example.com/lock-b")]
+            )
+        )
+        await asyncio.wait_for(slow.started.wait(), timeout=1)
+        try:
+            cancelled = await asyncio.wait_for(
+                service.cancel(user_id=user_id, task_ids=[created[0].task_id]), timeout=1
+            )
+        finally:
+            slow.release.set()
+            created_more = await creating
+        assert cancelled[0].stop_confirmed is True
+        assert created_more[0].outcome is RegistrationOutcome.CREATED
+
+
 async def _cancel_reports_stop_confirmation_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -443,6 +443,40 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
+        name="三段探测无长度不拒绝",
+        path="src/aria2deck/infrastructure/http.py",
+        old="                raise _upstream_error(UPSTREAM_SIZE_UNDECLARED)",
+        new="                return PreflightOutcome(final_url, None)",
+        tests=(
+            "tests/infrastructure/test_safe_http.py",
+            "tests/infrastructure/test_safe_http_wire.py",
+        ),
+        rationale=(
+            "三段都拿不到长度的 HTTP 来源若不拒绝，就以 declared_size=None 进入登记，"
+            "max_task_size 对它失效，「HTTP 来源的 declared_size 不再为 None」的预检契约被打破。"
+            "两组 rejects_when_all_probes_undeclared、range_head_branches 的 HEAD 405 与 HEAD 无长度两组、"
+            "线缆级 rejected 场景都断言抛 UPSTREAM_FAILURE。"
+        ),
+    ),
+    Mutant(
+        name="confirm只比gid不认状态",
+        path="src/aria2deck/infrastructure/aria2_submission.py",
+        old=(
+            "        return (\n"
+            "            isinstance(result, dict)\n"
+            '            and result.get("gid") == gid\n'
+            '            and result.get("status") in ("active", "paused", "waiting")\n'
+            "        )"
+        ),
+        new='        return isinstance(result, dict) and result.get("gid") == gid',
+        tests=("tests/infrastructure/test_aria2_submission.py",),
+        rationale=(
+            "forceRemove 过的 gid，tellStatus 仍回带 gid、status=removed 的字典；只比 gid 会把它当成已提交，"
+            "恢复路径跳过预检与同 gid 重提直接 mark_submitted，随后 reconcile_live 看到 removed 删掉下载目录。"
+            "参数化用例对 removed / complete / error / 缺 status 四组断言 False。"
+        ),
+    ),
+    Mutant(
         name="注册判据忽略文件归属",
         path="src/aria2deck/domain/downloads.py",
         old="    if subscription_status is SubscriptionStatus.COMPLETED and owns_content:",
