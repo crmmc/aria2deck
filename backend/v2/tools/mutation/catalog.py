@@ -676,6 +676,35 @@ MUTANTS: tuple[Mutant, ...] = (
             "三个参数断言 state is EXPIRED 且 stop_calls 为空，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="最后管理员删除判定忽略目标可用性",
+        path="src/aria2deck/domain/accounts.py",
+        old="    if target_is_admin and target_active and admin_count <= 1:",
+        new="    if target_is_admin and admin_count <= 1:",
+        tests=("tests/application/test_account_service.py", "tests/domain/test_accounts.py"),
+        rationale=(
+            "目标冻结、锁定或待删除时自身不在可用管理员计数内，count_active_admins 数的是另一名"
+            "可用管理员；去掉 target_active and 后，可用管理员 A 删除不可用的管理员 B 会被误拒为 "
+            "LAST_ADMIN(409)，回到修复前「不能删除最后一名管理员」与事实不符的状态。"
+            "test_unavailable_admin_can_be_removed_by_the_active_admin 的 delete 组与 "
+            "test_deleting_an_admin_already_pending_delete_is_accepted 断言放行，"
+            "test_unavailable_target_admin_is_not_protected_as_last_admin 断言领域函数不抛，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="最后管理员降权判定忽略目标可用性",
+        path="src/aria2deck/domain/accounts.py",
+        old="    if current_is_admin and not new_is_admin and target_active and admin_count == 1:",
+        new="    if current_is_admin and not new_is_admin and admin_count == 1:",
+        tests=("tests/application/test_account_service.py", "tests/domain/test_accounts.py"),
+        rationale=(
+            "目标冻结、锁定或待删除时自身不在可用管理员计数内，count_active_admins 数的是另一名"
+            "可用管理员；去掉 target_active and 后，可用管理员 A 给冻结或锁定的管理员 B 取消管理员"
+            "权限会被误拒为 LAST_ADMIN(409)。"
+            "test_unavailable_admin_can_be_removed_by_the_active_admin 的 demote 组断言放行且 B 不再是管理员，"
+            "test_unavailable_target_admin_is_not_protected_as_last_admin 断言领域函数不抛，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。
