@@ -3,6 +3,7 @@ import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
+import * as toastContext from "@/shared/components/toast-context";
 import { taskCommands } from "@/shared/lib/commands";
 import * as clipboardLib from "@/shared/lib/clipboard";
 import { MODAL_REQUEST_CLOSE_EVENT } from "@/shared/ui/modalClose";
@@ -555,9 +556,9 @@ describe("TasksPage 种子上传", () => {
     expect(wizard).toHaveTextContent("选择文件");
 
     fireEvent.click(within(wizard).getAllByRole("button", { name: "取消" })[0]);
-    const cancelDialog = await screen.findByRole("dialog", { name: "取消添加任务" });
-    fireEvent.click(within(cancelDialog).getByRole("button", { name: "确认取消" }));
+    expect(screen.queryByRole("dialog", { name: "取消添加任务" })).toBeNull();
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加 BT 下载任务" })).not.toBeInTheDocument());
+    expect(input.value).toBe("");
   });
 
   it("种子预览失败时把错误显示在表单错误区", async () => {
@@ -1729,7 +1730,10 @@ describe("A1 selection dialog", () => {
     });
     await openSelection();
     fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert.previousElementSibling).toHaveClass("torrent-tree-frame");
+    expect(alert.nextElementSibling?.tagName).toBe("FOOTER");
     expect(screen.getByRole("button", { name: "确认下载" })).toBeEnabled();
     expect(mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/1/selection")).toHaveLength(1);
   });
@@ -1753,5 +1757,144 @@ describe("A1 selection dialog", () => {
     await renderWithTasks([selectionTask()]);
     await openSelection();
     expect(screen.getByText("来源 https://example.com/source.torrent")).toBeInTheDocument();
+  });
+
+  it("selection dialog 内容容器复用向导：可编辑态用选择模板，底部是删除与确认两个按钮", async () => {
+    await renderWithTasks([selectionTask()]);
+    const dialog = await openSelection();
+    expect(dialog).toHaveClass("modal-overlay", "torrent-wizard-backdrop");
+    const content = dialog.querySelector(":scope > div");
+    expect(content).toHaveClass("torrent-wizard");
+    const main = content?.querySelector("main");
+    expect(main).toHaveClass("torrent-wizard-panel-select");
+    const [summary, toolbar, tree, footer] = Array.from(main?.children ?? []);
+    expect(summary).toHaveClass("torrent-summary-grid");
+    expect(toolbar).toHaveClass("torrent-toolbar");
+    expect(tree).toHaveClass("torrent-tree-frame");
+    expect(footer?.tagName).toBe("FOOTER");
+    expect(within(footer as HTMLElement).getAllByRole("button")).toHaveLength(2);
+    expect(within(footer as HTMLElement).getByRole("button", { name: "删除本任务" })).toHaveClass("danger");
+    expect(within(footer as HTMLElement).getByRole("button", { name: "确认下载" })).toBeInTheDocument();
+    expect(within(footer as HTMLElement).queryByRole("button", { name: "取消" })).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "关闭选择弹窗" })).toHaveClass("modal-close-btn");
+  });
+
+  it("selection dialog 内容容器复用向导：只读态用确认模板且不渲染底部按钮", async () => {
+    await renderWithTasks([task(1, "active", {
+      follow: { state: "following", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: 2, source_uri: null },
+      files: [{ name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true }],
+    })]);
+    fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
+    const dialog = await screen.findByRole("dialog", { name: "查看已选种子文件" });
+    expect(dialog).toHaveClass("modal-overlay", "torrent-wizard-backdrop");
+    const main = dialog.querySelector(":scope > div > main");
+    expect(main).toHaveClass("torrent-wizard-panel-confirm");
+    expect(main?.querySelector("footer")).toBeNull();
+    expect(main?.querySelector(".torrent-toolbar")).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "关闭选择弹窗" })).toHaveClass("modal-close-btn");
+  });
+
+  it("selection dialog 删除本任务弹危险确认框，确认后取消任务、提示并关闭", async () => {
+    await renderWithTasks([selectionTask()], (url, init) => {
+      if (url === "/api/v2/tasks/cancel" && init?.method === "POST") {
+        return {
+          items: [{ accepted: true, task: task(1, "cancelled"), outcome: null, error: null, stop_confirmed: null }],
+          accepted_count: 1,
+          rejected_count: 0,
+        };
+      }
+      return undefined;
+    });
+    // 包装真实 showConfirm：既能断言入参，确认框又照常渲染。
+    const realUseToast = toastContext.useToast;
+    const confirmCalls: toastContext.ConfirmOptions[] = [];
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockImplementation(() => {
+      const real = realUseToast();
+      return {
+        ...real,
+        showConfirm: (options: toastContext.ConfirmOptions) => {
+          confirmCalls.push(options);
+          return real.showConfirm(options);
+        },
+      };
+    });
+    try {
+      const dialog = await openSelection();
+      const requestClose = jest.fn();
+      dialog.addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
+      fireEvent.click(screen.getByRole("button", { name: "删除本任务" }));
+      const confirmDialog = await screen.findByRole("dialog", { name: "删除本任务" });
+      expect(confirmCalls).toEqual([expect.objectContaining({ title: "删除本任务", danger: true })]);
+      expect(confirmCalls[0].message).toContain("进入历史页");
+      expect(confirmDialog).toHaveTextContent("进入历史页");
+      expect(mockFetch.mock.calls.some(([url]) => url === "/api/v2/tasks/cancel")).toBe(false);
+
+      fireEvent.click(within(confirmDialog).getByRole("button", { name: "确定" }));
+      await waitFor(() => expect(screen.getByText("任务已删除")).toBeInTheDocument());
+      const calls = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/cancel");
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ task_ids: [1] });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+      // 删除成功与确认下载一样经 requestModalClose 反向退出。
+      expect(requestClose).toHaveBeenCalledTimes(1);
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("selection dialog 删除本任务被后端拒绝时留在弹窗内显示原因", async () => {
+    await renderWithTasks([selectionTask()], (url, init) => {
+      if (url === "/api/v2/tasks/cancel" && init?.method === "POST") {
+        return {
+          items: [{ accepted: false, task: null, outcome: null, error: { code: "invalid_state", message: "任务状态已变化" }, stop_confirmed: null }],
+          accepted_count: 0,
+          rejected_count: 1,
+        };
+      }
+      return undefined;
+    });
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "删除本任务" }));
+    fireEvent.click(await within(screen.getByRole("dialog", { name: "删除本任务" })).getByRole("button", { name: "确定" }));
+    expect(await within(screen.getByRole("dialog", { name: "选择种子文件" })).findByRole("alert")).toHaveTextContent("任务状态已变化");
+    expect(screen.queryByText("任务已删除")).toBeNull();
+    expect(screen.getByRole("button", { name: "删除本任务" })).toBeEnabled();
+  });
+
+  it("selection dialog 右上角「关闭选择弹窗」一步关闭且不发请求", async () => {
+    await renderWithTasks([selectionTask()]);
+    const dialog = await openSelection();
+    const requestClose = jest.fn();
+    dialog.addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
+    fireEvent.click(screen.getByRole("button", { name: "关闭选择弹窗" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(requestClose).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls.some(([url]) => url === "/api/v2/tasks/cancel")).toBe(false);
+  });
+
+  it("selection dialog 提交中「删除本任务」禁用且不弹确认框", async () => {
+    let resolveSelection: ((value: unknown) => void) | undefined;
+    await renderWithTasks([selectionTask()], (url) => {
+      if (url === "/api/v2/tasks/1/selection") {
+        return {
+          status: 200,
+          ok: true,
+          json: () => new Promise((resolve) => { resolveSelection = resolve; }),
+        };
+      }
+      return undefined;
+    });
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
+    const deleteButton = screen.getByRole("button", { name: "删除本任务" });
+    expect(deleteButton).toBeDisabled();
+    fireEvent.click(deleteButton);
+    expect(screen.queryByRole("dialog", { name: "删除本任务" })).toBeNull();
+    expect(mockFetch.mock.calls.some(([url]) => url === "/api/v2/tasks/cancel")).toBe(false);
+    await waitFor(() => expect(resolveSelection).toBeDefined());
+    await act(async () => {
+      resolveSelection?.(selectionResponse());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
   });
 });

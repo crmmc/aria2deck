@@ -1,9 +1,8 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { ModalOverlay } from "@/shared/components/ModalOverlay";
-import { DialogShell } from "@/shared/components/DialogShell";
 import { requestModalClose } from "@/shared/ui/modalClose";
 import { createTorrent } from "../api";
 import type { TaskResponse, TorrentPreviewResponse } from "@/shared/api/types";
@@ -31,11 +30,8 @@ export function TorrentCreateWizard({
 }: TorrentCreateWizardProps) {
   const [stage, setStage] = useState<Stage>("select");
   const [searchQuery, setSearchQuery] = useState("");
-  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const wizardRef = useRef<HTMLDivElement>(null);
-  const confirmOuterCloseRef = useRef(false);
   // 归档参考 交互：初始全选；树按插入顺序构建（种子树顺序是视觉基线）。
   const [selectedIndexes, setSelectedIndexes] = useState<Set<number>>(
     () => new Set(preview.files.map((file) => file.index)),
@@ -102,28 +98,29 @@ export function TorrentCreateWizard({
     }
   };
 
-  const closeCancelConfirm = () => {
-    setShowCancelConfirm(false);
-    if (!confirmOuterCloseRef.current) return;
-    confirmOuterCloseRef.current = false;
-    requestModalClose(wizardRef.current);
-  };
-
   return (
     <ModalOverlay
       onClose={onCancel}
-      onRequestClose={() => setShowCancelConfirm(true)}
       closeDisabled={isCreating}
       ariaLabel="添加 BT 下载任务"
       className="modal-overlay torrent-wizard-backdrop"
       contentClassName="torrent-wizard"
     >
-      <header className="torrent-wizard-header">
+      <header className="torrent-wizard-header flex-between">
           <div>
             <h2>添加 BT 下载任务</h2>
           </div>
+          <button
+            type="button"
+            className="modal-close-btn"
+            aria-label="关闭创建向导"
+            onClick={(event) => requestModalClose(event.currentTarget)}
+            disabled={isCreating}
+          >
+            ✕
+          </button>
         </header>
-        <div ref={wizardRef} className="torrent-wizard-shell">
+        <div className="torrent-wizard-shell">
           <aside className="torrent-stage-tabs">
             <button type="button" className="torrent-stage-tab torrent-stage-tab-done">
               <span>1</span>
@@ -185,7 +182,7 @@ export function TorrentCreateWizard({
                 <button
                   type="button"
                   className="button secondary shadow-none"
-                  onClick={() => setShowCancelConfirm(true)}
+                  onClick={(event) => requestModalClose(event.currentTarget)}
                 >
                   取消
                 </button>
@@ -241,37 +238,6 @@ export function TorrentCreateWizard({
             </main>
           )}
         </div>
-
-      {showCancelConfirm ? (
-        <DialogShell
-          onClose={closeCancelConfirm}
-          ariaLabel="取消添加任务"
-          className="modal-overlay torrent-cancel-layer"
-          contentClassName="torrent-cancel-dialog"
-        >
-          <h3>取消添加任务？</h3>
-          <p>当前文件选择不会保存，取消后需要重新上传种子。</p>
-          <div className="torrent-cancel-actions">
-            <button
-              type="button"
-              className="button secondary shadow-none"
-              onClick={(event) => requestModalClose(event.currentTarget)}
-            >
-              继续选择
-            </button>
-            <button
-              type="button"
-              className="button shadow-none"
-              onClick={(event) => {
-                confirmOuterCloseRef.current = true;
-                requestModalClose(event.currentTarget);
-              }}
-            >
-              确认取消
-            </button>
-          </div>
-        </DialogShell>
-      ) : null}
     </ModalOverlay>
   );
 }

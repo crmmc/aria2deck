@@ -94,10 +94,14 @@ function getPackingDetail(task: PackViewResponse, nowMs: number): string {
   return `${prefix} · 已用 ${formatDuration(elapsed)} / 预计剩余 ${formatDuration(eta)}`;
 }
 
+function deleteSourcePlan(task: PackViewResponse): string {
+  return task.delete_source ? "完成后删除源文件" : "完成后保留源文件";
+}
+
 function getRecordDetail(task: PackViewResponse, nowMs: number): string | null {
   if (isOutputDeleted(task)) return null;
-  if (task.status === "pending") return `${task.step_progress}%`;
-  if (task.status === "packing") return getPackingDetail(task, nowMs);
+  if (task.status === "pending") return `${task.step_progress}% · ${deleteSourcePlan(task)}`;
+  if (task.status === "packing") return `${getPackingDetail(task, nowMs)} · ${deleteSourcePlan(task)}`;
   if (task.status === "done" && task.output) {
     return `${formatBytes(task.output.size)}${task.delete_source ? " · 已删除源文件" : ""}`;
   }

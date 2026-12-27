@@ -2184,11 +2184,12 @@ describe("FilesPage 打包任务身份驱动的完成刷新", () => {
     return () => packReads;
   }
 
-  async function createPackFromDialog() {
+  async function createPackFromDialog(deleteSource = false) {
     await screen.findByText("a.txt");
     fireEvent.click(screen.getAllByLabelText("选择文件")[0]);
     fireEvent.click(within(bulkBar()).getByRole("button", { name: "打包" }));
     await screen.findByText((_, el) => el?.textContent === "预估大小: 100.0 B");
+    if (deleteSource) fireEvent.click(screen.getByLabelText("打包后删除源文件"));
     fireEvent.click(await screen.findByRole("button", { name: "确认打包" }));
   }
 
@@ -2225,6 +2226,21 @@ describe("FilesPage 打包任务身份驱动的完成刷新", () => {
     expect(packReads()).toBe(2);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(listCalls()).toBe(before + 1);
+  });
+
+  it.each([
+    ["本次勾选删除，首次提交为保留", true, packView(5, "pending"), "保留源文件"],
+    ["本次未勾选，首次提交为删除", false, { ...packView(5, "pending"), delete_source: true }, "删除源文件"],
+  ])("同签名任务已存在时以首次提交的删除选项为准并警告（%s）", async (_label, deleteSource, created, plan) => {
+    packCreationMock(created, () => [packView(5, "done")]);
+    renderPage();
+    await createPackFromDialog(deleteSource);
+    const toast = await screen.findByText(/已存在同签名任务/);
+    expect(toast.closest(".toast-warning")).not.toBeNull();
+    expect(toast.textContent).toContain("将以首次提交的删除选项为准");
+    expect(toast.textContent).toContain(`完成后${plan}`);
+    expect(screen.queryByText("打包任务已创建")).toBeNull();
+    expect(document.querySelector(".toast-success")).toBeNull();
   });
 
   it("离开文件页后创建响应与完成读取都不回调", async () => {

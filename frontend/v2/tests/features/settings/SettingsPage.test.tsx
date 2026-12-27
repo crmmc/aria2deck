@@ -198,6 +198,10 @@ function patchCalls() {
   return mockFetch.mock.calls.filter(([, init]) => init?.method === "PATCH");
 }
 
+function getReads(url: string) {
+  return mockFetch.mock.calls.filter(([callUrl, init]) => callUrl === url && (!init?.method || init.method === "GET"));
+}
+
 let originalShowModal: HTMLDialogElement["showModal"] | undefined;
 let originalClose: HTMLDialogElement["close"] | undefined;
 
@@ -658,11 +662,86 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     expect(await screen.findByText("配置已保存")).toBeInTheDocument();
     expect(reads).toBe(1);
+    // 载荷不含 Tracker 源与 RPC 地址：两份独立状态都不重读。
+    expect(getReads("/api/v2/trackers")).toHaveLength(1);
+    expect(getReads("/api/v2/settings/aria2/version")).toHaveLength(1);
     expect(screen.getByLabelText("网站标题")).toHaveValue("Aria2Deck");
     expect(saveBar()).toHaveClass("clean");
     expect(screen.getByText("所有配置已保存")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "放弃更改" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "保存配置" })).toBeDisabled();
+  });
+
+  it("re-reads only tracker status after saving tracker sources and shows the new count", async () => {
+    let trackerReads = 0;
+    setupAt("/settings/tracker", (url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") return json(200, settings());
+      if (url === "/api/v2/trackers") {
+        trackerReads += 1;
+        return json(200, tracker({ entry_count: trackerReads === 1 ? 1 : 7 }));
+      }
+      return null;
+    });
+    await screen.findByText("当前共 1 条 Tracker");
+    fireEvent.change(screen.getByLabelText("远程 tracker 列表 URL"), {
+      target: { value: "https://t.example/list.txt\nhttps://u.example/list.txt" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(await screen.findByText("配置已保存")).toBeInTheDocument();
+    expect(await screen.findByText("当前共 7 条 Tracker")).toBeInTheDocument();
+    expect(getReads("/api/v2/trackers")).toHaveLength(2);
+    expect(getReads("/api/v2/settings")).toHaveLength(1);
+    expect(getReads("/api/v2/settings/aria2/version")).toHaveLength(1);
+    expect(saveBar()).toHaveClass("clean");
+  });
+
+  it("re-reads only aria2 status after saving the RPC address and flips the status card", async () => {
+    let versionReads = 0;
+    setupAt("/settings/aria2", (url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") return json(200, settings());
+      if (url === "/api/v2/settings/aria2/version") {
+        versionReads += 1;
+        return json(200, versionReads === 1
+          ? { connected: false, version: null, features: [] }
+          : { connected: true, version: "1.37.0", features: ["BitTorrent"] });
+      }
+      return null;
+    });
+    expect(await screen.findByText("aria2 未连接")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("aria2 RPC URL"), { target: { value: "http://127.0.0.1:6801/rpc" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(await screen.findByText("配置已保存")).toBeInTheDocument();
+    expect(await screen.findByText("aria2 已连接")).toBeInTheDocument();
+    expect(screen.queryByText("aria2 未连接")).toBeNull();
+    expect(getReads("/api/v2/settings/aria2/version")).toHaveLength(2);
+    expect(getReads("/api/v2/trackers")).toHaveLength(1);
+    expect(getReads("/api/v2/settings")).toHaveLength(1);
+    expect(saveBar()).toHaveClass("clean");
+  });
+
+  it("keeps the saved form and reports the tracker panel as unavailable when the post-save re-read fails", async () => {
+    let trackerReads = 0;
+    setupAt("/settings/tracker", (url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        return json(200, settings({ tracker_remote_urls: ["https://u.example/list.txt"] }));
+      }
+      if (url === "/api/v2/trackers") {
+        trackerReads += 1;
+        return trackerReads === 1
+          ? json(200, tracker())
+          : json(500, { error: { code: "internal", message: "Tracker 状态失败" } });
+      }
+      return null;
+    });
+    await screen.findByText("当前共 1 条 Tracker");
+    fireEvent.change(screen.getByLabelText("远程 tracker 列表 URL"), { target: { value: "https://u.example/list.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(await screen.findByText("配置已保存")).toBeInTheDocument();
+    expect(await screen.findByText("Tracker 状态不可用")).toBeInTheDocument();
+    expect(screen.queryByText("当前共 1 条 Tracker")).toBeNull();
+    expect(screen.getByLabelText("远程 tracker 列表 URL")).toHaveValue("https://u.example/list.txt");
+    expect(saveBar()).toHaveClass("clean");
+    expect(getReads("/api/v2/settings")).toHaveLength(1);
   });
 
   it("adopts the persisted snapshot returned by PATCH as both the form and the saved baseline", async () => {
