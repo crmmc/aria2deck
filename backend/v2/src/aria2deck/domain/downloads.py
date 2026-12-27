@@ -285,6 +285,9 @@ def task_status_label(
     return _STATUS_LABELS[status]
 
 
+# 无长度来源三段探测（GET → Range → HEAD）都拿不到长度时的拒绝文案，预检与测试共用。
+UPSTREAM_SIZE_UNDECLARED = "上游服务器未声明文件大小，且不支持 Range 或 HEAD 探测，无法添加"
+
 # error_code → 用户可见中文原因：RPC errorMessage 与 REST error_message 的唯一来源。
 # 输入是受控 snake_case 码（DomainError 值 / aria2_{数字} / 生命周期标记），绝不落入
 # 路径、URI 或异常原文；未收录的码一律通用文案，内部代号不出后端。

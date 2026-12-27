@@ -265,6 +265,9 @@ class RecordingFollow:
         self.args = args
         return await self.inner.plan(*args)
 
+    async def on_task_failed(self, *, attempt_id: int) -> None:
+        await self.inner.on_task_failed(attempt_id=attempt_id)
+
 
 def enable_follow(state: Runtime) -> RecordingFollow:
     def settings() -> SystemSettings:
@@ -3659,6 +3662,77 @@ async def test_follow_source_cleanup_one_retainer_preserves_shared_content(
         assert other_file is not None
 
 
+@pytest.mark.parametrize(
+    ("keep_source", "expected_name"),
+    [(False, "bundle"), (True, "bundle (2)")],
+)
+async def test_follow_plan_keep_source_names_bt_task(
+    tmp_path: Path, keep_source: bool, expected_name: str
+) -> None:
+    """保留源种子时源任务完成会建同名 user_file，源订阅名必须留在占用集让 BT 任务带序号；
+    默认偏好下源文件不交付，源订阅名仍移出占用集。"""
+    async with runtime(tmp_path, display_name="bundle") as state:
+        follow = enable_follow(state)
+        await set_preferences(
+            state, state.user_id, DownloadPreferences(keep_follow_source_torrent=keep_source)
+        )
+        await complete_torrent_http(state, make_torrent([("a.bin", 3)], name="bundle"))
+        record = await read_follow(state)
+        assert record is not None and record.bt_task_id is not None
+        assert follow.commands.calls[0]["exclude_task_id"] == (
+            None if keep_source else state.task_id
+        )
+        async with SQLiteUnitOfWork(state.database) as uow:
+            task = await DownloadRepository(uow.connection).get_task(
+                user_id=state.user_id, task_id=record.bt_task_id
+            )
+        assert task.name == expected_name
+
+
+async def test_follow_plan_keep_source_both_tasks_complete_without_name_clash(
+    tmp_path: Path,
+) -> None:
+    """保留源种子：源任务完成建 bundle 文件后 BT 任务再完成，不得撞 uq_user_files_user_name。"""
+    async with runtime(tmp_path, display_name="bundle", quota=1000) as state:
+        enable_follow(state)
+        await set_preferences(
+            state, state.user_id, DownloadPreferences(keep_follow_source_torrent=True)
+        )
+        await complete_torrent_http(state, make_torrent([("a.bin", 3)], name="bundle"))
+        record = await read_follow(state)
+        assert record is not None and record.bt_task_id is not None
+        async with SQLiteUnitOfWork(state.database) as uow:
+            bt_task = await DownloadRepository(uow.connection).get_task(
+                user_id=state.user_id, task_id=record.bt_task_id
+            )
+        bt_directory = state.root / str(bt_task.attempt_id)
+        bt_directory.mkdir()
+        (bt_directory / "a.bin").write_bytes(b"abc")
+
+        await state.lifecycle.reconcile(
+            observation(
+                gid=bt_task.gid,
+                status="complete",
+                total=3,
+                completed=3,
+                files=manifest_files(("a.bin", 3)),
+            )
+        )
+
+        async with SQLiteUnitOfWork(state.database) as uow:
+            repository = DownloadRepository(uow.connection)
+            source_task = await repository.get_task(user_id=state.user_id, task_id=state.task_id)
+            finished = await repository.get_task(user_id=state.user_id, task_id=record.bt_task_id)
+            names = (
+                await uow.connection.execute(
+                    select(user_files.c.display_name).where(user_files.c.user_id == state.user_id)
+                )
+            ).scalars().all()
+        assert source_task.subscription_status is SubscriptionStatus.COMPLETED
+        assert finished.subscription_status is SubscriptionStatus.COMPLETED
+        assert sorted(names) == ["bundle", "bundle (2)"]
+
+
 async def test_selection_paused_never_auto_resumes(tmp_path: Path) -> None:
     async with runtime(tmp_path, kind="torrent", pause_code=SELECTION_PAUSED) as state:
         await state.lifecycle.reconcile(observation(status="paused"))
@@ -3692,6 +3766,85 @@ async def test_selection_paused_observation_keeps_aria2_file_indexes(tmp_path: P
             observations=state.observations, clock_ms=lambda: 100
         ).project(task)
         assert [item.index for item in projection.files] == [1, 2]
+
+
+async def seed_follow_for_task(state: Runtime, follow_state: FollowState) -> None:
+    async with SQLiteUnitOfWork(state.database) as uow:
+        await DownloadRepository(uow.connection).create_follow(
+            source_attempt_id=state.attempt_id,
+            user_id=state.user_id,
+            state=follow_state,
+            info_hash="ab" * 20,
+            source_uri=None,
+            file_count=1,
+            bt_task_id=state.task_id,
+            source_content_id=None,
+            requires_selection=True,
+            source_delivered=False,
+            error_code=None,
+            now_ms=1,
+            expires_at_ms=1000,
+        )
+
+
+async def test_follow_task_failed_admission_failure_closes_pending_follow(
+    tmp_path: Path,
+) -> None:
+    """待选择任务被外部工具放行后超出单任务上限：admit_size 自己写 FAILED，不经 _fail，
+    收口挂在 _stop_failed。"""
+    async with runtime(tmp_path, kind="torrent", pause_code=SELECTION_PAUSED) as state:
+        enable_follow(state)
+        await seed_follow_for_task(state, FollowState.PENDING_SELECTION)
+        state.lifecycle.settings = lambda: SystemSettings(min_free_disk=0, max_task_size=1)
+
+        await state.lifecycle.reconcile(observation(status="active", total=3))
+
+        record = await read_follow(state)
+        assert record is not None
+        assert record.state is FollowState.FAILED
+        assert record.bt_task_id == state.task_id
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert task.subscription_status is SubscriptionStatus.FAILED
+        assert state.backend.stop_calls == [GID]
+
+
+@pytest.mark.parametrize(
+    "follow_state", [FollowState.FOLLOWED, FollowState.APPLYING_SELECTION]
+)
+async def test_follow_task_failed_leaves_other_open_states_untouched(
+    tmp_path: Path, follow_state: FollowState
+) -> None:
+    """失败只收口 pending_selection：followed 由取消收口，applying_selection 由 _recover_follow 收口。"""
+    async with runtime(tmp_path, kind="torrent", pause_code=SELECTION_PAUSED) as state:
+        enable_follow(state)
+        await seed_follow_for_task(state, follow_state)
+
+        await state.lifecycle.reconcile(observation(status="error"))
+
+        record = await read_follow(state)
+        assert record is not None
+        assert record.state is follow_state
+        attempt, _task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+
+
+async def test_follow_task_failed_http_source_skips_follow_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP 任务失败可能带几十个订阅：不为它们逐个查 follow。"""
+    async with runtime(tmp_path) as state:
+        enable_follow(state)
+
+        def unexpected(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("HTTP 任务失败不应查询 follow")
+
+        monkeypatch.setattr(DownloadRepository, "list_follows_for_task", unexpected)
+        await state.lifecycle.reconcile(observation(status="error"))
+
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert task.subscription_status is SubscriptionStatus.FAILED
 
 
 async def test_unknown_length_active_polls_keep_progress_without_degraded(tmp_path: Path) -> None:

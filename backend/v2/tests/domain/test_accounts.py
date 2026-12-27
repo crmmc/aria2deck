@@ -75,12 +75,12 @@ def test_permissions_are_explicit(role: Role, permission: Permission, allowed: b
 
 
 def test_user_delete_requires_admin_and_never_deletes_self() -> None:
-    ensure_user_delete(actor_id=1, target_id=2, actor_role=Role.ADMIN)
+    ensure_user_delete(actor_id=1, target_id=2, actor_role=Role.ADMIN, target_active=True)
     with pytest.raises(DomainError) as caught:
-        ensure_user_delete(actor_id=1, target_id=1, actor_role=Role.ADMIN)
+        ensure_user_delete(actor_id=1, target_id=1, actor_role=Role.ADMIN, target_active=True)
     assert caught.value.code is ErrorCode.SELF_DELETE
     with pytest.raises(DomainError):
-        ensure_user_delete(actor_id=1, target_id=2, actor_role=Role.USER)
+        ensure_user_delete(actor_id=1, target_id=2, actor_role=Role.USER, target_active=True)
 
 
 def test_last_admin_and_self_demotion_are_protected() -> None:
@@ -90,15 +90,40 @@ def test_last_admin_and_self_demotion_are_protected() -> None:
         actor_role=Role.ADMIN,
         current_is_admin=False,
         new_is_admin=True,
+        target_active=True,
         admin_count=1,
     )
     with pytest.raises(DomainError) as caught:
-        ensure_user_role_change(actor_id=1, target_id=1, actor_role=Role.ADMIN, current_is_admin=True, new_is_admin=False, admin_count=2)
+        ensure_user_role_change(
+            actor_id=1,
+            target_id=1,
+            actor_role=Role.ADMIN,
+            current_is_admin=True,
+            new_is_admin=False,
+            target_active=True,
+            admin_count=2,
+        )
     assert caught.value.code is ErrorCode.PERMISSION_DENIED
     with pytest.raises(DomainError) as caught:
-        ensure_user_role_change(actor_id=1, target_id=2, actor_role=Role.ADMIN, current_is_admin=True, new_is_admin=False, admin_count=1)
+        ensure_user_role_change(
+            actor_id=1,
+            target_id=2,
+            actor_role=Role.ADMIN,
+            current_is_admin=True,
+            new_is_admin=False,
+            target_active=True,
+            admin_count=1,
+        )
     assert caught.value.code is ErrorCode.LAST_ADMIN
-    ensure_user_role_change(actor_id=1, target_id=2, actor_role=Role.ADMIN, current_is_admin=True, new_is_admin=True, admin_count=1)
+    ensure_user_role_change(
+        actor_id=1,
+        target_id=2,
+        actor_role=Role.ADMIN,
+        current_is_admin=True,
+        new_is_admin=True,
+        target_active=True,
+        admin_count=1,
+    )
 
 
 def test_async_user_delete_only_finalizes_after_all_owned_work_is_gone() -> None:
@@ -255,7 +280,15 @@ def test_account_counters_reject_impossible_values() -> None:
     with pytest.raises(DomainError):
         validate_new_user("Alice", None, True, -1)
     with pytest.raises(DomainError) as caught:
-        ensure_user_role_change(actor_id=1, target_id=2, actor_role=Role.ADMIN, current_is_admin=True, new_is_admin=False, admin_count=0)
+        ensure_user_role_change(
+            actor_id=1,
+            target_id=2,
+            actor_role=Role.ADMIN,
+            current_is_admin=True,
+            new_is_admin=False,
+            target_active=True,
+            admin_count=0,
+        )
     assert caught.value.code is ErrorCode.INVALID_STATE
 
 
@@ -266,9 +299,39 @@ def test_last_admin_cannot_be_deleted() -> None:
             target_id=2,
             actor_role=Role.ADMIN,
             target_is_admin=True,
+            target_active=True,
             admin_count=1,
         )
     assert caught.value.code is ErrorCode.LAST_ADMIN
+
+
+def test_unavailable_target_admin_is_not_protected_as_last_admin() -> None:
+    """目标自身不可用时不在可用计数内：计数为 1 也不按最后一名管理员拒绝，计数为 0 时删除同样放行。"""
+    ensure_user_delete(
+        actor_id=1,
+        target_id=2,
+        actor_role=Role.ADMIN,
+        target_is_admin=True,
+        target_active=False,
+        admin_count=1,
+    )
+    ensure_user_delete(
+        actor_id=1,
+        target_id=2,
+        actor_role=Role.ADMIN,
+        target_is_admin=True,
+        target_active=False,
+        admin_count=0,
+    )
+    ensure_user_role_change(
+        actor_id=1,
+        target_id=2,
+        actor_role=Role.ADMIN,
+        current_is_admin=True,
+        new_is_admin=False,
+        target_active=False,
+        admin_count=1,
+    )
 
 
 def test_username_normalization_rejects_path_separators() -> None:

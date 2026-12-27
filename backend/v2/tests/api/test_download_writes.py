@@ -774,7 +774,7 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_unchanged(
     ) -> object:
         calls.append({"method": method, "params": params})
         if method == "aria2.tellStatus":
-            return {"gid": params[0]}
+            return {"gid": params[0], "status": "active"}
         return [[item["params"][-1]["gid"]] for item in params[0]]
 
     monkeypatch.setattr(backend, "_call", fake_call)

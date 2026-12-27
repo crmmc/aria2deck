@@ -107,6 +107,24 @@ export function SettingsPage() {
     setFocusSection(null);
   }, [activeSection, error, focusSection, loading]);
 
+  const reloadTrackerStatus = useCallback(async () => {
+    try {
+      const status = await fetchTrackerStatus();
+      if (mountedRef.current) setTrackerStatus(status);
+    } catch {
+      if (mountedRef.current) setTrackerStatus(null);
+    }
+  }, []);
+
+  const reloadAria2Status = useCallback(async () => {
+    try {
+      const version = await fetchAria2Version();
+      if (mountedRef.current) setAria2Status(version);
+    } catch {
+      if (mountedRef.current) setAria2Status(null);
+    }
+  }, []);
+
   /** 配置读取失败进入页面级错误并可重试；独立状态失败不阻塞设置编辑。 */
   const loadConfig = useCallback(async (): Promise<void> => {
     setLoading(true);
@@ -127,25 +145,15 @@ export function SettingsPage() {
       if (mountedRef.current) setLoading(false);
     }
 
-    try {
-      const status = await fetchTrackerStatus();
-      if (mountedRef.current) setTrackerStatus(status);
-    } catch {
-      if (mountedRef.current) setTrackerStatus(null);
-    }
+    await reloadTrackerStatus();
     try {
       const stats = await fetchMachineStats();
       if (mountedRef.current) setMachineStats(stats);
     } catch {
       if (mountedRef.current) setMachineStats(null);
     }
-    try {
-      const version = await fetchAria2Version();
-      if (mountedRef.current) setAria2Status(version);
-    } catch {
-      if (mountedRef.current) setAria2Status(null);
-    }
-  }, []);
+    await reloadAria2Status();
+  }, [reloadAria2Status, reloadTrackerStatus]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -182,6 +190,13 @@ export function SettingsPage() {
       setTestResult(null);
       setTestError(null);
       showToast("配置已保存", "success");
+      // 保存直接采用 PATCH 快照；只按载荷重读受影响的两份独立状态，失败只置空不报错。
+      if ("tracker_remote_urls" in changes.payload || "tracker_fixed_list" in changes.payload) {
+        void reloadTrackerStatus();
+      }
+      if ("aria2_rpc_url" in changes.payload || "aria2_rpc_secret" in changes.payload) {
+        void reloadAria2Status();
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setSaveError(errorMessage(err, "保存配置失败"));

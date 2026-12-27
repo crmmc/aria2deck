@@ -2,7 +2,10 @@ import { useMemo, useRef, useState } from "react";
 
 import type { TaskResponse, TorrentFilePreviewResponse } from "@/shared/api/types";
 import { DialogShell } from "@/shared/components/DialogShell";
+import { useToast } from "@/shared/components/toast-context";
 import { formatBytes } from "@/shared/lib/format";
+import { requestModalClose } from "@/shared/ui/modalClose";
+import { cancelTasks } from "../api";
 import { buildTorrentTree, fillDirectorySizes, isSelectionPending, selectedFilesOf } from "../model";
 import { TorrentFileTree } from "./TorrentFileTree";
 import { TorrentSelectionSummary } from "./TorrentSelectionSummary";
@@ -36,6 +39,7 @@ export function TaskSelectionDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
+  const { showToast, showConfirm } = useToast();
   const tree = useMemo(
     () => fillDirectorySizes(buildTorrentTree(files)),
     [files],
@@ -79,14 +83,38 @@ export function TaskSelectionDialog({
     }
   };
 
+  const requestDelete = async (trigger: Element) => {
+    if (submittingRef.current) return;
+    const confirmed = await showConfirm({
+      title: "删除本任务",
+      message: "删除后该任务进入历史页，已选文件不会保留。",
+      danger: true,
+    });
+    if (!confirmed) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const item = (await cancelTasks([task.id])).items[0];
+      if (!item?.accepted) throw new Error(item?.error?.message || "删除任务失败");
+      showToast("任务已删除", "success");
+      requestModalClose(trigger);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "删除任务失败");
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
   return (
     <DialogShell
       onClose={onClose}
       ariaLabel={readonly ? "查看已选种子文件" : "选择种子文件"}
-      contentClassName="torrent-create-dialog"
+      className="modal-overlay torrent-wizard-backdrop"
+      contentClassName="torrent-wizard"
       closeDisabled={submitting}
     >
-      <header className="torrent-wizard-header">
+      <header className="torrent-wizard-header flex-between">
         <div>
           <h2>{readonly ? "已选文件" : "选择下载文件"}</h2>
           <p>{task.name}</p>
@@ -95,8 +123,17 @@ export function TaskSelectionDialog({
             {files.length} 个文件，共 {formatBytes(files.reduce((sum, file) => sum + file.size, 0))}
           </p>
         </div>
+        <button
+          type="button"
+          className="modal-close-btn"
+          aria-label="关闭选择弹窗"
+          onClick={(event) => requestModalClose(event.currentTarget)}
+          disabled={submitting}
+        >
+          ✕
+        </button>
       </header>
-      <main className="torrent-wizard-panel torrent-wizard-panel-select">
+      <main className={readonly ? "torrent-wizard-panel torrent-wizard-panel-confirm" : "torrent-wizard-panel torrent-wizard-panel-select"}>
         <TorrentSelectionSummary
           selectedCount={selectedIndexes.size}
           selectedSize={selectedSize}
@@ -130,21 +167,26 @@ export function TaskSelectionDialog({
           onToggleDirectory={toggleDirectory}
         />
         {error && <div className="form-error" role="alert">{error}</div>}
-        <footer className="torrent-wizard-actions">
-          <button type="button" className="button secondary shadow-none" onClick={onClose} disabled={submitting}>
-            {readonly ? "关闭" : "取消"}
-          </button>
-          {!readonly && (
+        {!readonly && (
+          <footer className="torrent-wizard-actions">
             <button
               type="button"
-              className="button shadow-none"
+              className="button danger shadow-none"
+              onClick={(event) => void requestDelete(event.currentTarget)}
+              disabled={submitting}
+            >
+              删除本任务
+            </button>
+            <button
+              type="button"
+              className="button ml-auto shadow-none"
               disabled={selectedIndexes.size === 0 || submitting}
               onClick={(event) => void confirm(event.currentTarget)}
             >
               {submitting ? "提交中" : "确认下载"}
             </button>
-          )}
-        </footer>
+          </footer>
+        )}
       </main>
     </DialogShell>
   );

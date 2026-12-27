@@ -386,6 +386,27 @@ describe("A1 task query", () => {
     expect(rule).toMatch(/outline-offset:\s*-2px;/);
   });
 
+  it("torrent-wizard 容器规则：选择弹窗与向导共用可见框、尺寸与两行网格", () => {
+    const tasks = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const rule = tasks.match(/(?:^|\n)\.torrent-wizard\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toMatch(/width:\s*min\(1180px, 100%\);/);
+    expect(rule).toMatch(/height:\s*min\(820px, calc\(100vh - 48px\)\);/);
+    expect(rule).toMatch(/grid-template-rows:\s*auto minmax\(0, 1fr\);/);
+    const components = readFileSync(resolve(__dirname, "../../../src/styles/legacy/06-components.css"), "utf8");
+    const framed = [...components.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+      .find(([, selectors, body]) => selectors?.includes(".torrent-wizard,") === true && body?.includes("backdrop-filter") === true);
+    expect(framed?.[1]).toMatch(/\.torrent-wizard,/);
+    expect(framed?.[2]).toMatch(/border-radius:\s*26px;/);
+  });
+
+  it("modal-close-btn 关闭图标用 danger 色，hover 只靠背景区分", () => {
+    const css = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const rule = css.match(/(?:^|\n)\.modal-close-btn\s*\{([^}]*)\}/)?.[1];
+    const hover = css.match(/\.modal-close-btn:hover\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toMatch(/color:\s*var\(--danger\);/);
+    expect(hover).toMatch(/color:\s*var\(--danger\);/);
+  });
+
   it("task query 未命中时提示 BT 任务已结束", async () => {
     setup([]);
     renderPageAt("/tasks?task=99");

@@ -1166,14 +1166,14 @@
   font-size: 18px;
   line-height: 1;
   cursor: pointer;
-  color: #666;
+  color: var(--danger);
   transition: background 0.2s, color 0.2s;
   flex-shrink: 0;
 }
 
 .modal-close-btn:hover {
   background: rgba(0, 0, 0, 0.12);
-  color: #333;
+  color: var(--danger);
 }
 
 .batch-textarea {

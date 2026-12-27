@@ -1,4 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { useState } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 
@@ -1204,16 +1206,16 @@ describe("A1 下载偏好", () => {
       return undefined;
     });
     renderPage();
-    expect(await screen.findByRole("checkbox", { name: "自动跟随 BT 下载" })).not.toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "跟随前选择文件" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "保留源种子" })).toBeChecked();
+    expect(await screen.findByRole("switch", { name: "自动跟随 BT 下载" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("switch", { name: "跟随前选择文件" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("switch", { name: "保留源种子" })).toHaveAttribute("aria-checked", "true");
   });
 
   it("切换偏好只发送一次 PUT", async () => {
     const putSpy = jest.fn((body: typeof DOWNLOAD_PREFERENCES) => body);
     setup(preferenceSetup(putSpy));
     renderPage();
-    fireEvent.click(await screen.findByRole("checkbox", { name: "自动跟随 BT 下载" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "自动跟随 BT 下载" }));
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
     expect(putSpy).toHaveBeenCalledWith({
       auto_follow_bt: false,
@@ -1226,10 +1228,10 @@ describe("A1 下载偏好", () => {
     const putSpy = jest.fn(() => json(500, { error: { code: "internal", message: "保存失败" } }));
     setup(preferenceSetup(putSpy));
     renderPage();
-    const keep = await screen.findByRole("checkbox", { name: "保留源种子" });
+    const keep = await screen.findByRole("switch", { name: "保留源种子" });
     fireEvent.click(keep);
     expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
-    await waitFor(() => expect(keep).not.toBeChecked());
+    await waitFor(() => expect(keep).toHaveAttribute("aria-checked", "false"));
   });
 
   it("加载失败显示后端错误且不渲染开关", async () => {
@@ -1240,7 +1242,7 @@ describe("A1 下载偏好", () => {
     });
     renderPage();
     expect(await screen.findByRole("alert")).toHaveTextContent("偏好服务不可用");
-    expect(screen.queryByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "自动跟随 BT 下载" })).toBeNull();
   });
 
   it("加载失败时不显示加载中，重试期间按钮禁用，成功后显示开关并清掉错误", async () => {
@@ -1269,9 +1271,31 @@ describe("A1 下载偏好", () => {
       resolveRetry(DOWNLOAD_PREFERENCES);
       await Promise.resolve();
     });
-    expect(screen.getByRole("checkbox", { name: "自动跟随 BT 下载" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "自动跟随 BT 下载" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
     expect(reads).toBe(2);
+  });
+
+  it("三个偏好是与同页一致的开关行：标签与描述在左、开关靠右、页面无复选框", async () => {
+    setup((url) => (url === "/api/v2/credentials/rpc" ? RPC_OFF : undefined));
+    renderPage();
+    const names = ["自动跟随 BT 下载", "跟随前选择文件", "保留源种子"];
+    const switches = await Promise.all(names.map((name) => screen.findByRole("switch", { name })));
+    for (const control of switches) {
+      expect(control.closest("label")).toHaveClass("switch-row");
+    }
+    const description = screen.getByText("HTTP 下载得到种子后自动创建 BT 任务");
+    expect(description.tagName).toBe("P");
+    expect(description.parentElement).toHaveClass("switch-copy");
+    expect(document.querySelector(".settings-option")).toBeNull();
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+
+    const css = readFileSync(resolve(__dirname, "../../../src/styles/legacy/06-components.css"), "utf8");
+    const ruleOf = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/\./g, "\\.")}\\s*\\{([^}]*)\\}`))?.[1];
+    expect(ruleOf(".switch-row")).toMatch(/justify-content:\s*space-between;/);
+    expect(ruleOf(".switch-row")).toMatch(/padding:\s*14px 0;/);
+    expect(ruleOf(".switch-copy strong")).toMatch(/display:\s*block;/);
+    expect(ruleOf(".toggle-switch")).toMatch(/border-radius:\s*999px;/);
   });
 });

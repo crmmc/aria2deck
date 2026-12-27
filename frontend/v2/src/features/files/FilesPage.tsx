@@ -626,7 +626,14 @@ export function FilesPage() {
       const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       // 输出名留空由后端按当前打包格式生成 archive.<format>。
       const created = await createPack(fileIds, packOutputName, packDeleteSource);
-      showToast("打包任务已创建", "success");
+      // 同签名活跃任务存在时后端直接返回它，删除选项以首次提交为准；响应没有复用标识，只能比对不一致。
+      const reused = created.delete_source !== packDeleteSource;
+      showToast(
+        reused
+          ? `已存在同签名任务，将以首次提交的删除选项为准，完成后${created.delete_source ? "删除" : "保留"}源文件`
+          : "打包任务已创建",
+        reused ? "warning" : "success",
+      );
       requestModalClose(trigger);
       clearRootSelection();
       setPackOutputName("");

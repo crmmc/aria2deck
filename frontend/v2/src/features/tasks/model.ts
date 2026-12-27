@@ -81,13 +81,16 @@ export function progressOf(task: TaskResponse): number {
  * 归档参考 本地排序（C22：V2 服务端不支持速度/进度排序，聚合后本地排）。
  * default=最近更新：保持输入（后端默认 created_at desc 顺序）；
  * speed/progress 均降序；用的稳定化比较（index 兜底）保持同值顺序。
+ * 待选择文件的任务在所有键下都置顶（速度与进度为 0，否则一定沉底），两组各自保持输入顺序。
  */
 export function sortTasks(
   tasks: readonly TaskResponse[],
   key: LegacySortKey,
 ): TaskResponse[] {
-  if (key === "default") return [...tasks];
-  const indexed = tasks.map((task, index) => ({ task, index }));
+  const pending = tasks.filter(isSelectionPending);
+  const rest = tasks.filter((task) => !isSelectionPending(task));
+  if (key === "default") return [...pending, ...rest];
+  const indexed = rest.map((task, index) => ({ task, index }));
   indexed.sort((a, b) => {
     let delta: number;
     if (key === "speed") {
@@ -97,7 +100,7 @@ export function sortTasks(
     }
     return delta !== 0 ? delta : a.index - b.index;
   });
-  return indexed.map((entry) => entry.task);
+  return [...pending, ...indexed.map((entry) => entry.task)];
 }
 
 /**

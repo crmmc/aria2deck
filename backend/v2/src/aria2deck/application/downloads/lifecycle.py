@@ -214,6 +214,8 @@ class FollowPort(Protocol):
         manifest: tuple[ManifestEntry, ...],
     ) -> FollowPlan: ...
 
+    async def on_task_failed(self, *, attempt_id: int) -> None: ...
+
 
 class ContentStore(Protocol):
     def machine_free_bytes(self) -> int: ...
@@ -789,6 +791,9 @@ class DownloadLifecycleService:
                 expected_gid=attempt.gid,
             )
         if cleanup:
+            # 只挂清理分支：cleanup=False 要同轮记下终态收尾，中间不能多一个会抛错的查询。
+            if self.follow is not None:
+                await self.follow.on_task_failed(attempt_id=attempt.id)
             await self._cleanup_terminal(attempt.id)
             return
         # 不清理：清单核对不出来的下载文件留在盘上等人工处理。终态收尾必须同轮记下，
@@ -799,6 +804,8 @@ class DownloadLifecycleService:
             )
 
     async def _stop_failed(self, attempt: AttemptRecord, failure: DomainError) -> None:
+        if self.follow is not None:
+            await self.follow.on_task_failed(attempt_id=attempt.id)
         try:
             await self.backend.stop(gid=attempt.gid)
         except DomainError:

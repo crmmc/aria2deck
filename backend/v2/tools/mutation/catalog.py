@@ -443,6 +443,40 @@ MUTANTS: tuple[Mutant, ...] = (
         ),
     ),
     Mutant(
+        name="三段探测无长度不拒绝",
+        path="src/aria2deck/infrastructure/http.py",
+        old="                raise _upstream_error(UPSTREAM_SIZE_UNDECLARED)",
+        new="                return PreflightOutcome(final_url, None)",
+        tests=(
+            "tests/infrastructure/test_safe_http.py",
+            "tests/infrastructure/test_safe_http_wire.py",
+        ),
+        rationale=(
+            "三段都拿不到长度的 HTTP 来源若不拒绝，就以 declared_size=None 进入登记，"
+            "max_task_size 对它失效，「HTTP 来源的 declared_size 不再为 None」的预检契约被打破。"
+            "两组 rejects_when_all_probes_undeclared、range_head_branches 的 HEAD 405 与 HEAD 无长度两组、"
+            "线缆级 rejected 场景都断言抛 UPSTREAM_FAILURE。"
+        ),
+    ),
+    Mutant(
+        name="confirm只比gid不认状态",
+        path="src/aria2deck/infrastructure/aria2_submission.py",
+        old=(
+            "        return (\n"
+            "            isinstance(result, dict)\n"
+            '            and result.get("gid") == gid\n'
+            '            and result.get("status") in ("active", "paused", "waiting")\n'
+            "        )"
+        ),
+        new='        return isinstance(result, dict) and result.get("gid") == gid',
+        tests=("tests/infrastructure/test_aria2_submission.py",),
+        rationale=(
+            "forceRemove 过的 gid，tellStatus 仍回带 gid、status=removed 的字典；只比 gid 会把它当成已提交，"
+            "恢复路径跳过预检与同 gid 重提直接 mark_submitted，随后 reconcile_live 看到 removed 删掉下载目录。"
+            "参数化用例对 removed / complete / error / 缺 status 四组断言 False。"
+        ),
+    ),
+    Mutant(
         name="注册判据忽略文件归属",
         path="src/aria2deck/domain/downloads.py",
         old="    if subscription_status is SubscriptionStatus.COMPLETED and owns_content:",
@@ -605,6 +639,71 @@ MUTANTS: tuple[Mutant, ...] = (
             "同文件出现两处相同文本，必须按行号定位到 _task 的 BT 分支。"
         ),
         line=614,
+    ),
+    Mutant(
+        name="任务失败收口不区分follow状态",
+        path="src/aria2deck/application/downloads/follow.py",
+        old=(
+            "                        follow.state is FollowState.PENDING_SELECTION\n"
+            "                        and follow.user_id == user_id\n"
+        ),
+        new="                        follow.user_id == user_id\n",
+        tests=("tests/application/test_download_lifecycle.py",),
+        rationale=(
+            "任务失败只收口 pending_selection：followed 由取消收口，applying_selection 由 "
+            "_recover_follow 带 follow_apply_failed 收口。去掉状态守卫后 _fail 会把 followed 也置 "
+            "failed，任务页徽号与两处收口的语义都被覆盖；"
+            "test_follow_task_failed_leaves_other_open_states_untouched 的 FOLLOWED 与 "
+            "APPLYING_SELECTION 两个参数断言 state 不变，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="expire_pending终态判定恒假",
+        path="src/aria2deck/application/downloads/follow.py",
+        old=(
+            "                closed = (\n"
+            "                    effective_task_status(record.subscription_status, record.attempt_status)\n"
+            "                    in TERMINAL_SUBSCRIPTION_STATUSES\n"
+            "                )"
+        ),
+        new="                closed = False",
+        tests=("tests/application/test_recovery_edges.py",),
+        rationale=(
+            "到期 follow 的 BT 任务已终态时必须直接标 expired：判定恒假等于回到修复前，"
+            "对终态订阅调 cancel 抛 INVALID_STATE 被吞成 accepted=False，follow 永远停在 "
+            "pending_selection，每轮白开一次写事务再回滚；"
+            "test_follow_expire_pending_marks_terminal_attempt_expired 的 failed/cancelled/completed "
+            "三个参数断言 state is EXPIRED 且 stop_calls 为空，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="最后管理员删除判定忽略目标可用性",
+        path="src/aria2deck/domain/accounts.py",
+        old="    if target_is_admin and target_active and admin_count <= 1:",
+        new="    if target_is_admin and admin_count <= 1:",
+        tests=("tests/application/test_account_service.py", "tests/domain/test_accounts.py"),
+        rationale=(
+            "目标冻结、锁定或待删除时自身不在可用管理员计数内，count_active_admins 数的是另一名"
+            "可用管理员；去掉 target_active and 后，可用管理员 A 删除不可用的管理员 B 会被误拒为 "
+            "LAST_ADMIN(409)，回到修复前「不能删除最后一名管理员」与事实不符的状态。"
+            "test_unavailable_admin_can_be_removed_by_the_active_admin 的 delete 组与 "
+            "test_deleting_an_admin_already_pending_delete_is_accepted 断言放行，"
+            "test_unavailable_target_admin_is_not_protected_as_last_admin 断言领域函数不抛，因此必须变红。"
+        ),
+    ),
+    Mutant(
+        name="最后管理员降权判定忽略目标可用性",
+        path="src/aria2deck/domain/accounts.py",
+        old="    if current_is_admin and not new_is_admin and target_active and admin_count == 1:",
+        new="    if current_is_admin and not new_is_admin and admin_count == 1:",
+        tests=("tests/application/test_account_service.py", "tests/domain/test_accounts.py"),
+        rationale=(
+            "目标冻结、锁定或待删除时自身不在可用管理员计数内，count_active_admins 数的是另一名"
+            "可用管理员；去掉 target_active and 后，可用管理员 A 给冻结或锁定的管理员 B 取消管理员"
+            "权限会被误拒为 LAST_ADMIN(409)。"
+            "test_unavailable_admin_can_be_removed_by_the_active_admin 的 demote 组断言放行且 B 不再是管理员，"
+            "test_unavailable_target_admin_is_not_protected_as_last_admin 断言领域函数不抛，因此必须变红。"
+        ),
     ),
 )
 

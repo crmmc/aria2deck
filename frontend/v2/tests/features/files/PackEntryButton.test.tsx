@@ -241,7 +241,7 @@ describe("PackEntryButton 入口与记录展示", () => {
   it("不分组但进行中排前，并诚实展示进度、产物和错误", async () => {
     mockFetch.mockResolvedValue(json(200, listEnvelope([
       pack({ id: 3, output_name: "finished.zip", delete_source: true }),
-      pack({ id: 1, status: "pending", step_progress: 0, output_name: "waiting.zip", output: null, finished_at_ms: null }),
+      pack({ id: 1, status: "pending", step_progress: 0, output_name: "waiting.zip", output: null, finished_at_ms: null, delete_source: true }),
       pack({ id: 7, status: "cancelled", output_name: "cancelled.zip", output: null }),
       pack({ id: 2, status: "packing", step: "compressing", step_progress: 40, output_name: "doing.zip", output: null, finished_at_ms: null }),
       pack({ id: 4, output_name: "missing.zip", output: null }),
@@ -258,7 +258,8 @@ describe("PackEntryButton 入口与记录展示", () => {
     expect(rowIds).toEqual(["1", "2", "3", "7", "4", "5", "6"]);
 
     expect(screen.getByText("waiting.zip")).toBeInTheDocument();
-    expect(screen.getByText(/打包中 · 压缩 · 40%/)).toBeInTheDocument();
+    expect(screen.getByText("排队中 · 0% · 完成后删除源文件")).toBeInTheDocument();
+    expect(screen.getByText(/打包中 · 压缩 · 40% · 已用 -- \/ 预计剩余 -- · 完成后保留源文件/)).toBeInTheDocument();
     expect(screen.getByText(/已完成 · 2.0 KB · 已删除源文件/)).toBeInTheDocument();
     expect(screen.getAllByText(/产物已删除/)).toHaveLength(2);
     expect(screen.getByText(/打包来源或任务状态已变化/)).toBeInTheDocument();

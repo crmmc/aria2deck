@@ -138,12 +138,13 @@ def ensure_user_delete(
     target_id: int,
     actor_role: Role,
     target_is_admin: bool = False,
+    target_active: bool,
     admin_count: int = 1,
 ) -> None:
     authorize(actor_role, Permission.MANAGE_USERS)
     if actor_id == target_id:
         raise DomainError(ErrorCode.SELF_DELETE, "不能删除当前登录用户")
-    if target_is_admin and admin_count <= 1:
+    if target_is_admin and target_active and admin_count <= 1:
         raise DomainError(ErrorCode.LAST_ADMIN, "不能删除最后一名管理员")
 
 
@@ -154,6 +155,7 @@ def ensure_user_role_change(
     actor_role: Role,
     current_is_admin: bool,
     new_is_admin: bool,
+    target_active: bool,
     admin_count: int,
 ) -> None:
     authorize(actor_role, Permission.MANAGE_USERS)
@@ -161,7 +163,7 @@ def ensure_user_role_change(
         raise DomainError(ErrorCode.INVALID_STATE, "管理员数量账目无效")
     if actor_id == target_id and current_is_admin and not new_is_admin:
         raise DomainError(ErrorCode.PERMISSION_DENIED, "不能取消自己的管理员权限")
-    if current_is_admin and not new_is_admin and admin_count == 1:
+    if current_is_admin and not new_is_admin and target_active and admin_count == 1:
         raise DomainError(ErrorCode.LAST_ADMIN, "不能移除最后一名管理员")
 
 

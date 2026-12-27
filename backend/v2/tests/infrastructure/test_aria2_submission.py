@@ -413,7 +413,18 @@ async def test_jsonrpc_item_fault_maps_to_per_item_failure(
 
 @pytest.mark.parametrize(
     "result,expected",
-    [({"gid": "abc"}, True), ({"gid": "other"}, False), ([], False)],
+    [
+        # 只有在途状态才算已确认：forceRemove 过的 gid，tellStatus 仍返回 status=removed 的字典。
+        ({"gid": "abc", "status": "active"}, True),
+        ({"gid": "abc", "status": "paused"}, True),
+        ({"gid": "abc", "status": "waiting"}, True),
+        ({"gid": "abc", "status": "removed"}, False),
+        ({"gid": "abc", "status": "complete"}, False),
+        ({"gid": "abc", "status": "error"}, False),
+        ({"gid": "abc"}, False),
+        ({"gid": "other", "status": "active"}, False),
+        ([], False),
+    ],
 )
 async def test_confirmation_requires_matching_gid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: object, expected: bool
@@ -473,7 +484,7 @@ async def test_rpc_transport_authenticates_and_parses_real_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def reply(request: dict[str, object]) -> dict[str, object]:
-        return {"jsonrpc": "2.0", "id": request["id"], "result": {"gid": "abc"}}
+        return {"jsonrpc": "2.0", "id": request["id"], "result": {"gid": "abc", "status": "active"}}
 
     session = FakeSession(reply)
     monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)
@@ -802,7 +813,7 @@ async def test_rpc_secret_is_inserted_for_authenticated_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def reply(request: dict[str, object]) -> dict[str, object]:
-        return {"jsonrpc": "2.0", "id": request["id"], "result": {"gid": "abc"}}
+        return {"jsonrpc": "2.0", "id": request["id"], "result": {"gid": "abc", "status": "active"}}
 
     session = FakeSession(reply)
     monkeypatch.setattr("aria2deck.infrastructure.aria2_submission.aiohttp.ClientSession", lambda **kwargs: session)

@@ -22,7 +22,8 @@ class PreflightLimits:
 @dataclass(frozen=True, slots=True)
 class PreflightOutcome:
     final_url: str
-    # Content-Length，或 206 的 Content-Range 总大小；没有可信长度时为实际读到 EOF 的字节数
+    # Content-Length，或 206 的 Content-Range 总大小，或 HEAD 的 Content-Length；
+    # HTTP 来源三段探测都拿不到时在添加前拒绝（UPSTREAM_SIZE_UNDECLARED），不以 None 交给 aria2
     declared_size: int | None
 
 

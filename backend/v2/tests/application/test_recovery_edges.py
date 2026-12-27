@@ -433,6 +433,51 @@ async def test_follow_recover_expired_pending_cancels_and_stops(tmp_path: Path) 
         assert record.state is FollowState.EXPIRED
 
 
+@pytest.mark.parametrize("terminal", ["failed", "cancelled", "completed", "not_found"])
+async def test_follow_expire_pending_marks_terminal_attempt_expired(
+    tmp_path: Path, terminal: str
+) -> None:
+    """到期 follow 的 BT 任务已终态或订阅行已不在该用户名下：直接标 expired，不发 stop。
+
+    终态订阅取消会抛 INVALID_STATE，修复前 expire_pending 每轮白开一次写事务再回滚。
+    bt_task_id 外键是 SET NULL，真实删订阅行会先清掉 bt_task_id，所以 not_found 用
+    把 follow 挂到另一个用户名下来构造同一种 get_task NOT_FOUND。
+    """
+    from sqlalchemy import update
+
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+    from aria2deck.infrastructure.sqlite.schema import download_attempts, torrent_follows
+
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        pending, _follow, attempt, _payload = await pending_selection(commands, user_id, backend)
+        async with commands.uow_factory() as uow:
+            if terminal == "not_found":
+                other_id = await AccountRepository(uow.connection).create_user(
+                    username="other", password_hash="cd" * 32, is_admin=False,
+                    is_initial_password=False, quota_bytes=None, now_ms=1,
+                )
+                await uow.connection.execute(
+                    update(torrent_follows)
+                    .where(torrent_follows.c.bt_task_id == pending.task_id)
+                    .values(user_id=other_id)
+                )
+            else:
+                await uow.connection.execute(
+                    update(download_attempts)
+                    .where(download_attempts.c.id == attempt.id)
+                    .values(status=terminal)
+                )
+
+        await follow_recovery(commands, backend, lambda: 2000).recover()
+
+        assert backend.stop_calls == []
+        async with commands.uow_factory() as uow:
+            record = await DownloadRepository(uow.connection).get_follow_for_task(
+                pending.task_id
+            )
+        assert record.state is FollowState.EXPIRED
+
+
 async def test_follow_recover_unexpired_pending_is_untouched(tmp_path: Path) -> None:
     async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
         pending, _follow, _attempt, _payload = await pending_selection(commands, user_id, backend)
@@ -872,19 +917,14 @@ ORIGIN = "https://origin.example/file.bin"
 MIRROR = "https://mirror.example/file.bin"
 
 
-def _resubmitting_backend() -> FakeSubmissionBackend:
-    # 第一次 confirm（恢复前）为 false 触发预检，提交后 confirm 为 true 完成状态机。
-    backend = FakeSubmissionBackend()
-    backend.confirm_default = False
-    backend.mark_confirmed_on_submit = True
-    return backend
-
-
 async def test_planned_preflight_rewrites_payload_then_submits_final_url() -> None:
     """aria2 无该 gid 的旧候选：先预检改写载荷，再按预检后的最终地址提交，写入键不变。"""
     candidate = legacy_http_submission()
     repository = Repository([candidate])
-    backend = _resubmitting_backend()
+    # 候选是 planned 任务，从未提交到 aria2：confirm 为 false 触发预检，提交后 confirm 为 true 完成状态机。
+    backend = FakeSubmissionBackend()
+    backend.confirm_default = False
+    backend.mark_confirmed_on_submit = True
     preflight = FakePreflightClient()
     preflight.final_urls = {ORIGIN: "https://cdn.example/file.bin?v=2"}
     preflight.sizes = {ORIGIN: 4096}
@@ -959,7 +999,9 @@ async def test_submitted_requeue_stops_then_preflights_and_resubmits_same_gid() 
     """
     candidate = legacy_http_submission("000000000000000b")
     repository = Repository([], submitted_http=[candidate])
-    backend = _resubmitting_backend()
+    # 不设 confirm_default=False：第一次 confirm 为 false 来自 stop 把 gid 标为已移除，重提后回到在途。
+    backend = FakeSubmissionBackend()
+    backend.mark_confirmed_on_submit = True
     preflight = FakePreflightClient()
     preflight.final_urls = {ORIGIN: "https://cdn.example/file.bin"}
 

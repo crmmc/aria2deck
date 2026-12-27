@@ -88,22 +88,31 @@ export function DownloadPreferenceSection() {
         </div>
       )}
       {preferences !== null && (
-        <div className="settings-options">
-          {OPTIONS.map((option) => (
-            <label key={option.key} className="settings-option">
-              <span>
-                <strong>{option.label}</strong>
-                <small className="muted">{option.description}</small>
-              </span>
-              <input
-                type="checkbox"
-                aria-label={option.label}
-                checked={preferences[option.key]}
-                disabled={saving}
-                onChange={(event) => void update(option.key, event.target.checked)}
-              />
-            </label>
-          ))}
+        <div>
+          {OPTIONS.map((option) => {
+            const checked = preferences[option.key];
+            return (
+              <label key={option.key} className="switch-row">
+                <span className="switch-copy">
+                  <strong>{option.label}</strong>
+                  <p>{option.description}</p>
+                </span>
+                <span className="switch-control">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={checked}
+                    aria-label={option.label}
+                    className={`toggle-switch ${checked ? "toggle-switch-on" : "toggle-switch-off"}`}
+                    disabled={saving}
+                    onClick={() => void update(option.key, !checked)}
+                  >
+                    <div className="toggle-knob" style={{ transform: checked ? "translateX(20px)" : "none" }} />
+                  </button>
+                </span>
+              </label>
+            );
+          })}
         </div>
       )}
     </section>

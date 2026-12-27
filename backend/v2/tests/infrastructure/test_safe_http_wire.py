@@ -1,8 +1,8 @@
 """真实 aiohttp 上游服务下的 HTTP 客户端线缆回归测试。
 
 A3 后应用退出 HTTP 文件数据面，保留的只有 Tracker 列表抓取（`fetch_text`）与
-添加任务前的一次 GET 预检（`preflight`）。这里验证真实套接字下的行为：
-跨源重定向清头、可信长度判定、无长度按线缆字节计数、超限即停。
+添加任务前的三段探测预检（`preflight`）。这里验证真实套接字下的行为：
+跨源重定向清头、可信长度判定、无长度来源经 Range 与 HEAD 取总长且不读 body。
 """
 
 from __future__ import annotations
@@ -56,6 +56,57 @@ async def preflight(url: str, *, max_bytes: int = 0) -> PreflightOutcome:
     return await SafeHttpClient().preflight(
         url=url, headers={}, max_bytes=max_bytes, limits=LIMITS
     )
+
+
+async def _stream_without_length(request: web.Request) -> web.StreamResponse:
+    """不带 Content-Length 的 200：GET 下即 chunked，HEAD 下 aiohttp 不设长度也不写 body。"""
+    response = web.StreamResponse()
+    await response.prepare(request)
+    return response
+
+
+async def _range_206(request: web.Request) -> web.Response:
+    return web.Response(
+        status=206, body=RAW[:1], headers={"Content-Range": f"bytes 0-0/{len(RAW)}"}
+    )
+
+
+async def _head_with_length(request: web.Request) -> web.Response:
+    return web.Response(status=200, headers={"Content-Length": str(len(RAW))})
+
+
+async def _head_not_allowed(request: web.Request) -> web.Response:
+    return web.Response(status=405)
+
+
+class ChunkedOrigin:
+    """不带 Content-Length 的上游：普通 GET 回 chunked 200，准备响应后等 release 才写 body；
+    带 Range 的 GET 与 HEAD 按场景分流。"""
+
+    def __init__(self, *, ranged: Handler, head: Handler = _head_not_allowed) -> None:
+        self.ranged = ranged
+        self.head = head
+        self.release = asyncio.Event()
+        self.methods: list[str] = []
+        self.get_body_written = 0
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        if request.method == "HEAD":
+            self.methods.append("HEAD")
+            return await self.head(request)
+        if "Range" in request.headers:
+            self.methods.append("RANGE")
+            return await self.ranged(request)
+        self.methods.append("GET")
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await self.release.wait()
+        try:
+            await response.write(RAW)
+            self.get_body_written += len(RAW)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        return response
 
 
 async def test_wire_preflight_cross_origin_redirect_drops_authorization(
@@ -155,7 +206,7 @@ async def test_wire_preflight_declared_oversize_is_rejected_without_reading(
 async def test_wire_preflight_undeclared_length_counts_wire_bytes(
     run_upstream: Callable[..., Awaitable[TestServer]],
 ) -> None:
-    """无 Content-Length 时读到 EOF，可信大小等于线缆字节数（压缩原样，与 aria2 写盘一致）。"""
+    """带 Content-Encoding 的压缩响应按压缩后长度计数，不透明解压。"""
     seen: list[str] = []
 
     async def handler(request: web.Request) -> web.Response:
@@ -168,39 +219,92 @@ async def test_wire_preflight_undeclared_length_counts_wire_bytes(
     assert seen == ["identity"]
 
 
-async def test_wire_preflight_undeclared_oversize_stops_at_limit_plus_one(
+async def test_wire_preflight_chunked_stream_is_never_read(
     run_upstream: Callable[..., Awaitable[TestServer]],
 ) -> None:
-    """无长度分块流：读到上限加一字节即停；客户端断开后上游写失败，不会把整份写完。"""
-    written = 0
-    total_chunks = 256
-    finished = asyncio.Event()
+    """chunked 流不读 body：Range 被忽略、HEAD 回 200 但无 Content-Length，三段都拿不到长度，添加前拒绝。"""
+    origin = ChunkedOrigin(ranged=_stream_without_length, head=_stream_without_length)
+    server = await run_upstream(**{"/file": origin.handle})
+    try:
+        with pytest.raises(DomainError) as caught:
+            await asyncio.wait_for(
+                preflight(str(server.make_url("/file")), max_bytes=200), timeout=2
+            )
+        assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+        assert origin.methods == ["GET", "RANGE", "HEAD"]
+        assert origin.get_body_written == 0
+    finally:
+        origin.release.set()
 
-    async def handler(request: web.Request) -> web.StreamResponse:
-        nonlocal written
-        response = web.StreamResponse()
-        await response.prepare(request)
-        try:
-            for _ in range(total_chunks):
-                await response.write(b"x" * 65536)
-                written += 1
-                await asyncio.sleep(0)
-            await response.write_eof()
-        except (ConnectionError, asyncio.CancelledError):
-            pass
-        finally:
-            finished.set()
-        return response
 
-    server = await run_upstream(**{"/file": handler})
-    with pytest.raises(DomainError) as caught:
-        await SafeHttpClient().preflight(
-            url=str(server.make_url("/file")), headers={}, max_bytes=200, limits=LIMITS
+@pytest.mark.parametrize(
+    ("ranged", "head", "expected_size", "expected_methods"),
+    [
+        (_range_206, _head_not_allowed, len(RAW), ["GET", "RANGE"]),  # A 支持 Range
+        (_stream_without_length, _head_with_length, len(RAW), ["GET", "RANGE", "HEAD"]),  # B 忽略 Range
+        (_stream_without_length, _head_not_allowed, None, ["GET", "RANGE", "HEAD"]),  # C 都不支持
+    ],
+    ids=["range", "head", "rejected"],
+)
+async def test_wire_preflight_chunked_source_probes_range_then_head(
+    run_upstream: Callable[..., Awaitable[TestServer]],
+    ranged: Handler,
+    head: Handler,
+    expected_size: int | None,
+    expected_methods: list[str],
+) -> None:
+    """无长度来源在真实套接字下的三段探测：GET 的 body 一个字节都不需要。"""
+    origin = ChunkedOrigin(ranged=ranged, head=head)
+    server = await run_upstream(**{"/file": origin.handle})
+    try:
+        if expected_size is None:
+            with pytest.raises(DomainError) as caught:
+                await asyncio.wait_for(preflight(str(server.make_url("/file"))), timeout=2)
+            assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+        else:
+            outcome = await asyncio.wait_for(preflight(str(server.make_url("/file"))), timeout=2)
+            assert outcome.final_url == str(server.make_url("/file"))
+            assert outcome.declared_size == expected_size
+        assert origin.methods == expected_methods
+        assert origin.get_body_written == 0
+    finally:
+        origin.release.set()
+
+
+async def test_wire_preflight_range_probe_clears_authorization_across_origins(
+    run_upstream: Callable[..., Awaitable[TestServer]],
+) -> None:
+    """场景 D：Range 探测被 302 到另一 origin，第二跳不带 Authorization，206 的总长即结果。"""
+    seen: list[dict[str, str]] = []
+
+    async def target(request: web.Request) -> web.Response:
+        seen.append({name: value for name, value in request.headers.items()})
+        return await _range_206(request)
+
+    other = await run_upstream(**{"/file": target})
+
+    async def redirect(request: web.Request) -> web.Response:
+        return web.Response(status=302, headers={"Location": str(other.make_url("/file"))})
+
+    origin = ChunkedOrigin(ranged=redirect)
+    server = await run_upstream(**{"/file": origin.handle})
+    try:
+        outcome = await asyncio.wait_for(
+            SafeHttpClient().preflight(
+                url=str(server.make_url("/file")),
+                headers={"Authorization": "secret"},
+                max_bytes=0,
+                limits=LIMITS,
+            ),
+            timeout=2,
         )
-    assert caught.value.code is ErrorCode.TASK_TOO_LARGE
-    # 16 MiB 远超套接字缓冲区：客户端在 201 字节处断开后，上游写失败，不会把整份写完。
-    await asyncio.wait_for(finished.wait(), timeout=5)
-    assert written < total_chunks
+        assert outcome.final_url == str(server.make_url("/file"))
+        assert outcome.declared_size == len(RAW)
+        assert origin.methods == ["GET", "RANGE"]
+        assert "Authorization" not in seen[0]
+        assert origin.get_body_written == 0
+    finally:
+        origin.release.set()
 
 
 @pytest.mark.parametrize("name", ["accept-encoding", "Accept-Encoding", "ACCEPT-ENCODING"])
