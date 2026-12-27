@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createTorrent, fetchDownloadPreferences } from "@/features/tasks/api";
 import { TorrentCreateWizard } from "@/features/tasks/components/TorrentCreateWizard";
 import type { TorrentPreviewResponse, TaskResponse } from "@/shared/api/types";
+import { MODAL_REQUEST_CLOSE_EVENT } from "@/shared/ui/modalClose";
 
 jest.mock("@/features/tasks/api", () => ({
   ...jest.requireActual("@/features/tasks/api"),
@@ -156,7 +157,7 @@ describe("TorrentCreateWizard", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("取消需二次确认", async () => {
+  it("底部「取消」一步关闭向导并调 onCancel，不弹确认框", () => {
     const onCancel = jest.fn();
     render(
       <TorrentCreateWizard
@@ -167,12 +168,16 @@ describe("TorrentCreateWizard", () => {
         onError={jest.fn()}
       />,
     );
+    const requestClose = jest.fn();
+    screen.getByRole("dialog", { name: "添加 BT 下载任务" }).addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    fireEvent.click(await screen.findByRole("button", { name: "确认取消" }));
+    expect(screen.queryByRole("dialog", { name: "取消添加任务" })).toBeNull();
+    // 与 Escape、遮罩点击走同一条反向退出，不直接卸载。
+    expect(requestClose).toHaveBeenCalledTimes(1);
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it("继续选择只关闭内层确认并把焦点还给外层取消按钮", () => {
+  it("右上角「关闭创建向导」按钮存在，点击一步关闭并调 onCancel", () => {
     const onCancel = jest.fn();
     render(
       <TorrentCreateWizard
@@ -183,21 +188,17 @@ describe("TorrentCreateWizard", () => {
         onError={jest.fn()}
       />,
     );
-    const outerCancel = screen.getByRole("button", { name: "取消" });
-    outerCancel.focus();
-    fireEvent.click(outerCancel);
-    const nested = screen.getByRole("dialog", { name: "取消添加任务" });
-    const continueButton = within(nested).getByRole("button", { name: "继续选择" });
-    expect(continueButton).toHaveFocus();
-
-    fireEvent.click(continueButton);
-    expect(screen.queryByRole("dialog", { name: "取消添加任务" })).not.toBeInTheDocument();
-    expect(screen.getByRole("dialog", { name: "添加 BT 下载任务" })).toBeInTheDocument();
-    expect(outerCancel).toHaveFocus();
-    expect(onCancel).not.toHaveBeenCalled();
+    const close = screen.getByRole("button", { name: "关闭创建向导" });
+    expect(close).toHaveClass("modal-close-btn");
+    const requestClose = jest.fn();
+    screen.getByRole("dialog", { name: "添加 BT 下载任务" }).addEventListener(MODAL_REQUEST_CLOSE_EVENT, requestClose);
+    fireEvent.click(close);
+    expect(screen.queryByRole("dialog", { name: "取消添加任务" })).toBeNull();
+    expect(requestClose).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it("外层 Escape 只打开取消确认，不直接关闭向导", () => {
+  it("外层 Escape 一步关闭向导并调 onCancel", async () => {
     const onCancel = jest.fn();
     render(
       <TorrentCreateWizard
@@ -212,8 +213,8 @@ describe("TorrentCreateWizard", () => {
       screen.getByRole("dialog", { name: "添加 BT 下载任务" }),
       new Event("cancel", { bubbles: false, cancelable: true }),
     );
-    expect(screen.getByRole("dialog", { name: "取消添加任务" })).toBeInTheDocument();
-    expect(onCancel).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "取消添加任务" })).toBeNull();
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
   });
 
   it("文件搜索过滤", () => {

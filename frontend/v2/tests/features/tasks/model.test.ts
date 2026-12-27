@@ -164,6 +164,18 @@ describe("sortTasks（V1 本地排序）", () => {
     const tasks = [task({ id: 1, download_speed: 5 }), task({ id: 2, download_speed: 5 })];
     expect(sortTasks(tasks, "speed").map((t) => t.id)).toEqual([1, 2]);
   });
+
+  it.each(["default", "speed", "progress"] as const)("%s 键下待选择任务置顶且保持输入顺序，其余任务按原规则排", (key) => {
+    const pending = (id: number) => task({
+      id,
+      status: "paused",
+      follow: { state: "pending_selection", info_hash: null, bt_task_id: id, source_task_id: null, source_uri: null },
+    });
+    const normal = (id: number, size: number) => task({ id, download_speed: size, total_bytes: 1000, completed_bytes: size });
+    const tasks = [normal(1, 300), pending(2), normal(3, 100), pending(4), normal(5, 200)];
+    const rest = key === "default" ? [1, 3, 5] : [1, 5, 3];
+    expect(sortTasks(tasks, key).map((t) => t.id)).toEqual([2, 4, ...rest]);
+  });
 });
 
 describe("mergeTaskSnapshot", () => {
