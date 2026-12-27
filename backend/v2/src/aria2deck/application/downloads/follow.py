@@ -86,7 +86,7 @@ class FollowRepository(Protocol):
     async def create_follow(
         self,
         *,
-        source_attempt_id: int,
+        source_attempt_id: int | None,
         user_id: int,
         state: FollowState,
         info_hash: str | None,
@@ -240,156 +240,197 @@ class TorrentFollowService:
         preparation: ContentPreparation,
         manifest: tuple[ManifestEntry, ...],
     ) -> FollowPlan:
-        if source.kind != "http":
+        if source.kind not in ("http", "magnet"):
             return FollowPlan()
         metadata = await self._metadata(preparation, manifest)
-        torrent_valid = metadata is not None
-        file_count = len(metadata.files) if metadata is not None else 0
-        info_hash = metadata.info_hash if metadata is not None else None
         async with self.uow_factory() as uow:
             subscribers = await self.repository_factory(uow).list_live_subscription_owners(
                 attempt.id
             )
         items: list[FollowPlanItem] = []
         for source_task_id, user_id in subscribers:
-            async with self.uow_factory() as uow:
-                repository = self.repository_factory(uow)
+            items.append(
+                await self._start_follow_for_user(
+                    user_id=user_id,
+                    metadata=metadata,
+                    source_attempt_id=attempt.id,
+                    source_task_id=source_task_id,
+                    source_uri=source.display_uri,
+                    source_content_id=attempt.completed_content_id,
+                    inherited_display_name=metadata.name if metadata is not None else None,
+                )
+            )
+        return FollowPlan(tuple(items))
+
+    async def plan_uploaded(
+        self, *, user_id: int, payload_base64: str, allow_rename: bool = True
+    ) -> FollowPlanItem:
+        """上传种子：没有源 attempt 与源任务，对上传者本人走同一套跟随决策。"""
+        metadata = await parse_torrent_offload(payload_base64, None)
+        return await self._start_follow_for_user(
+            user_id=user_id,
+            metadata=metadata,
+            source_attempt_id=None,
+            source_task_id=None,
+            source_uri=None,
+            source_content_id=None,
+            inherited_display_name=None,
+            allow_rename=allow_rename,
+            force_auto_follow=True,
+        )
+
+    async def _start_follow_for_user(
+        self,
+        *,
+        user_id: int,
+        metadata: TorrentMetadata | None,
+        source_attempt_id: int | None,
+        source_task_id: int | None,
+        source_uri: str | None,
+        source_content_id: int | None,
+        inherited_display_name: str | None,
+        allow_rename: bool = True,
+        force_auto_follow: bool = False,
+    ) -> FollowPlanItem:
+        """为一个订阅者走「查 follow → 查偏好 → decide_follow → 建 follow → 建 BT 任务」；上传种子没有源 attempt。"""
+        torrent_valid = metadata is not None
+        file_count = len(metadata.files) if metadata is not None else 0
+        info_hash = metadata.info_hash if metadata is not None else None
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            follow = None
+            # follow 以源 attempt 识别：上传种子没有源 attempt，每次都新建，不能拿 (NULL, user_id) 查到别的上传。
+            if source_attempt_id is not None:
                 follow = await repository.get_follow(
-                    source_attempt_id=attempt.id, user_id=user_id
+                    source_attempt_id=source_attempt_id, user_id=user_id
                 )
-                if follow is None:
-                    preferences = await repository.get_preferences(user_id)
-                    action = decide_follow(
-                        torrent_valid=torrent_valid,
-                        file_count=file_count,
-                        preferences=preferences,
-                    )
-                    if action is FollowAction.NOT_TORRENT:
-                        state = FollowState.NOT_TORRENT
-                        requires_selection = False
-                        deliver_source = True
-                    elif action is FollowAction.DELIVER_ONLY:
-                        state = FollowState.DELIVER_ONLY
-                        requires_selection = False
-                        deliver_source = True
-                    else:
-                        state = FollowState.CREATING
-                        requires_selection = action is FollowAction.CREATE_PENDING
-                        deliver_source = preferences.keep_follow_source_torrent
-                    follow = await repository.create_follow(
-                        source_attempt_id=attempt.id,
-                        user_id=user_id,
-                        state=state,
-                        info_hash=info_hash,
-                        source_uri=source.display_uri,
-                        file_count=file_count,
-                        source_content_id=attempt.completed_content_id,
-                        requires_selection=requires_selection,
-                        source_delivered=deliver_source,
-                        error_code=None,
-                        now_ms=self.clock_ms(),
-                    )
-                elif follow.bt_task_id is None and follow.state in {
-                    FollowState.NOT_TORRENT,
-                    FollowState.DELIVER_ONLY,
-                    FollowState.FAILED,
-                }:
-                    follow = replace(
-                        follow, source_delivered=True, updated_at_ms=self.clock_ms()
-                    )
-                    await repository.save_follow(follow)
-            if follow.bt_task_id is not None:
-                items.append(
-                    FollowPlanItem(user_id, follow.source_delivered, follow)
+            if follow is None:
+                preferences = await repository.get_preferences(user_id)
+                # 上传种子是明确的 BT 请求：auto_follow_bt 只约束 HTTP 下到 .torrent 时是否跟随，对上传不生效。
+                if force_auto_follow and not preferences.auto_follow_bt:
+                    preferences = replace(preferences, auto_follow_bt=True)
+                action = decide_follow(
+                    torrent_valid=torrent_valid,
+                    file_count=file_count,
+                    preferences=preferences,
                 )
-                continue
-            if follow.state in {
+                if action is FollowAction.NOT_TORRENT:
+                    state = FollowState.NOT_TORRENT
+                    requires_selection = False
+                    deliver_source = True
+                elif action is FollowAction.DELIVER_ONLY:
+                    state = FollowState.DELIVER_ONLY
+                    requires_selection = False
+                    deliver_source = True
+                else:
+                    state = FollowState.CREATING
+                    requires_selection = action is FollowAction.CREATE_PENDING
+                    deliver_source = preferences.keep_follow_source_torrent
+                follow = await repository.create_follow(
+                    source_attempt_id=source_attempt_id,
+                    user_id=user_id,
+                    state=state,
+                    info_hash=info_hash,
+                    source_uri=source_uri,
+                    file_count=file_count,
+                    source_content_id=source_content_id,
+                    requires_selection=requires_selection,
+                    source_delivered=deliver_source,
+                    error_code=None,
+                    now_ms=self.clock_ms(),
+                )
+            elif follow.bt_task_id is None and follow.state in {
                 FollowState.NOT_TORRENT,
                 FollowState.DELIVER_ONLY,
                 FollowState.FAILED,
             }:
-                items.append(FollowPlanItem(user_id, True, follow))
-                continue
-            if metadata is None:
+                follow = replace(
+                    follow, source_delivered=True, updated_at_ms=self.clock_ms()
+                )
+                await repository.save_follow(follow)
+        if follow.bt_task_id is not None:
+            return FollowPlanItem(user_id, follow.source_delivered, follow)
+        if follow.state in {
+            FollowState.NOT_TORRENT,
+            FollowState.DELIVER_ONLY,
+            FollowState.FAILED,
+        }:
+            return FollowPlanItem(user_id, True, follow)
+        if metadata is None:
+            follow = replace(
+                follow,
+                state=FollowState.FAILED,
+                source_delivered=True,
+                error_code=FOLLOW_CREATE_FAILED,
+                updated_at_ms=self.clock_ms(),
+            )
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).save_follow(follow)
+            return FollowPlanItem(user_id, True, follow)
+        if follow.requires_selection:
+            async with self.uow_factory() as uow:
+                repository = self.repository_factory(uow)
+                shared = await repository.find_pending_follow(
+                    user_id=user_id, info_hash=metadata.info_hash
+                )
+            if shared is not None and shared.id != follow.id:
                 follow = replace(
                     follow,
-                    state=FollowState.FAILED,
-                    source_delivered=True,
-                    error_code=FOLLOW_CREATE_FAILED,
+                    state=FollowState.PENDING_SELECTION,
+                    bt_task_id=shared.bt_task_id,
+                    expires_at_ms=shared.expires_at_ms,
                     updated_at_ms=self.clock_ms(),
                 )
                 async with self.uow_factory() as uow:
                     await self.repository_factory(uow).save_follow(follow)
-                items.append(FollowPlanItem(user_id, True, follow))
-                continue
-            if follow.requires_selection:
-                async with self.uow_factory() as uow:
-                    repository = self.repository_factory(uow)
-                    shared = await repository.find_pending_follow(
-                        user_id=user_id, info_hash=metadata.info_hash
-                    )
-                if shared is not None and shared.id != follow.id:
-                    follow = replace(
-                        follow,
-                        state=FollowState.PENDING_SELECTION,
-                        bt_task_id=shared.bt_task_id,
-                        expires_at_ms=shared.expires_at_ms,
-                        updated_at_ms=self.clock_ms(),
-                    )
-                    async with self.uow_factory() as uow:
-                        await self.repository_factory(uow).save_follow(follow)
-                    items.append(
-                        FollowPlanItem(user_id, follow.source_delivered, follow)
-                    )
-                    continue
-            try:
-                result = await self.commands.create_torrent(
-                    user_id=user_id,
-                    payload_base64=metadata.payload_base64,
-                    selected_file_indexes=None,
-                    allow_rename=True,
-                    check_rate_limit=False,
-                    pause_for_selection=follow.requires_selection,
-                    inherited_display_name=metadata.name,
-                    # 保留源种子时源任务完成会建同名 user_file，源订阅名必须留在占用集，
-                    # BT 任务才能拿到带序号的名字；不交付源文件时源订阅名可以交接给 BT 任务。
-                    exclude_task_id=None if follow.source_delivered else source_task_id,
-                )
-            except DomainError as error:
-                result = DownloadWriteResult(
-                    accepted=False,
-                    error_code=error.code.value,
-                    message=str(error),
-                )
-            if result.accepted and result.task_id is not None:
-                follow = replace(
-                    follow,
-                    state=(
-                        FollowState.PENDING_SELECTION
-                        if follow.requires_selection
-                        else FollowState.FOLLOWED
-                    ),
-                    bt_task_id=result.task_id,
-                    expires_at_ms=(
-                        self.clock_ms() + PENDING_SELECTION_TTL_MS
-                        if follow.requires_selection
-                        else None
-                    ),
-                    error_code=None,
-                    updated_at_ms=self.clock_ms(),
-                )
-            else:
-                follow = replace(
-                    follow,
-                    state=FollowState.FAILED,
-                    source_delivered=True,
-                    error_code=result.error_code or FOLLOW_CREATE_FAILED,
-                    updated_at_ms=self.clock_ms(),
-                )
-            async with self.uow_factory() as uow:
-                await self.repository_factory(uow).save_follow(follow)
-            items.append(FollowPlanItem(user_id, follow.source_delivered, follow))
-        return FollowPlan(tuple(items))
+                return FollowPlanItem(user_id, follow.source_delivered, follow)
+        try:
+            result = await self.commands.create_torrent(
+                user_id=user_id,
+                payload_base64=metadata.payload_base64,
+                selected_file_indexes=None,
+                allow_rename=allow_rename,
+                check_rate_limit=False,
+                pause_for_selection=follow.requires_selection,
+                inherited_display_name=inherited_display_name,
+                # 保留源种子时源任务完成会建同名 user_file，源订阅名必须留在占用集，
+                # BT 任务才能拿到带序号的名字；不交付源文件时源订阅名可以交接给 BT 任务。
+                exclude_task_id=None if follow.source_delivered else source_task_id,
+            )
+        except DomainError as error:
+            result = DownloadWriteResult(
+                accepted=False,
+                error_code=error.code.value,
+                message=str(error),
+            )
+        if result.accepted and result.task_id is not None:
+            follow = replace(
+                follow,
+                state=(
+                    FollowState.PENDING_SELECTION
+                    if follow.requires_selection
+                    else FollowState.FOLLOWED
+                ),
+                bt_task_id=result.task_id,
+                expires_at_ms=(
+                    self.clock_ms() + PENDING_SELECTION_TTL_MS
+                    if follow.requires_selection
+                    else None
+                ),
+                error_code=None,
+                updated_at_ms=self.clock_ms(),
+            )
+        else:
+            follow = replace(
+                follow,
+                state=FollowState.FAILED,
+                source_delivered=True,
+                error_code=result.error_code or FOLLOW_CREATE_FAILED,
+                updated_at_ms=self.clock_ms(),
+            )
+        async with self.uow_factory() as uow:
+            await self.repository_factory(uow).save_follow(follow)
+        return FollowPlanItem(user_id, follow.source_delivered, follow)
 
     async def confirm_selection(
         self, *, user_id: int, task_id: int, selected_file_indexes: list[int]
@@ -571,13 +612,15 @@ class TorrentFollowService:
         if follow.state is FollowState.CREATING:
             async with self.uow_factory() as uow:
                 repository = self.repository_factory(uow)
-                source_attempt = await repository.get_attempt(follow.source_attempt_id)
-                if source_attempt.status not in {
-                    AttemptStatus.COMPLETED,
-                    AttemptStatus.FAILED,
-                    AttemptStatus.CANCELLED,
-                }:
-                    return
+                if follow.source_attempt_id is not None:
+                    source_attempt = await repository.get_attempt(follow.source_attempt_id)
+                    if source_attempt.status not in {
+                        AttemptStatus.COMPLETED,
+                        AttemptStatus.FAILED,
+                        AttemptStatus.CANCELLED,
+                    }:
+                        return
+                # 上传种子的 follow 没有源 attempt 可等：CREATING 只可能是建 BT 任务途中中断，直接收口为失败。
                 await repository.save_follow(
                     replace(
                         follow,

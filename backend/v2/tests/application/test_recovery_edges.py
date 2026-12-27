@@ -25,7 +25,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
-from aria2deck.infrastructure.sqlite.schema import content_objects, user_files
+from aria2deck.infrastructure.sqlite.schema import content_objects, torrent_follows, user_files
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.application.test_download_command_edges import (
     pending_selection,
@@ -417,6 +417,38 @@ async def test_follow_recover_creating_with_terminal_source_marks_failed(
                 source_attempt_id=source[0].attempt_id, user_id=user_id
             )
         assert record.state is FollowState.FAILED
+
+
+async def test_follow_recover_creating_without_source_marks_failed(tmp_path: Path) -> None:
+    """上传种子的 follow 没有源 attempt：CREATING 只可能是建 BT 任务途中中断，恢复时直接收口为失败。"""
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        async with commands.uow_factory() as uow:
+            await DownloadRepository(uow.connection).create_follow(
+                source_attempt_id=None,
+                user_id=user_id,
+                state=FollowState.CREATING,
+                info_hash="ab" * 20,
+                source_uri=None,
+                file_count=1,
+                source_content_id=None,
+                requires_selection=False,
+                source_delivered=False,
+                error_code=None,
+                now_ms=1,
+            )
+
+        await follow_recovery(commands, backend, lambda: 100).recover()
+
+        async with commands.uow_factory() as uow:
+            rows = (
+                await uow.connection.execute(
+                    select(torrent_follows).where(torrent_follows.c.source_attempt_id.is_(None))
+                )
+            ).all()
+        assert len(rows) == 1
+        assert rows[0].state == FollowState.FAILED
+        assert rows[0].error_code == "follow_create_failed"
+        assert bool(rows[0].source_delivered) is True
 
 
 async def test_follow_recover_expired_pending_cancels_and_stops(tmp_path: Path) -> None:

@@ -20,8 +20,10 @@ from aria2deck.application.downloads.commands import (
 )
 from aria2deck.application.downloads.models import (
     BackendSubmissionResult,
+    ContentPreparation,
     DownloadObservation,
     DownloadWriteResult,
+    ManifestEntry,
     ObservedFile,
     RegistrationResult,
     SourceRecord,
@@ -36,8 +38,11 @@ from aria2deck.application.downloads.preflight import (
 from aria2deck.application.downloads.recovery import DownloadRecoveryService
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.accounts import CredentialKind
+from aria2deck.domain.content import ContentIdentity, ContentKind
 from aria2deck.domain.downloads import (
+    SELECTION_PAUSED,
     AttemptStatus,
+    DownloadPreferences,
     FollowState,
     RegistrationOutcome,
     legacy_http_resource_key,
@@ -46,6 +51,7 @@ from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.torrents import TorrentMetadata, parse_torrent
 from aria2deck.infrastructure.config import Settings
+from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.repositories.packs import PackRepository
 from tests.download_fakes import (
@@ -2673,3 +2679,116 @@ async def test_inherited_name_strict_conflict_is_rejected(tmp_path: Path) -> Non
                 inherited_display_name="bundle",
             )
         assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
+
+
+@pytest.mark.parametrize(
+    "select_files_before_follow, expected_state, requires_selection",
+    [
+        (True, FollowState.PENDING_SELECTION, True),
+        (False, FollowState.FOLLOWED, False),
+    ],
+)
+async def test_plan_uploaded_follows_selection_preference(
+    tmp_path: Path,
+    select_files_before_follow: bool,
+    expected_state: FollowState,
+    requires_selection: bool,
+) -> None:
+    """上传种子走托管跟随：偏好开时建待选择的 BT 任务，关时直接跟随全部文件；follow 没有源 attempt。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        follow = service.attempt_broadcast.follow
+        assert follow is not None
+        async with service.uow_factory() as uow:
+            await DownloadRepository(uow.connection).set_preferences(
+                user_id,
+                DownloadPreferences(select_files_before_follow=select_files_before_follow),
+                1,
+            )
+
+        item = await follow.plan_uploaded(
+            user_id=user_id,
+            payload_base64=make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle"),
+        )
+
+        assert item.user_id == user_id
+        assert item.follow.source_attempt_id is None
+        assert item.follow.state is expected_state
+        assert item.follow.requires_selection is requires_selection
+        assert item.follow.bt_task_id is not None
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_task(user_id=user_id, task_id=item.follow.bt_task_id)
+            attempt = await repository.get_attempt(record.attempt_id)
+        assert (attempt.error_code == SELECTION_PAUSED) is requires_selection
+        assert backend.submit_calls[-1][0].source.selected_file_indexes is None
+
+
+async def test_magnet_plan_creates_bt_task(tmp_path: Path) -> None:
+    """磁力源任务入库后 plan() 与 HTTP 同路：默认偏好直接跟随，按入库的种子文件建出 BT 任务。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        follow = service.attempt_broadcast.follow
+        assert follow is not None
+        payload = make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")
+        content = base64.b64decode(payload)
+        storage_path = "objects/magnet-torrent"
+        stored = follow.content_store.physical_path(storage_path)
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(content)
+        magnet = "magnet:?xt=urn:btih:" + "ab" * 20
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            content_id = await ContentRepository(uow.connection).create_object(
+                kind="file",
+                digest="ab" * 32,
+                size=len(content),
+                storage_path=storage_path,
+                now_ms=1,
+            )
+            source_id = await repository.create_source(
+                kind="magnet",
+                resource_key="magnet:key",
+                payload_json=payload_json({"uri": magnet}),
+                options_json="{}",
+                selected_file_indexes_json=None,
+                display_name="bundle",
+                display_uri=magnet,
+                now_ms=1,
+            )
+            attempt_id = await repository.create_attempt(
+                source_id=source_id,
+                resource_key="magnet:key",
+                gid="magnet-gid",
+                total_length=len(content),
+                now_ms=1,
+            )
+            await repository.complete_attempt(attempt_id, content_id=content_id, now_ms=1)
+            await repository.create_subscription(
+                attempt_id=attempt_id,
+                user_id=user_id,
+                reserved_bytes=0,
+                display_name="bundle",
+                display_uri=None,
+                now_ms=1,
+            )
+            attempt = await repository.get_attempt(attempt_id)
+            source = await repository.get_source_for_attempt(attempt_id)
+        preparation = ContentPreparation(
+            ContentIdentity(ContentKind.FILE, "ab" * 32), len(content), storage_path, ()
+        )
+
+        plan = await follow.plan(
+            attempt, source, preparation, (ManifestEntry("bundle.torrent", len(content)),)
+        )
+
+        assert len(plan.items) == 1
+        item = plan.items[0]
+        assert item.user_id == user_id
+        assert item.follow.source_attempt_id == attempt_id
+        assert item.follow.state is FollowState.FOLLOWED
+        assert item.follow.bt_task_id is not None
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_task(user_id=user_id, task_id=item.follow.bt_task_id)
+            bt_source = await repository.get_source_for_attempt(record.attempt_id)
+        assert bt_source.kind == "torrent"
+        assert plan.non_delivering_user_ids == frozenset({user_id})
