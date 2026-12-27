@@ -55,6 +55,8 @@ from aria2deck.domain.downloads import (
 )
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
+from aria2deck.domain.torrents import parse_torrent
+from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.observations import InMemoryDownloadObservations
@@ -1476,20 +1478,43 @@ async def test_metadata_without_followed_by_does_not_ingest(tmp_path: Path) -> N
 
 
 async def test_magnet_metadata_complete_without_pause_code_ingests(tmp_path: Path) -> None:
-    """新磁力以 bt-metadata-only 只下元数据：提交不带暂停码，gid complete 时没有 followedBy，直接入库并对磁力调 plan()。"""
+    """新磁力以 bt-metadata-only 只下元数据：提交不带暂停码；aria2 的 complete 快照把元数据报成
+
+    "[METADATA]<infoHash>"（length 是 bencoded info 字节数），_parse_snapshot 要映射到另存的
+    {dir}/<infoHash>.torrent 并取实际大小，_ingest 才能按清单收到文件并对磁力调 plan()。
+    """
     async with runtime(tmp_path, kind="magnet", total=None, pause_code=None) as state:
         follow = enable_follow(state)
-        content = base64.b64decode(make_torrent([("file.bin", 3)]))
-        put_download(state, content)
+        payload = make_torrent([("file.bin", 3)], name="bundle")
+        content = base64.b64decode(payload)
+        info_hash = parse_torrent(payload).info_hash
+        directory = state.root / str(state.attempt_id)
+        directory.mkdir()
+        (directory / f"{info_hash}.torrent").write_bytes(content)
+        client = Aria2SubmissionClient(settings=SystemSettings, download_directory=state.root)
 
-        await state.lifecycle.reconcile(
-            observation(
-                status="complete",
-                total=len(content),
-                completed=len(content),
-                files=manifest_files(("file.bin", len(content))),
-            )
+        snapshot = client._parse_snapshot(
+            {
+                "gid": GID,
+                "status": "complete",
+                "infoHash": info_hash,
+                "totalLength": "134",
+                "completedLength": "134",
+                "files": [
+                    {
+                        "path": f"[METADATA]{info_hash}",
+                        "length": "134",
+                        "completedLength": "134",
+                        "index": "1",
+                        "selected": "true",
+                    }
+                ],
+            },
+            GID,
+            state.attempt_id,
         )
+
+        await state.lifecycle.reconcile(snapshot)
 
         attempt, task, _ = await read(state)
         assert attempt.error_code is None

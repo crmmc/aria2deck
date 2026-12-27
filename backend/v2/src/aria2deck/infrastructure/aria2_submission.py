@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -445,6 +446,16 @@ class Aria2SubmissionClient:
             index = self._number(item.get("index", position))
             if index < 1:
                 raise self._unavailable()
+            # bt-metadata-only 的元数据 gid：aria2 把元数据报成 "[METADATA]<infoHash>"，另存为
+            # {dir}/<infoHash>.torrent。报的 length 是 bencoded info 字节数，与落盘的 .torrent 大小不同，
+            # 改取实际文件大小；文件不存在时保留 aria2 的值，让入库 collect 报文件缺失走 manifest_unavailable，不静默。
+            if raw_path.startswith("[METADATA]") and status == "complete":
+                info_hash = result.get("infoHash")
+                if isinstance(info_hash, str) and re.fullmatch(r"[0-9a-fA-F]{40}", info_hash):
+                    raw_path = f"{prefix}{info_hash.lower()}.torrent"
+                    saved = Path(raw_path)
+                    if saved.is_file():
+                        total_bytes = saved.stat().st_size
             # dir 是平台设的，路径不在本次尝试目录下只可能是 aria2 报告异常或任务串了：
             # 不猜、不转换，整条剔除（清单宁缺勿错，缺文件会在入库校验时暴露）。
             normalized = raw_path.replace("\\", "/")

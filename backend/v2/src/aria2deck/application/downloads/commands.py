@@ -211,6 +211,8 @@ class PackPhysicalRepository(Protocol):
 class MachineSpacePort(Protocol):
     def machine_free_bytes(self) -> int: ...
 
+    def ensure_attempt_directory(self, attempt_id: int) -> None: ...
+
 
 class SubmissionBackend(Protocol):
     async def submit_many(
@@ -602,7 +604,11 @@ class DownloadCommandService:
                 display_uri=prepared.display_uri,
                 now_ms=now_ms,
             )
-            return RegistrationResult(task_id, attempt_id, gid, decision.outcome, True)
+            registered = RegistrationResult(task_id, attempt_id, gid, decision.outcome, True)
+        if prepared.kind == "magnet":
+            # aria2 的 bt-save-metadata 不建父目录，磁力元数据下载纯内存、不落其他文件：提交前先把 attempt 目录建好。
+            self.machine_space.ensure_attempt_directory(registered.attempt_id)
+        return registered
 
     async def _submit(self, pending: dict[int, DownloadWriteResult]) -> None:
         async with self.submission_lock:

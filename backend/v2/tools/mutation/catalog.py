@@ -791,6 +791,28 @@ MUTANTS: tuple[Mutant, ...] = (
             "attempt.error_code is None，因此必须变红。"
         ),
     ),
+    Mutant(
+        name="parse_snapshot对METADATA路径不映射",
+        path="src/aria2deck/infrastructure/aria2_submission.py",
+        old=(
+            "            if raw_path.startswith(\"[METADATA]\") and status == \"complete\":\n"
+            "                info_hash = result.get(\"infoHash\")\n"
+            "                if isinstance(info_hash, str) and re.fullmatch(r\"[0-9a-fA-F]{40}\", info_hash):\n"
+            "                    raw_path = f\"{prefix}{info_hash.lower()}.torrent\"\n"
+            "                    saved = Path(raw_path)\n"
+            "                    if saved.is_file():\n"
+            "                        total_bytes = saved.stat().st_size\n"
+        ),
+        new="",
+        tests=("tests/application/test_download_lifecycle.py", "tests/infrastructure/test_aria2_submission.py"),
+        rationale=(
+            "bt-metadata-only 的元数据 gid 在 tellStatus 里报 \"[METADATA]<infoHash>\"，不映射就会被当作不在任务目录下而剔除，"
+            "清单为空、_ingest 提前返回，磁力永远不入库也不调 plan()；"
+            "test_magnet_metadata_complete_without_pause_code_ingests 经真实 _parse_snapshot 喂真实形态快照并断言"
+            "completed_content_id is not None，test_parse_snapshot_maps_metadata_placeholder_to_saved_torrent 断言"
+            "relpath 为 <infoHash>.torrent，因此必须变红。"
+        ),
+    ),
 )
 
 # 已排除的变异（普查中验证为无效，不收录）。保留说明避免下一个人重新踩坑。

@@ -1199,6 +1199,52 @@ def test_parse_snapshot_file_index_survives_path_filtering(tmp_path: Path):
     assert [item.index for item in filtered.files] == [1, 3]
 
 
+def test_parse_snapshot_maps_metadata_placeholder_to_saved_torrent(tmp_path: Path):
+    """bt-metadata-only 的元数据 gid：aria2 报 "[METADATA]<infoHash>"（length 是 bencoded info 字节数），
+
+    另存的 {dir}/<infoHash>.torrent 才是入库要收的文件；映射后取实际大小，文件缺失时保留 aria2 的值。
+    """
+    client = make_client(tmp_path)
+    info_hash = "05368875e9a5e5d910a204e4ed9b4d7e067fff05"
+    saved = tmp_path / "7" / f"{info_hash}.torrent"
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(b"x" * 195)
+
+    def payload(status: str) -> dict[str, object]:
+        return {
+            "gid": "g",
+            "status": status,
+            "infoHash": info_hash,
+            "totalLength": "134",
+            "completedLength": "134",
+            "files": [
+                {
+                    "path": f"[METADATA]{info_hash}",
+                    "length": "134",
+                    "completedLength": "134",
+                    "index": "1",
+                    "selected": "true",
+                }
+            ],
+        }
+
+    complete = client._parse_snapshot(payload("complete"), "g", 7)
+    assert [item.relpath for item in complete.files] == [f"{info_hash}.torrent"]
+    assert complete.files[0].total_bytes == 195
+    assert complete.files[0].completed_bytes == 134
+
+    saved.unlink()
+    missing = client._parse_snapshot(payload("complete"), "g", 7)
+    assert missing.files[0].relpath == f"{info_hash}.torrent"
+    assert missing.files[0].total_bytes == 134
+
+    # 未完成或 infoHash 不合法时仍按原规则剔除：active 的元数据占位不是落盘文件。
+    assert client._parse_snapshot(payload("active"), "g", 7).files == ()
+    bad = payload("complete")
+    bad["infoHash"] = "not-a-hash"
+    assert client._parse_snapshot(bad, "g", 7).files == ()
+
+
 # --- A3：HTTP 直连提交 ---
 
 

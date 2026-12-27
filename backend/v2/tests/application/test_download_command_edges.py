@@ -2858,3 +2858,22 @@ async def test_magnet_plan_with_selection_off_creates_separate_bt_task(
         assert bt_source.id != source.id
         assert stored_follow is not None and stored_follow.bt_task_id == bt_task_id
         assert source.resource_key == f"bt:v1:{info_hash}:metadata"
+
+
+async def test_magnet_registration_pre_creates_attempt_directory(tmp_path: Path) -> None:
+    """磁力提交前预建 attempt 目录：aria2 的 bt-save-metadata 不建父目录；种子任务不预建，aria2 写盘时自建。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        created = await service.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("magnet:?xt=urn:btih:" + "ab" * 20)],
+        )
+        assert created[0].attempt_id is not None
+        assert (tmp_path / "downloads" / str(created[0].attempt_id)).is_dir()
+
+        torrent = await service.create_torrent(
+            user_id=user_id,
+            payload_base64=make_torrent([("a.bin", 3)], name="a"),
+            selected_file_indexes=None,
+        )
+        assert torrent.attempt_id is not None
+        assert not (tmp_path / "downloads" / str(torrent.attempt_id)).exists()

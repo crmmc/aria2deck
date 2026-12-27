@@ -13,8 +13,12 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from aria2deck.application.downloads.models import BackendSubmissionResult
-from aria2deck.domain.downloads import AttemptStatus
+from aria2deck.application.downloads.models import (
+    BackendSubmissionResult,
+    DownloadObservation,
+    ObservedFile,
+)
+from aria2deck.domain.downloads import AttemptStatus, FollowState
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.torrents import _Parser, parse_torrent
 from aria2deck.infrastructure.config import Settings
@@ -25,17 +29,18 @@ from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
 from aria2deck.infrastructure.sqlite.schema import (
     download_attempts,
     download_sources,
+    torrent_follows,
     user_files,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import (
     OTHER_PASSWORD,
-    THIRD_PASSWORD,
     create_admin,
     create_user,
     fetch_task,
     login,
 )
+from tests.application.test_download_lifecycle import LifecycleBackend
 from tests.download_fakes import FakePreflightClient, FakeSubmissionBackend, bencode, make_torrent
 
 
@@ -309,20 +314,42 @@ def test_cancel_stop_failure_is_reported_unconfirmed_and_recoverable(client: Tes
     assert _frames(frames) == [(task_id, "cancelled")]
 
 
-@pytest.mark.parametrize("first_kind", ["magnet", "torrent"])
-def test_torrent_joins_live_magnet_attempt_of_the_same_info_hash(
-    client: TestClient, settings: Settings, first_kind: str
-) -> None:
-    """统一 BT v1 身份：hex / Base32 磁力与默认全部种子跨 kind 共享 live attempt 与完成内容。"""
-    admin = create_admin(client)
-    other_kind = "torrent" if first_kind == "magnet" else "magnet"
+def test_magnet_duplicates_across_hex_and_base32(client: TestClient) -> None:
+    """磁力内部的归一：hex 与 Base32 写法是同一个 bt:v1:<hash>:metadata 元数据任务。"""
+    create_admin(client)
     login(client)
-    create_user(client, "second", password=OTHER_PASSWORD)
-    create_user(client, "third", password=THIRD_PASSWORD)
     backend = install_backend(client)
     torrent = make_torrent([("Movie.mkv", 3)], name="Movie.mkv")
     info_hash = parse_torrent(torrent).info_hash
-    magnet = f"magnet:?xt=urn:btih:{info_hash.upper()}"
+
+    first = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": f"magnet:?xt=urn:btih:{info_hash.upper()}"}]}
+    ).json()["items"][0]
+    base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+    duplicate = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": f"magnet:?xt=urn:btih:{base32}"}]}
+    ).json()["items"][0]
+
+    assert first["outcome"] == "created"
+    assert duplicate["outcome"] == "duplicate"
+    assert duplicate["task"]["id"] == first["task"]["id"]
+    assert len(backend.submit_calls) == 1
+
+
+@pytest.mark.parametrize("first_kind", ["magnet", "torrent"])
+def test_torrent_and_magnet_metadata_do_not_share_attempts(
+    client: TestClient, first_kind: str
+) -> None:
+    """磁力只下元数据，键 bt:v1:<hash>:metadata；种子是 BT 内容，键 all。两者是不同的资源，不互相加入；
+
+    磁力完成后由 plan() 经 create_torrent 的 all 查找决定加入。
+    """
+    create_admin(client)
+    login(client)
+    create_user(client, "second", password=OTHER_PASSWORD)
+    backend = install_backend(client)
+    torrent = make_torrent([("Movie.mkv", 3)], name="Movie.mkv")
+    magnet = f"magnet:?xt=urn:btih:{parse_torrent(torrent).info_hash.upper()}"
 
     def create(kind: str) -> dict[str, object]:
         if kind == "magnet":
@@ -330,47 +357,106 @@ def test_torrent_joins_live_magnet_attempt_of_the_same_info_hash(
         return client.post("/api/v2/tasks/torrent", json={"torrent": torrent}).json()
 
     first = create(first_kind)
-    assert first["outcome"] == "created"
-    base32 = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
-    duplicate = client.post(
-        "/api/v2/tasks", json={"tasks": [{"uri": f"magnet:?xt=urn:btih:{base32}"}]}
-    ).json()["items"][0]
-    assert duplicate["outcome"] == "duplicate"
-    assert duplicate["task"]["id"] == first["task"]["id"]
-
+    other_kind = "torrent" if first_kind == "magnet" else "magnet"
     login(client, "second", OTHER_PASSWORD)
-    joined = create(other_kind)
-    assert joined["outcome"] == "joined_live"
-    assert joined["task"]["id"] != first["task"]["id"]
-    assert len(backend.submit_calls) == 1
+    second = create(other_kind)
 
-    async def complete() -> None:
+    assert first["outcome"] == "created"
+    assert second["outcome"] == "created"
+    assert second["task"]["id"] != first["task"]["id"]
+    assert len(backend.submit_calls) == 2
+
+
+def test_magnet_plan_joins_live_torrent_of_same_info_hash(
+    client: TestClient, settings: Settings
+) -> None:
+    """admin 的种子任务在跑时 second 提交同 hash 磁力：元数据任务 complete 入库后 plan() 经 all 查找加入 admin 的
+
+    BT attempt（second 在该 attempt 上多一行订阅），follow 记下元数据 attempt → 该订阅；plan() 的 JOINED_LIVE 不提交。
+    """
+    admin = create_admin(client)
+    login(client)
+    second_user = create_user(client, "second", password=OTHER_PASSWORD)
+    # 要驱动 lifecycle 走到 _cleanup_terminal，三个服务共用 lifecycle 测试里带 remove_result 的完整替身。
+    backend = LifecycleBackend()
+    client.app.state.download_commands.backend = backend
+    client.app.state.download_recovery.backend = backend
+    client.app.state.download_lifecycle.backend = backend
+    torrent = make_torrent([("Movie.mkv", 3)], name="Movie.mkv")
+    info_hash = parse_torrent(torrent).info_hash
+    content = base64.b64decode(torrent)
+    created = client.post("/api/v2/tasks/torrent", json={"torrent": torrent}).json()
+    assert created["outcome"] == "created"
+    login(client, "second", OTHER_PASSWORD)
+    magnet_task = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": f"magnet:?xt=urn:btih:{info_hash}"}]}
+    ).json()["items"][0]
+    assert magnet_task["outcome"] == "created"
+    assert len(backend.submit_calls) == 2
+
+    async def read_records() -> tuple[object, object]:
         database = SQLiteDatabase(settings.database_path)
         try:
             async with SQLiteUnitOfWork(database) as uow:
                 downloads = DownloadRepository(uow.connection)
-                record = await downloads.get_task(
-                    user_id=int(admin["id"]), task_id=int(cast(int, first["task"]["id"]))
+                admin_bt = await downloads.get_task(
+                    user_id=int(admin["id"]), task_id=int(cast(int, created["task"]["id"]))
                 )
-                now_ms = time.time_ns() // 1_000_000
-                content_id = await ContentRepository(uow.connection).create_object(
-                    kind="file", digest="ab" * 32, size=3, storage_path="objects/movie", now_ms=now_ms
+                magnet = await downloads.get_task(
+                    user_id=int(second_user["id"]), task_id=int(cast(int, magnet_task["task"]["id"]))
                 )
-                await downloads.begin_completion(
-                    record.attempt_id, expected_gid=record.gid, content_id=content_id, now_ms=now_ms
-                )
-                await downloads.finalize_completion(
-                    record.attempt_id, expected_gid=record.gid, now_ms=now_ms
-                )
+                return admin_bt, magnet
         finally:
             await database.close()
 
-    asyncio.run(complete())
-    login(client, "third", THIRD_PASSWORD)
-    attached = create(other_kind)
-    assert attached["outcome"] == "attached_completed"
-    assert attached["task"]["status"] == "completed"
-    assert len(backend.submit_calls) == 1
+    admin_bt, magnet = asyncio.run(read_records())
+    directory = settings.download_directory / str(magnet.attempt_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "Movie.torrent").write_bytes(content)
+    asyncio.run(
+        client.app.state.download_lifecycle.reconcile(
+            DownloadObservation(
+                gid=magnet.gid,
+                observed_at_ms=time.time_ns() // 1_000_000,
+                status="complete",
+                download_speed=0,
+                upload_speed=0,
+                peer_count=0,
+                connection_count=0,
+                total_length=len(content),
+                completed_length=len(content),
+                files=(ObservedFile("Movie.torrent", len(content), len(content), True, "Movie.torrent", 1),),
+            )
+        )
+    )
+
+    async def read_follow() -> tuple[object, object]:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                row = (
+                    await uow.connection.execute(
+                        select(torrent_follows).where(
+                            torrent_follows.c.source_attempt_id == magnet.attempt_id
+                        )
+                    )
+                ).one()
+                bt_task = await DownloadRepository(uow.connection).get_task(
+                    user_id=int(second_user["id"]), task_id=int(row.bt_task_id)
+                )
+                return row, bt_task
+        finally:
+            await database.close()
+
+    row, bt_task = asyncio.run(read_follow())
+    assert row.user_id == int(second_user["id"])
+    assert row.state == FollowState.FOLLOWED
+    assert bt_task.attempt_id == admin_bt.attempt_id
+    assert bt_task.id != int(created["task"]["id"])
+    assert len(backend.submit_calls) == 2
+    shown = fetch_task(client, bt_task.id)
+    assert shown["follow"]["state"] == "followed"
+    assert shown["follow"]["source_task_id"] == magnet_task["task"]["id"]
 
 
 def test_completed_content_attaches_to_another_user_and_same_user_is_idempotent(
