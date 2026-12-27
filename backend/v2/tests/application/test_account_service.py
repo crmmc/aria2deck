@@ -1075,3 +1075,65 @@ async def test_unavailable_other_admins_do_not_count_towards_the_last_admin_guar
         await service.delete_user(other_admin, user_id=admin.user.id)
 
     assert caught.value.code is ErrorCode.LAST_ADMIN
+
+
+@pytest.mark.parametrize("unavailable", ["frozen", "locked"])
+@pytest.mark.parametrize(
+    "action,expected_pending,expected_admin",
+    [
+        pytest.param("delete", True, True, id="delete"),
+        pytest.param("demote", False, False, id="demote"),
+    ],
+)
+async def test_unavailable_admin_can_be_removed_by_the_active_admin(
+    tmp_path: Path, unavailable: str, action: str, expected_pending: bool, expected_admin: bool
+) -> None:
+    """另一管理员已冻结或锁定时不在可用计数内：可用的管理员删除它或取消它的管理员权限都不按最后一名管理员拒绝。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    other, _other_admin = await _create_second_admin(service, admin)
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        await repository.update_user(
+            user_id=other.user.id,
+            username="other-admin",
+            username_key="other-admin",
+            password_hash=OTHER_PASSWORD,
+            is_admin=True,
+            quota_bytes=100,
+            is_initial_password=False,
+            status=AccountStatus(unavailable),
+            now_ms=1,
+        )
+        assert await repository.count_active_admins() == 1
+
+    if action == "delete":
+        await service.delete_user(admin, user_id=other.user.id)
+    else:
+        await service.update_user(admin, user_id=other.user.id, changes={"is_admin": False})
+
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        target = await repository.get_user(other.user.id)
+        assert await repository.count_active_admins() == 1
+    assert target.pending_delete is expected_pending
+    assert target.is_admin is expected_admin
+
+
+async def test_deleting_an_admin_already_pending_delete_is_accepted(tmp_path: Path) -> None:
+    """重复删除已待删除的管理员按待删除用户的既有语义受理，不按最后一名管理员拒绝。"""
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    other, _other_admin = await _create_second_admin(service, admin)
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        await repository.mark_pending_delete(user_id=other.user.id, now_ms=1)
+        assert await repository.count_active_admins() == 1
+
+    await service.delete_user(admin, user_id=other.user.id)
+
+    async with service.uow_factory() as uow:
+        repository = service.repository_factory(uow)
+        target = await repository.get_user(other.user.id)
+        assert await repository.count_active_admins() == 1
+    assert target.pending_delete

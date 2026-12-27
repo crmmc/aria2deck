@@ -376,6 +376,7 @@ class AccountService:
                 actor_role=principal.user.role,
                 current_is_admin=user.is_admin,
                 new_is_admin=new_is_admin,
+                target_active=user.status is AccountStatus.ACTIVE,
                 admin_count=await repository.count_active_admins(),
             )
             quota = await repository.get_quota(user.id)
@@ -504,6 +505,7 @@ class AccountService:
                 target_id=user.id,
                 actor_role=principal.user.role,
                 target_is_admin=user.is_admin,
+                target_active=user.status is AccountStatus.ACTIVE and not user.pending_delete,
                 admin_count=await repository.count_active_admins(),
             )
             await repository.mark_pending_delete(user_id=user.id, now_ms=self.clock_ms())
