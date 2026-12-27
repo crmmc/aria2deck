@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 
 from aria2deck.api.downloads import list_tasks as list_tasks_handler
 from aria2deck.application.accounts.models import Principal
@@ -33,9 +33,12 @@ from aria2deck.infrastructure.sqlite.schema import (
     download_attempts,
     quota_accounts,
     task_subscriptions,
+    torrent_follows,
 )
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.api.conftest import OTHER_PASSWORD, create_admin, create_user, fetch_task, login
+from tests.api.test_download_writes import install_backend
+from tests.download_fakes import make_torrent
 
 
 def _now_ms() -> int:
@@ -1184,3 +1187,194 @@ def test_selection_paused_stats_count_paused_not_queued(
 
     assert stats["counts"]["paused"] == 1
     assert stats["counts"]["queued"] == 0
+
+
+def _upload_torrent(client: TestClient) -> dict[str, object]:
+    response = client.post(
+        "/api/v2/tasks/torrent",
+        json={"torrent": make_torrent([("a.bin", 3), ("b.bin", 5)], name="bundle")},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_torrent_upload_with_selection_preference_creates_pending_task(
+    client: TestClient, settings: Settings
+) -> None:
+    """开启「跟随前选择文件」的用户上传种子：拿到待选择的 BT 任务，aria2 报告暂停后任务显示已暂停。"""
+    admin = authenticated_admin(client)
+    install_backend(client)
+    assert client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": True,
+            "select_files_before_follow": True,
+            "keep_follow_source_torrent": False,
+        },
+    ).status_code == 200
+
+    body = _upload_torrent(client)
+
+    assert body["accepted"] is True
+    task = body["task"]
+    assert task["status"] == "queued"
+    assert task["follow"]["state"] == "pending_selection"
+    assert task["follow"]["info_hash"] is not None
+    assert task["follow"]["source_task_id"] is None
+    assert task["follow"]["source_uri"] is None
+
+    gid = asyncio.run(_attempt_gid(settings, user_id=int(admin["id"]), task_id=task["id"]))
+    asyncio.run(
+        client.app.state.download_lifecycle.reconcile(
+            DownloadObservation(
+                gid=gid,
+                observed_at_ms=_now_ms(),
+                status="paused",
+                download_speed=0,
+                upload_speed=0,
+                peer_count=0,
+                connection_count=0,
+            )
+        )
+    )
+
+    shown = fetch_task(client, task["id"])
+    assert shown["status"] == "paused"
+    assert shown["follow"]["state"] == "pending_selection"
+
+
+def test_torrent_upload_without_selection_preference_downloads_all_files(
+    client: TestClient, settings: Settings
+) -> None:
+    """关闭偏好的用户上传种子：直接按全部文件创建 BT 任务，不产生 follow 行。"""
+    authenticated_admin(client)
+    backend = install_backend(client)
+
+    body = _upload_torrent(client)
+
+    assert body["accepted"] is True
+    assert body["outcome"] == "created"
+    assert body["task"]["status"] == "queued"
+    assert body["task"]["follow"] is None
+    assert body["task"]["total_bytes"] == 8
+    assert backend.submit_calls[0][0].source.selected_file_indexes is None
+
+
+@pytest.mark.parametrize(
+    "select_files_before_follow, expected_status, expected_follow_state",
+    [(True, "paused", "pending_selection"), (False, "queued", None)],
+)
+def test_torrent_upload_ignores_auto_follow_preference(
+    client: TestClient,
+    settings: Settings,
+    select_files_before_follow: bool,
+    expected_status: str,
+    expected_follow_state: str | None,
+) -> None:
+    """auto_follow_bt 只约束 HTTP 下到种子文件时是否跟随；主动上传种子是明确的 BT 请求，该偏好对它不生效。"""
+    admin = authenticated_admin(client)
+    install_backend(client)
+    assert client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": False,
+            "select_files_before_follow": select_files_before_follow,
+            "keep_follow_source_torrent": False,
+        },
+    ).status_code == 200
+
+    body = _upload_torrent(client)
+
+    assert body["accepted"] is True
+    task = body["task"]
+    if expected_follow_state is None:
+        assert body["outcome"] == "created"
+    if expected_follow_state == "pending_selection":
+        gid = asyncio.run(_attempt_gid(settings, user_id=int(admin["id"]), task_id=task["id"]))
+        asyncio.run(
+            client.app.state.download_lifecycle.reconcile(
+                DownloadObservation(
+                    gid=gid,
+                    observed_at_ms=_now_ms(),
+                    status="paused",
+                    download_speed=0,
+                    upload_speed=0,
+                    peer_count=0,
+                    connection_count=0,
+                )
+            )
+        )
+        task = fetch_task(client, task["id"])
+    assert task["status"] == expected_status
+    assert (task["follow"] or {}).get("state") == expected_follow_state
+
+
+@pytest.mark.parametrize("select_files_before_follow", [True, False])
+def test_torrent_upload_is_rate_limited_regardless_of_preference(
+    client: TestClient, select_files_before_follow: bool
+) -> None:
+    """用户主动上传是用户发起的创建：偏好开关都受 create_torrent 限流，超限返回 429；HTTP 跟随才免限流。"""
+    authenticated_admin(client)
+    install_backend(client)
+    assert (
+        client.patch("/api/v2/settings", json={"create_torrent_rate_limit": 1}).status_code
+        == 200
+    )
+    assert client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": True,
+            "select_files_before_follow": select_files_before_follow,
+            "keep_follow_source_torrent": False,
+        },
+    ).status_code == 200
+
+    first = _upload_torrent(client)
+    limited = client.post(
+        "/api/v2/tasks/torrent",
+        json={"torrent": make_torrent([("other.bin", 4)], name="other")},
+    )
+
+    assert first["accepted"] is True
+    assert limited.status_code == 429
+    assert limited.json()["error"]["code"] == "rate_limited"
+
+
+def test_torrent_upload_twice_creates_two_follows(client: TestClient, settings: Settings) -> None:
+    """同一用户先后上传两个不同种子：每次各建一条无源 follow 与自己的 BT 任务，不会复用上一次的 follow。"""
+    authenticated_admin(client)
+    install_backend(client)
+    assert client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": True,
+            "select_files_before_follow": True,
+            "keep_follow_source_torrent": False,
+        },
+    ).status_code == 200
+
+    first = _upload_torrent(client)
+    second = client.post(
+        "/api/v2/tasks/torrent",
+        json={"torrent": make_torrent([("a.bin", 3), ("b.bin", 5)], name="second")},
+    ).json()
+
+    assert first["accepted"] is True and second["accepted"] is True
+    assert first["task"]["id"] != second["task"]["id"]
+
+    async def follows() -> list[tuple[object, ...]]:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                rows = await uow.connection.execute(
+                    select(torrent_follows.c.bt_task_id, torrent_follows.c.info_hash).where(
+                        torrent_follows.c.source_attempt_id.is_(None)
+                    )
+                )
+                return [tuple(row) for row in rows.all()]
+        finally:
+            await database.close()
+
+    rows = asyncio.run(follows())
+    assert {row[0] for row in rows} == {first["task"]["id"], second["task"]["id"]}
+    assert len({row[1] for row in rows}) == 2

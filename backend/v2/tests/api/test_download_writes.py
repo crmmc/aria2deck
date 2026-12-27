@@ -197,9 +197,10 @@ def test_uncertain_submission_returns_502_and_keeps_recovery_state(
     asyncio.run(check())
 
 
-def test_torrent_preview_selection_create_and_definite_rejection_release_quota(
+def test_torrent_preview_create_ignores_selection_and_rejection_releases_quota(
     client: TestClient, settings: Settings
 ) -> None:
+    """选文件改由待选择流程完成：向导不传选择集，端点按偏好建全部文件，请求里的 selected_file_indexes 被忽略。"""
     admin = create_admin(client)
     login(client)
     backend = install_backend(client)
@@ -217,9 +218,9 @@ def test_torrent_preview_selection_create_and_definite_rejection_release_quota(
     assert created.status_code == 200
     result = created.json()
     assert result["accepted"] is True
-    assert result["task"]["reserved_bytes"] == 5
-    assert result["task"]["total_bytes"] == 5
-    assert backend.submit_calls[0][0].source.selected_file_indexes == (2,)
+    assert result["task"]["reserved_bytes"] == 8
+    assert result["task"]["total_bytes"] == 8
+    assert backend.submit_calls[0][0].source.selected_file_indexes is None
 
     failed_backend = FakeSubmissionBackend()
     failed_backend.replies = [BackendSubmissionResult(False, error_code="aria2_2")]
@@ -238,7 +239,7 @@ def test_torrent_preview_selection_create_and_definite_rejection_release_quota(
         finally:
             await database.close()
 
-    assert asyncio.run(quota()) == 5
+    assert asyncio.run(quota()) == 8
 
 
 def test_multi_user_join_and_cancel_only_stops_after_last_subscription(

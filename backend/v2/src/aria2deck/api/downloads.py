@@ -279,10 +279,9 @@ async def create_torrent(
     service: DownloadCommandService = Depends(download_commands),
     queries: DownloadQueryService = Depends(download_queries),
 ) -> TaskWriteResultResponse:
-    result = await service.create_torrent(
+    result = await service.create_uploaded_torrent(
         user_id=principal.user.id,
         payload_base64=payload.torrent,
-        selected_file_indexes=payload.selected_file_indexes,
         allow_rename=payload.allow_rename,
     )
     return await _write_result(result, queries, user_id=principal.user.id)
