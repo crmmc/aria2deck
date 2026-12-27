@@ -590,7 +590,8 @@ def submission_pause_options(kind: str) -> dict[str, str]:
     if kind == "http":
         return {"pause": "true", "pause-metadata": "true"}
     if kind == "magnet":
-        return {"pause-metadata": "true"}
+        # follow-torrent=false：元数据到手后 aria2 只写出种子文件并暂停，由应用托管跟随（plan()）。
+        return {"pause-metadata": "true", "follow-torrent": "false"}
     if kind == "torrent":
         return {"pause": "true"}
     raise DomainError(ErrorCode.INVALID_INPUT, "下载类型无效")

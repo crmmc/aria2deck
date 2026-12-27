@@ -1221,6 +1221,17 @@ def test_follow_off_does_not_add_http_only_options_to_torrent(tmp_path: Path):
     assert "follow-torrent" not in options
 
 
+def test_magnet_submission_disables_aria2_follow(tmp_path: Path):
+    """磁力元数据到手后由应用托管跟随：aria2 只写出种子文件并暂停，不另起 gid 自动跟随。"""
+    spec = make_client(tmp_path)._call_spec(submission("magnet", "0000000000000001"), ())
+    options = spec["params"][-1]
+
+    assert options["follow-torrent"] == "false"
+    assert options["pause-metadata"] == "true"
+    assert "pause" not in options
+    assert "follow-metalink" not in options
+
+
 def test_follow_off_user_options_cannot_reenable_automatic_follow():
     with pytest.raises(DomainError) as caught:
         normalize_download_options(
