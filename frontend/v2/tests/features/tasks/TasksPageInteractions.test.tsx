@@ -614,7 +614,7 @@ describe("TasksPage 种子上传", () => {
   });
 
   it.each<[string, TaskResponse, boolean]>([
-    ["偏好开：待选择任务创建后立即打开选择弹窗", task(22, "paused", {
+    ["偏好开：待选择任务创建后立即打开选择弹窗", task(22, "queued", {
       follow: { state: "pending_selection", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: null, source_uri: null },
       files: [
         { name: "a.bin", index: 1, total_bytes: 2048, completed_bytes: 0, selected: true },
