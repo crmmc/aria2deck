@@ -1475,6 +1475,82 @@ async def test_metadata_without_followed_by_does_not_ingest(tmp_path: Path) -> N
         assert attempt.completed_content_id is None
 
 
+async def test_magnet_metadata_complete_clears_pause_and_ingests(tmp_path: Path) -> None:
+    """新磁力：元数据到手后 unpause，确认快照为 waiting 时清码；随后 complete 越过老磁力的跳过分支走 _ingest 与 plan()。"""
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        follow = enable_follow(state)
+        content = base64.b64decode(make_torrent([("file.bin", 3)]))
+        put_download(state, content)
+        state.backend.resume_status = "waiting"
+        state.backend.snapshots[GID] = observation(status="paused", total=None)
+
+        await state.lifecycle.reconcile(observation(status="paused", total=None))
+        attempt, _, _ = await read(state)
+        assert state.backend.unpause_calls == [GID]
+        assert attempt.status is AttemptStatus.WAITING
+        assert attempt.error_code is None
+
+        await state.lifecycle.reconcile(
+            observation(
+                status="complete",
+                total=len(content),
+                completed=len(content),
+                files=manifest_files(("file.bin", len(content))),
+            )
+        )
+        attempt, task, _ = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert attempt.completed_content_id is not None
+        assert attempt.error_code is None
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert follow.args != (), "入库后必须对磁力源任务调用 plan()"
+
+
+async def test_magnet_metadata_immediate_complete_also_clears_pause(tmp_path: Path) -> None:
+    """新磁力：unpause 后 aria2 立刻写出种子文件并 complete，确认快照直接落到 else 分支也要先清码再入库。"""
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        follow = enable_follow(state)
+        content = base64.b64decode(make_torrent([("file.bin", 3)]))
+        put_download(state, content)
+        state.backend.snapshots[GID] = observation(
+            status="complete",
+            total=len(content),
+            completed=len(content),
+            files=manifest_files(("file.bin", len(content))),
+        )
+
+        await state.lifecycle.reconcile(observation(status="paused", total=None))
+        attempt, task, _ = await read(state)
+        assert state.backend.unpause_calls == [GID]
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert attempt.completed_content_id is not None
+        assert attempt.error_code is None
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert follow.args != ()
+
+
+async def test_legacy_magnet_with_metadata_pause_still_skips_ingest(tmp_path: Path) -> None:
+    """升级前的老磁力：error_code 仍是 METADATA_ADMISSION_PAUSED，种子文件已在位也只重新排队观测，不入库。"""
+    async with runtime(
+        tmp_path, kind="magnet", total=None, pause_code=METADATA_ADMISSION_PAUSED
+    ) as state:
+        put_download(state)
+        complete = observation(status="complete", completed=3, files=manifest_files(("file.bin", 3)))
+
+        await state.lifecycle.reconcile(complete)
+
+        attempt, _, _ = await read(state)
+        assert attempt.status is AttemptStatus.QUEUED
+        assert attempt.completed_content_id is None
+        assert attempt.error_code == METADATA_ADMISSION_PAUSED
+        assert state.backend.unpause_calls == []
+        assert state.observations.get(GID) is complete
+
+
 async def test_failure_releases_once_and_admission_stop_failure_remains_recoverable(
     tmp_path: Path,
 ) -> None:
@@ -1844,7 +1920,8 @@ async def test_metadata_parent_runs_without_payload_accounting_and_keeps_ownersh
         await state.lifecycle.reconcile(observation(status="paused", total=None))
         attempt, _, _ = await read(state)
         assert attempt.status is AttemptStatus.ACTIVE
-        assert attempt.error_code == METADATA_ADMISSION_PAUSED
+        # unpause 确认后清掉 METADATA_ADMISSION_PAUSED：新磁力由应用托管跟随。
+        assert attempt.error_code is None
 
 
 async def test_paused_admission_failure_does_not_send_unpause(tmp_path: Path) -> None:
