@@ -660,9 +660,14 @@ async def test_has_pending_polling_work_matches_the_three_candidate_lists(
 
         assert await judge() is expected
         plan = await explain(uow.connection, (await capture(database, judge))[0])
-    # 三个 EXISTS 子查询都走 status 索引；外层是常量行，没有尝试表的整表扫描。
-    assert sum("USING INDEX ix_download_attempts_status" in line for line in plan) == 3, plan
-    assert not [line for line in plan if line.startswith("SCAN download_attempts")], plan
+    # 前两个 live 谓词走旧 status 索引，第三段终态清理只遍历未消费部分索引。
+    assert sum("USING INDEX ix_download_attempts_status" in line for line in plan) == 2, plan
+    terminal_plan = plan[plan.index("SCALAR SUBQUERY 3") + 1 :]
+    assert any(
+        "SEARCH download_attempts USING INDEX ix_download_attempts_unconsumed_status" in line
+        for line in terminal_plan
+    ), terminal_plan
+    assert not [line for line in terminal_plan if line.startswith("SCAN download_attempts")], terminal_plan
 
 
 async def test_mark_uncertain_never_downgrades_submitted(

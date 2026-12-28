@@ -73,6 +73,17 @@ _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 _CONTENT_OBJECTS_PENDING_DELETE_INDEX = "ix_content_objects_pending_delete"
 _USERS_PENDING_DELETE_INDEX = "ix_users_pending_delete"
 _CONTENT_OBJECTS_ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
+_QUERY_INDEXES = (
+    "ix_download_attempts_completed_content_pending",
+    "ix_download_attempts_source",
+    "ix_download_attempts_unconsumed_status",
+    "ix_download_attempts_resource_status_id",
+    "ix_pack_jobs_owner_id",
+    "ix_share_links_owner_id",
+    "ix_task_subscriptions_status_finished",
+    "ix_download_link_tokens_max_expires",
+    "ix_download_link_tokens_last_used",
+)
 _BACKUP_SUFFIX = "-pre-upgrade"
 _MAX_BACKUP_CANDIDATES = 100
 # `PRAGMA integrity_check` 每个问题返回一行，损坏严重时可能几十行：错误信息只列前几条。
@@ -382,6 +393,15 @@ async def _create_rpc_secret_prefix_index(connection: AsyncConnection) -> None:
     )
 
 
+async def _create_query_indexes(connection: AsyncConnection) -> None:
+    for name in _QUERY_INDEXES:
+        await _execute(
+            connection,
+            f"创建高频查询索引 {name}",
+            index_statement_if_not_exists(name),
+        )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -400,6 +420,7 @@ STEPS: tuple[Step, ...] = (
     Step((12, 0), "跟随来源改可空以支持上传种子", _rebuild_torrent_follows),
     Step((13, 0), "新增分享撤销原因列", _add_share_revoke_reason_column),
     Step((13, 1), "新增 RPC 密钥前缀索引", _create_rpc_secret_prefix_index),
+    Step((13, 2), "新增高频查询索引", _create_query_indexes),
 )
 
 

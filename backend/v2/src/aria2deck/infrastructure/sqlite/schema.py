@@ -24,7 +24,7 @@ from sqlalchemy.sql import text
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
 SCHEMA_VERSION = 13
-SCHEMA_MINOR_VERSION = 1
+SCHEMA_MINOR_VERSION = 2
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
@@ -532,6 +532,23 @@ Index("ix_api_tokens_user", api_tokens.c.user_id)
 Index("ix_download_sources_detached", download_sources.c.detached_at_ms)
 Index("ix_download_attempts_status", download_attempts.c.status, download_attempts.c.updated_at_ms)
 Index(
+    "ix_download_attempts_completed_content_pending",
+    download_attempts.c.completed_content_id,
+    sqlite_where=download_attempts.c.result_consumed_at_ms.is_(None),
+)
+Index("ix_download_attempts_source", download_attempts.c.source_id)
+Index(
+    "ix_download_attempts_unconsumed_status",
+    download_attempts.c.status,
+    sqlite_where=download_attempts.c.result_consumed_at_ms.is_(None),
+)
+Index(
+    "ix_download_attempts_resource_status_id",
+    download_attempts.c.resource_key,
+    download_attempts.c.status,
+    download_attempts.c.id.desc(),
+)
+Index(
     "uq_download_attempts_live_resource",
     download_attempts.c.resource_key,
     unique=True,
@@ -605,7 +622,16 @@ Index(
 # 准入按签名找同用户活跃任务与可挂接的 DONE 输出；旧行签名为 NULL，等值查询天然不命中。
 Index("ix_pack_jobs_signature", pack_jobs.c.signature)
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
+Index("ix_pack_jobs_owner_id", pack_jobs.c.owner_id, pack_jobs.c.id.desc())
+Index("ix_share_links_owner_id", share_links.c.owner_id, share_links.c.id)
+Index(
+    "ix_task_subscriptions_status_finished",
+    task_subscriptions.c.status,
+    task_subscriptions.c.finished_at_ms,
+)
 Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
+Index("ix_download_link_tokens_max_expires", download_link_tokens.c.max_expires_at_ms)
+Index("ix_download_link_tokens_last_used", download_link_tokens.c.last_used_ms)
 Index("ix_users_rpc_secret_prefix", users.c.rpc_secret_prefix)
 Index(
     "ix_users_pending_delete",

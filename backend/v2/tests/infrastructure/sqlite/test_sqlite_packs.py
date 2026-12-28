@@ -1224,8 +1224,8 @@ async def test_attach_completed_job_rejects_pending_delete_owner_and_missing_use
     assert (count, references) == (1, 0), "被拒的挂接不新增记录与引用"
 
 
-async def test_signature_lookups_use_the_signature_index(database: SQLiteDatabase) -> None:
-    """两条签名查找都走 `ix_pack_jobs_signature`，不整表扫描。"""
+async def test_signature_lookups_use_persistent_indexes(database: SQLiteDatabase) -> None:
+    """owner+签名查活跃任务走 owner 索引，纯签名查复用产物走签名索引。"""
     owner = await _seed_user(database)
     await _seed_done_job(database, owner, signature=SIGNATURE_A)
     await _seed_scaled_pack_jobs(database, packing=False)
@@ -1240,6 +1240,7 @@ async def test_signature_lookups_use_the_signature_index(database: SQLiteDatabas
     async with database.connection() as connection:
         plans = [await explain(connection, statement) for statement in statements]
     assert len(plans) == 2, [plan[0] for plan in plans]
-    for plan in plans:
-        assert any("ix_pack_jobs_signature" in line for line in plan), plan
-        assert full_scans(plan) == [], plan
+    active_plan, reusable_plan = plans
+    assert any("ix_pack_jobs_owner_id" in line for line in active_plan), active_plan
+    assert any("ix_pack_jobs_signature" in line for line in reusable_plan), reusable_plan
+    assert full_scans(active_plan + reusable_plan) == []

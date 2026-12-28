@@ -38,6 +38,7 @@ async def _insert_token(
     file_id: int = 7,
     issued_at_ms: int = 1_000,
     last_used_ms: int | None = None,
+    max_expires_at_ms: int | None = None,
 ) -> None:
     record = LinkRecord(
         user_id=user_id,
@@ -46,7 +47,9 @@ async def _insert_token(
         credential_generation=1,
         issued_at_ms=issued_at_ms,
         last_used_ms=issued_at_ms if last_used_ms is None else last_used_ms,
-        max_expires_at_ms=issued_at_ms + LINK_MAX_MS,
+        max_expires_at_ms=(
+            issued_at_ms + LINK_MAX_MS if max_expires_at_ms is None else max_expires_at_ms
+        ),
     )
     async with SQLiteUnitOfWork(database) as uow:
         await DownloadLinkRepository(uow.connection).insert_token(digest=digest, record=record)
@@ -280,6 +283,34 @@ async def test_touch_refuses_expired_or_idle_records(database: SQLiteDatabase) -
         ) is False
         unchanged = await repository.get_token(DIGEST)
     assert unchanged is not None and unchanged.last_used_ms == 1_000
+
+
+async def test_purge_expired_covers_absolute_idle_both_and_live_boundaries(
+    database: SQLiteDatabase,
+) -> None:
+    user_id = await _create_user(database)
+    now_ms = 10_000
+    idle_ms = 1_000
+    idle_boundary = now_ms - idle_ms
+    for category in range(1, 5):
+        max_expired = category in {1, 3}
+        idle_expired = category in {2, 3}
+        await _insert_token(
+            database,
+            user_id=user_id,
+            digest=f"{category:064x}",
+            issued_at_ms=now_ms - 2_000,
+            last_used_ms=idle_boundary if idle_expired else idle_boundary + 1,
+            max_expires_at_ms=now_ms if max_expired else now_ms + 1,
+        )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        purged = await DownloadLinkRepository(uow.connection).purge_expired(
+            now_ms=now_ms, idle_ms=idle_ms
+        )
+
+    assert purged == 3
+    assert await _digests(database) == [f"{4:064x}"]
 
 
 async def test_purge_removes_expired_rows_and_keeps_live_ones(database: SQLiteDatabase) -> None:
