@@ -21,6 +21,7 @@ from aria2deck.domain.errors import ErrorCode
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_OWNER,
     DELETE_LEASE_TTL_MS,
@@ -350,6 +351,39 @@ async def test_stop_interrupts_an_entry_smaller_than_one_progress_step(
     assert await harness.content_rows() == [], "停止不留半登记状态"
 
 
+@pytest.mark.parametrize("shape", ["empty_file", "empty_directory", "all_empty_files"])
+async def test_stop_after_verification_releases_empty_entries_without_admitting(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    if shape == "empty_file":
+        storage_path = harness.write_file(b"")
+    if shape == "empty_directory":
+        storage_path = f"objects/directory-{directory_content_digest([])}"
+        (harness.downloads / storage_path).mkdir(parents=True)
+    if shape == "all_empty_files":
+        storage_path = harness.write_directory({"a.bin": b"", "nested/b.bin": b""})
+    await harness.enqueue(storage_path)
+    harness.queue.start()
+    original_verify = harness.store.verify_canonical
+
+    async def verify_then_stop(path: str, *, on_progress=None):
+        measured = await original_verify(path, on_progress=on_progress)
+        harness.queue.stop()
+        return measured
+
+    monkeypatch.setattr(harness.store, "verify_canonical", verify_then_stop)
+
+    assert await harness.worker().step_once() is True
+
+    item = harness.queue.snapshot().items[0]
+    assert (item.state, item.started_at_ms, item.processed_bytes) == (
+        QueueState.QUEUED,
+        None,
+        0,
+    )
+    assert await harness.content_rows() == []
+
+
 async def test_step_once_degrades_unexpected_errors_without_dying(harness: Harness) -> None:
     storage_path = harness.write_file(b"payload")
     await harness.enqueue(storage_path)
@@ -451,6 +485,7 @@ def _make_orphan_service(harness: Harness, store: DownloadContentStore) -> DiskO
     return DiskOrphanService(
         store=store,
         uow_factory=lambda: SQLiteUnitOfWork(harness.database),
+        read_factory=lambda: SQLiteReadSession(harness.database),
         repository_factory=lambda uow: ContentRepository(uow.connection),
         queue=harness.queue,
         library_commands=LibraryCommandService(

@@ -351,7 +351,7 @@
       "delete": {
         "parameters": [],
         "responses": {
-          "200": "TaskBatchResponse",
+          "200": "HistoryDeleteResponse",
           "401": "ErrorResponse",
           "422": "ErrorResponse",
           "429": "ErrorResponse",
@@ -1359,6 +1359,22 @@
     "FollowState": {
       "fields": [],
       "required": []
+    },
+    "HistoryDeleteResponse": {
+      "fields": [
+        "accepted_count",
+        "items",
+        "processed_count",
+        "rejected_count",
+        "remaining_count"
+      ],
+      "required": [
+        "accepted_count",
+        "items",
+        "processed_count",
+        "rejected_count",
+        "remaining_count"
+      ]
     },
     "HistoryItemResponse": {
       "fields": [
@@ -2429,7 +2445,8 @@
         "error",
         "outcome",
         "stop_confirmed",
-        "task"
+        "task",
+        "task_id"
       ],
       "required": [
         "accepted"

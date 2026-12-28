@@ -232,6 +232,45 @@ def test_history_filters_paginates_and_deletes_only_terminal_tasks(
     assert retry.status_code == 200, retry.text
 
 
+def test_history_delete_summary_preserves_success_and_item_details(
+    client: TestClient, settings: Settings
+) -> None:
+    admin = create_admin(client)
+    login(client)
+    user_id = int(admin["id"])
+    _, completed = seed_task(
+        settings,
+        user_id=user_id,
+        name="complete",
+        subscription_status=SubscriptionStatus.COMPLETED,
+        attempt_status=AttemptStatus.COMPLETED,
+    )
+    _, active = seed_task(settings, user_id=user_id, name="active")
+
+    response = client.request(
+        "DELETE", "/api/v2/history", json={"task_ids": [completed, active, 999]}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert {
+        key: body[key]
+        for key in ("processed_count", "accepted_count", "rejected_count", "remaining_count")
+    } == {
+        "processed_count": 3,
+        "accepted_count": 1,
+        "rejected_count": 2,
+        "remaining_count": 2,
+    }
+    assert [item["task_id"] for item in body["items"]] == [completed, active, 999]
+    assert [item["accepted"] for item in body["items"]] == [True, False, False]
+    assert body["items"][0]["error"] is None
+    assert body["items"][1]["error"]["message"] == "进行中的任务不能作为历史删除"
+    assert body["items"][2]["error"]["message"] == "任务不存在"
+    assert client.get("/api/v2/history").json()["total"] == 0
+    assert client.get("/api/v2/tasks", params={"status": "active"}).json()["total"] == 1
+
+
 def test_history_created_at_sort_across_pages_and_search(client: TestClient, settings: Settings) -> None:
     admin = create_admin(client)
     login(client)

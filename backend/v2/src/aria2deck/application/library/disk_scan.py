@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
@@ -113,98 +114,111 @@ class DiskAdmissionQueue:
         self.max_finished = max_finished
         self._items: dict[str, QueueEntry] = {}
         self._running = False
+        # 校验线程与事件循环共用状态；锁内只做内存读写，不 await、不访问磁盘。
+        self._lock = threading.Lock()
 
     @property
     def running(self) -> bool:
-        return self._running
+        with self._lock:
+            return self._running
 
     def start(self) -> None:
-        self._running = True
+        with self._lock:
+            self._running = True
 
     def stop(self) -> None:
-        self._running = False
+        with self._lock:
+            self._running = False
 
     def get(self, storage_path: str) -> QueueEntry | None:
-        return self._items.get(storage_path)
+        with self._lock:
+            entry = self._items.get(storage_path)
+            return None if entry is None else replace(entry)
 
     def enqueue(self, entries: list[QueueEntry]) -> list[EnqueueOutcome]:
-        outcomes: list[EnqueueOutcome] = []
-        queued = sum(1 for item in self._items.values() if item.state is QueueState.QUEUED)
-        for entry in entries:
-            existing = self._items.get(entry.storage_path)
-            if existing is not None and existing.state is not QueueState.FAILED:
-                outcomes.append(EnqueueOutcome(entry.storage_path, True, existing.state))
-                continue
-            if queued >= self.max_pending:
-                outcomes.append(
-                    EnqueueOutcome(
-                        entry.storage_path,
-                        False,
-                        error_code=ErrorCode.INVALID_STATE.value,
-                        message=f"入库队列已满（上限 {self.max_pending} 条），请先处理或删除已有条目",
+        with self._lock:
+            outcomes: list[EnqueueOutcome] = []
+            queued = sum(1 for item in self._items.values() if item.state is QueueState.QUEUED)
+            for entry in entries:
+                existing = self._items.get(entry.storage_path)
+                if existing is not None and existing.state is not QueueState.FAILED:
+                    outcomes.append(EnqueueOutcome(entry.storage_path, True, existing.state))
+                    continue
+                if queued >= self.max_pending:
+                    outcomes.append(
+                        EnqueueOutcome(
+                            entry.storage_path,
+                            False,
+                            error_code=ErrorCode.INVALID_STATE.value,
+                            message=f"入库队列已满（上限 {self.max_pending} 条），请先处理或删除已有条目",
+                        )
                     )
-                )
-                continue
-            if existing is not None:
-                del self._items[entry.storage_path]  # 失败项重新排队，按新加入顺序排到队尾
-            self._items[entry.storage_path] = entry
-            queued += 1
-            outcomes.append(EnqueueOutcome(entry.storage_path, True, QueueState.QUEUED))
-        return outcomes
+                    continue
+                if existing is not None:
+                    del self._items[entry.storage_path]  # 失败项重新排队，按新加入顺序排到队尾
+                self._items[entry.storage_path] = replace(entry)
+                queued += 1
+                outcomes.append(EnqueueOutcome(entry.storage_path, True, QueueState.QUEUED))
+            return outcomes
 
     def claim_next(
         self, *, now_ms: int, skip: Callable[[str], bool] | None = None
     ) -> QueueEntry | None:
-        for entry in self._items.values():
-            if entry.state is not QueueState.QUEUED:
-                continue
-            if skip is not None and skip(entry.storage_path):
-                continue
-            entry.state = QueueState.RUNNING
-            entry.started_at_ms = now_ms
-            entry.processed_bytes = 0
-            entry.error_code = None
-            entry.message = None
-            return entry
-        return None
+        with self._lock:
+            for entry in self._items.values():
+                if entry.state is not QueueState.QUEUED:
+                    continue
+                if skip is not None and skip(entry.storage_path):
+                    continue
+                entry.state = QueueState.RUNNING
+                entry.started_at_ms = now_ms
+                entry.processed_bytes = 0
+                entry.error_code = None
+                entry.message = None
+                return replace(entry)
+            return None
 
     def update_progress(self, storage_path: str, processed_bytes: int) -> None:
-        entry = self._items.get(storage_path)
-        if entry is None or entry.state is not QueueState.RUNNING:
-            return
-        entry.processed_bytes = processed_bytes
-        if not self._running:
-            raise AdmissionCancelled
+        with self._lock:
+            entry = self._items.get(storage_path)
+            if entry is None or entry.state is not QueueState.RUNNING:
+                return
+            entry.processed_bytes = processed_bytes
+            if not self._running:
+                raise AdmissionCancelled
 
     def mark_done(self, storage_path: str, *, content_id: int, now_ms: int) -> None:
         # 条目可能在校验期间被管理员删除收尾或终态淘汰移除：worker 的收尾写入不得因此退出。
-        entry = self._items.get(storage_path)
-        if entry is None:
-            return
-        entry.state = QueueState.DONE
-        entry.content_id = content_id
-        entry.finished_at_ms = now_ms
-        entry.error_code = None
-        entry.message = None
-        self._trim_finished()
+        with self._lock:
+            entry = self._items.get(storage_path)
+            if entry is None:
+                return
+            entry.state = QueueState.DONE
+            entry.content_id = content_id
+            entry.finished_at_ms = now_ms
+            entry.error_code = None
+            entry.message = None
+            self._trim_finished()
 
     def mark_failed(self, storage_path: str, *, code: str, message: str, now_ms: int) -> None:
-        entry = self._items.get(storage_path)
-        if entry is None:
-            return
-        entry.state = QueueState.FAILED
-        entry.finished_at_ms = now_ms
-        entry.error_code = code
-        entry.message = message
-        self._trim_finished()
+        with self._lock:
+            entry = self._items.get(storage_path)
+            if entry is None:
+                return
+            entry.state = QueueState.FAILED
+            entry.finished_at_ms = now_ms
+            entry.error_code = code
+            entry.message = message
+            self._trim_finished()
 
     def release(self, storage_path: str) -> None:
-        entry = self._items.get(storage_path)
-        if entry is None:
-            return
-        entry.state = QueueState.QUEUED
-        entry.started_at_ms = None
-        entry.processed_bytes = 0
+        with self._lock:
+            entry = self._items.get(storage_path)
+            if entry is None:
+                return
+            entry.state = QueueState.QUEUED
+            entry.started_at_ms = None
+            entry.processed_bytes = 0
 
     def _trim_finished(self) -> None:
         """终态超过上限时淘汰 finished_at_ms 最旧的条目；排队中与处理中永不淘汰。"""
@@ -219,24 +233,27 @@ class DiskAdmissionQueue:
             del self._items[entry.storage_path]
 
     def remove(self, storage_path: str) -> QueueEntry | None:
-        return self._items.pop(storage_path, None)
+        with self._lock:
+            entry = self._items.pop(storage_path, None)
+            return None if entry is None else replace(entry)
 
     def snapshot(self) -> QueueSnapshot:
-        items = list(self._items.values())
-        counts = {state: 0 for state in QueueState}
-        for item in items:
-            counts[item.state] += 1
-        return QueueSnapshot(
-            running=self._running,
-            items=tuple(replace(item) for item in sorted(items, key=_snapshot_order)),
-            queued_count=counts[QueueState.QUEUED],
-            running_count=counts[QueueState.RUNNING],
-            done_count=counts[QueueState.DONE],
-            failed_count=counts[QueueState.FAILED],
-            pending_bytes=sum(
-                item.size for item in items if item.state is QueueState.QUEUED
-            ),
-        )
+        with self._lock:
+            items = list(self._items.values())
+            counts = {state: 0 for state in QueueState}
+            for item in items:
+                counts[item.state] += 1
+            return QueueSnapshot(
+                running=self._running,
+                items=tuple(replace(item) for item in sorted(items, key=_snapshot_order)),
+                queued_count=counts[QueueState.QUEUED],
+                running_count=counts[QueueState.RUNNING],
+                done_count=counts[QueueState.DONE],
+                failed_count=counts[QueueState.FAILED],
+                pending_bytes=sum(
+                    item.size for item in items if item.state is QueueState.QUEUED
+                ),
+            )
 
 
 class DiskOrphanRepository(Protocol):
@@ -282,6 +299,7 @@ class DiskOrphanService:
         *,
         store: VerifiedDiskStore,
         uow_factory: UowFactory,
+        read_factory: UowFactory,
         repository_factory: RepositoryFactory,
         queue: DiskAdmissionQueue,
         library_commands: OrphanDeleteCommands,
@@ -289,6 +307,7 @@ class DiskOrphanService:
     ) -> None:
         self.store = store
         self.uow_factory = uow_factory
+        self.read_factory = read_factory
         self.repository_factory = repository_factory
         self.queue = queue
         self.library_commands = library_commands
@@ -320,6 +339,16 @@ class DiskOrphanService:
         prepared: list[QueueEntry] = []
         rejected: dict[int, EnqueueOutcome] = {}
         for index, storage_path in enumerate(storage_paths):
+            async with self.read_factory() as read:
+                registered = await self.repository_factory(read).find_by_storage_path(storage_path)
+            if registered is not None:
+                rejected[index] = EnqueueOutcome(
+                    storage_path,
+                    False,
+                    error_code=ErrorCode.CONTENT_BUSY.value,
+                    message="该路径已登记入库",
+                )
+                continue
             try:
                 measured = await self.store.stat_canonical(storage_path)
             except DomainError as error:
@@ -409,6 +438,13 @@ class DiskOrphanService:
             return DeleteOutcome(
                 storage_path, False, error_code=error.code.value, message=str(error)
             )
+        except OSError:
+            return DeleteOutcome(
+                storage_path,
+                False,
+                error_code=ErrorCode.INVALID_STATE.value,
+                message="文件系统操作失败，请稍后重试",
+            )
         try:
             # 复核与打标记在同一写事务提交前完成，提交后锁外删字节，finally 必解除标记。
             async with self.uow_factory() as uow:
@@ -422,6 +458,13 @@ class DiskOrphanService:
         except DomainError as error:
             return DeleteOutcome(
                 storage_path, False, error_code=error.code.value, message=str(error)
+            )
+        except OSError:
+            return DeleteOutcome(
+                storage_path,
+                False,
+                error_code=ErrorCode.INVALID_STATE.value,
+                message="文件系统操作失败，请稍后重试",
             )
         finally:
             self.store.unmark_deleting(storage_path)

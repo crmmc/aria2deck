@@ -9,7 +9,7 @@ from types import TracebackType
 
 import pytest
 from fastapi import Request
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from aria2deck.api.contracts import SettingsUpdateRequest
 from aria2deck.api.settings import public_site_info, update_settings
@@ -72,6 +72,28 @@ async def test_session_login_logout_and_generation_validation(tmp_path: Path) ->
         await service.authenticate_session(fresh_raw)
     rotated = await service.authenticate_session(changed_session)
     assert rotated.user.credential_generation == fresh.user.credential_generation + 1
+
+
+async def test_account_list_and_get_user_use_read_sessions(tmp_path: Path) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+        statements.append(statement)
+
+    engine = service.uow_factory().database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        users, total = await service.list_users(admin, page=1, page_size=20)
+        fetched = await service.get_user(admin, admin.user.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert total == 1
+    assert [view.user.username for view in users] == ["admin"]
+    assert fetched.user.username == "admin"
+    assert not any(statement.startswith("BEGIN IMMEDIATE") for statement in statements)
 
 
 async def test_expired_session_and_cas_failure_leave_recoverable_state(
@@ -1341,7 +1363,7 @@ async def test_revocation_reasons_distinguish_login_from_credential_termination(
     user_id = user.user.id
 
     principal, _raw = await login_session(service, "user", OTHER_PASSWORD)
-    assert [item.reason for item in published] == [RevocationReason.LOGIN] * 2
+    assert [item.reason for item in published] == [RevocationReason.LOGIN]
     assert all(item.user_id == user_id and item.session_id is None for item in published)
 
     await service.logout(principal)
@@ -1376,6 +1398,46 @@ async def test_revocation_reasons_distinguish_login_from_credential_termination(
         RevocationReason.FROZEN,
         RevocationReason.DELETED,
     }
+
+
+@pytest.mark.parametrize("failure", ["create_session", "commit"])
+async def test_failed_login_does_not_publish_revocation_or_invalidate_old_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    app, service = await make_service(tmp_path)
+    await create_admin(service)
+    previous = await service.login(username="admin", password_hash=PASSWORD)
+    published: list[SessionRevocation] = []
+    app.state.session_revocations.subscribe(published.append)
+
+    if failure == "create_session":
+        async def fail_create(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("create session failed")
+
+        monkeypatch.setattr(AccountRepository, "create_session", fail_create)
+    else:
+        original_exit = SQLiteUnitOfWork.__aexit__
+
+        async def fail_commit(
+            self: SQLiteUnitOfWork,
+            exception_type: type[BaseException] | None,
+            exception: BaseException | None,
+            traceback: TracebackType | None,
+        ) -> None:
+            if exception_type is not None:
+                await original_exit(self, exception_type, exception, traceback)
+                return
+            error = RuntimeError("commit failed")
+            await original_exit(self, RuntimeError, error, traceback)
+            raise error
+
+        monkeypatch.setattr(SQLiteUnitOfWork, "__aexit__", fail_commit)
+
+    with pytest.raises(RuntimeError, match=f"{failure.replace('_', ' ')} failed"):
+        await service.login(username="admin", password_hash=PASSWORD)
+
+    assert published == []
+    assert (await service.authenticate_session(previous.session_id)).user.username == "admin"
 
 
 def test_session_revocation_requires_reason() -> None:

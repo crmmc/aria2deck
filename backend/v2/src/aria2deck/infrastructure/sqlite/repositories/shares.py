@@ -108,10 +108,7 @@ class ShareRepository:
 
     def _shares(self) -> Select[Any]:
         is_group = share_links.c.file_kind == "group"
-        member_count = (
-            select(func.count()).select_from(share_members)
-            .where(share_members.c.share_id == share_links.c.id).scalar_subquery()
-        )
+        member_count = self._active_members().with_only_columns(func.count()).scalar_subquery()
         return select(
             share_links,
             case((is_group, self._active_members().exists()), else_=content_objects.c.deletion_state == "active").label("available"),
@@ -153,6 +150,7 @@ class ShareRepository:
                 )
                 .where(user_files.c.id == user_file_id)
                 .where(user_files.c.user_id == user_id)
+                .where(content_objects.c.deletion_state == "active")
             )
         ).first()
         if owned is None:

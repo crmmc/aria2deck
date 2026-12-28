@@ -157,6 +157,7 @@ export interface DiskSpaceResponse {
 
 export interface TaskWriteResultResponse {
   accepted: boolean;
+  task_id?: number | null;
   task: TaskResponse | null;
   outcome: string | null;
   error: ApiError | null;
@@ -167,6 +168,11 @@ export interface TaskBatchResponse {
   items: TaskWriteResultResponse[];
   accepted_count: number;
   rejected_count: number;
+}
+
+export interface HistoryDeleteResponse extends TaskBatchResponse {
+  processed_count: number;
+  remaining_count: number;
 }
 
 export interface TorrentFilePreviewResponse {

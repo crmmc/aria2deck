@@ -5,11 +5,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
-from ...domain.downloads import (
-    TERMINAL_SUBSCRIPTION_STATUSES,
-    SubscriptionStatus,
-    effective_task_status,
-)
+from ...domain.downloads import TERMINAL_SUBSCRIPTION_STATUSES, SubscriptionStatus
 from ...domain.errors import DomainError, ErrorCode
 from ..ports import UnitOfWork
 from .models import DownloadRecord, DownloadWriteResult, HistoryExpiration, HistoryItem, HistoryPage
@@ -36,6 +32,7 @@ class HistoryRepository(Protocol):
         order: str,
         page: int,
         page_size: int,
+        search: str = "",
     ) -> tuple[list[DownloadRecord], int, bool]: ...
 
     async def user_file_ids_for_contents(
@@ -61,32 +58,6 @@ def _filter_statuses(
         # 前端把 expired 归入“失败”页签：failed 筛选同时命中 expired，计数才与“全部”一致。
         return (SubscriptionStatus.FAILED, SubscriptionStatus.EXPIRED)
     return (status,)
-
-
-async def _search_history(
-    repository: HistoryRepository,
-    *,
-    user_id: int,
-    statuses: tuple[SubscriptionStatus, ...],
-    keyword: str,
-    page: int,
-    page_size: int,
-    sort: str,
-    order: str,
-) -> tuple[list[DownloadRecord], int, bool]:
-    records = await repository.list_tasks(user_id=user_id, sort=sort, order=order)
-    matches = [
-        record
-        for record in records
-        if effective_task_status(record.subscription_status, record.attempt_status) in statuses
-        and (
-            keyword in record.name.casefold()
-            or (record.display_uri is not None and keyword in record.display_uri.casefold())
-        )
-    ]
-    start = (page - 1) * page_size
-    end = start + page_size
-    return matches[start:end], len(matches), end < len(matches)
 
 
 class HistoryService:
@@ -122,21 +93,14 @@ class HistoryService:
         keyword = search.strip().casefold()
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
-            records, total, _has_more = (
-                await _search_history(
-                    repository, user_id=user_id, statuses=statuses,
-                    keyword=keyword, page=page, page_size=page_size,
-                    sort=sort, order=order,
-                )
-                if keyword
-                else await repository.page_tasks(
-                    user_id=user_id,
-                    statuses=statuses,
-                    sort=sort,
-                    order=order,
-                    page=page,
-                    page_size=page_size,
-                )
+            records, total, _has_more = await repository.page_tasks(
+                user_id=user_id,
+                statuses=statuses,
+                sort=sort,
+                order=order,
+                page=page,
+                page_size=page_size,
+                search=keyword,
             )
             projected = []
             for record in records:
@@ -163,7 +127,10 @@ class HistoryService:
         self, *, user_id: int, task_ids: list[int]
     ) -> list[DownloadWriteResult]:
         if not 1 <= len(task_ids) <= 1000:
-            raise DomainError(ErrorCode.INVALID_INPUT, "每批必须包含 1 到 1000 条历史")
+            raise DomainError(
+                ErrorCode.INVALID_INPUT,
+                f"每批必须包含 1 到 1000 条历史，当前 {len(task_ids)} 条",
+            )
         results: list[DownloadWriteResult] = []
         for task_id in task_ids:
             try:

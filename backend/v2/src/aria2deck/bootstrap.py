@@ -370,6 +370,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     disk_orphans = DiskOrphanService(
         store=content_store,
         uow_factory=uow_factory,
+        read_factory=read_factory,
         repository_factory=content_repository,
         queue=disk_admission_queue,
         library_commands=library_commands,

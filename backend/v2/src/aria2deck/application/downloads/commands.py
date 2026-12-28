@@ -46,6 +46,7 @@ from .models import (
     DownloadRecord,
     DownloadWriteResult,
     FollowPlanItem,
+    FollowRecord,
     PreparedDownload,
     RegistrationResult,
     SourceRecord,
@@ -96,6 +97,10 @@ class CommandRepository(Protocol):
     async def find_completed_attempt(
         self, resource_keys: Sequence[str]
     ) -> AttemptRecord | None: ...
+
+    async def get_follow(
+        self, *, source_attempt_id: int, user_id: int
+    ) -> FollowRecord | None: ...
 
     async def list_occupied_display_names(
         self, user_id: int, *, exclude_task_id: int | None = None
@@ -459,7 +464,17 @@ class DownloadCommandService:
             occupied_names = await repository.list_occupied_display_names(
                 user_id, exclude_task_id=exclude_task_id
             )
-            if decision.outcome is RegistrationOutcome.ATTACHED_COMPLETED:
+            outcome = decision.outcome
+            if outcome is RegistrationOutcome.ATTACHED_COMPLETED:
+                follow_record = await repository.get_follow(
+                    source_attempt_id=cast(AttemptRecord, completed).id, user_id=user_id
+                )
+                if follow_record is not None and not follow_record.source_delivered:
+                    # 该用户的源 .torrent 从未交付（默认不保留源种子）：重复添加应新建源任务，
+                    # 完成后由 follow.plan 复用或重建 BT 任务，不能把源文件挂成完成内容。
+                    # 转向先于 add_user_file 与配额结算，配额与订阅只在最终路径结算一次。
+                    outcome = RegistrationOutcome.CREATED
+            if outcome is RegistrationOutcome.ATTACHED_COMPLETED:
                 completed_attempt = cast(AttemptRecord, completed)
                 content_id = cast(int, completed_attempt.completed_content_id)
                 content = self.content_repository_factory(uow)
@@ -498,7 +513,7 @@ class DownloadCommandService:
                 return RegistrationResult(
                     task_id, completed_attempt.id, completed_attempt.gid, decision.outcome, False
                 )
-            if decision.outcome is RegistrationOutcome.JOINED_LIVE:
+            if outcome is RegistrationOutcome.JOINED_LIVE:
                 live_attempt = cast(AttemptRecord, live)
                 joined_name = allocate_download_display_name(
                     prepared.display_name, occupied_names, prepared.allow_rename
@@ -605,7 +620,7 @@ class DownloadCommandService:
                 display_uri=prepared.display_uri,
                 now_ms=now_ms,
             )
-            registered = RegistrationResult(task_id, attempt_id, gid, decision.outcome, True)
+            registered = RegistrationResult(task_id, attempt_id, gid, outcome, True)
         if prepared.kind == "magnet":
             # aria2 的 bt-save-metadata 不建父目录，磁力元数据下载纯内存、不落其他文件：提交前先把 attempt 目录建好。
             self.machine_space.ensure_attempt_directory(registered.attempt_id)
@@ -921,20 +936,46 @@ class DownloadCommandService:
                         message=str(error),
                     )
                     continue
-                if self.follow is not None:
-                    await self.follow.on_task_cancelled(
-                        user_id=user_id, task_id=task_id
+                except Exception as error:
+                    logger.warning(
+                        "逐项取消失败 user_id=%s task_id=%s error_type=%s",
+                        user_id,
+                        task_id,
+                        type(error).__name__,
                     )
+                    results[index] = DownloadWriteResult(
+                        accepted=False,
+                        task_id=task_id,
+                        error_code=ErrorCode.INVALID_STATE.value,
+                        message="取消未完成，请重试",
+                    )
+                    continue
+                # 取消事务已提交，先固定停止义务，跟随失败不得撤掉停止或改写受理结果。
                 if cancellation.stop_attempt:
                     pending_stops.append((index, cancellation))
                 else:
                     results[index] = DownloadWriteResult(
                         accepted=True, task_id=task_id, stop_confirmed=True
                     )
+                if self.follow is not None:
+                    try:
+                        await self.follow.on_task_cancelled(
+                            user_id=user_id, task_id=task_id
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "取消跟随收口失败 user_id=%s task_id=%s error_type=%s",
+                            user_id,
+                            task_id,
+                            type(error).__name__,
+                        )
         finished = await asyncio.gather(
-            *(self._finish_cancellation(cancellation) for _, cancellation in pending_stops)
+            *(self._finish_cancellation(cancellation) for _, cancellation in pending_stops),
+            return_exceptions=True,
         )
         for (index, _cancellation), result in zip(pending_stops, finished, strict=True):
+            if isinstance(result, BaseException):
+                raise result
             results[index] = result
         return cast(list[DownloadWriteResult], results)
 
@@ -943,12 +984,13 @@ class DownloadCommandService:
         try:
             try:
                 await self.backend.stop(gid=cancellation.gid)
-            except DomainError:
+            except Exception as error:
                 stop_confirmed = False
                 logger.warning(
-                    "取消已受理但引擎未确认停止 attempt_id=%s gid=%s",
+                    "取消已受理但引擎未确认停止 attempt_id=%s gid=%s error_type=%s",
                     cancellation.attempt_id,
                     cancellation.gid,
+                    type(error).__name__,
                 )
             async with self.uow_factory() as uow:
                 repository = self.repository_factory(uow)
@@ -967,4 +1009,17 @@ class DownloadCommandService:
                 task_id=cancellation.task_id,
                 error_code=error.code.value,
                 message=str(error),
+            )
+        except Exception as error:
+            logger.warning(
+                "取消停止结算失败 attempt_id=%s gid=%s error_type=%s",
+                cancellation.attempt_id,
+                cancellation.gid,
+                type(error).__name__,
+            )
+            return DownloadWriteResult(
+                accepted=False,
+                task_id=cancellation.task_id,
+                error_code=ErrorCode.INVALID_STATE.value,
+                message="停止结果确认失败，请重试",
             )

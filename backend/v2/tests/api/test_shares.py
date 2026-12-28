@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from fastapi.testclient import TestClient
 
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
@@ -58,6 +59,33 @@ def test_share_create_contract(client: TestClient, settings) -> None:
     assert _create(client, file_id, expires_in_seconds=0).status_code == 422
     assert _create(client, file_id, max_downloads=10001).status_code == 422
     assert _create(client, file_id, password="").status_code == 422
+
+
+@pytest.mark.parametrize("value", [0, -1, 2**63])
+def test_share_identifier_outside_int64_returns_422(client: TestClient, value: int) -> None:
+    _setup(client)
+
+    single = client.post("/api/v2/shares", json={"user_file_id": value})
+    batch = client.post("/api/v2/shares/revoke", json={"share_ids": [value]})
+
+    assert single.status_code == 422
+    assert batch.status_code == 422
+    assert single.json()["error"]["code"] == "invalid_input"
+    assert batch.json()["error"]["code"] == "invalid_input"
+
+
+@pytest.mark.parametrize("value", [1, 2**63 - 1])
+def test_share_identifier_int64_boundaries_reach_business_validation(
+    client: TestClient, value: int
+) -> None:
+    _setup(client)
+
+    single = client.post("/api/v2/shares", json={"user_file_id": value})
+    batch = client.post("/api/v2/shares/revoke", json={"share_ids": [value]})
+
+    assert single.status_code == 404
+    assert batch.status_code == 200
+    assert batch.json()["results"][0]["error"]["code"] == "not_found"
 
 
 def test_share_capacity_and_rate_limit(client: TestClient, settings) -> None:

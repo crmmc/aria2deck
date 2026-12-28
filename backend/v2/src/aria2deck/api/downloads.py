@@ -21,13 +21,14 @@ from ..domain.downloads import (
     SubscriptionStatus,
     public_error_code,
 )
-from ..domain.errors import public_error_message
+from ..domain.errors import DomainError, ErrorCode, public_error_message
 from ..domain.quota import available_user_bytes
 from .contracts import (
     DiskSpaceResponse,
     DownloadPreferencesRequest,
     DownloadPreferencesResponse,
     ErrorBody,
+    HistoryDeleteResponse,
     HistoryItemResponse,
     HistoryListResponse,
     TaskActionRequest,
@@ -182,9 +183,14 @@ async def _write_result(
     if include_task and result.task_id is not None and (
         result.accepted or result.outcome is not None
     ):
-        task = _task(await queries.get_task(user_id=user_id, task_id=result.task_id))
+        try:
+            task = _task(await queries.get_task(user_id=user_id, task_id=result.task_id))
+        except DomainError as error:
+            if error.code is not ErrorCode.NOT_FOUND:
+                raise
     return TaskWriteResultResponse(
         accepted=result.accepted,
+        task_id=result.task_id,
         task=task,
         outcome=result.outcome.value if result.outcome is not None else None,
         error=(
@@ -381,7 +387,7 @@ async def list_history(
 
 @router.delete(
     "/history",
-    response_model=TaskBatchResponse,
+    response_model=HistoryDeleteResponse,
     responses=error_responses(401, 422, 429, 500),
 )
 async def delete_history(
@@ -389,7 +395,14 @@ async def delete_history(
     principal: Principal = Depends(required_principal),
     service: HistoryService = Depends(download_history),
     queries: DownloadQueryService = Depends(download_queries),
-) -> TaskBatchResponse:
+) -> HistoryDeleteResponse:
     results = await service.delete(user_id=principal.user.id, task_ids=payload.task_ids)
-    return await _batch_response(results, queries, user_id=principal.user.id, include_task=False)
+    batch = await _batch_response(results, queries, user_id=principal.user.id, include_task=False)
+    return HistoryDeleteResponse(
+        items=batch.items,
+        accepted_count=batch.accepted_count,
+        rejected_count=batch.rejected_count,
+        processed_count=len(batch.items),
+        remaining_count=batch.rejected_count,
+    )
 

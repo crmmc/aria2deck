@@ -833,7 +833,12 @@ def test_invalid_credentials_are_rate_limited_per_ip_with_read_only_queries(
         for before, after in zip([0, *statements_per_request[:-1]], statements_per_request, strict=True)
     ]
     assert per_request[0] > 0 and per_request == [per_request[0]] * 4
-    assert all(sql.strip().upper().startswith("SELECT") for sql in statements)
+    assert all(
+        sql.strip().upper().startswith(
+            ("SELECT", "PRAGMA QUERY_ONLY", "BEGIN DEFERRED", "ROLLBACK")
+        )
+        for sql in statements
+    )
 
 
 def test_authenticated_requests_do_not_consume_the_public_ip_bucket(client: TestClient) -> None:

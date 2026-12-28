@@ -339,6 +339,52 @@ async def test_storage_listing_and_referencing_users(tmp_path: Path) -> None:
     assert other_id != user_id
 
 
+async def test_library_pure_queries_do_not_open_write_transactions(
+    tmp_path: Path,
+) -> None:
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    content_id, _ = await _seed_file(database, user_id, 1, name="Report.pdf")
+    _, directory_id = await _seed_directory(
+        database, user_id, 2, [("", "docs", "directory", 0), ("docs", "report.txt", "file", 3)]
+    )
+    store = FakeStore(tmp_path / "downloads")
+    queries, _, _ = _make_services(database, clock, store)
+    statements: list[str] = []
+    disk_check_pool_counts: list[int] = []
+    original_on_disk = store.on_disk
+
+    def on_disk_outside_connection(storage_path: str) -> bool:
+        disk_check_pool_counts.append(database.engine.pool.checkedout())
+        return original_on_disk(storage_path)
+
+    store.on_disk = on_disk_outside_connection  # type: ignore[method-assign]
+
+    def capture(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+        statements.append(statement)
+
+    engine = database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        root = await queries.list_root_files(user_id=user_id, query=RootFileQuery(1, 10))
+        entries, _, _ = await queries.browse_directory(
+            user_id=user_id, file_id=directory_id, path="docs", page=1, page_size=10
+        )
+        hits, _ = await queries.search(user_id=user_id, term="report", scope_file_id=directory_id)
+        storage, _ = await queries.list_storage_files(page=1, page_size=10)
+        referencing = await queries.list_referencing_users(content_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert root.total == 2
+    assert [entry.name for entry in entries] == ["report.txt"]
+    assert [hit.path for hit in hits] == ["docs/report.txt"]
+    assert len(storage) == 2
+    assert [row.username for row in referencing] == ["admin"]
+    assert disk_check_pool_counts == [0, 0]
+    assert not any(statement.startswith("BEGIN IMMEDIATE") for statement in statements)
+
+
 async def test_rename_maps_repository_semantics(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")

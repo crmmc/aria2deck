@@ -460,7 +460,10 @@ class DownloadLifecycleService:
         if target is AttemptStatus.PAUSED and attempt.error_code is None:
             await self._apply(attempt, snapshot, target, external_pause=True)
             return
-        if target is AttemptStatus.PAUSED and attempt.error_code == SELECTION_PAUSED:
+        if target is AttemptStatus.PAUSED and attempt.error_code in {
+            SELECTION_PAUSED,
+            EXTERNAL_PAUSED,
+        }:
             await self._apply(attempt, snapshot, target)
             return
         if target is AttemptStatus.PAUSED and attempt.error_code in {

@@ -209,8 +209,8 @@ def test_websocket_requires_session(client: TestClient, app: FastAPI) -> None:
     assert ws_routes, "未找到任何 WebSocket 路由，若已移除请同步删除本测试"
 
     with pytest.raises(Exception) as caught:  # noqa: B017  # 关闭原因随 starlette 版本而异
-        with client.websocket_connect("/ws/tasks"):
-            pass
+        with client.websocket_connect("/ws/tasks") as socket:
+            socket.receive_text()
     assert getattr(caught.value, "code", None) == 4401
 
 

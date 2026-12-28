@@ -667,19 +667,25 @@ describe("HistoryPage 补齐分支", () => {
     expect(mockFetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
   });
 
-  it("批量删除部分失败给出警告并保留汇总", async () => {
+  it("删除汇总与失败明细", async () => {
+    let deleted = false;
     setup((url, init) => {
       if (url === "/api/v2/history" && init?.method === "DELETE") {
+        deleted = true;
         return {
           items: [
-            { accepted: true, task: historyItem(1), outcome: null, error: null, stop_confirmed: null },
-            { accepted: false, task: null, outcome: null, error: { code: "not_found", message: "已不存在" }, stop_confirmed: null },
+            { accepted: true, task_id: 1, task: null, outcome: null, error: null, stop_confirmed: null },
+            { accepted: false, task_id: 2, task: null, outcome: null, error: { code: "invalid_state", message: "历史任务已变化，请重试" }, stop_confirmed: null },
           ],
+          processed_count: 2,
           accepted_count: 1,
           rejected_count: 1,
+          remaining_count: 1,
         };
       }
-      return listEnvelope([historyItem(1), historyItem(2)]);
+      return deleted
+        ? listEnvelope([historyItem(2)])
+        : listEnvelope([historyItem(1), historyItem(2)]);
     });
     renderPage();
     await screen.findByText("item-1.zip");
@@ -689,7 +695,13 @@ describe("HistoryPage 补齐分支", () => {
     fireEvent.click(within(toolbar).getByRole("button", { name: "删除" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
-    expect(await screen.findByText("已删除 1 条，1 条删除失败")).toBeInTheDocument();
+
+    expect(await screen.findByText("本次处理 2 条，成功 1 条，失败 1 条，剩余 1 条")).toBeInTheDocument();
+    const failureDialog = await screen.findByRole("dialog", { name: "批量操作失败明细" });
+    expect(within(failureDialog).getByText("item-2.zip（任务 2）")).toBeInTheDocument();
+    expect(within(failureDialog).getByText("历史任务已变化，请重试")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("item-1.zip")).not.toBeInTheDocument());
+    expect(screen.getByText("item-2.zip")).toBeInTheDocument();
   });
 
   it("批量删除时响应缺 task 时按请求顺序回填 id", async () => {

@@ -11,6 +11,7 @@ import asyncio
 import gzip
 from collections.abc import AsyncIterator, Awaitable, Callable
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -348,3 +349,28 @@ async def test_wire_fetch_text_reads_tracker_list(
 
     server = await run_upstream(**{"/file": handler})
     assert await SafeHttpClient().fetch_text(str(server.make_url("/file"))) == "udp://tracker.example:80"
+
+
+async def test_safe_http_b7_wire_preflight_malformed_location_is_domain_error(
+    run_upstream: Callable[..., Awaitable[TestServer]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def redirect(request: web.Request) -> web.Response:
+        return web.Response(status=302, headers={"Location": "http://["})
+
+    close_count = 0
+    original_close = aiohttp.ClientSession.close
+
+    async def counted_close(session: aiohttp.ClientSession) -> None:
+        nonlocal close_count
+        close_count += 1
+        await original_close(session)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "close", counted_close)
+    server = await run_upstream(**{"/file": redirect})
+
+    with pytest.raises(DomainError) as caught:
+        await preflight(str(server.make_url("/file")))
+
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert str(caught.value) == "重定向无效"
+    assert close_count == 1

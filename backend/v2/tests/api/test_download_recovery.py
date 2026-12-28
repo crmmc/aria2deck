@@ -169,7 +169,7 @@ def test_restart_transport_failure_leaves_uncertain_without_destructive_cleanup(
     asyncio.run(check())
 
 
-def test_cancel_commit_before_process_exit_is_stopped_on_restart(settings: Settings) -> None:
+def test_cancelled_stop_failure_is_stopped_on_restart(settings: Settings) -> None:
     app = create_app(settings=settings)
     with TestClient(app) as client:
         create_admin(client)
@@ -203,12 +203,14 @@ def test_cancel_commit_before_process_exit_is_stopped_on_restart(settings: Setti
         target_gid = attempts[0][0]
         other_gid = attempts[1][0]
 
-        async def exit_before_stop(*, gid: str) -> None:
-            raise RuntimeError("simulated process exit")
+        async def fail_stop(*, gid: str) -> None:
+            raise RuntimeError("simulated stop failure")
 
-        backend.stop = exit_before_stop
-        with pytest.raises(RuntimeError, match="simulated process exit"):
-            client.post("/api/v2/tasks/cancel", json={"task_ids": [target_task_id]})
+        backend.stop = fail_stop
+        response = client.post("/api/v2/tasks/cancel", json={"task_ids": [target_task_id]})
+        assert response.status_code == 200
+        assert response.json()["items"][0]["accepted"] is True
+        assert response.json()["items"][0]["stop_confirmed"] is False
 
     after_exit = {gid: (status, submission) for gid, status, submission in asyncio.run(read_attempts())}
     assert after_exit[target_gid] == (AttemptStatus.CANCELLED, "uncertain")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Annotated, Literal
 from urllib.parse import quote
@@ -364,9 +365,14 @@ async def _open_link_download(
                 grant.verified_at_ms,
             ),
         )
-    except BaseException:
+    except asyncio.CancelledError:
+        raise
+    except Exception:
         # 429/404/409 等准入失败也保留验证成功时的滑动续期语义。
-        await links.mark_used(grant)
+        try:
+            await links.mark_used(grant)
+        except Exception as error:
+            logger.warning("下载链接补偿续期失败 error_type=%s", type(error).__name__)
         raise
 
 

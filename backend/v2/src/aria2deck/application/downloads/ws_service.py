@@ -190,8 +190,10 @@ class WebSocketTaskService:
             try:
                 self.limiter.check_auth_failure(ip)
             except DomainError:
+                await socket.accept()
                 await socket.close(WS_TOO_MANY_CONNECTIONS)
                 return
+            await socket.accept()
             await socket.close(WS_UNAUTHENTICATED)
             return
         if not origin_allowed(
@@ -200,10 +202,12 @@ class WebSocketTaskService:
             forwarded_proto=forwarded_proto,
             allowed_origins=self.allowed_origins,
         ):
+            await socket.accept()
             await socket.close(WS_FORBIDDEN_ORIGIN)
             return
         user_id = int(principal.user.id)
         if not self.registry.try_acquire(user_id, ip):
+            await socket.accept()
             await socket.close(WS_TOO_MANY_CONNECTIONS)
             return
 

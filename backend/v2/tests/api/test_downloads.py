@@ -958,23 +958,23 @@ async def _set_waiting(settings: Settings, *, user_id: int, task_id: int) -> Non
 
 
 @pytest.mark.parametrize(
-    "path,params",
+    ("path", "params", "expected"),
     [
-        ("/api/v2/tasks", {"status": "unknown"}),
-        ("/api/v2/tasks", {"page": 0}),
-        ("/api/v2/tasks", {"page_size": 0}),
-        ("/api/v2/tasks", {"page_size": 101}),
-        ("/api/v2/tasks", {"q": "x" * 201}),
+        ("/api/v2/tasks", {"status": "unknown"}, "status[0] 取值或类型无效，当前为字符串"),
+        ("/api/v2/tasks", {"page": 0}, "page 必须大于等于 1，当前 0"),
+        ("/api/v2/tasks", {"page_size": 0}, "page_size 必须大于等于 1，当前 0"),
+        ("/api/v2/tasks", {"page_size": 101}, "page_size 必须小于等于 100，当前 101"),
+        ("/api/v2/tasks", {"q": "x" * 201}, "q 长度不能超过 200，当前 201 字符"),
     ],
 )
 def test_invalid_task_read_parameters_have_stable_validation_errors(
-    client: TestClient, path: str, params: dict[str, object]
+    client: TestClient, path: str, params: dict[str, object], expected: str
 ) -> None:
     authenticated_admin(client)
     response = client.get(path, params=params)
     assert response.status_code == 422
     assert response.json() == {
-        "error": {"code": "invalid_input", "message": "请求参数无效"}
+        "error": {"code": "invalid_input", "message": expected}
     }
 
 

@@ -5,6 +5,7 @@ import base64
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -2383,6 +2384,45 @@ async def test_follow_task_failed_missing_gid_closes_pending_follow(tmp_path: Pa
         assert failed_attempt.error_code == "aria2_gid_missing"
 
 
+async def test_confirm_selection_rolls_back_when_cancel_wins_during_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        original_snapshot = follow.backend.snapshot
+        snapshot_started = asyncio.Event()
+        release_snapshot = asyncio.Event()
+
+        async def guarded_snapshot(*, gid: str, attempt_id: int) -> DownloadObservation | None:
+            snapshot_started.set()
+            await release_snapshot.wait()
+            return await original_snapshot(gid=gid, attempt_id=attempt_id)
+
+        monkeypatch.setattr(follow.backend, "snapshot", guarded_snapshot)
+        confirmation = asyncio.create_task(
+            follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        )
+        await asyncio.wait_for(snapshot_started.wait(), timeout=1)
+        cancelled = await service.cancel(user_id=user_id, task_ids=[pending.task_id])
+        assert cancelled[0].accepted is True
+        release_snapshot.set()
+
+        try:
+            await confirmation
+        except DomainError as error:
+            assert error.code is ErrorCode.STALE_EVENT
+
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(pending.task_id)
+            changed_attempt = await repository.get_attempt(attempt.id)
+        assert record.state is FollowState.CANCELLED
+        assert changed_attempt.status is AttemptStatus.CANCELLED
+        assert backend.selection_operations == []
+
+
 async def test_confirm_selection_rejects_empty(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
         pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)
@@ -3054,3 +3094,367 @@ async def test_magnet_registration_pre_creates_attempt_directory(tmp_path: Path)
         )
         assert torrent.attempt_id is not None
         assert not (tmp_path / "downloads" / str(torrent.attempt_id)).exists()
+
+
+# --- B4 回归：源 .torrent 未交付的用户重复添加磁力/HTTP 种子，必须转向新建并交 follow.plan， ---
+# --- 不能把源 .torrent 挂成已完成文件；保留源种子与普通完成挂接的行为不变。 ---
+
+_REDOWNLOAD_URIS = {
+    "magnet": "magnet:?xt=urn:btih:" + "ab" * 20,
+    "http": "https://example.com/bundle.torrent",
+}
+
+
+async def _redownload_retainer(service: DownloadCommandService) -> int:
+    """创建保留源种子的第二用户：他的引用让源内容在完成后保持 ACTIVE。"""
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+    async with service.uow_factory() as uow:
+        other_id = await AccountRepository(uow.connection).create_user(
+            username="retainer", password_hash="cd" * 32, is_admin=False,
+            is_initial_password=False, quota_bytes=None, now_ms=1,
+        )
+        await DownloadRepository(uow.connection).set_preferences(
+            other_id, DownloadPreferences(keep_follow_source_torrent=True), 1
+        )
+    return other_id
+
+
+async def _complete_follow_source(
+    service: DownloadCommandService, *, attempt_id: int, generation: int
+) -> None:
+    """把源任务推进到「元数据入库 → 真实 follow.plan → finalize」完成态。
+
+    只跑到 finalize、不执行终态清理：内容仍是 ACTIVE，正好覆盖多用户保留与
+    单用户清理窗口两种重复添加触发条件。generation 区分两次入库的内容身份。
+    """
+    follow = service.attempt_broadcast.follow
+    assert follow is not None
+    content = base64.b64decode(make_torrent([("a.bin", 3)], name="bundle"))
+    digest = f"{generation:02x}" + "ab" * 31
+    storage_path = f"objects/redownload-{generation}"
+    stored = follow.content_store.physical_path(storage_path)
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    stored.write_bytes(content)
+    async with service.uow_factory() as uow:
+        repository = DownloadRepository(uow.connection)
+        attempt = await repository.get_attempt(attempt_id)
+        content_id = await ContentRepository(uow.connection).create_object(
+            kind="file", digest=digest, size=len(content), storage_path=storage_path, now_ms=2,
+        )
+        # 与真实 _ingest 同序：完成意图先于 plan，订阅在 plan 期间仍 live。
+        await repository.begin_completion(
+            attempt.id, expected_gid=attempt.gid, content_id=content_id, now_ms=2
+        )
+        source = await repository.get_source_for_attempt(attempt.id)
+    preparation = ContentPreparation(
+        ContentIdentity(ContentKind.FILE, digest), len(content), storage_path, ()
+    )
+    plan = await follow.plan(
+        attempt=attempt,
+        source=source,
+        preparation=preparation,
+        manifest=(ManifestEntry("bundle.torrent", len(content)),),
+    )
+    async with service.uow_factory() as uow:
+        await DownloadRepository(uow.connection).finalize_completion(
+            attempt_id,
+            expected_gid=attempt.gid,
+            now_ms=2,
+            non_delivering_user_ids=plan.non_delivering_user_ids,
+        )
+
+
+@dataclass(frozen=True)
+class _RedownloadState:
+    source_file_id: int | None
+    content_active: bool
+    subscription_count: int
+    used_bytes: int
+    reserved_bytes: int
+
+
+async def _redownload_state(
+    service: DownloadCommandService, *, user_id: int, source_attempt_id: int
+) -> _RedownloadState:
+    from sqlalchemy import func, select
+
+    from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+    from aria2deck.infrastructure.sqlite.schema import task_subscriptions
+
+    async with service.uow_factory() as uow:
+        repository = DownloadRepository(uow.connection)
+        contents = ContentRepository(uow.connection)
+        attempt = await repository.get_attempt(source_attempt_id)
+        assert attempt.completed_content_id is not None
+        content = await contents.get_object(attempt.completed_content_id)
+        file_id = await contents.find_user_file(
+            user_id=user_id, content_id=attempt.completed_content_id
+        )
+        count = (
+            await uow.connection.execute(
+                select(func.count())
+                .select_from(task_subscriptions)
+                .where(task_subscriptions.c.user_id == user_id)
+            )
+        ).scalar_one()
+        quota = await QuotaRepository(uow.connection).get(user_id)
+    return _RedownloadState(
+        source_file_id=file_id,
+        content_active=content.deletion_state.value == "active",
+        subscription_count=int(count),
+        used_bytes=quota.used_bytes,
+        reserved_bytes=quota.reserved_bytes,
+    )
+
+
+async def _redownload_follow(
+    service: DownloadCommandService, *, source_attempt_id: int, user_id: int
+):
+    async with service.uow_factory() as uow:
+        return await DownloadRepository(uow.connection).get_follow(
+            source_attempt_id=source_attempt_id, user_id=user_id
+        )
+
+
+async def _repeat_and_assert_reroute(
+    service: DownloadCommandService,
+    backend: FakeSubmissionBackend,
+    *,
+    user_id: int,
+    uri: str,
+    source_attempt_id: int,
+    first_bt_task_id: int,
+) -> None:
+    """默认偏好用户重复添加：必须转向新建源任务，再经真实 follow.plan 复用首个 BT 任务。"""
+    before = await _redownload_state(
+        service, user_id=user_id, source_attempt_id=source_attempt_id
+    )
+    submits_before = len(backend.submit_calls)
+    repeated = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+    assert repeated[0].accepted
+    assert repeated[0].outcome is RegistrationOutcome.CREATED, (
+        "源文件未交付时重复添加必须新建进入跟随，不能挂接源 .torrent"
+    )
+    assert repeated[0].attempt_id is not None
+    assert repeated[0].attempt_id != source_attempt_id
+    after = await _redownload_state(
+        service, user_id=user_id, source_attempt_id=source_attempt_id
+    )
+    assert after.source_file_id is None, "源 .torrent 不得作为新完成文件交付"
+    assert after.subscription_count == before.subscription_count + 1, "每次请求只创建一次订阅"
+    assert after.used_bytes == before.used_bytes, "转向新建不得按挂接结算已用配额"
+    assert len(backend.submit_calls) == submits_before + 1, "首版接受转向后重新获取一次元数据"
+
+    # 新源任务完成后再次进入真实 follow.plan：按全局去重复用首个 BT 任务。
+    await _complete_follow_source(
+        service, attempt_id=repeated[0].attempt_id, generation=2
+    )
+    second_follow = await _redownload_follow(
+        service, source_attempt_id=repeated[0].attempt_id, user_id=user_id
+    )
+    assert second_follow is not None
+    assert second_follow.state is FollowState.FOLLOWED
+    assert second_follow.source_delivered is False
+    assert second_follow.bt_task_id == first_bt_task_id
+
+
+@pytest.mark.parametrize("kind", ["magnet", "http"])
+async def test_redownload_follow_shared_source_reroutes_to_follow_plan(
+    tmp_path: Path, kind: str
+) -> None:
+    """多用户共享源：他人保留源文件使内容 ACTIVE，默认偏好用户重复添加仍应得到 BT 跟随任务。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        retainer_id = await _redownload_retainer(service)
+        uri = _REDOWNLOAD_URIS[kind]
+        created = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+        assert created[0].outcome is RegistrationOutcome.CREATED
+        joined = await service.create_uris(user_id=retainer_id, items=[UriDownloadInput(uri)])
+        assert joined[0].outcome is RegistrationOutcome.JOINED_LIVE
+        source_attempt_id = created[0].attempt_id
+        assert source_attempt_id is not None
+        await _complete_follow_source(service, attempt_id=source_attempt_id, generation=1)
+
+        first_follow = await _redownload_follow(
+            service, source_attempt_id=source_attempt_id, user_id=user_id
+        )
+        assert first_follow is not None
+        assert first_follow.source_delivered is False
+        assert first_follow.bt_task_id is not None
+        before = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=source_attempt_id
+        )
+        assert before.source_file_id is None, "默认偏好：finalize 未把源文件交付给当前用户"
+        assert before.content_active, "保留源种子的用户让内容保持 ACTIVE"
+        retainer_state = await _redownload_state(
+            service, user_id=retainer_id, source_attempt_id=source_attempt_id
+        )
+        assert retainer_state.source_file_id is not None
+
+        await _repeat_and_assert_reroute(
+            service,
+            backend,
+            user_id=user_id,
+            uri=uri,
+            source_attempt_id=source_attempt_id,
+            first_bt_task_id=first_follow.bt_task_id,
+        )
+
+
+@pytest.mark.parametrize("kind", ["magnet", "http"])
+async def test_redownload_follow_cleanup_window_reroutes_to_follow_plan(
+    tmp_path: Path, kind: str
+) -> None:
+    """单用户清理窗口：finalize 后、终态清理前内容仍 ACTIVE，重复添加同样转入跟随。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        uri = _REDOWNLOAD_URIS[kind]
+        created = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+        assert created[0].outcome is RegistrationOutcome.CREATED
+        source_attempt_id = created[0].attempt_id
+        assert source_attempt_id is not None
+        await _complete_follow_source(service, attempt_id=source_attempt_id, generation=1)
+
+        first_follow = await _redownload_follow(
+            service, source_attempt_id=source_attempt_id, user_id=user_id
+        )
+        assert first_follow is not None
+        assert first_follow.source_delivered is False
+        assert first_follow.bt_task_id is not None
+        before = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=source_attempt_id
+        )
+        assert before.source_file_id is None
+        assert before.content_active, "终态清理未执行，源内容仍在清理窗口内"
+
+        await _repeat_and_assert_reroute(
+            service,
+            backend,
+            user_id=user_id,
+            uri=uri,
+            source_attempt_id=source_attempt_id,
+            first_bt_task_id=first_follow.bt_task_id,
+        )
+
+
+@pytest.mark.parametrize("kind", ["magnet", "http"])
+async def test_redownload_follow_keep_source_still_attaches(
+    tmp_path: Path, kind: str
+) -> None:
+    """保留源种子：重复添加返回已有完成内容；删掉文件后再添加仍挂接，不得误转向新建。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        async with service.uow_factory() as uow:
+            await DownloadRepository(uow.connection).set_preferences(
+                user_id, DownloadPreferences(keep_follow_source_torrent=True), 1
+            )
+        uri = _REDOWNLOAD_URIS[kind]
+        created = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+        source_attempt_id = created[0].attempt_id
+        assert source_attempt_id is not None
+        await _complete_follow_source(service, attempt_id=source_attempt_id, generation=1)
+        first_follow = await _redownload_follow(
+            service, source_attempt_id=source_attempt_id, user_id=user_id
+        )
+        assert first_follow is not None and first_follow.source_delivered is True
+        before = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=source_attempt_id
+        )
+        assert before.source_file_id is not None
+        submits_before = len(backend.submit_calls)
+
+        repeated = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+        assert repeated[0].outcome is RegistrationOutcome.DUPLICATE
+        assert repeated[0].task_id == created[0].task_id
+        assert len(backend.submit_calls) == submits_before, "保留源种子：新增下载提交为 0"
+
+        # 源文件已交付过的用户删掉文件后再添加：走原挂接路径，不进入跟随新建。
+        async with service.uow_factory() as uow:
+            contents = ContentRepository(uow.connection)
+            attempt = await DownloadRepository(uow.connection).get_attempt(source_attempt_id)
+            assert attempt.completed_content_id is not None
+            file_id = await contents.find_user_file(
+                user_id=user_id, content_id=attempt.completed_content_id
+            )
+            assert file_id is not None
+            await contents.remove_user_file(user_id=user_id, file_id=file_id)
+            from aria2deck.infrastructure.sqlite.repositories.quota import QuotaRepository
+
+            await QuotaRepository(uow.connection).rebuild(user_id)
+        reattached = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+        assert reattached[0].outcome is RegistrationOutcome.ATTACHED_COMPLETED
+        assert len(backend.submit_calls) == submits_before, "挂接已有内容不新增提交"
+        after = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=source_attempt_id
+        )
+        assert after.source_file_id is not None
+        assert after.subscription_count == before.subscription_count + 1
+
+
+class _CountingQuota:
+    """记录配额写入口调用次数：验证每个请求只在最终路径结算一次。"""
+
+    def __init__(self, inner, calls: list) -> None:
+        self._inner = inner
+        self._calls = calls
+
+    async def reserve(self, user_id: int, amount: int):
+        self._calls.append(("reserve", user_id, amount))
+        return await self._inner.reserve(user_id, amount)
+
+    async def complete_download(
+        self, user_id: int, reserved_bytes: int, *, content_size: int, already_owned: bool
+    ):
+        self._calls.append(
+            ("complete_download", user_id, reserved_bytes, content_size, already_owned)
+        )
+        return await self._inner.complete_download(
+            user_id, reserved_bytes,
+            content_size=content_size, already_owned=already_owned,
+        )
+
+
+async def test_redownload_follow_quota_and_subscription_settle_once(tmp_path: Path) -> None:
+    """转向新建的请求只做一次配额预留、新增一条订阅；完成跟随源后预留全部释放。"""
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        uri = _REDOWNLOAD_URIS["http"]
+        declared_size = len(base64.b64decode(make_torrent([("a.bin", 3)], name="bundle")))
+        service.preflight.client.sizes[uri] = declared_size
+        created = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+        source_attempt_id = created[0].attempt_id
+        assert source_attempt_id is not None
+        await _complete_follow_source(service, attempt_id=source_attempt_id, generation=1)
+        before = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=source_attempt_id
+        )
+        bt_reserved = 3  # 首个 BT 内容任务（a.bin 3 字节）仍存活，它的预留不属于本次请求。
+        assert (before.used_bytes, before.reserved_bytes) == (0, bt_reserved), (
+            "首次完成后源任务已结清，只剩存活 BT 任务的预留"
+        )
+
+        calls: list = []
+        inner_factory = service.quota_repository_factory
+
+        def counting_factory(uow):
+            return _CountingQuota(inner_factory(uow), calls)
+
+        service.quota_repository_factory = counting_factory
+        repeated = await service.create_uris(user_id=user_id, items=[UriDownloadInput(uri)])
+
+        assert repeated[0].outcome is RegistrationOutcome.CREATED
+        assert calls == [("reserve", user_id, declared_size)], (
+            "转向新建只预留一次，不得再按挂接 complete_download 结算"
+        )
+        after = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=source_attempt_id
+        )
+        assert after.subscription_count == before.subscription_count + 1
+        assert (after.used_bytes, after.reserved_bytes) == (0, bt_reserved + declared_size)
+
+        await _complete_follow_source(
+            service, attempt_id=repeated[0].attempt_id, generation=2
+        )
+        settled = await _redownload_state(
+            service, user_id=user_id, source_attempt_id=repeated[0].attempt_id
+        )
+        assert (settled.used_bytes, settled.reserved_bytes) == (0, bt_reserved), (
+            "转向源的预留已释放，无预留泄漏"
+        )

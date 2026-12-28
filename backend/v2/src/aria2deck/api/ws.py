@@ -31,4 +31,5 @@ async def ws_tasks(websocket: WebSocket) -> None:
 
 @router.websocket("/ws/{subpath:path}")
 async def ws_unknown(websocket: WebSocket, subpath: str) -> None:
+    await websocket.accept()
     await websocket.close(WS_NOT_FOUND)

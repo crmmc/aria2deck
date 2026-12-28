@@ -1588,6 +1588,7 @@ async def _prepare_retarget(database: SQLiteDatabase) -> tuple[int, int, int, in
         attempt_id = await repository.create_attempt(
             source_id=source_id, resource_key=key, gid=GID, total_length=10,
             physical_reserved_bytes=10, now_ms=1,
+            status=AttemptStatus.PAUSED, error_code="selection_paused",
         )
         task_id = await repository.create_subscription(
             attempt_id=attempt_id, user_id=user_id, reserved_bytes=10,

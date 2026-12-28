@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+from pathlib import Path
+
 import pytest
 
 from aria2deck.application.library.disk_scan import (
@@ -202,6 +205,63 @@ def test_start_and_stop_are_idempotent() -> None:
     queue.stop()
     queue.stop()
     assert queue.running is False
+
+
+def test_queue_shared_state_is_guarded_by_thread_lock() -> None:
+    source = Path("src/aria2deck/application/library/disk_scan.py").read_text(encoding="utf-8")
+
+    assert "self._lock = threading.Lock()" in source
+
+
+def test_progress_stop_and_snapshot_are_atomic_across_threads() -> None:
+    queue = DiskAdmissionQueue()
+    path = "objects/file-a"
+    queue.enqueue([make_entry(path)])
+    queue.start()
+    assert queue.claim_next(now_ms=1) is not None
+    first_progress = threading.Event()
+    release_writer = threading.Event()
+    cancelled = threading.Event()
+    writer_done = threading.Event()
+    snapshot_errors: list[Exception] = []
+
+    def write_progress() -> None:
+        try:
+            queue.update_progress(path, 1)
+            first_progress.set()
+            release_writer.wait()
+            queue.update_progress(path, 2)
+        except AdmissionCancelled:
+            cancelled.set()
+        finally:
+            writer_done.set()
+
+    def read_snapshots() -> None:
+        try:
+            while not writer_done.is_set():
+                snapshot = queue.snapshot()
+                assert snapshot.running_count <= 1
+                assert all(item.processed_bytes in {0, 1, 2} for item in snapshot.items)
+        except Exception as error:
+            snapshot_errors.append(error)
+
+    writer = threading.Thread(target=write_progress)
+    reader = threading.Thread(target=read_snapshots)
+    writer.start()
+    reader.start()
+    assert first_progress.wait(timeout=1)
+    queue.stop()
+    release_writer.set()
+    writer.join(timeout=2)
+    reader.join(timeout=2)
+
+    assert cancelled.is_set()
+    assert snapshot_errors == []
+    assert not writer.is_alive() and not reader.is_alive()
+    queue.release(path)
+    snapshot = queue.snapshot()
+    assert (snapshot.queued_count, snapshot.running_count) == (1, 0)
+    assert snapshot.items[0].processed_bytes == 0
 
 
 @pytest.mark.parametrize(

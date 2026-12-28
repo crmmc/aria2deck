@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -18,6 +19,7 @@ from aria2deck.application.downloads.models import (
     SourceRecord,
     Submission,
     TaskProjection,
+    UriDownloadInput,
 )
 from aria2deck.application.downloads.preflight import (
     HttpPreflight,
@@ -28,10 +30,13 @@ from aria2deck.application.downloads.recovery import DownloadRecoveryService, Re
 from aria2deck.domain.downloads import AttemptStatus, FollowState, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
+from aria2deck.domain.torrents import parse_torrent
+from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient, _RpcRejected
 from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.schema import (
     content_objects,
+    download_attempts,
     task_subscriptions,
     torrent_follows,
     user_files,
@@ -45,6 +50,9 @@ from tests.application.test_download_command_edges import (
     runtime as command_runtime,
 )
 from tests.application.test_download_lifecycle import (
+    GID,
+    Runtime,
+    enable_follow,
     make_lifecycle,
     manifest_files,
     observation,
@@ -56,6 +64,7 @@ from tests.download_fakes import (
     FakePreflightClient,
     FakeSubmissionBackend,
     FakeTrackers,
+    make_torrent,
 )
 
 
@@ -217,6 +226,54 @@ class UoW:
 
     async def __aexit__(self, *args: object) -> None:
         return None
+
+
+def use_terminal_confirmation(
+    backend: FakeSubmissionBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    download_directory: Path,
+    status: str,
+    settings: Callable[[], SystemSettings] = SystemSettings,
+) -> Aria2SubmissionClient:
+    """恢复与首提共用真实 confirm，只把 tellStatus 的 aria2 响应替换成指定终态。"""
+    client = Aria2SubmissionClient(settings=settings, download_directory=download_directory)
+
+    async def fake_call(
+        _settings: SystemSettings, method: str, params: list[object], **_kwargs: object
+    ) -> object:
+        assert method == "aria2.tellStatus"
+        return {"gid": params[0], "status": status}
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    monkeypatch.setattr(backend, "confirm", client.confirm)
+    return client
+
+
+def integrated_recovery(
+    state: Runtime, preflight: FakePreflightClient
+) -> DownloadRecoveryService:
+    return DownloadRecoveryService(
+        uow_factory=lambda: SQLiteUnitOfWork(state.database),
+        read_factory=lambda: SQLiteReadSession(state.database),
+        repository_factory=lambda uow: DownloadRepository(uow.connection),
+        backend=state.backend,
+        trackers=FakeTrackers(),
+        clock_ms=lambda: 100,
+        lifecycle=state.lifecycle,
+        settings=lambda: SystemSettings(min_free_disk=0),
+        preflight=HttpPreflight(client=preflight),
+    )
+
+
+async def seed_uncertain(state: Runtime) -> None:
+    """runtime 默认 submitted；直接构造首提从 planned 转为 uncertain 后的恢复现场。"""
+    async with SQLiteUnitOfWork(state.database) as uow:
+        await uow.connection.execute(
+            update(download_attempts)
+            .where(download_attempts.c.id == state.attempt_id)
+            .values(submission_state="uncertain")
+        )
 
 
 async def test_follow_recover_applying_selection_replays_options(tmp_path: Path) -> None:
@@ -597,6 +654,30 @@ async def test_recovery_stop_success_and_failure_are_counted() -> None:
     assert result.uncertain == 1
 
 
+async def test_stop_confirmation_failure_isolated_and_worker_can_run_next_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeSubmissionBackend()
+    repository = Repository([], ["first", "bad", "last"])
+
+    async def confirm_with_one_failure(gid: str) -> None:
+        if gid == "bad":
+            raise DomainError(ErrorCode.RPC_UNAVAILABLE, "数据库暂不可用")
+        repository.confirmed_stops.append(gid)
+        repository.stops.remove(gid)
+
+    monkeypatch.setattr(repository, "confirm_stopped_gid", confirm_with_one_failure)
+    recovery = service(repository, backend)
+
+    first = await recovery.recover_pending()
+    second = await recovery.recover_pending()
+
+    assert (first.stopped, first.uncertain) == (2, 1)
+    assert (second.stopped, second.uncertain) == (0, 1)
+    assert repository.confirmed_stops == ["first", "last"]
+    assert backend.stop_calls.count("bad") == 2
+
+
 async def test_recovery_stops_run_outside_submission_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = FakeSubmissionBackend()
     started = asyncio.Event()
@@ -713,6 +794,14 @@ async def test_orphan_enumeration_failure_is_non_destructive_and_does_not_abort_
     assert events[-1] == "orphans"
 
 
+def test_orphan_cleanup_exception_has_explicit_non_blocking_reason() -> None:
+    source = Path(
+        "src/aria2deck/application/downloads/recovery.py"
+    ).read_text(encoding="utf-8")
+
+    assert "孤儿枚举或清理失败时放弃本轮，不得阻断启动" in source
+
+
 async def test_submission_timeout_keeps_stop_uncertain_and_broadcasts_failure() -> None:
     repository = Repository([replace(submission(), created_at_ms=100)])
     backend = FakeSubmissionBackend()
@@ -761,6 +850,180 @@ async def test_expired_submission_still_recovers_when_confirmation_succeeds() ->
     assert result.recovered == 1
     assert result.failed == 0
     assert repository.submitted == [1]
+
+
+async def test_recovery_terminal_first_confirmation_complete_marks_submitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """首次 confirm 看到 complete 也应直接落 submitted，而不是把整批转成 uncertain。"""
+    async def offline_rpc(*args: object, **kwargs: object) -> object:
+        raise _RpcRejected(-32603)
+
+    # 应用 lifespan 的连通性探测也走 RPC 替身，测试进程不访问真实 aria2。
+    monkeypatch.setattr(Aria2SubmissionClient, "_call", offline_rpc)
+    async with command_runtime(tmp_path) as (commands, user_id, _principal, backend):
+        use_terminal_confirmation(
+            backend,
+            monkeypatch,
+            download_directory=tmp_path / "downloads",
+            status="complete",
+            settings=commands.settings,
+        )
+
+        created = await commands.create_uris(
+            user_id=user_id,
+            items=[UriDownloadInput("https://example.com/small-file")],
+        )
+
+        assert created[0].accepted is True
+        attempt_id = created[0].attempt_id
+        assert attempt_id is not None
+        async with commands.uow_factory() as uow:
+            attempt = await DownloadRepository(uow.connection).get_attempt(attempt_id)
+        assert attempt.submission_state == "submitted"
+        assert len(backend.submit_calls) == 1
+
+
+async def test_recovery_terminal_complete_http_preserves_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """首次确认漏掉完成通知后，恢复应入库既有字节，不得重提失败后清理文件。"""
+    async with runtime(tmp_path) as state:
+        put_download(state)
+        await seed_uncertain(state)
+        use_terminal_confirmation(
+            state.backend, monkeypatch, download_directory=state.root, status="complete"
+        )
+        state.backend.snapshots[GID] = observation(
+            status="complete", completed=3, files=manifest_files(("file.bin", 3))
+        )
+        state.backend.reject_indexes = {0}
+        preflight = FakePreflightClient()
+
+        report = await integrated_recovery(state, preflight).recover()
+
+        assert report == RecoveryReport(recovered=1)
+        assert state.backend.submit_calls == []
+        assert preflight.calls == []
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert attempt.completed_content_id is not None
+        async with SQLiteUnitOfWork(state.database) as uow:
+            content = (
+                await uow.connection.execute(
+                    select(content_objects).where(
+                        content_objects.c.id == attempt.completed_content_id
+                    )
+                )
+            ).one()
+        assert (state.root / content.storage_path).read_bytes() == b"abc"
+
+
+async def test_recovery_terminal_error_uses_native_lifecycle_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        await seed_uncertain(state)
+        use_terminal_confirmation(
+            state.backend, monkeypatch, download_directory=state.root, status="error"
+        )
+        state.backend.snapshots[GID] = observation(status="error", error_code="7")
+        state.backend.reject_indexes = {0}
+        preflight = FakePreflightClient()
+
+        report = await integrated_recovery(state, preflight).recover()
+
+        assert report == RecoveryReport(recovered=1)
+        assert state.backend.submit_calls == []
+        assert preflight.calls == []
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == "aria2_native_7"
+        assert task.error_code == "aria2_native_7"
+
+
+async def test_recovery_terminal_complete_magnet_preserves_metadata_and_follow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path, kind="magnet", total=None, pause_code=None) as state:
+        enable_follow(state)
+        payload = make_torrent([("file.bin", 3)], name="bundle")
+        content = base64.b64decode(payload)
+        info_hash = parse_torrent(payload).info_hash
+        directory = state.root / str(state.attempt_id)
+        directory.mkdir()
+        (directory / f"{info_hash}.torrent").write_bytes(content)
+        await seed_uncertain(state)
+        client = use_terminal_confirmation(
+            state.backend, monkeypatch, download_directory=state.root, status="complete"
+        )
+        state.backend.snapshots[GID] = client._parse_snapshot(
+            {
+                "gid": GID,
+                "status": "complete",
+                "infoHash": info_hash,
+                "totalLength": str(len(content)),
+                "completedLength": str(len(content)),
+                "files": [
+                    {
+                        "path": f"[METADATA]{info_hash}",
+                        "length": str(len(content)),
+                        "completedLength": str(len(content)),
+                        "index": "1",
+                        "selected": "true",
+                    }
+                ],
+            },
+            GID,
+            state.attempt_id,
+        )
+        original_submit = state.backend.submit_many
+
+        async def reject_source_resubmission(
+            submissions: list[Submission], *, trackers: tuple[str, ...]
+        ) -> list[BackendSubmissionResult]:
+            state.backend.reject_indexes = (
+                {0}
+                if any(item.attempt_id == state.attempt_id for item in submissions)
+                else set()
+            )
+            return await original_submit(submissions, trackers=trackers)
+
+        monkeypatch.setattr(state.backend, "submit_many", reject_source_resubmission)
+
+        report = await integrated_recovery(state, FakePreflightClient()).recover()
+
+        assert report == RecoveryReport(recovered=1)
+        submitted_attempts = [
+            item.attempt_id
+            for call in state.backend.submit_calls
+            for item in call
+        ]
+        assert state.attempt_id not in submitted_attempts
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.COMPLETED
+        assert task.subscription_status is SubscriptionStatus.COMPLETED
+        assert attempt.completed_content_id is not None
+        async with SQLiteUnitOfWork(state.database) as uow:
+            content_row = (
+                await uow.connection.execute(
+                    select(content_objects).where(
+                        content_objects.c.id == attempt.completed_content_id
+                    )
+                )
+            ).one()
+            follow = (
+                await uow.connection.execute(
+                    select(torrent_follows).where(
+                        torrent_follows.c.source_attempt_id == state.attempt_id
+                    )
+                )
+            ).one()
+        assert (state.root / content_row.storage_path).read_bytes() == content
+        assert follow.state == FollowState.FOLLOWED.value
+        assert follow.bt_task_id is not None
+        assert follow.error_code is None
 
 
 async def test_pending_worker_never_runs_full_recovery(

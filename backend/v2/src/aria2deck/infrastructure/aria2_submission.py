@@ -295,12 +295,12 @@ class Aria2SubmissionClient:
             result = await self._call(self.settings(), "aria2.tellStatus", [gid])
         except _RpcRejected:
             return False
-        # gid 匹配还不够：forceRemove 过的 gid，tellStatus 仍返回带 gid、status=removed 的字典，
-        # 只有在途状态才算提交已被 aria2 接受。
+        # gid 匹配还不够：forceRemove 过的 gid，tellStatus 仍返回带 gid、status=removed 的字典。
+        # 在途、已完成、已失败都证明提交已被 aria2 接受；终态结果交 lifecycle 收口，removed 才需重提。
         return (
             isinstance(result, dict)
             and result.get("gid") == gid
-            and result.get("status") in ("active", "paused", "waiting")
+            and result.get("status") in ("active", "paused", "waiting", "complete", "error")
         )
 
     async def version(

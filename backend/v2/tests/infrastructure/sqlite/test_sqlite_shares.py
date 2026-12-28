@@ -51,6 +51,25 @@ async def test_share_owner_is_explicit_and_file_ownership_is_validated(
     assert "owner_id" in share_links.c
 
 
+async def test_create_share_rejects_content_pending_delete(database: SQLiteDatabase) -> None:
+    owner = await create_user(database)
+    owned_file = await file_id(database, owner)
+    async with SQLiteUnitOfWork(database) as uow:
+        await uow.connection.execute(
+            text(
+                "UPDATE content_objects SET deletion_state = 'pending_delete' "
+                "WHERE id = (SELECT content_id FROM user_files WHERE id = :id)"
+            ),
+            {"id": owned_file},
+        )
+        with pytest.raises(DomainError) as caught:
+            await ShareRepository(uow.connection).create_share(
+                user_id=owner, user_file_id=owned_file, code="deleted", password_hash=None,
+                expires_at_ms=None, max_downloads=None, now_ms=1,
+            )
+    assert caught.value.code is ErrorCode.NOT_FOUND
+
+
 async def test_only_ten_currently_active_shares_count_toward_capacity(database: SQLiteDatabase) -> None:
     owner = await create_user(database)
     owned_file = await file_id(database, owner)
@@ -436,6 +455,30 @@ async def seed_named_file(
             user_id=owner, content_id=content_id, display_name=name, now_ms=1
         )
     return content_id, file_row
+
+
+async def test_member_count_uses_the_same_active_members_as_public_list(
+    database: SQLiteDatabase,
+) -> None:
+    owner = await create_user(database)
+    first_content, first_file = await seed_named_file(database, owner, 1, "removed")
+    _second_content, second_file = await seed_named_file(database, owner, 2, "kept")
+    async with SQLiteUnitOfWork(database) as uow:
+        shares = ShareRepository(uow.connection)
+        share_id = await shares.create_group(
+            user_id=owner, user_file_ids=[first_file, second_file], code="group", password_hash=None,
+            expires_at_ms=None, now_ms=1,
+        )
+        await uow.connection.execute(
+            text("UPDATE content_objects SET deletion_state = 'pending_delete' WHERE id = :id"),
+            {"id": first_content},
+        )
+
+        owner_view = await shares.get_share(share_id)
+        public_members = await shares.list_members(share_id)
+
+    assert owner_view.member_count == 1
+    assert [(member.member_id, member.name) for member in public_members] == [(2, "kept")]
 
 
 async def create_share_row(

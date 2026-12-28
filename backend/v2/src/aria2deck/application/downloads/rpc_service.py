@@ -3,7 +3,11 @@ from __future__ import annotations
 import logging
 from typing import cast
 
-from ...domain.downloads import LIVE_SUBSCRIPTION_STATUSES, parse_allow_rename_policy
+from ...domain.downloads import (
+    LIVE_SUBSCRIPTION_STATUSES,
+    SubscriptionStatus,
+    parse_allow_rename_policy,
+)
 from ...domain.errors import DomainError
 from .commands import DownloadCommandService
 from .history import HistoryService
@@ -14,7 +18,6 @@ from .rpc_projection import (
     global_stat_payload,
     option_payload,
     servers_payload,
-    slice_window,
     tell_status_payload,
     uris_payload,
     version_payload,
@@ -417,11 +420,14 @@ class Aria2RpcService:
     async def _aria2_getOption(self, params: list[object], user_id: int) -> dict[str, str]:
         gid = self._require_gid(params)
         _ignore_extra_params("aria2.getOption", params, 1)
-        records = await self.queries.list_user_records(user_id=user_id)
-        for record in records:
-            if self.gids.virtual_gid(record.id) == gid or record.gid == gid:
-                return option_payload(record)
-        raise _bad("未知 GID")
+        record = await self.queries.find_user_record(
+            user_id=user_id,
+            task_id=self.gids.subscription_id(gid),
+            gid=gid,
+        )
+        if record is None:
+            raise _bad("未知 GID")
+        return option_payload(record)
 
     async def _aria2_getGlobalOption(self, params: list[object], user_id: int) -> dict[str, str]:
         _ignore_extra_params("aria2.getGlobalOption", params, 0)
@@ -457,7 +463,17 @@ class Aria2RpcService:
             if record.subscription_status not in LIVE_SUBSCRIPTION_STATUSES
         ]
         if terminal:
-            await self.history.delete(user_id=user_id, task_ids=terminal)
+            results = await self.history.delete(user_id=user_id, task_ids=terminal[:1000])
+            failed = [result for result in results if not result.accepted]
+            if failed:
+                accepted = len(results) - len(failed)
+                failed_ids = "、".join(str(result.task_id) for result in failed)
+                first = failed[0]
+                raise _bad(
+                    f"清空终态历史部分失败：本次处理 {len(results)} 条，成功 {accepted} 条，"
+                    f"失败 {len(failed)} 条，剩余 {len(terminal) - accepted} 条。"
+                    f"失败任务 {failed_ids}，首个原因：{first.message or '删除失败'}"
+                )
         return "OK"
 
     # --- 系统（RPC-28/29） ---
@@ -479,11 +495,14 @@ class Aria2RpcService:
 
     async def _resolve(self, user_id: int, gid: str) -> TaskProjection:
         """虚拟 GID 精确解析；raw aria2 GID 兼容反查。响应侧只回显请求 GID。"""
-        records = await self.queries.list_user_records(user_id=user_id)
-        for record in records:
-            if self.gids.virtual_gid(record.id) == gid or record.gid == gid:
-                return await self.queries.get_task(user_id=user_id, task_id=record.id)
-        raise _bad("未知 GID")
+        record = await self.queries.find_user_record(
+            user_id=user_id,
+            task_id=self.gids.subscription_id(gid),
+            gid=gid,
+        )
+        if record is None:
+            raise _bad("未知 GID")
+        return await self.queries.get_task(user_id=user_id, task_id=record.id)
 
     async def _tell_bucket(
         self,
@@ -496,24 +515,15 @@ class Aria2RpcService:
     ) -> list[dict[str, object]]:
         from .rpc_projection import aria2_status
 
-        records = await self.queries.list_user_records(user_id=user_id)
-        projections = [
-            await self.queries.get_task(user_id=user_id, task_id=record.id)
-            for record in records
-        ]
-        matched = [
-            projection
-            for projection in projections
-            if aria2_status(projection.status) in bucket
-        ]
-        matched.sort(key=lambda projection: projection.id)
-        if num < 0:
-            window = matched
-        else:
-            window = slice_window(matched, offset, num)
+        statuses = tuple(
+            status for status in SubscriptionStatus if aria2_status(status) in bucket
+        )
+        projections = await self.queries.list_rpc_tasks(
+            user_id=user_id, statuses=statuses, offset=offset, num=num
+        )
         return [
             tell_status_payload(
                 projection, self.gids.virtual_gid(projection.id), keys=keys
             )
-            for projection in window
+            for projection in projections
         ]

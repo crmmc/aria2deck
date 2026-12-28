@@ -32,11 +32,13 @@ class Repository:
     def __init__(self, records: list[DownloadRecord]) -> None:
         self.records = records
         self.cutoffs: list[int] = []
+        self.list_calls = 0
 
     async def list_tasks(
         self, *, user_id: int, sort: str = "updated_at", order: str = "desc"
     ) -> list[DownloadRecord]:
         assert user_id == 1
+        self.list_calls += 1
         values = {
             "created_at": lambda record: record.created_at_ms,
             "updated_at": lambda record: record.updated_at_ms,
@@ -58,6 +60,7 @@ class Repository:
         order: str,
         page: int,
         page_size: int,
+        search: str = "",
     ) -> tuple[list[DownloadRecord], int, bool]:
         """假件内复刻仓储契约：复合有效态过滤、服务端排序与分页。"""
         assert user_id == 1
@@ -78,6 +81,16 @@ class Repository:
                 r
                 for r in rows
                 if effective_task_status(r.subscription_status, r.attempt_status) in wanted
+            ]
+        if search:
+            rows = [
+                record
+                for record in rows
+                if search in record.name.casefold()
+                or (
+                    record.display_uri is not None
+                    and search in record.display_uri.casefold()
+                )
             ]
         start = (page - 1) * page_size
         end = start + page_size
@@ -141,6 +154,26 @@ async def test_history_query_filters_searches_and_pages_terminal_records() -> No
         await service.list_history(user_id=1, status=SubscriptionStatus.ACTIVE, search="", page=1, page_size=20)
 
 
+async def test_history_search_pages_in_repository_without_full_scan() -> None:
+    records = [
+        record(index, f"Archive {index:03d}", SubscriptionStatus.COMPLETED)
+        for index in range(1, 401)
+    ]
+    service, repository = make_service(records)
+
+    first = await service.list_history(
+        user_id=1, status=None, search="archive", page=1, page_size=20
+    )
+    second = await service.list_history(
+        user_id=1, status=None, search="archive", page=2, page_size=20
+    )
+
+    assert [item.task.id for item in first.items] == list(range(400, 380, -1))
+    assert [item.task.id for item in second.items] == list(range(380, 360, -1))
+    assert first.total == second.total == 400
+    assert repository.list_calls == 0
+
+
 async def test_history_sort_created_at_name_and_size_on_both_paths() -> None:
     service, _repository = make_service([
         replace(
@@ -202,6 +235,22 @@ async def test_history_delete_validates_batch_and_returns_item_failures() -> Non
         await service.delete(user_id=1, task_ids=[])
     results = await service.delete(user_id=1, task_ids=[1, 2, 999])
     assert [result.accepted for result in results] == [True, False, False]
+
+
+@pytest.mark.parametrize(
+    ("task_ids", "current"),
+    [([], 0), (list(range(1, 1002)), 1001)],
+    ids=["empty", "above-limit"],
+)
+async def test_detailed_error_history_batch_size(
+    task_ids: list[int], current: int
+) -> None:
+    service, _repository = make_service([])
+
+    with pytest.raises(DomainError) as caught:
+        await service.delete(user_id=1, task_ids=task_ids)
+
+    assert str(caught.value) == f"每批必须包含 1 到 1000 条历史，当前 {current} 条"
 
 
 async def test_history_worker_expires_before_sleeping(monkeypatch: pytest.MonkeyPatch) -> None:

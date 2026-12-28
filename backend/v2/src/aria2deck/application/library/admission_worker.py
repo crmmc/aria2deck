@@ -77,6 +77,8 @@ class DiskAdmissionWorker:
             measured, entries = await self.store.verify_canonical(
                 entry.storage_path, on_progress=self._progress(entry.storage_path)
             )
+            if not self.queue.running:
+                raise AdmissionCancelled
             content_id = await self._admit(entry, measured, entries)
         except AdmissionCancelled:
             self.queue.release(entry.storage_path)

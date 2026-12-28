@@ -4032,6 +4032,45 @@ async def test_external_pause_consecutive_observations_keep_reason(tmp_path: Pat
         assert state.backend.unpause_calls == []
 
 
+async def test_external_pause_steady_state_skips_admission_and_preserves_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path, pause_code=None) as state:
+        directory = put_download(state, b"a")
+        paused = observation(status="paused", total=3, completed=1)
+        await state.lifecycle.reconcile(paused)
+        monkeypatch.setattr(state.store, "machine_free_bytes", lambda: 1)
+
+        await state.lifecycle.reconcile(paused)
+
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.PAUSED
+        assert attempt.error_code == EXTERNAL_PAUSED
+        assert task.subscription_status is SubscriptionStatus.PAUSED
+        assert state.backend.stop_calls == []
+        assert directory.is_dir()
+        assert (directory / "file.bin").read_bytes() == b"a"
+
+
+async def test_external_pause_resume_active_still_checks_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path, pause_code=None) as state:
+        directory = put_download(state, b"a")
+        await state.lifecycle.reconcile(observation(status="paused", total=3, completed=1))
+        monkeypatch.setattr(state.store, "machine_free_bytes", lambda: 1)
+
+        await state.lifecycle.reconcile(observation(status="active", total=3, completed=1))
+
+        attempt, task, _quota = await read(state)
+        assert attempt.status is AttemptStatus.FAILED
+        assert attempt.error_code == ErrorCode.PHYSICAL_SPACE_EXCEEDED.value
+        assert task.subscription_status is SubscriptionStatus.FAILED
+        assert task.error_code == ErrorCode.PHYSICAL_SPACE_EXCEEDED.value
+        assert state.backend.stop_calls == [GID]
+        assert not directory.exists()
+
+
 async def test_external_pause_waiting_resume_clears_reason(tmp_path: Path) -> None:
     async with runtime(tmp_path, pause_code=None) as state:
         await state.lifecycle.reconcile(observation(status="paused"))

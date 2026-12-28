@@ -177,9 +177,6 @@ class AccountService:
                 raise _authentication_failed()
             require_login_allowed(current.status)
             await repository.revoke_user_sessions(user_id=current.id, now_ms=now_ms)
-            self._publish_revocation(
-                SessionRevocation(user_id=current.id, reason=RevocationReason.LOGIN)
-            )
             raw_session_id = self.credentials.new_session_id()
             await repository.create_session(
                 session_id=self.credentials.digest_session(raw_session_id),
@@ -353,7 +350,7 @@ class AccountService:
     ) -> tuple[list[UserView], int]:
         self._require_admin(principal, Permission.MANAGE_USERS)
         offset = _page(page, page_size)
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             repository = self.repository_factory(uow)
             total = await repository.count_users()
             users = await repository.list_users(offset=min(offset, total), limit=page_size)
@@ -361,7 +358,7 @@ class AccountService:
 
     async def get_user(self, principal: Principal, user_id: int) -> UserView:
         self._require_admin(principal, Permission.MANAGE_USERS)
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             repository = self.repository_factory(uow)
             return await self._view(repository, await repository.get_user(user_id))
 

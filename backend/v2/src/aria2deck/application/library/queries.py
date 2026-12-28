@@ -85,14 +85,14 @@ class LibraryQueryService:
         self.storage_presence = storage_presence
 
     async def list_root_files(self, *, user_id: int, query: RootFileQuery) -> RootFilePage:
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             return await self.repository_factory(uow).list_user_files(user_id=user_id, query=query)
 
     async def browse_directory(
         self, *, user_id: int, file_id: int, path: str, page: int, page_size: int
     ) -> tuple[list[DirectoryEntryView], list[BreadcrumbItem], int]:
         offset = (page - 1) * page_size
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             repository = self.repository_factory(uow)
             record = await repository.get_user_file(user_id=user_id, file_id=file_id)
             if record.kind is not ContentKind.DIRECTORY:
@@ -119,7 +119,7 @@ class LibraryQueryService:
             raise DomainError(ErrorCode.INVALID_INPUT, "搜索词不能为空白")
         content_id: int | None = None
         if scope_file_id is not None:
-            async with self.uow_factory() as uow:
+            async with self.read_factory() as uow:
                 try:
                     record = await self.repository_factory(uow).get_user_file(
                         user_id=user_id, file_id=scope_file_id
@@ -131,7 +131,7 @@ class LibraryQueryService:
             if record.kind is not ContentKind.DIRECTORY:
                 raise DomainError(ErrorCode.INVALID_INPUT, "搜索范围必须是目录文件")
             content_id = record.content_id
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             hits, truncated = await self.repository_factory(uow).search_user_files(
                 user_id=user_id, term=normalized, content_id=content_id
             )
@@ -155,7 +155,7 @@ class LibraryQueryService:
         orphans_only: bool = False,
     ) -> tuple[list[StorageFileView], int]:
         offset = (page - 1) * page_size
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             repository = self.repository_factory(uow)
             records, total = await repository.list_storage_objects(
                 offset=offset, limit=page_size, search=search, orphans_only=orphans_only
@@ -180,7 +180,7 @@ class LibraryQueryService:
         ], total
 
     async def list_referencing_users(self, content_id: int) -> list[StorageReferencingUserView]:
-        async with self.uow_factory() as uow:
+        async with self.read_factory() as uow:
             repository = self.repository_factory(uow)
             await repository.get_object(content_id)
             users = await repository.list_referencing_users(content_id)

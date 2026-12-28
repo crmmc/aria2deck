@@ -327,7 +327,7 @@ make dev-back
 make dev-front
 ```
 
-后端在 `8001` 提供界面与 API（开发模式）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。开发模式不含文件下载：直连 8001 的下载链接只返回授权头，没有文件正文，系统设置里的下载连接限制也不生效。文件下载验收必须走 Compose 的 Nginx 入口。
+后端在 `8001` 提供界面与 API（开发模式）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。开发模式不含文件下载：直连 8001 的下载链接只返回授权头，没有文件正文，响应中的 `X-Accel-Redirect` 会暴露内部相对存储路径；系统设置里的下载连接限制也不生效。文件下载验收必须走 Compose 的 Nginx 入口。
 
 本地运行产生的数据默认落在 `~/.local/share/aria2deck`（`v2.db` 与 `downloads/`），需要放在项目内时用 `ARIA2DECK_DATA_DIR` 指定。
 

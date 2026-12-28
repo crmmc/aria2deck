@@ -56,7 +56,7 @@ from .test_pack_admission import create_pack_user, seed_pack_file, setup_pack_wo
 from .test_pack_cleanup import make_cleanup_worker
 from .test_pack_dispatcher import RecordingWriter, create_pack, get_job, make_dispatcher
 
-WRITE_PREFIXES = ("BEGIN", "INSERT", "UPDATE", "DELETE", "REPLACE")
+WRITE_PREFIXES = ("INSERT", "UPDATE", "DELETE", "REPLACE")
 
 
 async def _unused_settle_cancel(pack_id: int) -> None:
@@ -80,9 +80,34 @@ def recorded(database: SQLiteDatabase) -> Iterator[list[str]]:
 
 
 def assert_read_only(statements: list[str]) -> None:
-    writes = [s for s in statements if s.startswith(WRITE_PREFIXES)]
+    writes = [
+        s
+        for s in statements
+        if s.startswith(WRITE_PREFIXES)
+        or (s.startswith("BEGIN") and s != "BEGIN DEFERRED")
+    ]
     assert statements, "预判必须真的查过库"
     assert writes == [], f"空闲 tick 不得开写事务或写库: {writes}"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "BEGIN IMMEDIATE",
+        "BEGIN EXCLUSIVE",
+        "INSERT INTO users DEFAULT VALUES",
+        "UPDATE users SET is_admin = 1",
+        "DELETE FROM users",
+        "REPLACE INTO users DEFAULT VALUES",
+    ],
+)
+def test_read_only_gate_rejects_write_transactions_and_statements(statement: str) -> None:
+    with pytest.raises(AssertionError, match="空闲 tick 不得开写事务或写库"):
+        assert_read_only(["SELECT 1", statement])
+
+
+def test_read_only_gate_allows_deferred_transaction_and_rollback() -> None:
+    assert_read_only(["BEGIN DEFERRED", "SELECT 1", "ROLLBACK"])
 
 
 class RacingReadSession(SQLiteReadSession):
@@ -321,7 +346,7 @@ async def test_deletion_skips_candidate_taken_between_peek_and_claim(tmp_path: P
     assert await _state(database, content_id) is ContentDeletionState.PENDING_DELETE
     assert store.physical_path("objects/file-1").exists(), "新引用出现后不得物理删除"
     # 两个写事务：钩子自己的 INSERT，以及 acquire_or_reclaim（引用复核不过，UPDATE 落空）。
-    assert sum(s.startswith("BEGIN") for s in statements) == 2
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in statements) == 2
     updates = [s for s in statements if s.startswith("UPDATE")]
     assert len(updates) == 1 and "delete_lease_owner" in updates[0]
 
@@ -355,7 +380,7 @@ async def test_dispatcher_skips_job_taken_between_peek_and_claim(tmp_path: Path)
     assert (await get_job(database, pack_id)).status is PackStatus.CANCELLED
     assert writer.calls == [], "候选被拿走后不得执行打包"
     # 两个写事务：钩子自己的取消，以及认领（查找落空，认领 UPDATE 不下发）。
-    assert sum(s.startswith("BEGIN") for s in statements) == 2
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in statements) == 2
     updates = [s for s in statements if s.startswith("UPDATE")]
     assert len(updates) == 1 and "cancelled" in updates[0]
 
@@ -384,7 +409,7 @@ async def test_source_cleanup_skips_job_taken_between_peek_and_cleanup(tmp_path:
     assert len(racing) == 1 and racing[0].ran == 1
     assert await cleanup_pending_flag(database, pack_id) is False
     # 三个写事务：钩子、list_sources、count+finish（finish 的条件 UPDATE 落空）。
-    assert sum(s.startswith("BEGIN") for s in statements) == 3
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in statements) == 3
     updates = [s for s in statements if s.startswith("UPDATE")]
     assert len(updates) == 2
     assert updates[0] == "UPDATE pack_jobs SET cleanup_pending = 0 WHERE id = ?"  # 钩子
@@ -418,7 +443,7 @@ async def test_account_cleanup_skips_user_taken_between_peek_and_cleanup(tmp_pat
     async with SQLiteUnitOfWork(database) as uow:
         assert (await uow.connection.execute(select(users.c.id).where(users.c.id == user_id))).first() is None
     # 三个写事务：两次钩子的 DELETE 与 hard_delete_user；后者条件不满足，rowcount 为 0。
-    assert sum(s.startswith("BEGIN") for s in statements) == 3
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in statements) == 3
     assert sum(s.startswith("DELETE") for s in statements) == 3
 
 
@@ -454,7 +479,7 @@ async def test_recovery_skips_submission_taken_between_peek_and_submit(tmp_path:
         attempt = await DownloadRepository(uow.connection).get_attempt(attempt_id)
     assert attempt.submission_state == "submitted"
     # 两个写事务：钩子的 UPDATE 与幂等的 mark_submitted；没有 submit_many、mark_uncertain。
-    assert sum(s.startswith("BEGIN") for s in statements) == 2
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in statements) == 2
     assert sum(s.startswith("UPDATE") for s in statements) == 2
 
 
@@ -471,7 +496,7 @@ async def test_dispatcher_claims_due_job_in_exactly_one_write_transaction(tmp_pa
 
     with recorded(database) as statements:
         assert await dispatcher._claim() == pack_id
-    assert sum(s.startswith("BEGIN") for s in statements) == 1
+    assert sum(s.startswith("BEGIN IMMEDIATE") for s in statements) == 1
     assert sum(s.startswith("UPDATE") for s in statements) == 1
     assert (await get_job(database, pack_id)).status is PackStatus.PACKING
 

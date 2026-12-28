@@ -315,6 +315,76 @@ def test_cancel_stop_failure_is_reported_unconfirmed_and_recoverable(client: Tes
     assert _frames(frames) == [(task_id, "cancelled")]
 
 
+def test_batch_response_skips_deleted_detail(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    backend = install_backend(client)
+    created = client.post(
+        "/api/v2/tasks",
+        json={
+            "tasks": [
+                {"uri": f"https://example.com/deleted-detail-{index}"} for index in range(3)
+            ]
+        },
+    ).json()["items"]
+    task_ids = [item["task"]["id"] for item in created]
+    original_get_task = client.app.state.download_queries.get_task
+    deleted: list[int] = []
+
+    async def delete_before_detail(*, user_id: int, task_id: int):
+        if task_id == task_ids[1] and not deleted:
+            deletion = await client.app.state.download_history.delete(
+                user_id=user_id, task_ids=[task_id]
+            )
+            assert deletion[0].accepted is True
+            deleted.append(task_id)
+        return await original_get_task(user_id=user_id, task_id=task_id)
+
+    monkeypatch.setattr(client.app.state.download_queries, "get_task", delete_before_detail)
+    response = client.post("/api/v2/tasks/cancel", json={"task_ids": task_ids})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert deleted == [task_ids[1]]
+    assert (body["accepted_count"], body["rejected_count"]) == (3, 0)
+    assert len(body["items"]) == len(task_ids)
+    assert [item["accepted"] for item in body["items"]] == [True, True, True]
+    assert [item["task_id"] for item in body["items"]] == task_ids
+    assert [item["task"]["id"] if item["task"] is not None else None for item in body["items"]] == [
+        task_ids[0],
+        None,
+        task_ids[2],
+    ]
+    assert body["items"][0]["task_id"] == body["items"][0]["task"]["id"]
+    assert body["items"][2]["task_id"] == body["items"][2]["task"]["id"]
+    assert body["items"][1]["stop_confirmed"] is True
+    assert len(backend.stop_calls) == 3
+
+
+def test_cancel_batch_response_preserves_other_detail_errors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    install_backend(client)
+    task_id = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/detail-error"}]}
+    ).json()["items"][0]["task"]["id"]
+
+    async def fail_detail(*, user_id: int, task_id: int) -> None:
+        raise DomainError(ErrorCode.INVALID_STATE, "详情读取失败")
+
+    monkeypatch.setattr(client.app.state.download_queries, "get_task", fail_detail)
+    response = client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]})
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "invalid_state", "message": "详情读取失败"}
+    }
+
+
 def test_magnet_duplicates_across_hex_and_base32(client: TestClient) -> None:
     """磁力内部的归一：hex 与 Base32 写法是同一个 bt:v1:<hash>:metadata 元数据任务。"""
     create_admin(client)
@@ -574,11 +644,106 @@ def test_invalid_write_requests_use_uniform_validation(client: TestClient, paylo
     assert response.json()["error"]["code"] == "invalid_input"
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "expected"),
+    [
+        (
+            "POST",
+            "/api/v2/tasks",
+            {"tasks": []},
+            "tasks 数量不能少于 1，当前 0 条",
+        ),
+        (
+            "POST",
+            "/api/v2/tasks",
+            {"tasks": [{"uri": f"https://example.com/{index}"} for index in range(31)]},
+            "tasks 数量不能超过 30，当前 31 条",
+        ),
+        (
+            "POST",
+            "/api/v2/tasks",
+            {"tasks": [{"uri": ""}]},
+            "tasks[0].uri 长度不能少于 1，当前 0 字符",
+        ),
+        (
+            "DELETE",
+            "/api/v2/history",
+            {"task_ids": list(range(1, 1002))},
+            "task_ids 数量不能超过 1000，当前 1001 条",
+        ),
+    ],
+    ids=["array-empty", "tasks-limit", "string-empty", "history-limit"],
+)
+def test_detailed_error_array_and_string_lengths(
+    client: TestClient,
+    method: str,
+    path: str,
+    payload: object,
+    expected: str,
+) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.request(method, path, json=payload)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid_input", "message": expected}
+    }
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"page": 0}, "page 必须大于等于 1，当前 0"),
+        ({"page_size": 101}, "page_size 必须小于等于 100，当前 101"),
+        ({"q": "x" * 201}, "q 长度不能超过 200，当前 201 字符"),
+    ],
+    ids=["number-minimum", "number-maximum", "string-maximum"],
+)
+def test_detailed_error_number_ranges_and_string_maximum(
+    client: TestClient, params: dict[str, object], expected: str
+) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.get("/api/v2/history", params=params)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid_input", "message": expected}
+    }
+
+
+def test_detailed_error_type_identifies_field_without_echoing_sensitive_input(
+    client: TestClient,
+) -> None:
+    create_admin(client)
+    login(client)
+    marker = "sensitive-input-marker"
+    sensitive = "https://user:password@example.invalid/private?token=" + marker
+
+    response = client.request(
+        "DELETE", "/api/v2/history", json={"task_ids": sensitive}
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid_input",
+            "message": "task_ids 必须是数组，当前为字符串",
+        }
+    }
+    assert sensitive not in response.text
+    assert marker not in response.text
+
+
 def test_write_openapi_includes_partial_and_whole_failure_contracts(app: FastAPI) -> None:
     paths = app.openapi()["paths"]
     assert paths["/api/v2/tasks"]["post"]["responses"]["502"]["content"]["application/json"]["schema"]["$ref"].endswith("ErrorResponse")
     assert paths["/api/v2/tasks/torrent/preview"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("TorrentPreviewResponse")
     assert paths["/api/v2/tasks/cancel"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("TaskBatchResponse")
+    assert paths["/api/v2/history"]["delete"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("HistoryDeleteResponse")
     assert "/api/v2/internal/fetch/{attempt_id}/{source_index}" not in paths
 
 

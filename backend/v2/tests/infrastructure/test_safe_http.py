@@ -206,12 +206,16 @@ class Response:
         self.content = Content(chunks or [])
         self.closed = False
         self.released = False
+        self.close_count = 0
+        self.release_count = 0
 
     def release(self) -> None:
         self.released = True
+        self.release_count += 1
 
     def close(self) -> None:
         self.closed = True
+        self.close_count += 1
 
 
 class Session:
@@ -220,6 +224,7 @@ class Session:
         # 每项 (method, url, headers)：三段探测的 GET / 带 Range 的 GET / HEAD 要能区分。
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.closed = False
+        self.close_count = 0
         self.last_response: Response | None = None
         self.timeout: aiohttp.ClientTimeout | None = None
 
@@ -235,6 +240,7 @@ class Session:
 
     async def close(self) -> None:
         self.closed = True
+        self.close_count += 1
 
 
 class HangingSession(Session):
@@ -799,3 +805,123 @@ async def test_tracker_fetch_keeps_total_timeout(monkeypatch: pytest.MonkeyPatch
     assert session.timeout.total == 7.5
     assert session.timeout.sock_connect is None
     assert session.timeout.sock_read is None
+
+
+async def test_safe_http_b7_preflight_malformed_location_is_domain_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redirect = Response(302, {"Location": "http://["})
+    session = Session([redirect])
+    install_session(monkeypatch, session)
+
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().preflight(
+            url="https://example.com", headers={}, max_bytes=0, limits=LIMITS
+        )
+
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
+    assert str(caught.value) == "重定向无效"
+    assert redirect.release_count == 1
+    assert redirect.close_count == 0
+    assert session.close_count == 1
+
+
+async def test_safe_http_b7_tracker_malformed_location_is_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redirect = Response(302, {"Location": "http://["})
+    session = Session([redirect])
+    install_session(monkeypatch, session)
+
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().fetch_text("https://example.com/list")
+
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert str(caught.value) == "上游重定向地址无效"
+    assert redirect.release_count == 1
+    assert redirect.close_count == 0
+    assert session.close_count == 1
+
+
+async def test_safe_http_b7_open_cancellation_closes_session_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = HangingSession()
+    install_session(monkeypatch, session)
+    task = asyncio.create_task(SafeHttpClient().open(url="https://example.com", headers={}))
+    await asyncio.wait_for(session.started.wait(), timeout=1)
+
+    task.cancel("b7-cancel")
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+
+    assert str(caught.value) == "b7-cancel"
+    assert task.cancelled() is True
+    assert session.close_count == 1
+
+
+@pytest.mark.parametrize("status", [400, 500])
+async def test_safe_http_b7_open_non_success_releases_response_once(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    response = Response(status)
+    session = Session([response])
+    install_session(monkeypatch, session)
+
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().open(url="https://example.com", headers={})
+
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert str(caught.value) == "上游下载服务请求失败"
+    assert response.release_count == 1
+    assert response.close_count == 0
+    assert session.close_count == 1
+
+
+async def test_safe_http_b7_open_unexpected_value_error_is_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = ValueError("programming error")
+    session = Session([error])
+    install_session(monkeypatch, session)
+
+    with pytest.raises(ValueError) as caught:
+        await SafeHttpClient().open(url="https://example.com", headers={})
+
+    assert caught.value is error
+    assert session.close_count == 1
+
+
+async def test_safe_http_b7_open_invalid_header_closes_response_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response = Response(200, {"Content-Length": "invalid"})
+    session = Session([response])
+    install_session(monkeypatch, session)
+
+    with pytest.raises(DomainError) as caught:
+        await SafeHttpClient().open(url="https://example.com", headers={})
+
+    assert caught.value.code is ErrorCode.UPSTREAM_FAILURE
+    assert str(caught.value) == "上游 Content-Length 无效"
+    assert response.close_count == 1
+    assert response.release_count == 0
+    assert session.close_count == 1
+
+
+async def test_safe_http_b7_open_success_keeps_response_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response = Response(200, {"Content-Length": "7"}, [b"tracker"])
+    session = Session([response])
+    install_session(monkeypatch, session)
+
+    opened = await SafeHttpClient().open(url="https://example.com", headers={})
+    assert response.close_count == 0
+    assert response.release_count == 0
+    assert session.close_count == 0
+
+    assert await collect(opened) == b"tracker"
+    assert response.close_count == 1
+    assert response.release_count == 0
+    assert session.close_count == 1

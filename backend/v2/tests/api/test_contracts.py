@@ -92,9 +92,10 @@ def test_validation_and_unknown_api_use_the_same_chinese_structure(app: FastAPI)
         wrong_method = client.get("/api/v2/auth/login")
 
     assert invalid.status_code == 422
-    assert invalid.json() == {
-        "error": {"code": "invalid_input", "message": "请求参数无效"}
-    }
+    assert invalid.json()["error"]["code"] == "invalid_input"
+    message = invalid.json()["error"]["message"]
+    assert "username 为必填字段，当前缺失" in message
+    assert "password 为必填字段，当前缺失" in message
     assert wrong_method.status_code == 404
     assert wrong_method.json() == {
         "error": {"code": "not_found", "message": "接口不存在"}

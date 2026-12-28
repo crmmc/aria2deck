@@ -126,10 +126,17 @@ class VirtualGidSpace:
 
     def __init__(self, prefix: bytes | None = None) -> None:
         self.prefix = prefix if prefix is not None else secrets.token_bytes(16)
+        self._subscription_ids: dict[str, int] = {}
 
     def virtual_gid(self, subscription_id: int) -> str:
         digest = hashlib.sha256(self.prefix + str(subscription_id).encode()).hexdigest()
-        return digest[:GID_LENGTH]
+        gid = digest[:GID_LENGTH]
+        self._subscription_ids[gid] = subscription_id
+        return gid
+
+    def subscription_id(self, gid: str) -> int | None:
+        """解析本进程已发放的虚拟 GID；重启前的值不在映射中。"""
+        return self._subscription_ids.get(gid)
 
 
 def basename_of(path_or_name: str) -> str:
@@ -256,6 +263,15 @@ def global_stat_payload(
     download_speed: int,
     upload_speed: int,
 ) -> dict[str, str]:
+    stopped = sum(
+        counts.get(status, 0)
+        for status in (
+            SubscriptionStatus.COMPLETED,
+            SubscriptionStatus.FAILED,
+            SubscriptionStatus.CANCELLED,
+            SubscriptionStatus.EXPIRED,
+        )
+    )
     return {
         "downloadSpeed": str(download_speed),
         "uploadSpeed": str(upload_speed),
@@ -265,13 +281,8 @@ def global_stat_payload(
             + counts.get(SubscriptionStatus.WAITING, 0)
             + counts.get(SubscriptionStatus.PAUSED, 0)
         ),
-        "numStopped": str(
-            counts.get(SubscriptionStatus.COMPLETED, 0)
-            + counts.get(SubscriptionStatus.FAILED, 0)
-            + counts.get(SubscriptionStatus.CANCELLED, 0)
-            + counts.get(SubscriptionStatus.EXPIRED, 0)
-        ),
-        "numStoppedTotal": str(total),
+        "numStopped": str(stopped),
+        "numStoppedTotal": str(stopped),
     }
 
 

@@ -1,6 +1,6 @@
 import { api } from "@/shared/api/client";
 import type {
-  TaskBatchResponse,
+  HistoryDeleteResponse,
   HistoryListResponse,
   TaskWriteResultResponse,
   TaskResponse,
@@ -25,8 +25,8 @@ export async function fetchHistory(
   return api.get<HistoryListResponse>(`/api/v2/history?${params.toString()}`);
 }
 
-export async function deleteHistory(taskIds: number[]): Promise<TaskBatchResponse> {
-  return api.del<TaskBatchResponse>("/api/v2/history", { task_ids: taskIds });
+export async function deleteHistory(taskIds: number[]): Promise<HistoryDeleteResponse> {
+  return api.del<HistoryDeleteResponse>("/api/v2/history", { task_ids: taskIds });
 }
 
 /** C29：重试是单项 TaskWriteResultResponse；HTTP 200 但 accepted=false 是业务拒绝，必须抛错。 */
