@@ -56,7 +56,7 @@ from .test_pack_admission import create_pack_user, seed_pack_file, setup_pack_wo
 from .test_pack_cleanup import make_cleanup_worker
 from .test_pack_dispatcher import RecordingWriter, create_pack, get_job, make_dispatcher
 
-WRITE_PREFIXES = ("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE", "REPLACE")
+WRITE_PREFIXES = ("INSERT", "UPDATE", "DELETE", "REPLACE")
 
 
 async def _unused_settle_cancel(pack_id: int) -> None:
@@ -80,9 +80,34 @@ def recorded(database: SQLiteDatabase) -> Iterator[list[str]]:
 
 
 def assert_read_only(statements: list[str]) -> None:
-    writes = [s for s in statements if s.startswith(WRITE_PREFIXES)]
+    writes = [
+        s
+        for s in statements
+        if s.startswith(WRITE_PREFIXES)
+        or (s.startswith("BEGIN") and s != "BEGIN DEFERRED")
+    ]
     assert statements, "预判必须真的查过库"
     assert writes == [], f"空闲 tick 不得开写事务或写库: {writes}"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "BEGIN IMMEDIATE",
+        "BEGIN EXCLUSIVE",
+        "INSERT INTO users DEFAULT VALUES",
+        "UPDATE users SET is_admin = 1",
+        "DELETE FROM users",
+        "REPLACE INTO users DEFAULT VALUES",
+    ],
+)
+def test_read_only_gate_rejects_write_transactions_and_statements(statement: str) -> None:
+    with pytest.raises(AssertionError, match="空闲 tick 不得开写事务或写库"):
+        assert_read_only(["SELECT 1", statement])
+
+
+def test_read_only_gate_allows_deferred_transaction_and_rollback() -> None:
+    assert_read_only(["BEGIN DEFERRED", "SELECT 1", "ROLLBACK"])
 
 
 class RacingReadSession(SQLiteReadSession):
