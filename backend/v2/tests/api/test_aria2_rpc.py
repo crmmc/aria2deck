@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -1098,6 +1099,26 @@ def test_multicall_nested_adduri_filters_client_options(rpc_client: TestClient) 
     nested = body["result"][0]
     assert isinstance(nested, list), body
     assert len(nested[0]) == 16
+
+
+def test_adduri_preflight_user_uses_authenticated_rpc_user(
+    rpc_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pause_workers(rpc_client)
+    user_id = int(rpc_client.get("/api/v2/auth/me").json()["id"])
+    preflight = rpc_client.app.state.download_commands.preflight
+    recording = AsyncMock(wraps=preflight.payload)
+    monkeypatch.setattr(preflight, "payload", recording)
+
+    created = _rpc(
+        rpc_client, "aria2.addUri", [["https://example.com/rpc-preflight-user.bin"]]
+    )
+
+    assert "result" in created.json(), created.text
+    backend = rpc_client.app.state.download_commands.backend
+    assert isinstance(backend, FakeSubmissionBackend)
+    assert backend.submit_calls == [], "RPC 的 aria2 提交仍由恢复循环处理"
+    assert [call.kwargs["user_id"] for call in recording.await_args_list] == [user_id]
 
 
 def test_adduri_creates_and_is_idempotent(rpc_client: TestClient, settings) -> None:

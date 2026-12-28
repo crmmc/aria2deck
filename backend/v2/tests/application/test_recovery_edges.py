@@ -5,9 +5,10 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from aria2deck.application.downloads.broadcast import TaskBroadcast
 from aria2deck.application.downloads.models import (
@@ -18,16 +19,26 @@ from aria2deck.application.downloads.models import (
     Submission,
     TaskProjection,
 )
-from aria2deck.application.downloads.preflight import HttpPreflight
+from aria2deck.application.downloads.preflight import (
+    HttpPreflight,
+    PreflightHttpClient,
+    PreflightLimits,
+)
 from aria2deck.application.downloads.recovery import DownloadRecoveryService, RecoveryReport
 from aria2deck.domain.downloads import AttemptStatus, FollowState, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
 from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
-from aria2deck.infrastructure.sqlite.schema import content_objects, torrent_follows, user_files
+from aria2deck.infrastructure.sqlite.schema import (
+    content_objects,
+    task_subscriptions,
+    torrent_follows,
+    user_files,
+)
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 from tests.application.test_download_command_edges import (
+    HangingPreflightClient,
     pending_selection,
 )
 from tests.application.test_download_command_edges import (
@@ -142,6 +153,9 @@ class Repository:
     async def list_uncertain_stops(self) -> list[str]:
         return list(self.stops)
 
+    async def get_preflight_user_id(self, attempt_id: int) -> int | None:
+        return 7
+
     async def mark_submitted(self, attempt_id: int) -> None:
         self.submitted.append(attempt_id)
 
@@ -176,7 +190,8 @@ def service(
     *,
     lifecycle: RecordingLifecycle | None = None,
     quota: RecordingQuota | None = None,
-    preflight: FakePreflightClient | None = None,
+    preflight: PreflightHttpClient | None = None,
+    preflight_limits: PreflightLimits | None = None,
 ) -> DownloadRecoveryService:
     return DownloadRecoveryService(
         uow_factory=lambda: UoW(),
@@ -187,7 +202,7 @@ def service(
         clock_ms=lambda: 100,
         lifecycle=lifecycle,
         settings=SystemSettings,
-        preflight=HttpPreflight(client=preflight or FakePreflightClient()),
+        preflight=HttpPreflight(client=preflight or FakePreflightClient(), limits=preflight_limits),
         quota_repository_factory=(lambda _uow: quota) if quota is not None else None,
     )
 
@@ -1006,6 +1021,126 @@ async def test_planned_preflight_failure_fails_attempt_without_submission(
     assert repository.uncertain == []
     assert backend.submit_calls == []
     assert repository.rewritten == []
+
+
+async def test_recovery_preflight_user_timeout_keeps_submission_uncertain() -> None:
+    repository = Repository([legacy_http_submission()])
+    backend = FakeSubmissionBackend()
+    backend.confirm_default = False
+    recovery = service(
+        repository,
+        backend,
+        preflight=HangingPreflightClient(),
+        preflight_limits=PreflightLimits(total_timeout_seconds=0.01),
+    )
+
+    result = await recovery.recover_pending()
+
+    assert result.uncertain == 1
+    assert result.failed == 0
+    assert repository.uncertain == [2]
+    assert repository.failed == []
+    assert backend.submit_calls == []
+
+
+@pytest.mark.parametrize("reverse_insertion", [False, True])
+async def test_recovery_preflight_user_is_minimum_active_subscriber(
+    tmp_path: Path, reverse_insertion: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
+
+    async with runtime(tmp_path) as state:
+        async with SQLiteUnitOfWork(state.database) as uow:
+            accounts = AccountRepository(uow.connection)
+            first_id = await accounts.create_user(
+                username="first",
+                password_hash="cd" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=None,
+                now_ms=1,
+            )
+            second_id = await accounts.create_user(
+                username="second",
+                password_hash="ef" * 32,
+                is_admin=False,
+                is_initial_password=False,
+                quota_bytes=None,
+                now_ms=1,
+            )
+            downloads = DownloadRepository(uow.connection)
+            subscriber_ids = [second_id, first_id] if reverse_insertion else [first_id, second_id]
+            for index, subscriber_id in enumerate(subscriber_ids):
+                await downloads.create_subscription(
+                    attempt_id=state.attempt_id,
+                    user_id=subscriber_id,
+                    reserved_bytes=0,
+                    display_name=f"shared-{index}.bin",
+                    display_uri=None,
+                    now_ms=1,
+                )
+            await uow.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == state.task_id)
+                .values(status="cancelled")
+            )
+
+        preflight = HttpPreflight(client=FakePreflightClient())
+        recording = AsyncMock(wraps=preflight.payload)
+        monkeypatch.setattr(preflight, "payload", recording)
+        recovery = DownloadRecoveryService(
+            uow_factory=lambda: SQLiteUnitOfWork(state.database),
+            read_factory=lambda: SQLiteUnitOfWork(state.database),
+            repository_factory=lambda uow: DownloadRepository(uow.connection),
+            backend=state.backend,
+            trackers=FakeTrackers(()),
+            clock_ms=lambda: 100,
+            settings=SystemSettings,
+            preflight=preflight,
+        )
+        async with SQLiteUnitOfWork(state.database) as uow:
+            candidate = await DownloadRepository(uow.connection).get_submission(state.attempt_id)
+
+        first = await recovery._preflight_legacy_http(candidate)
+        second = await recovery._preflight_legacy_http(candidate)
+
+        assert first[1] is None
+        assert second[1] is None
+        assert [call.kwargs["user_id"] for call in recording.await_args_list] == [
+            first_id,
+            first_id,
+        ]
+
+
+async def test_recovery_preflight_user_without_active_subscriber_uses_system_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as state:
+        async with SQLiteUnitOfWork(state.database) as uow:
+            await uow.connection.execute(
+                update(task_subscriptions)
+                .where(task_subscriptions.c.id == state.task_id)
+                .values(status="cancelled")
+            )
+            candidate = await DownloadRepository(uow.connection).get_submission(state.attempt_id)
+        preflight = HttpPreflight(client=FakePreflightClient())
+        recording = AsyncMock(wraps=preflight.payload)
+        monkeypatch.setattr(preflight, "payload", recording)
+        recovery = DownloadRecoveryService(
+            uow_factory=lambda: SQLiteUnitOfWork(state.database),
+            read_factory=lambda: SQLiteUnitOfWork(state.database),
+            repository_factory=lambda uow: DownloadRepository(uow.connection),
+            backend=state.backend,
+            trackers=FakeTrackers(()),
+            clock_ms=lambda: 100,
+            settings=SystemSettings,
+            preflight=preflight,
+        )
+
+        _candidate, failure = await recovery._preflight_legacy_http(candidate)
+
+        assert failure is None
+        assert [call.kwargs["user_id"] for call in recording.await_args_list] == [0]
 
 
 async def test_planned_preflight_is_skipped_when_gid_already_in_aria2() -> None:

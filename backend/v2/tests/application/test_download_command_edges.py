@@ -162,6 +162,7 @@ async def seed_recovery_candidate(
         user_id=user_id,
         prepared=await prepare_uri_download(
             plan_uri_download("https://example.com/cancel-race", {}),
+            user_id=user_id,
             preflight=commands.preflight,
             max_bytes=commands.settings().max_task_size,
         ),
@@ -1087,6 +1088,7 @@ async def test_prepare_uri_download_carries_allow_rename_without_persisting_it(
         async def prepare(uri: str, options: dict[str, object]):
             return await prepare_uri_download(
                 plan_uri_download(uri, options),
+                user_id=_user_id,
                 preflight=service.preflight,
                 max_bytes=service.settings().max_task_size,
             )
@@ -1266,6 +1268,7 @@ class HangingPreflightClient:
         self.calls = 0
         self.inflight = 0
         self.max_inflight = 0
+        self.call_added = asyncio.Event()
 
     async def preflight(
         self,
@@ -1276,6 +1279,7 @@ class HangingPreflightClient:
         limits: PreflightLimits,
     ) -> PreflightOutcome:
         self.calls += 1
+        self.call_added.set()
         self.inflight += 1
         self.max_inflight = max(self.max_inflight, self.inflight)
         try:
@@ -1286,8 +1290,22 @@ class HangingPreflightClient:
 
 async def _source(preflight: HttpPreflight, url: str = "https://example.com/a") -> PreflightOutcome:
     return await preflight.source(
-        url=url, headers={}, credentials=(None, None), max_bytes=0
+        user_id=1, url=url, headers={}, credentials=(None, None), max_bytes=0
     )
+
+
+async def _user_source(
+    preflight: HttpPreflight, user_id: int, url: str = "https://example.com/a"
+) -> PreflightOutcome:
+    return await preflight.source(
+        user_id=user_id, url=url, headers={}, credentials=(None, None), max_bytes=0
+    )
+
+
+async def _wait_for_calls(client: HangingPreflightClient, count: int) -> None:
+    while client.calls < count:
+        client.call_added.clear()
+        await asyncio.wait_for(client.call_added.wait(), timeout=1)
 
 
 async def test_preflight_source_total_timeout_is_upstream_failure() -> None:
@@ -1333,14 +1351,160 @@ async def test_preflight_source_respects_concurrency_limit() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def test_preflight_user_limit_serializes_same_user_and_reclaims_idle_state() -> None:
+    client = HangingPreflightClient()
+    preflight = HttpPreflight(client=client)
+    tasks = [
+        asyncio.create_task(_user_source(preflight, 7, f"https://example.com/{index}"))
+        for index in range(3)
+    ]
+    try:
+        await _wait_for_calls(client, 1)
+        await asyncio.sleep(0)
+        assert (client.calls, client.max_inflight) == (1, 1)
+        assert set(preflight._user_slots) == {7}
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert preflight._user_slots == {}
+
+
+async def test_preflight_user_limit_keeps_global_limit_across_five_users() -> None:
+    client = HangingPreflightClient()
+    preflight = HttpPreflight(client=client)
+    tasks = [
+        asyncio.create_task(_user_source(preflight, user_id, f"https://example.com/{user_id}"))
+        for user_id in range(1, 6)
+    ]
+    try:
+        await _wait_for_calls(client, 4)
+        await asyncio.sleep(0)
+        assert (client.calls, client.max_inflight) == (4, 4)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert preflight._user_slots == {}
+
+
+async def test_preflight_user_limit_large_batch_does_not_block_another_user() -> None:
+    client = HangingPreflightClient()
+    preflight = HttpPreflight(client=client)
+    batch = asyncio.create_task(
+        preflight.payload(
+            user_id=1,
+            uris=tuple(f"https://batch.example/{index}" for index in range(30 * 11)),
+            options={},
+            max_bytes=0,
+        )
+    )
+    other = asyncio.create_task(_user_source(preflight, 2, "https://other.example/a"))
+    try:
+        await _wait_for_calls(client, 2)
+        assert not batch.done()
+        assert not other.done()
+        assert client.max_inflight == 2
+    finally:
+        batch.cancel()
+        other.cancel()
+        await asyncio.gather(batch, other, return_exceptions=True)
+    assert preflight._user_slots == {}
+
+
+async def test_preflight_user_limit_queue_timeout_releases_user_and_global_slots() -> None:
+    client = HangingPreflightClient()
+    preflight = HttpPreflight(
+        client=client, limits=PreflightLimits(concurrency=1, total_timeout_seconds=10)
+    )
+    active = asyncio.create_task(_user_source(preflight, 1))
+    await _wait_for_calls(client, 1)
+    preflight.limits = PreflightLimits(concurrency=1, total_timeout_seconds=0.01)
+    queued_user = asyncio.create_task(_user_source(preflight, 1, "https://example.com/queued-user"))
+    queued_global = asyncio.create_task(_user_source(preflight, 2, "https://example.com/queued-global"))
+    results = await asyncio.gather(queued_user, queued_global, return_exceptions=True)
+    assert len(results) == 2
+    for result in results:
+        assert isinstance(result, DomainError)
+        assert result.code is ErrorCode.UPSTREAM_FAILURE
+        assert str(result) == "上游预检排队超时"
+    assert client.calls == 1
+    assert set(preflight._user_slots) == {1}
+
+    active.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await active
+    assert preflight._user_slots == {}
+    preflight.client = FakePreflightClient()
+    assert (await asyncio.wait_for(_user_source(preflight, 1), timeout=1)).declared_size is None
+    assert (await asyncio.wait_for(_user_source(preflight, 2), timeout=1)).declared_size is None
+    assert preflight._user_slots == {}
+
+
+async def test_preflight_user_limit_waiting_cancellation_releases_state() -> None:
+    client = HangingPreflightClient()
+    preflight = HttpPreflight(client=client, limits=PreflightLimits(concurrency=1))
+    active = asyncio.create_task(_user_source(preflight, 1))
+    await _wait_for_calls(client, 1)
+    queued_user = asyncio.create_task(_user_source(preflight, 1, "https://example.com/queued-user"))
+    queued_global = asyncio.create_task(_user_source(preflight, 2, "https://example.com/queued-global"))
+    await asyncio.sleep(0)
+    queued_user.cancel()
+    queued_global.cancel()
+    await asyncio.gather(queued_user, queued_global, return_exceptions=True)
+    assert set(preflight._user_slots) == {1}
+
+    active.cancel()
+    await asyncio.gather(active, return_exceptions=True)
+    assert preflight._user_slots == {}
+
+
+def test_preflight_user_limit_default_total_budget_remains_60_seconds() -> None:
+    assert PreflightLimits().total_timeout_seconds == 60.0
+
+
+async def test_preflight_user_limit_timeout_allows_later_batch_items(tmp_path: Path) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, _backend):
+        client = HangingPreflightClient()
+        service.preflight.client = client
+        service.preflight.limits = PreflightLimits(total_timeout_seconds=10)
+        active = asyncio.create_task(
+            service.create_uris(
+                user_id=user_id,
+                items=[UriDownloadInput("https://example.com/active")],
+            )
+        )
+        await _wait_for_calls(client, 1)
+        service.preflight.limits = PreflightLimits(total_timeout_seconds=0.01)
+        try:
+            results = await service.create_uris(
+                user_id=user_id,
+                items=[
+                    UriDownloadInput("https://example.com/queued"),
+                    UriDownloadInput("magnet:?xt=urn:btih:" + "cd" * 20),
+                ],
+            )
+        finally:
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
+
+        assert len(results) == 2
+        assert results[0].accepted is False
+        assert results[0].error_code == ErrorCode.UPSTREAM_FAILURE.value
+        assert results[0].message == "上游预检排队超时（主地址）"
+        assert results[1].accepted is True
+        assert service.preflight._user_slots == {}
+
+
 async def test_preflight_source_adds_basic_auth_unless_user_supplies_authorization() -> None:
     """http-user/http-passwd 转成 Basic 认证；用户已给 Authorization 时不覆盖。"""
     client = FakePreflightClient()
     preflight = HttpPreflight(client=client)
     await preflight.source(
-        url="https://example.com/a", headers={}, credentials=("alice", "pw"), max_bytes=0
+        user_id=1, url="https://example.com/a", headers={}, credentials=("alice", "pw"), max_bytes=0
     )
     await preflight.source(
+        user_id=1,
         url="https://example.com/b",
         headers={"Authorization": "Bearer t"},
         credentials=("alice", None),
@@ -1379,6 +1543,7 @@ async def test_preflight_payload_labels_failed_source_and_separates_risk_control
     preflight = HttpPreflight(client=client)
     with pytest.raises(DomainError) as caught:
         await preflight.payload(
+            user_id=1,
             uris=("https://example.com/a", "https://mirror.example/a"),
             options={},
             max_bytes=0,
@@ -1393,6 +1558,7 @@ async def test_preflight_payload_rejects_whole_task_when_any_mirror_fails() -> N
     preflight = HttpPreflight(client=client)
     with pytest.raises(DomainError):
         await preflight.payload(
+            user_id=1,
             uris=("https://example.com/a", "https://ok.example/a", "https://bad.example/a"),
             options={},
             max_bytes=0,

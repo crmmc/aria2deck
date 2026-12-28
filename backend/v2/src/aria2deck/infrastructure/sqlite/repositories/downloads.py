@@ -1287,6 +1287,16 @@ class DownloadRepository:
             created_at_ms=attempt.created_at_ms,
         )
 
+    async def get_preflight_user_id(self, attempt_id: int) -> int | None:
+        user_id = (
+            await self.connection.execute(
+                select(func.min(task_subscriptions.c.user_id))
+                .where(task_subscriptions.c.attempt_id == attempt_id)
+                .where(task_subscriptions.c.status.in_(LIVE_SUBSCRIPTION_STATUSES))
+            )
+        ).scalar_one()
+        return None if user_id is None else int(user_id)
+
     async def list_recovery_submissions(self) -> list[Submission]:
         rows = (
             await self.connection.execute(
