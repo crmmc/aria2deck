@@ -189,6 +189,7 @@ async def _write_result(
                 raise
     return TaskWriteResultResponse(
         accepted=result.accepted,
+        task_id=result.task_id,
         task=task,
         outcome=result.outcome.value if result.outcome is not None else None,
         error=(

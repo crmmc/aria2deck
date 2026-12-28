@@ -351,11 +351,14 @@ def test_batch_response_skips_deleted_detail(
     assert (body["accepted_count"], body["rejected_count"]) == (3, 0)
     assert len(body["items"]) == len(task_ids)
     assert [item["accepted"] for item in body["items"]] == [True, True, True]
+    assert [item["task_id"] for item in body["items"]] == task_ids
     assert [item["task"]["id"] if item["task"] is not None else None for item in body["items"]] == [
         task_ids[0],
         None,
         task_ids[2],
     ]
+    assert body["items"][0]["task_id"] == body["items"][0]["task"]["id"]
+    assert body["items"][2]["task_id"] == body["items"][2]["task"]["id"]
     assert body["items"][1]["stop_confirmed"] is True
     assert len(backend.stop_calls) == 3
 

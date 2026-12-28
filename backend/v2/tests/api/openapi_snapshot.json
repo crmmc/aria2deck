@@ -2429,7 +2429,8 @@
         "error",
         "outcome",
         "stop_confirmed",
-        "task"
+        "task",
+        "task_id"
       ],
       "required": [
         "accepted"

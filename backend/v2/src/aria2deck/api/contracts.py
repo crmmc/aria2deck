@@ -408,6 +408,7 @@ class TaskBatchCreateRequest(BaseModel):
 
 class TaskWriteResultResponse(BaseModel):
     accepted: bool
+    task_id: int | None = None
     task: TaskResponse | None = None
     outcome: str | None = None
     error: ErrorBody | None = None
