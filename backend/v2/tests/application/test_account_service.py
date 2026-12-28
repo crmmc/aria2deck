@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,9 +13,9 @@ from sqlalchemy import text
 
 from aria2deck.api.contracts import SettingsUpdateRequest
 from aria2deck.api.settings import public_site_info, update_settings
-from aria2deck.application.accounts.models import Principal
+from aria2deck.application.accounts.models import Principal, RpcAccess
 from aria2deck.application.accounts.service import AccountService
-from aria2deck.application.ports import RevocationReason, SessionRevocation
+from aria2deck.application.ports import RevocationReason, SessionRevocation, UnitOfWork
 from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -784,6 +785,172 @@ async def test_freeze_revokes_sessions_publishes_and_blocks_session_api_token_an
     with pytest.raises(DomainError):
         await service.authenticate_session(raw_session)
     assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == user.user.id
+
+
+def _rpc_digest(value: str | None) -> str | None:
+    return None if value is None else hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+async def _authenticated_rpc_user_id(service: AccountService, secret: str | None) -> int | None:
+    if secret is None:
+        return None
+    try:
+        return (await service.authenticate_rpc_secret(secret)).user.id
+    except DomainError as error:
+        if error.code is ErrorCode.UNAUTHENTICATED:
+            return None
+        raise
+
+
+async def _current_rpc_digest(service: AccountService, user_id: int) -> str | None:
+    async with service.read_factory() as read:
+        user = await service.repository_factory(read).get_user(user_id)
+    ciphertext = user.rpc_secret_ciphertext
+    return _rpc_digest(None if ciphertext is None else service.credentials.decrypt(ciphertext))
+
+
+async def _run_interleaved_rpc_requests(
+    service: AccountService,
+    monkeypatch: pytest.MonkeyPatch,
+    first_request: Callable[[], Awaitable[RpcAccess]],
+    second_request: Callable[[], Awaitable[RpcAccess]],
+) -> tuple[RpcAccess, RpcAccess]:
+    """第一个请求在写事务前暂停，第二个请求完整提交后再放行第一个。"""
+    real_uow_factory = service.uow_factory
+    first_before_write = asyncio.Event()
+    release_first = asyncio.Event()
+    entries = 0
+
+    @asynccontextmanager
+    async def controlled_uow() -> AsyncIterator[UnitOfWork]:
+        nonlocal entries
+        entries += 1
+        if entries == 1:
+            first_before_write.set()
+            await release_first.wait()
+        async with real_uow_factory() as uow:
+            yield uow
+
+    monkeypatch.setattr(service, "uow_factory", controlled_uow)
+    first_task = asyncio.ensure_future(first_request())
+    await first_before_write.wait()
+    try:
+        second_result = await second_request()
+    finally:
+        release_first.set()
+        first_result = await first_task
+    assert entries == 2
+    return first_result, second_result
+
+
+async def test_rpc_secret_conditional_enable_returns_current_valid_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    first = await login_principal(service, "admin", PASSWORD)
+    second = await login_principal(service, "admin", PASSWORD)
+
+    first_result, second_result = await _run_interleaved_rpc_requests(
+        service,
+        monkeypatch,
+        lambda: service.set_rpc_access(first, enabled=True),
+        lambda: service.set_rpc_access(second, enabled=True),
+    )
+
+    first_digest = _rpc_digest(first_result.secret)
+    second_digest = _rpc_digest(second_result.secret)
+    current_digest = await _current_rpc_digest(service, admin.user.id)
+    first_authenticated, second_authenticated = await asyncio.gather(
+        _authenticated_rpc_user_id(service, first_result.secret),
+        _authenticated_rpc_user_id(service, second_result.secret),
+    )
+    actual = {
+        "shared_null_snapshot": (
+            first.user.rpc_secret_ciphertext is None
+            and second.user.rpc_secret_ciphertext is None
+        ),
+        "same_response": first_digest == second_digest,
+        "first_is_current": first_digest == current_digest,
+        "second_is_current": second_digest == current_digest,
+        "first_authenticated": first_authenticated == admin.user.id,
+        "second_authenticated": second_authenticated == admin.user.id,
+    }
+    assert actual == dict.fromkeys(actual, True)
+
+
+async def test_rpc_secret_conditional_refresh_returns_current_valid_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    initial = await service.set_rpc_access(admin, enabled=True)
+    first = await login_principal(service, "admin", PASSWORD)
+    second = await login_principal(service, "admin", PASSWORD)
+
+    first_result, second_result = await _run_interleaved_rpc_requests(
+        service,
+        monkeypatch,
+        lambda: service.refresh_rpc_access(first),
+        lambda: service.refresh_rpc_access(second),
+    )
+
+    first_digest = _rpc_digest(first_result.secret)
+    second_digest = _rpc_digest(second_result.secret)
+    current_digest = await _current_rpc_digest(service, admin.user.id)
+    first_authenticated, second_authenticated, old_authenticated = await asyncio.gather(
+        _authenticated_rpc_user_id(service, first_result.secret),
+        _authenticated_rpc_user_id(service, second_result.secret),
+        _authenticated_rpc_user_id(service, initial.secret),
+    )
+    first_snapshot = first.user.rpc_secret_ciphertext
+    second_snapshot = second.user.rpc_secret_ciphertext
+    actual = {
+        "shared_ciphertext_snapshot": (
+            first_snapshot is not None
+            and _rpc_digest(first_snapshot) == _rpc_digest(second_snapshot)
+        ),
+        "same_response": first_digest == second_digest,
+        "first_is_current": first_digest == current_digest,
+        "second_is_current": second_digest == current_digest,
+        "first_authenticated": first_authenticated == admin.user.id,
+        "second_authenticated": second_authenticated == admin.user.id,
+        "old_secret_rejected": old_authenticated is None,
+    }
+    assert actual == dict.fromkeys(actual, True)
+
+
+@pytest.mark.parametrize("failure", ["read", "decrypt"])
+async def test_rpc_secret_conditional_conflict_preserves_read_and_decrypt_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    await service.set_rpc_access(admin, enabled=True)
+    stale = await login_principal(service, "admin", PASSWORD)
+    current = await login_principal(service, "admin", PASSWORD)
+    latest = await service.refresh_rpc_access(current)
+
+    if failure == "read":
+
+        async def broken_get_user(_self: AccountRepository, _user_id: int) -> User:
+            raise DomainError(ErrorCode.INVALID_STATE, "模拟读取失败")
+
+        monkeypatch.setattr(AccountRepository, "get_user", broken_get_user)
+    else:
+
+        def broken_decrypt(_ciphertext: str) -> str:
+            raise DomainError(ErrorCode.INVALID_STATE, "模拟解密失败")
+
+        monkeypatch.setattr(service.credentials, "decrypt", broken_decrypt)
+
+    with pytest.raises(DomainError) as caught:
+        await service.refresh_rpc_access(stale)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert str(caught.value) == ("模拟读取失败" if failure == "read" else "模拟解密失败")
+
+    monkeypatch.undo()
+    assert await _authenticated_rpc_user_id(service, latest.secret) == admin.user.id
 
 
 # --- 回归：某个用户的 RPC 密文不可解时，只跳过该用户，不能阻断其后所有用户认证。 ---

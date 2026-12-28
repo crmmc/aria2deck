@@ -559,16 +559,19 @@ class AccountService:
                 return Principal(user, CredentialKind.RPC_SECRET)
         raise _authentication_failed()
 
-    async def rpc_access(self, principal: Principal) -> RpcAccess:
-        require_session(principal.kind)
-        ciphertext = principal.user.rpc_secret_ciphertext
+    def _rpc_access_from_user(self, user: User) -> RpcAccess:
+        ciphertext = user.rpc_secret_ciphertext
         if ciphertext is None:
             return RpcAccess(False, None, None)
         return RpcAccess(
             True,
-            principal.user.rpc_secret_prefix,
+            user.rpc_secret_prefix,
             self.credentials.decrypt(ciphertext),
         )
+
+    async def rpc_access(self, principal: Principal) -> RpcAccess:
+        require_session(principal.kind)
+        return self._rpc_access_from_user(principal.user)
 
     async def set_rpc_access(self, principal: Principal, *, enabled: bool) -> RpcAccess:
         require_session(principal.kind)
@@ -578,14 +581,19 @@ class AccountService:
             return RpcAccess(False, None, None)
         raw_secret = self.credentials.new_rpc_secret() if enabled else None
         async with self.uow_factory() as uow:
-            await self.repository_factory(uow).set_rpc_secret(
+            repository = self.repository_factory(uow)
+            written = await repository.set_rpc_secret(
                 user_id=principal.user.id,
                 ciphertext=(
                     self.credentials.encrypt(raw_secret) if raw_secret is not None else None
                 ),
                 prefix=raw_secret[:12] if raw_secret is not None else None,
                 now_ms=self.clock_ms(),
+                conditional=enabled,
             )
+            if not written:
+                current = await repository.get_user(principal.user.id)
+                return self._rpc_access_from_user(current)
         return RpcAccess(
             enabled,
             raw_secret[:12] if raw_secret is not None else None,
@@ -594,16 +602,22 @@ class AccountService:
 
     async def refresh_rpc_access(self, principal: Principal) -> RpcAccess:
         require_session(principal.kind)
-        if principal.user.rpc_secret_ciphertext is None:
+        expected_ciphertext = principal.user.rpc_secret_ciphertext
+        if expected_ciphertext is None:
             raise DomainError(ErrorCode.INVALID_STATE, "RPC 访问尚未开启")
         raw_secret = self.credentials.new_rpc_secret()
         async with self.uow_factory() as uow:
-            await self.repository_factory(uow).set_rpc_secret(
+            repository = self.repository_factory(uow)
+            written = await repository.set_rpc_secret(
                 user_id=principal.user.id,
                 ciphertext=self.credentials.encrypt(raw_secret),
                 prefix=raw_secret[:12],
                 now_ms=self.clock_ms(),
+                expected_ciphertext=expected_ciphertext,
             )
+            if not written:
+                current = await repository.get_user(principal.user.id)
+                return self._rpc_access_from_user(current)
         return RpcAccess(True, raw_secret[:12], raw_secret)
 
     async def invalidate_credentials(

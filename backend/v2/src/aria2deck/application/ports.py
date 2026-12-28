@@ -134,7 +134,9 @@ class AccountRepositoryPort(Protocol):
         ciphertext: str | None,
         prefix: str | None,
         now_ms: int,
-    ) -> None: ...
+        expected_ciphertext: str | None = None,
+        conditional: bool = True,
+    ) -> bool: ...
 
     async def invalidate_credentials(self) -> tuple[int, int]: ...
 
