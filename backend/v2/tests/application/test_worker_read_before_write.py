@@ -18,6 +18,7 @@ from aria2deck.application.downloads.recovery import DownloadRecoveryService, Re
 from aria2deck.application.library.deletion import ContentDeletionWorker
 from aria2deck.application.packs.dispatcher import PackDispatcher
 from aria2deck.application.packs.source_cleanup import SourceCleanupWorker
+from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.domain.content import ContentDeletionState
 from aria2deck.domain.packs import PackStatus
 from aria2deck.domain.settings import SystemSettings
@@ -140,6 +141,7 @@ def account_service(database: SQLiteDatabase, clock: FakeClock) -> AccountServic
         credentials=CredentialManager(pepper=None, debug=True),
         clock_ms=clock,
         session_ttl_seconds=3600,
+        login_account_limiter=RateLimiter(settings=SystemSettings, clock_ms=clock),
     )
 
 
@@ -586,6 +588,7 @@ async def test_workers_never_hold_a_read_session_while_opening_a_write_transacti
         credentials=CredentialManager(pepper=None, debug=True),
         clock_ms=clock,
         session_ttl_seconds=3600,
+        login_account_limiter=RateLimiter(settings=SystemSettings, clock_ms=clock),
     )
     recovery = DownloadRecoveryService(
         uow_factory=recovery_uow,

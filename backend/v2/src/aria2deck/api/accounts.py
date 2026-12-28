@@ -86,7 +86,7 @@ async def login(
     service: AccountService = Depends(account_service),
     limiter: RateLimiter = Depends(rate_limiter),
 ) -> UserResponse:
-    limiter.check_login(client_ip(request), payload.username)
+    limiter.check_login_ip(client_ip(request))
     result = await service.login(username=payload.username, password_hash=payload.password)
     _set_session_cookie(request, response, service, result.session_id)
     return _user(result.view)

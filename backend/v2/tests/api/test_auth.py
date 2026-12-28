@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import re
 import secrets
 import sqlite3
 import threading
@@ -412,6 +414,179 @@ def test_login_rate_limit_returns_uniform_429_and_retry_after(client: TestClient
     assert second.json() == {
         "error": {"code": "rate_limited", "message": "请求过于频繁，请稍后重试"}
     }
+
+
+def _recording_verify_password(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """间谍记录每次密码哈希校验的 stored 参数，用于断言限流后不再消耗慢哈希。"""
+    calls: list[str] = []
+    original = app.state.account_service.credentials.verify_password
+
+    def recording(password_hash: str, stored: str) -> bool:
+        calls.append(stored)
+        return original(password_hash, stored)
+
+    monkeypatch.setattr(app.state.account_service.credentials, "verify_password", recording)
+    return calls
+
+
+def test_login_account_bucket_blocks_cross_ip_after_double_limit_and_skips_hash(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 2}  # 账号额度 2N = 4
+    ).status_code == 200
+    client.cookies.clear()
+    verify_calls = _recording_verify_password(app, monkeypatch)
+    limiter = app.state.rate_limiter
+
+    for index in range(4):
+        attempt = portal_client(client, client=(f"192.0.2.{index + 1}", 51_000 + index))
+        response = attempt.post(
+            "/api/v2/auth/login",
+            json={"username": "admin", "password": OTHER_PASSWORD},
+        )
+        assert response.status_code == 401
+        assert limiter.login_account_failure_count("admin") == index + 1
+
+    # 第 5 次换一个从未用过的 IP：IP 桶能过，但账号桶达 2N 必须在哈希前拒绝。
+    blocked = portal_client(client, client=("198.51.100.1", 52_000)).post(
+        "/api/v2/auth/login",
+        json={"username": " ADMIN ", "password": PASSWORD},
+    )
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"] == "300"
+    assert blocked.json() == {
+        "error": {"code": "rate_limited", "message": "请求过于频繁，请稍后重试"}
+    }
+    assert len(verify_calls) == 4, f"verify_password 调用次数为 {len(verify_calls)}，期望 4"
+    assert limiter.login_account_failure_count("admin") == 4
+
+
+def test_login_account_bucket_success_neither_counts_nor_clears_failures(
+    client: TestClient, app: FastAPI
+) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 2}  # 账号额度 2N = 4
+    ).status_code == 200
+    client.cookies.clear()
+    limiter = app.state.rate_limiter
+
+    for index in range(3):  # 2N - 1 次失败
+        failure = portal_client(client, client=(f"192.0.2.{index + 1}", 53_000 + index))
+        assert failure.post(
+            "/api/v2/auth/login",
+            json={"username": "admin", "password": OTHER_PASSWORD},
+        ).status_code == 401
+
+    success = portal_client(client, client=("192.0.2.10", 53_010)).post(
+        "/api/v2/auth/login", json={"username": "admin", "password": PASSWORD}
+    )
+    assert success.status_code == 200
+    assert limiter.login_account_failure_count("admin") == 3  # 成功不递增也不清零
+
+    extra_failure = portal_client(client, client=("192.0.2.11", 53_011)).post(
+        "/api/v2/auth/login",
+        json={"username": "admin", "password": OTHER_PASSWORD},
+    )
+    assert extra_failure.status_code == 401
+    assert limiter.login_account_failure_count("admin") == 4
+
+    blocked = portal_client(client, client=("192.0.2.12", 53_012)).post(
+        "/api/v2/auth/login", json={"username": "admin", "password": PASSWORD}
+    )
+    assert blocked.status_code == 429  # 达上限后正确密码也不能绕过当前窗口
+    assert blocked.headers["Retry-After"] == "300"
+    assert limiter.login_account_failure_count("admin") == 4
+
+
+def test_login_account_bucket_blocks_on_missing_wrong_frozen_locked_without_disclosure(
+    client: TestClient, app: FastAPI, settings: Settings
+) -> None:
+    create_admin(client)
+    login(client)
+    limiter = app.state.rate_limiter
+    user = create_user(client)
+    user_id = int(user["id"])
+
+    def attempt(ip: str, port: int, username: str, password: str) -> Response:
+        return portal_client(client, client=(ip, port)).post(
+            "/api/v2/auth/login", json={"username": username, "password": password}
+        )
+
+    missing = attempt("192.0.2.21", 55_001, "ghost", OTHER_PASSWORD)
+    assert missing.status_code == 401
+    assert limiter.login_account_failure_count("ghost") == 1
+    assert limiter.login_account_failure_count("user") == 0
+
+    wrong = attempt("192.0.2.22", 55_002, "user", THIRD_PASSWORD)
+    assert wrong.status_code == 401
+    assert wrong.text == missing.text  # 密码错误与用户不存在的响应不可区分
+    assert limiter.login_account_failure_count("user") == 1
+
+    assert client.patch(f"/api/v2/users/{user_id}", json={"status": "frozen"}).status_code == 200
+    frozen_wrong = attempt("192.0.2.23", 55_003, "user", THIRD_PASSWORD)
+    assert frozen_wrong.status_code == 401
+    assert frozen_wrong.text == missing.text
+    assert limiter.login_account_failure_count("user") == 2
+    frozen_right = attempt("192.0.2.24", 55_004, "user", OTHER_PASSWORD)
+    assert frozen_right.status_code == 403
+    assert frozen_right.json()["error"]["code"] == "account_frozen"
+    assert limiter.login_account_failure_count("user") == 3
+
+    set_user_status(settings, user_id, "locked")
+    locked_wrong = attempt("192.0.2.25", 55_005, "user", THIRD_PASSWORD)
+    assert locked_wrong.status_code == 401
+    assert locked_wrong.text == missing.text
+    assert limiter.login_account_failure_count("user") == 4
+    locked_right = attempt("192.0.2.26", 55_006, "user", OTHER_PASSWORD)
+    assert locked_right.status_code == 403
+    assert locked_right.json()["error"]["code"] == "account_locked"
+    assert limiter.login_account_failure_count("user") == 5
+    assert limiter.login_account_failure_count("admin") == 0
+
+
+def test_login_account_bucket_warning_only_contains_bucket_type_and_hit_time(
+    client: TestClient, app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 1}  # 账号额度 2N = 2
+    ).status_code == 200
+    client.cookies.clear()
+
+    for index in range(2):
+        attempt = portal_client(client, client=(f"192.0.2.{index + 1}", 54_000 + index))
+        assert attempt.post(
+            "/api/v2/auth/login",
+            json={"username": "Admin", "password": OTHER_PASSWORD},
+        ).status_code == 401
+
+    with caplog.at_level(
+        logging.WARNING, logger="aria2deck.application.settings.rate_limit"
+    ):
+        blocked = portal_client(client, client=("192.0.2.9", 54_009)).post(
+            "/api/v2/auth/login",
+            json={"username": " Admin ", "password": OTHER_PASSWORD},
+        )
+    assert blocked.status_code == 429
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "aria2deck.application.settings.rate_limit"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(messages) == 1
+    assert re.fullmatch(r"登录限流触发 bucket=login-user hit_at_ms=\d+", messages[0])
+    assert "admin" not in messages[0].casefold()
+    assert OTHER_PASSWORD not in messages[0]
+    assert "192.0.2" not in messages[0]
+    assert app.state.rate_limiter.login_account_failure_count("admin") == 2
 
 
 def test_authenticated_api_rate_limit_shares_one_bucket_across_endpoints(

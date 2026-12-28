@@ -5,7 +5,7 @@ import hmac
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from typing import cast
+from typing import Protocol, cast
 
 from ...domain.accounts import (
     AccountStatus,
@@ -53,6 +53,17 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 RepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
 Sleep = Callable[[float], Awaitable[object]]
 
+# 预期认证失败：密码错误、用户不存在、冻结、锁定。系统内部异常不进入本集合，不计账号失败。
+_LOGIN_ACCOUNT_FAILURE_CODES = frozenset(
+    {ErrorCode.UNAUTHENTICATED, ErrorCode.ACCOUNT_FROZEN, ErrorCode.ACCOUNT_LOCKED}
+)
+
+
+class LoginAccountLimiter(Protocol):
+    def check_login_account(self, username: str) -> None: ...
+
+    def register_login_account_failure(self, username: str) -> int: ...
+
 
 def _authentication_failed() -> DomainError:
     return DomainError(ErrorCode.UNAUTHENTICATED, "用户名或密码错误")
@@ -78,6 +89,7 @@ class AccountService:
         revocation_bus: SessionRevocationBus | None = None,
         sleep: Sleep = asyncio.sleep,
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
+        login_account_limiter: LoginAccountLimiter,
     ) -> None:
         self.uow_factory = uow_factory
         self.read_factory = read_factory
@@ -89,6 +101,7 @@ class AccountService:
         self.revocation_bus = revocation_bus
         self.sleep = sleep
         self.poll_interval_seconds = poll_interval_seconds
+        self.login_account_limiter = login_account_limiter
 
     async def _view(self, repository: AccountRepositoryPort, user: User) -> UserView:
         return UserView(user, await repository.get_quota(user.id))
@@ -132,6 +145,16 @@ class AccountService:
         return Principal(user, CredentialKind.API_TOKEN)
 
     async def login(self, *, username: str, password_hash: str) -> LoginResult:
+        self.login_account_limiter.check_login_account(username)
+        try:
+            return await self._login(username=username, password_hash=password_hash)
+        except DomainError as error:
+            if error.code not in _LOGIN_ACCOUNT_FAILURE_CODES:
+                raise
+            self.login_account_limiter.register_login_account_failure(username)
+            raise
+
+    async def _login(self, *, username: str, password_hash: str) -> LoginResult:
         validate_password_hash(password_hash)
         async with self.read_factory() as read:
             user = await self.repository_factory(read).find_user_by_username(username.strip())

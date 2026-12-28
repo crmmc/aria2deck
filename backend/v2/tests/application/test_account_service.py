@@ -15,6 +15,7 @@ from aria2deck.api.settings import public_site_info, update_settings
 from aria2deck.application.accounts.models import Principal
 from aria2deck.application.accounts.service import AccountService
 from aria2deck.application.ports import RevocationReason, SessionRevocation
+from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
@@ -283,7 +284,7 @@ async def current_principal(service: AccountService, user_id: int) -> Principal:
 async def test_settings_service_requires_initialization_then_updates_atomically(
     tmp_path: Path,
 ) -> None:
-    app, account_service = await make_service(tmp_path)
+    app, account_service = await make_service(tmp_path, initialize_settings=False)
     service = app.state.settings_service
     with pytest.raises(DomainError) as caught:
         service.current()
@@ -444,6 +445,139 @@ async def test_login_gates_frozen_and_locked_after_the_password_check(tmp_path: 
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
 
+def _controllable_limiter(
+    account_security_rate_limit: int = 10,
+) -> tuple[RateLimiter, dict[str, int]]:
+    clock = {"now_ms": 0}
+    settings = SystemSettings(account_security_rate_limit=account_security_rate_limit)
+    limiter = RateLimiter(settings=lambda: settings, clock_ms=lambda: clock["now_ms"])
+    return limiter, clock
+
+
+async def test_login_account_bucket_counts_expected_failures_once_and_ignores_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    limiter, _clock = _controllable_limiter()
+    service.login_account_limiter = limiter
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+
+    # 用户不存在、密码错误、冻结、锁定各计一次。
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="ghost", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert limiter.login_account_failure_count("ghost") == 1
+    assert limiter.login_account_failure_count("user") == 0
+
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=THIRD_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert limiter.login_account_failure_count("user") == 1
+
+    await set_status(service, user.user.id, AccountStatus.FROZEN)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.ACCOUNT_FROZEN
+    assert limiter.login_account_failure_count("user") == 2
+
+    await set_status(service, user.user.id, AccountStatus.LOCKED)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.ACCOUNT_LOCKED
+    assert limiter.login_account_failure_count("user") == 3
+
+    # 成功登录不递增也不清零。
+    await set_status(service, user.user.id, AccountStatus.ACTIVE)
+    logged_in = await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert logged_in.view.user.id == user.user.id
+    assert limiter.login_account_failure_count("user") == 3
+
+    # 大小写与首尾空白归一化后归入同一账号桶。
+    with pytest.raises(DomainError):
+        await service.login(username=" USER ", password_hash=THIRD_PASSWORD)
+    assert limiter.login_account_failure_count("user") == 4
+    assert limiter.login_account_failure_count("admin") == 0
+
+    # 系统内部异常不被当作认证失败计数。
+    async def broken_get_user(self: AccountRepository, user_id: int) -> User:
+        raise DomainError(ErrorCode.INVALID_STATE, "模拟仓储读取失败")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(AccountRepository, "get_user", broken_get_user)
+        with pytest.raises(DomainError) as caught:
+            await service.login(username="user", password_hash=OTHER_PASSWORD)
+        assert caught.value.code is ErrorCode.INVALID_STATE
+    assert limiter.login_account_failure_count("user") == 4
+
+    # 密码校验过程中的非预期异常同样不计数。
+    with monkeypatch.context() as scoped:
+        def broken_verify(password_hash: str, stored: str) -> bool:
+            raise RuntimeError("模拟哈希校验异常")
+
+        scoped.setattr(service.credentials, "verify_password", broken_verify)
+        with pytest.raises(RuntimeError, match="模拟哈希校验异常"):
+            await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert limiter.login_account_failure_count("user") == 4
+
+    # 输入格式错误也不是预期认证失败。
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash="bad")  # noqa: S106  # 测试非法哈希格式边界
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert limiter.login_account_failure_count("user") == 4
+
+
+async def test_login_account_bucket_blocks_before_hash_and_resets_after_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    limiter, clock = _controllable_limiter(account_security_rate_limit=1)  # 额度 2N = 2
+    service.login_account_limiter = limiter
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+
+    for _ in range(2):
+        with pytest.raises(DomainError) as caught:
+            await service.login(username="user", password_hash=THIRD_PASSWORD)
+        assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert limiter.login_account_failure_count("user") == 2
+
+    calls: list[str] = []
+    original = service.credentials.verify_password
+
+    def recording(password_hash: str, stored: str) -> bool:
+        calls.append(stored)
+        return original(password_hash, stored)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(service.credentials, "verify_password", recording)
+        with pytest.raises(DomainError) as caught:
+            await service.login(username="user", password_hash=OTHER_PASSWORD)
+        assert caught.value.code is ErrorCode.RATE_LIMITED
+        assert caught.value.retry_after_seconds == 300
+        assert calls == [], "达到上限后不得再执行密码哈希"
+    assert limiter.login_account_failure_count("user") == 2
+
+    clock["now_ms"] = 300_000
+    result = await service.login(username=" USER ", password_hash=OTHER_PASSWORD)
+    assert result.view.user.id == view.user.id
+    assert limiter.login_account_failure_count("user") == 0
+
+
 def _inject_after_read_phase(
     monkeypatch: pytest.MonkeyPatch,
     service: AccountService,
@@ -476,6 +610,7 @@ def _another_service(service: AccountService) -> AccountService:
         revocation_bus=service.revocation_bus,
         sleep=service.sleep,
         poll_interval_seconds=service.poll_interval_seconds,
+        login_account_limiter=service.login_account_limiter,
     )
 
 

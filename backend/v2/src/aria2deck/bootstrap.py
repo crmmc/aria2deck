@@ -222,6 +222,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         uow_factory=uow_factory, repository_factory=content_repository, clock_ms=_clock_ms
     )
     session_revocations = InMemorySessionRevocationBus()
+    rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     account_service = AccountService(
         uow_factory=uow_factory,
         read_factory=read_factory,
@@ -234,8 +235,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         poll_interval_seconds=(
             poll_override if poll_override is not None else account_deletion_poll_default
         ),
+        login_account_limiter=rate_limiter,
     )
-    rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     safe_http = SafeHttpClient()
     http_preflight = HttpPreflight(client=safe_http)
     tracker_service = TrackerService(
