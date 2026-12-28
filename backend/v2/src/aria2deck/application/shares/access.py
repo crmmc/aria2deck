@@ -93,6 +93,7 @@ class PublicShareService:
         self.tokens = tokens
         self.clock_ms = clock_ms
         self.password_failures = password_failures
+        self._password_failure_lock = asyncio.Lock()
         self.handoff_grace_ms = handoff_grace_ms
 
     async def info(self, code: str) -> PublicShareInfoView:
@@ -133,16 +134,17 @@ class PublicShareService:
         return self.tokens.issue(code)
 
     async def _record_password_failure(self, record: ShareRecord) -> None:
-        """在同一写事务内完成计数判断与达阈值撤销：撤销失败时事务回滚且计数不前进。"""
-        revoked = False
-        async with self.uow_factory() as uow:
-            failures = self.password_failures.share_password_failure_count(record.code)
-            if failures + 1 >= SHARE_PASSWORD_FAILURE_LIMIT:
-                revoked = await self.repository_factory(uow).revoke_share_for_attempts(
-                    record.id,
-                    reason=SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS_EXHAUSTED,
-                    now_ms=self.clock_ms(),
-                )
+        """撤销提交成功后才登记计数，提交失败时数据库与内存都保持原状态。"""
+        async with self._password_failure_lock:
+            revoked = False
+            async with self.uow_factory() as uow:
+                failures = self.password_failures.share_password_failure_count(record.code)
+                if failures + 1 >= SHARE_PASSWORD_FAILURE_LIMIT:
+                    revoked = await self.repository_factory(uow).revoke_share_for_attempts(
+                        record.id,
+                        reason=SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS_EXHAUSTED,
+                        now_ms=self.clock_ms(),
+                    )
             self.password_failures.register_share_password_failure(record.code)
         if revoked:
             logger.warning("分享验密失败次数达到上限，已自动撤销 share_id=%s", record.id)

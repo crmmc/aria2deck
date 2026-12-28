@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.application.shares import access as access_module
@@ -978,13 +979,26 @@ async def test_share_lockout_concurrent_threshold_failures_keep_first_revocation
     for _ in range(48):
         world.rate_limiter.register_share_password_failure(share.code)
     original_require = access_module.require_password
+    original_revoke = ShareRepository.revoke_share_for_attempts
     barrier = threading.Barrier(4)
+    initial_now_ms = world.clock()
+    revocation_results: list[bool] = []
 
     def synchronized_require(expected_hash: str | None, code: str, supplied: str | None) -> None:
         barrier.wait(timeout=5)
         original_require(expected_hash, code, supplied)
 
+    async def advance_clock_after_first_revoke(
+        self: ShareRepository, share_id: int, *, reason: str, now_ms: int
+    ) -> bool:
+        revoked = await original_revoke(self, share_id, reason=reason, now_ms=now_ms)
+        revocation_results.append(revoked)
+        if len(revocation_results) == 1:
+            world.clock.advance(5_000)
+        return revoked
+
     monkeypatch.setattr(access_module, "require_password", synchronized_require)
+    monkeypatch.setattr(ShareRepository, "revoke_share_for_attempts", advance_clock_after_first_revoke)
     results = await asyncio.gather(
         *(world.public.verify(share.code, SHARE_WRONG) for _ in range(4)),
         return_exceptions=True,
@@ -993,9 +1007,11 @@ async def test_share_lockout_concurrent_threshold_failures_keep_first_revocation
     assert [error.code for error in results if isinstance(error, DomainError)] == [
         ErrorCode.INVALID_CREDENTIALS
     ] * 4
+    assert revocation_results == [True, False, False]
     revoked = await _share_record(world, share.view.id)
     first_revoked_at = revoked.revoked_at_ms
-    assert first_revoked_at == world.clock()
+    assert first_revoked_at == initial_now_ms
+    assert world.clock() == initial_now_ms + 5_000
     assert revoked.revoke_reason == "password_attempts_exhausted"
     assert world.rate_limiter.share_password_failure_count(share.code) == 52
 
@@ -1006,6 +1022,45 @@ async def test_share_lockout_concurrent_threshold_failures_keep_first_revocation
     after = await _share_record(world, share.view.id)
     assert after.revoked_at_ms == first_revoked_at
     assert after.revoke_reason == "password_attempts_exhausted"
+
+
+async def test_share_lockout_revocation_commit_failure_leaves_no_partial_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, user_id = await _world(tmp_path)
+    share = await _guarded_share(world, user_id)
+    for _ in range(49):
+        world.rate_limiter.register_share_password_failure(share.code)
+    original_commit = AsyncConnection.commit
+    commit_calls = 0
+
+    async def fail_revocation_commit(self: AsyncConnection) -> None:
+        nonlocal commit_calls
+        commit_calls += 1
+        if commit_calls == 2:
+            raise RuntimeError("模拟撤销提交失败")
+        await original_commit(self)
+
+    monkeypatch.setattr(AsyncConnection, "commit", fail_revocation_commit)
+    with pytest.raises(RuntimeError, match="模拟撤销提交失败"):
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert commit_calls == 2
+
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms is None
+    assert record.revoke_reason is None
+    available = await world.public.info(share.code)
+    assert available.file_name == "file-1.bin"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 49
+
+    monkeypatch.setattr(AsyncConnection, "commit", original_commit)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms == world.clock()
+    assert record.revoke_reason == "password_attempts_exhausted"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 50
 
 
 async def test_share_lockout_revocation_write_failure_leaves_no_partial_state(
