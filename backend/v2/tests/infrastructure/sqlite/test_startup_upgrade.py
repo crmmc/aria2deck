@@ -1,6 +1,7 @@
 """启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
 
-夹具从当前代码建出的 (13,2) 库反向退回更低版本，不手写任何整库 DDL：
+夹具从当前代码建出的 (14,0) 库反向退回更低版本，不手写任何整库 DDL：
+- (13,2)：恢复内容删除时间与分享最近访问时间两个旧列；
 - (13,1)：删除 D 组九条高频查询索引；
 - (13,0)：删除 RPC 密钥前缀索引；
 - (12,0)：删除分享撤销原因列；
@@ -9,7 +10,7 @@
 - (9,0)：删掉 `pack_jobs.signature` 列与它的索引；
 - (8,2)：把 `content_objects` 退回表级 `UNIQUE(content_key)` 形态并删掉 ACTIVE 部分唯一索引；
 - (5,0)：删两条新索引、删 `schema_minor` 与 `pack_compression_threads` 列、版本写回 5；
-- (1,0)/(4,0)/(13,9)：在 (5,0) 库上只改 `schema_version`；
+- (1,0)/(4,0)/(14,9)：在 (5,0) 库上只改 `schema_version`；
 - (6,0)：只执行步骤 (6,0) 的 `apply` 并提交版本，模拟「写完版本就中断」；
 - (6,1)：在 (6,0) 库上再执行步骤 (6,1)，模拟「停在 (6,1)」。
 """
@@ -189,7 +190,7 @@ def app_settings_ddl(path: Path) -> str:
 
 
 async def make_current(path: Path) -> Path:
-    """用当前代码建一份 (8,0) 库；下面所有旧版本都由它退回。"""
+    """用当前代码建库；下面所有旧版本都由它退回。"""
     database = SQLiteDatabase(path)
     try:
         await initialize_database(database)
@@ -210,9 +211,35 @@ async def make_schema_10(path: Path) -> Path:
     return path
 
 
+async def make_schema_13_2(path: Path) -> Path:
+    """构造 (13,2) 形态；当前结构已删除两个死列时，在夹具中恢复旧定义。"""
+    await make_current(path)
+    share_ddl = create_table_statement("share_links")
+    if "last_accessed_at_ms" not in share_ddl:
+        share_ddl = share_ddl.replace(
+            "revoke_reason TEXT,",
+            "last_accessed_at_ms INTEGER,\n\trevoke_reason TEXT,",
+        )
+    execute(
+        path,
+        "DROP TABLE share_members",
+        "DROP TABLE share_links",
+        share_ddl,
+        create_table_statement("share_members"),
+        index_statement("ix_share_links_active_file"),
+        index_statement("ix_share_members_user_file"),
+        index_statement("ix_share_links_owner_id"),
+        SHARE_DOWNLOAD_COUNT_TRIGGER,
+        "UPDATE schema_meta SET schema_version = 13, schema_minor = 2",
+    )
+    if "deleted_at_ms" not in column_names(path, "content_objects"):
+        execute(path, "ALTER TABLE content_objects ADD COLUMN deleted_at_ms INTEGER")
+    return path
+
+
 async def make_schema_13_1(path: Path) -> Path:
     """退回 (13,1) 形态：保留 RPC 前缀索引，没有 D 组高频查询索引。"""
-    await make_current(path)
+    await make_schema_13_2(path)
     execute(
         path,
         *(f"DROP INDEX IF EXISTS {name}" for name in QUERY_INDEXES),
@@ -283,7 +310,13 @@ async def make_schema_8(path: Path) -> Path:
     foreign_keys=OFF 让 DROP 不做隐式外键检查，两条缺一不可。
     """
     await make_schema_9(path)
-    old_ddl = create_table_statement("content_objects").replace(
+    old_ddl = create_table_statement("content_objects")
+    if "deleted_at_ms" not in old_ddl:
+        old_ddl = old_ddl.replace(
+            "updated_at_ms BIGINT NOT NULL,",
+            "updated_at_ms BIGINT NOT NULL,\n\tdeleted_at_ms INTEGER,",
+        )
+    old_ddl = old_ddl.replace(
         "CONSTRAINT uq_content_objects_path UNIQUE (storage_path), ",
         "CONSTRAINT uq_content_objects_key UNIQUE (content_key), "
         "CONSTRAINT uq_content_objects_path UNIQUE (storage_path), ",
@@ -311,9 +344,14 @@ async def make_schema_8(path: Path) -> Path:
 
 
 async def make_schema_7(path: Path) -> Path:
+    old_ddl = create_table_statement("share_links")
+    if "last_accessed_at_ms" not in old_ddl:
+        old_ddl = old_ddl.replace(
+            "revoke_reason TEXT,",
+            "last_accessed_at_ms INTEGER,\n\trevoke_reason TEXT,",
+        )
     old_ddl = (
-        create_table_statement("share_links")
-        .replace("content_key TEXT,", "content_key TEXT NOT NULL,")
+        old_ddl.replace("content_key TEXT,", "content_key TEXT NOT NULL,")
         .replace("'file', 'directory', 'group'", "'file', 'directory'")
     )
     old_ddl = "\n".join(
@@ -396,10 +434,11 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (13, 2)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (14, 0)
     assert MINIMUM_VERSION == (5, 0)
     assert [step.version for step in STEPS] == [
-        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (13, 1), (13, 2),
+        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0),
+        (11, 0), (12, 0), (13, 0), (13, 1), (13, 2), (14, 0),
     ]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
@@ -415,9 +454,11 @@ def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     ]
     assert [step.rebuilds_referenced_table for step in STEPS] == [
-        False, False, False, False, False, False, True, False, False, False, False, False, False,
+        False, False, False, False, False, False, True,
+        False, False, False, False, False, False, False,
     ]
 
 
@@ -427,8 +468,8 @@ async def test_follow_tables_upgrade_from_10(tmp_path: Path) -> None:
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.version == (13, 2)
-    assert version_of(path) == (13, 2)
+    assert report.version == (14, 0)
+    assert version_of(path) == (14, 0)
     assert query(
         path,
         "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -539,6 +580,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -702,6 +744,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -795,6 +838,7 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
@@ -831,15 +875,15 @@ async def test_libraries_below_the_minimum_are_refused(
 
 
 async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> None:
-    path = await make_version(tmp_path / "v2.db", (13, 9))
+    path = await make_version(tmp_path / "v2.db", (14, 9))
     before = path.read_bytes()
 
     with pytest.raises(UpgradeRefused) as caught:
         await upgrade_to_current(path, now=FIXED_TIME)
 
     message = str(caught.value)
-    assert "(13,9)" in message
-    assert "(13,2)" in message
+    assert "(14,9)" in message
+    assert "(14,0)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -865,7 +909,7 @@ def test_startup_refuses_old_libraries_with_actionable_text(
 
 
 def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> None:
-    path = asyncio.run(make_version(tmp_path / "v2.db", (13, 9)))
+    path = asyncio.run(make_version(tmp_path / "v2.db", (14, 9)))
     database = SQLiteDatabase(path)
     try:
         with pytest.raises(DomainError) as caught:
@@ -875,8 +919,8 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
 
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
-    assert "(13,9)" in message
-    assert "(13,2)" in message
+    assert "(14,9)" in message
+    assert "(14,0)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -924,6 +968,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -931,7 +976,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    # 程序已是 (13,2)：把 major 退回 8 才能制造版本漂移（结构不动）。
+    # 程序已是 (14,0)：把 major 退回 8 才能制造版本漂移（结构不动）。
     execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 0")
     database = SQLiteDatabase(path)
     try:
@@ -942,7 +987,7 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
 
     message = str(caught.value)
     assert "schema 版本为 (8,0)" in message
-    assert "期望 (13,2)" in message
+    assert "期望 (14,0)" in message
 
 
 async def test_backup_failure_is_reported_without_touching_the_database(
@@ -1155,7 +1200,7 @@ async def test_integrity_check_is_skipped_when_the_version_already_matches(
     assert backups(path) == []
 
 
-@pytest.mark.parametrize("stored", [(4, 0), (1, 0), (13, 9)])
+@pytest.mark.parametrize("stored", [(4, 0), (1, 0), (14, 9)])
 async def test_integrity_check_is_skipped_when_the_version_is_refused(
     tmp_path: Path, stored: tuple[int, int]
 ) -> None:
@@ -1215,7 +1260,10 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (13, 1), (13, 2))
+    assert caught.value.committed == (
+        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0),
+        (10, 0), (11, 0), (12, 0), (13, 0), (13, 1), (13, 2), (14, 0),
+    )
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1272,6 +1320,7 @@ async def test_repaired_database_continues_from_the_failed_step(
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1378,7 +1427,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "13.2" in output
+    assert "14.0" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1495,7 +1544,7 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
         "(10,0) 新增打包签名列与索引、(11,0) 新增下载偏好与应用托管跟随表、"
         "(12,0) 跟随来源改可空以支持上传种子、"
         "(13,0) 新增分享撤销原因列、(13,1) 新增 RPC 密钥前缀索引、"
-        "(13,2) 新增高频查询索引。" in error
+        "(13,2) 新增高频查询索引、(14,0) 删除内容删除时间与分享访问时间死列。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1585,7 +1634,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (13,2) 后结构校验失败：索引 ix_users_pending_delete")
+    assert message.startswith("升级到 (14,0) 后结构校验失败：索引 ix_users_pending_delete")
     assert "定义不同" in message
 
 
@@ -1805,12 +1854,13 @@ async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path:
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     assert query(path, "SELECT id, code, owner_id, user_file_id, file_name, file_size, file_kind, content_key, "
         "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
-        "created_at_ms, last_accessed_at_ms FROM share_links ORDER BY id") == rows
+        "created_at_ms FROM share_links ORDER BY id") == [row[:-1] for row in rows]
     after_rows = query(path, "SELECT * FROM share_links ORDER BY id")
-    assert [row[:-1] for row in after_rows] == rows
+    assert [row[:-1] for row in after_rows] == [row[:-1] for row in rows]
     assert {row[-1] for row in after_rows} == {None}
     assert query(path, "PRAGMA foreign_key_check") == []
     assert report.backup_path is not None
@@ -1835,8 +1885,8 @@ async def test_upgrade_to_8_2_revokes_legacy_password_shares(tmp_path: Path) -> 
     insert_share = (
         "INSERT INTO share_links (code, owner_id, file_name, file_size, file_kind, content_key, "
         "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
-        "created_at_ms, last_accessed_at_ms) "
-        "VALUES (?, 1, ?, 12, 'file', ?, ?, NULL, NULL, 0, NULL, 1, NULL)"
+        "created_at_ms) "
+        "VALUES (?, 1, ?, 12, 'file', ?, ?, NULL, NULL, 0, NULL, 1)"
     )
     execute(path, insert_share, parameters=("legacy-code", "a.bin", "key-a", legacy_hash))
     execute(path, insert_share, parameters=("new-code", "b.bin", "key-b", new_hash))
@@ -1879,6 +1929,7 @@ async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Pa
         "新增分享撤销原因列",
         "新增 RPC 密钥前缀索引",
         "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
@@ -1975,7 +2026,10 @@ async def test_upgrade_to_9_0_keeps_rows_references_and_rebuilds_indexes(tmp_pat
     assert ACTIVE_KEY_INDEX not in content_index_names(path)
     seed_content_rows(path)
     row_queries = {
-        "content_objects": "SELECT * FROM content_objects ORDER BY id",
+        "content_objects": "SELECT id, content_key, kind, digest, size, storage_path, "
+        "deletion_state, delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
+        "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms "
+        "FROM content_objects ORDER BY id",
         "user_files": "SELECT * FROM user_files ORDER BY id",
         "content_entries": "SELECT * FROM content_entries ORDER BY id",
         # 升到当前版本会顺带执行 (10,0)，pack_jobs 多出 signature 列；这里比对升级前已有的业务列。
@@ -1994,7 +2048,12 @@ async def test_upgrade_to_9_0_keeps_rows_references_and_rebuilds_indexes(tmp_pat
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("内容键唯一性限定为 ACTIVE 对象", "新增打包签名列与索引", "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子", "新增分享撤销原因列", "新增 RPC 密钥前缀索引", "新增高频查询索引")
+    assert report.steps == (
+        "内容键唯一性限定为 ACTIVE 对象", "新增打包签名列与索引",
+        "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子",
+        "新增分享撤销原因列", "新增 RPC 密钥前缀索引", "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
+    )
     assert report.backup_path is not None
     assert version_of(path) == SCHEMA_CURRENT
     for table, sql in row_queries.items():
@@ -2074,7 +2133,12 @@ async def test_upgrade_to_10_0_adds_the_signature_column_and_index(tmp_path: Pat
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("新增打包签名列与索引", "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子", "新增分享撤销原因列", "新增 RPC 密钥前缀索引", "新增高频查询索引")
+    assert report.steps == (
+        "新增打包签名列与索引", "新增下载偏好与应用托管跟随表",
+        "跟随来源改可空以支持上传种子", "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引", "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
+    )
     assert version_of(path) == SCHEMA_CURRENT
     columns_after = column_names(path, "pack_jobs")
     assert columns_after == [*columns_before, SIGNATURE_COLUMN], "新列必须追加在表尾"
@@ -2152,7 +2216,11 @@ async def test_upgrade_11_to_12_makes_follow_source_nullable(tmp_path: Path) -> 
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("跟随来源改可空以支持上传种子", "新增分享撤销原因列", "新增 RPC 密钥前缀索引", "新增高频查询索引")
+    assert report.steps == (
+        "跟随来源改可空以支持上传种子", "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引", "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
+    )
     assert version_of(path) == SCHEMA_CURRENT
     assert follow_source_notnull(path) == 0
     assert query(path, "SELECT * FROM torrent_follows ORDER BY id") == before
@@ -2211,8 +2279,11 @@ async def test_share_revoke_reason_upgrade_from_12_preserves_existing_shares(tmp
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增分享撤销原因列", "新增 RPC 密钥前缀索引", "新增高频查询索引")
-    assert report.version == (13, 2)
+    assert report.steps == (
+        "新增分享撤销原因列", "新增 RPC 密钥前缀索引", "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
+    )
+    assert report.version == (14, 0)
     assert report.backup_path is not None
     assert report.backup_path.name == "v2-pre-upgrade-12.0-20261206T023000Z.db"
     assert query(report.backup_path, "SELECT schema_version, schema_minor FROM schema_meta") == [(12, 0)]
@@ -2224,14 +2295,14 @@ async def test_share_revoke_reason_upgrade_from_12_preserves_existing_shares(tmp
         "created_at_ms, last_accessed_at_ms FROM share_links ORDER BY id",
     ) == before
 
-    assert version_of(path) == (13, 2)
+    assert version_of(path) == (14, 0)
     assert column_names(path, "share_links")[-1] == "revoke_reason"
     assert query(
         path,
         "SELECT id, code, owner_id, user_file_id, file_name, file_size, file_kind, content_key, "
         "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
-        "created_at_ms, last_accessed_at_ms FROM share_links ORDER BY id",
-    ) == before
+        "created_at_ms FROM share_links ORDER BY id",
+    ) == [row[:-1] for row in before]
     assert query(path, "SELECT revoke_reason FROM share_links ORDER BY id") == [(None,), (None,), (None,)]
     table_ddl = query(path, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'share_links'")
     assert normalized(table_ddl[0][0]) == normalized(create_table_statement("share_links"))
@@ -2312,13 +2383,16 @@ async def test_rpc_prefix_index_upgrade_preserves_users_and_matches_fresh_schema
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增 RPC 密钥前缀索引", "新增高频查询索引")
-    assert report.version == (13, 2)
+    assert report.steps == (
+        "新增 RPC 密钥前缀索引", "新增高频查询索引",
+        "删除内容删除时间与分享访问时间死列",
+    )
+    assert report.version == (14, 0)
     assert report.backup_path is not None
     assert report.backup_path.name == "v2-pre-upgrade-13.0-20261206T023000Z.db"
     assert query(report.backup_path, "SELECT * FROM users ORDER BY id") == before
     assert index_count(report.backup_path, "users", RPC_PREFIX_INDEX) == 0
-    assert version_of(path) == (13, 2)
+    assert version_of(path) == (14, 0)
     assert query(path, "SELECT * FROM users ORDER BY id") == before
     assert index_count(path, "users", RPC_PREFIX_INDEX) == 1
     assert query(path, "PRAGMA foreign_key_check") == []
@@ -2454,13 +2528,13 @@ async def test_query_index_upgrade_preserves_business_rows_and_matches_fresh_sch
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增高频查询索引",)
-    assert report.version == (13, 2)
+    assert report.steps == ("新增高频查询索引", "删除内容删除时间与分享访问时间死列")
+    assert report.version == (14, 0)
     assert report.backup_path is not None
     assert report.backup_path.name == "v2-pre-upgrade-13.1-20261206T023000Z.db"
     assert business_counts(report.backup_path) == before
     assert query_index_names(report.backup_path) == []
-    assert version_of(path) == (13, 2)
+    assert version_of(path) == (14, 0)
     assert business_counts(path) == before
     assert query_index_names(path) == list(QUERY_INDEXES)
     assert query(path, "PRAGMA foreign_key_check") == []
@@ -2498,9 +2572,9 @@ async def test_schema_13_2_replay(tmp_path: Path) -> None:
     assert version_of(path) == (13, 2)
     assert query_index_names(path) == list(QUERY_INDEXES)
     report = await upgrade_to_current(path, now=FIXED_TIME)
-    assert report.changed is False
-    assert report.steps == ()
-    assert backups(path) == []
+    assert report.changed is True
+    assert report.steps == ("删除内容删除时间与分享访问时间死列",)
+    assert len(backups(path)) == 1
     print(
         f"SCHEMA_13_2_REPLAY version={version_of(path)} changed={report.changed} "
         f"index_count={len(query_index_names(path))} backup_count={len(backups(path))}"
@@ -2535,3 +2609,224 @@ async def test_query_index_step_rolls_back_when_failed(
     assert report.version == SCHEMA_CURRENT
     assert query_index_names(path) == list(QUERY_INDEXES)
     assert business_counts(path) == before
+
+
+# ---------- (14,0)：删除两个无写入列 ----------
+
+
+DEAD_CONTENT_COLUMN = "deleted_at_ms"
+DEAD_SHARE_COLUMN = "last_accessed_at_ms"
+DEAD_COLUMN_STEP_DESCRIPTION = "删除内容删除时间与分享访问时间死列"
+
+
+def business_rows(path: Path) -> dict[str, list[tuple[object, ...]]]:
+    return {
+        table: query(path, statement.replace("COUNT(*)", "*") + " ORDER BY rowid")
+        for table, statement in BUSINESS_COUNT_QUERIES.items()
+    }
+
+
+def preserved_business_rows(path: Path) -> dict[str, list[tuple[object, ...]]]:
+    rows = business_rows(path)
+    excluded = {
+        "content_objects": DEAD_CONTENT_COLUMN,
+        "share_links": DEAD_SHARE_COLUMN,
+    }
+    preserved: dict[str, list[tuple[object, ...]]] = {}
+    for table, table_rows in rows.items():
+        columns = column_names(path, table)
+        retained = [
+            index
+            for index, name in enumerate(columns)
+            if name != excluded.get(table)
+        ]
+        preserved[table] = [tuple(row[index] for index in retained) for row in table_rows]
+    preserved["schema_meta"] = query(
+        path, "SELECT id, created_at_ms FROM schema_meta ORDER BY id"
+    )
+    return preserved
+
+
+def seed_dead_column_rows(path: Path) -> None:
+    seed_query_index_business_rows(path)
+    execute(
+        path,
+        "UPDATE content_objects SET deleted_at_ms = id + 100",
+        "UPDATE share_links SET last_accessed_at_ms = 900, revoke_reason = 'user-request'",
+        "INSERT INTO share_members (share_id, member_id, user_file_id) VALUES (1, 1, 10)",
+    )
+
+
+def table_root_pages(path: Path) -> list[tuple[object, ...]]:
+    return query(
+        path,
+        "SELECT name, rootpage FROM sqlite_master WHERE type = 'table' "
+        "AND name IN ('content_objects', 'share_links') ORDER BY name",
+    )
+
+
+def schema_objects_except_target_table_ddl(path: Path) -> list[tuple[object, ...]]:
+    return query(
+        path,
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' "
+        "AND NOT (type = 'table' AND name IN ('content_objects', 'share_links')) "
+        "ORDER BY type, name",
+    )
+
+
+async def test_dead_column_upgrade_preserves_rows_backup_and_matches_fresh_schema(
+    tmp_path: Path,
+) -> None:
+    path = await make_schema_13_2(tmp_path / "v2.db")
+    seed_dead_column_rows(path)
+    assert version_of(path) == (13, 2)
+    assert DEAD_CONTENT_COLUMN in column_names(path, "content_objects")
+    assert DEAD_SHARE_COLUMN in column_names(path, "share_links")
+    full_before = business_rows(path)
+    preserved_before = preserved_business_rows(path)
+    roots_before = table_root_pages(path)
+    objects_before = schema_objects_except_target_table_ddl(path)
+    statements: list[str] = []
+
+    with record_statements(statements):
+        report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert DEAD_CONTENT_COLUMN not in column_names(path, "content_objects")
+    assert DEAD_SHARE_COLUMN not in column_names(path, "share_links")
+    assert report.changed is True
+    assert report.steps == (DEAD_COLUMN_STEP_DESCRIPTION,)
+    assert report.version == (14, 0)
+    assert version_of(path) == (14, 0)
+    assert preserved_business_rows(path) == preserved_before
+    assert table_root_pages(path) == roots_before
+    assert schema_objects_except_target_table_ddl(path) == objects_before
+    assert not any(
+        "rename to" in statement
+        and ("content_objects" in statement or "share_links" in statement)
+        for statement in statements
+    )
+    assert query(path, "PRAGMA foreign_key_check") == []
+
+    assert report.backup_path is not None
+    assert report.backup_path.name == "v2-pre-upgrade-13.2-20261206T023000Z.db"
+    assert query(
+        report.backup_path, "SELECT schema_version, schema_minor FROM schema_meta"
+    ) == [(13, 2)]
+    assert business_rows(report.backup_path) == full_before
+    assert query(
+        report.backup_path, "SELECT id, deleted_at_ms FROM content_objects ORDER BY id"
+    ) == [(1, 101), (2, 102)]
+    assert query(
+        report.backup_path, "SELECT id, last_accessed_at_ms FROM share_links"
+    ) == [(1, 900)]
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(report.backup_path.read_bytes())
+    assert business_rows(restored) == full_before
+    assert query(restored, "PRAGMA foreign_key_check") == []
+
+    fresh = await make_current(tmp_path / "fresh.db")
+    assert DEAD_CONTENT_COLUMN not in column_names(fresh, "content_objects")
+    assert DEAD_SHARE_COLUMN not in column_names(fresh, "share_links")
+    for table in ("content_objects", "share_links"):
+        ddl_sql = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
+        assert normalized(query(path, ddl_sql, (table,))[0][0]) == normalized(
+            query(fresh, ddl_sql, (table,))[0][0]
+        )
+    database = SQLiteDatabase(path)
+    try:
+        await validate_database(database)
+    finally:
+        await database.close()
+
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+    assert again.changed is False
+    assert again.steps == ()
+    assert backups(path) == [report.backup_path]
+    assert preserved_business_rows(path) == preserved_before
+    preserved_cells = sum(
+        len(row) for rows in preserved_before.values() for row in rows
+    )
+    print(
+        f"DEAD_COLUMN_UPGRADE (13,2)->{report.version} steps={report.steps} "
+        f"preserved_cells={preserved_cells} roots={roots_before} "
+        f"foreign_key_violations={query(path, 'PRAGMA foreign_key_check')}"
+    )
+    print(
+        f"DEAD_COLUMN_BACKUP path={report.backup_path} restored={restored} "
+        "backup_rows_match=True"
+    )
+    print(
+        f"DEAD_COLUMN_UPGRADE_REPLAY changed={again.changed} "
+        f"backup_count={len(backups(path))}"
+    )
+
+
+async def test_dead_column_step_is_idempotent_when_reapplied(tmp_path: Path) -> None:
+    path = await make_schema_13_2(tmp_path / "v2.db")
+    seed_dead_column_rows(path)
+    preserved_before = preserved_business_rows(path)
+    step = step_at((14, 0))
+    await _apply_step_and_write_version(path, step)
+    statements: list[str] = []
+
+    with record_statements(statements):
+        await _apply_step_and_write_version(path, step)
+
+    assert version_of(path) == (14, 0)
+    assert DEAD_CONTENT_COLUMN not in column_names(path, "content_objects")
+    assert DEAD_SHARE_COLUMN not in column_names(path, "share_links")
+    assert not any("drop column" in statement for statement in statements)
+    assert preserved_business_rows(path) == preserved_before
+    assert query(path, "PRAGMA foreign_key_check") == []
+    print(
+        "DEAD_COLUMN_STEP_REPLAY "
+        f"drop_count={sum('drop column' in statement for statement in statements)} "
+        f"version={version_of(path)}"
+    )
+
+
+async def test_dead_column_step_rolls_back_when_second_drop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = await make_schema_13_2(tmp_path / "v2.db")
+    seed_dead_column_rows(path)
+    full_before = business_rows(path)
+    roots_before = table_root_pages(path)
+    run_sql = upgrade_module._execute
+
+    async def fail_at_share_drop(connection, operation, statement, parameters=None):
+        if operation == "删除 share_links.last_accessed_at_ms 列":
+            await run_sql(connection, operation, "INVALID SQL")
+            return
+        await run_sql(connection, operation, statement, parameters)
+
+    monkeypatch.setattr(upgrade_module, "_execute", fail_at_share_drop)
+    with pytest.raises(UpgradeRefused, match="删除 share_links.last_accessed_at_ms 列") as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    message = str(caught.value)
+    assert "(14,0)" in message
+    assert DEAD_COLUMN_STEP_DESCRIPTION in message
+    created_backups = backups(path)
+    assert len(created_backups) == 1
+    assert str(created_backups[0]) in message
+    assert business_rows(created_backups[0]) == full_before
+    assert version_of(path) == (13, 2)
+    assert DEAD_CONTENT_COLUMN in column_names(path, "content_objects")
+    assert DEAD_SHARE_COLUMN in column_names(path, "share_links")
+    assert business_rows(path) == full_before
+    assert table_root_pages(path) == roots_before
+    assert query(path, "PRAGMA foreign_key_check") == []
+    print(
+        f"DEAD_COLUMN_ROLLBACK version={version_of(path)} "
+        f"content_columns={column_names(path, 'content_objects')} "
+        f"share_columns={column_names(path, 'share_links')} "
+        f"backup={created_backups[0]}"
+    )
+
+    monkeypatch.setattr(upgrade_module, "_execute", run_sql)
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+    assert report.version == SCHEMA_CURRENT
+    assert DEAD_CONTENT_COLUMN not in column_names(path, "content_objects")
+    assert DEAD_SHARE_COLUMN not in column_names(path, "share_links")

@@ -366,23 +366,6 @@ class DownloadRepository:
             )
         )
 
-    async def find_completed_content_id(self, resource_key: str) -> int | None:
-        value = (
-            await self.connection.execute(
-                select(download_attempts.c.completed_content_id)
-                .join(
-                    content_objects,
-                    content_objects.c.id == download_attempts.c.completed_content_id,
-                )
-                .where(download_attempts.c.resource_key == resource_key)
-                .where(download_attempts.c.status == AttemptStatus.COMPLETED)
-                .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
-                .order_by(download_attempts.c.id.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        return None if value is None else int(value)
-
     async def retarget_pending_selection(
         self,
         *,

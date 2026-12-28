@@ -89,6 +89,22 @@ async def test_fresh_database_has_no_dead_settings_or_read_leases(database: SQLi
     assert "ck_content_read_leases" not in str(content_ddl)
 
 
+async def test_fresh_database_omits_dead_content_and_share_columns(
+    database: SQLiteDatabase,
+) -> None:
+    async with database.connection() as connection:
+        content_columns = {
+            str(row[1])
+            for row in (await connection.execute(text("PRAGMA table_info(content_objects)"))).all()
+        }
+        share_columns = {
+            str(row[1])
+            for row in (await connection.execute(text("PRAGMA table_info(share_links)"))).all()
+        }
+    assert "deleted_at_ms" not in content_columns
+    assert "last_accessed_at_ms" not in share_columns
+
+
 async def test_opening_an_existing_valid_database_does_not_rewrite_it(tmp_path: Path) -> None:
     path = tmp_path / "v2.db"
     first = SQLiteDatabase(path)
@@ -137,8 +153,8 @@ async def test_schema_version_mismatch_is_not_migrated(tmp_path: Path) -> None:
     assert caught.value.code is ErrorCode.SCHEMA_MISMATCH
     # 高版本库拒绝启动时打印两个版本号，并提示用备份恢复。
     message = str(caught.value)
-    assert "(99,2)" in message
-    assert "(13,2)" in message
+    assert "(99,0)" in message
+    assert "(14,0)" in message
     assert "备份恢复" in message
     async with db.connection() as connection:
         assert (await connection.execute(text("SELECT schema_version FROM schema_meta"))).scalar_one() == 99
@@ -208,7 +224,7 @@ async def test_fresh_database_defaults_new_accounts_to_active(database: SQLiteDa
         await connection.commit()
         status = (await connection.execute(text("SELECT status FROM users"))).scalar_one()
     assert status == "active"
-    assert SCHEMA_CURRENT == (13, 2)
+    assert SCHEMA_CURRENT == (14, 0)
 
 
 def test_share_links_revoke_reason_is_nullable_text_column() -> None:
