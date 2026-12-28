@@ -73,6 +73,7 @@ QUERY_INDEXES = (
     "ix_download_attempts_unconsumed_status",
     "ix_download_attempts_resource_status_id",
     "ix_pack_jobs_owner_id",
+    "ix_pack_jobs_signature_owner_id",
     "ix_share_links_owner_id",
     "ix_task_subscriptions_status_finished",
     "ix_download_link_tokens_max_expires",

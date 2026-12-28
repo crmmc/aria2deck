@@ -253,6 +253,11 @@ def test_rpc_secret_prefix_lookup_uses_a_plain_index() -> None:
             "CREATE INDEX ix_pack_jobs_owner_id ON pack_jobs (owner_id, id DESC)",
         ),
         (
+            "ix_pack_jobs_signature_owner_id",
+            "CREATE INDEX ix_pack_jobs_signature_owner_id "
+            "ON pack_jobs (signature, owner_id, id)",
+        ),
+        (
             "ix_share_links_owner_id",
             "CREATE INDEX ix_share_links_owner_id ON share_links (owner_id, id)",
         ),

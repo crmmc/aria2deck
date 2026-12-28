@@ -6,7 +6,7 @@ D7 候选索引只在临时库中实验；最终是否纳入由两种统计模�
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -32,6 +32,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     download_sources,
     index_statement,
     pack_jobs,
+    quota_accounts,
     share_links,
     task_subscriptions,
     user_files,
@@ -53,6 +54,7 @@ QUERY_INDEX_NAMES = (
     "ix_download_attempts_unconsumed_status",
     "ix_download_attempts_resource_status_id",
     "ix_pack_jobs_owner_id",
+    "ix_pack_jobs_signature_owner_id",
     "ix_share_links_owner_id",
     "ix_task_subscriptions_status_finished",
     D7_MAX_INDEX,
@@ -64,6 +66,7 @@ DROP_QUERY_INDEX_STATEMENTS = (
     "DROP INDEX ix_download_attempts_unconsumed_status",
     "DROP INDEX ix_download_attempts_resource_status_id",
     "DROP INDEX ix_pack_jobs_owner_id",
+    "DROP INDEX ix_pack_jobs_signature_owner_id",
     "DROP INDEX ix_share_links_owner_id",
     "DROP INDEX ix_task_subscriptions_status_finished",
     "DROP INDEX ix_download_link_tokens_max_expires",
@@ -98,6 +101,34 @@ async def _restore_query_indexes(database: SQLiteDatabase, stats_mode: str) -> N
         for name in QUERY_INDEX_NAMES:
             await uow.connection.exec_driver_sql(index_statement(name))
     await _prepare_plan_database(database, stats_mode)
+
+
+BusinessAction = Callable[[AsyncConnection], Awaitable[object]]
+
+
+async def _capture_business(
+    database: SQLiteDatabase, action: BusinessAction
+) -> tuple[object, list[Statement]]:
+    observed: object = None
+
+    async def invoke() -> None:
+        nonlocal observed
+        async with database.connection() as connection:
+            try:
+                observed = await action(connection)
+            finally:
+                await connection.rollback()
+
+    statements = await capture(database, invoke)
+    return observed, statements
+
+
+def _assert_same_business(
+    lane: str, stats_mode: str, before: object, after: object
+) -> None:
+    identical = before == after
+    print(f"BUSINESS lane={lane} stats={stats_mode} identical={identical}")
+    assert identical, (lane, before, after)
 
 
 async def _row_count(connection: AsyncConnection, table: Table) -> int:
@@ -149,7 +180,6 @@ async def _assert_index_plan(
     table: Table,
     statement: Statement,
     index_name: str,
-    allow_index_scan: bool = False,
     reject_full_scans: bool = True,
 ) -> list[str]:
     plan = await _explain_with_evidence(
@@ -159,10 +189,8 @@ async def _assert_index_plan(
         table=table,
         statement=statement,
     )
-    operations = ("SEARCH", "SCAN") if allow_index_scan else ("SEARCH",)
     assert any(
-        line.startswith(f"{operation} {table.name} ") and index_name in line
-        for operation in operations
+        line.startswith(f"SEARCH {table.name} ") and index_name in line
         for line in plan
     ), (lane, index_name, plan)
     if reject_full_scans:
@@ -278,35 +306,39 @@ async def test_completed_content_plans(
         await _drop_query_indexes(uow.connection)
     await _prepare_plan_database(database, stats_mode)
 
-    async def storage_candidates() -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            candidates = await ContentRepository(
-                uow.connection
-            ).storage_reclaim_candidates([1, 2])
-            assert candidates[1].in_use is False
-            assert candidates[2].in_use is True
+    async def storage_candidates(connection: AsyncConnection) -> object:
+        candidates = await ContentRepository(connection).storage_reclaim_candidates([1, 2])
+        assert candidates[1].in_use is False
+        assert candidates[2].in_use is True
+        return candidates
 
-    async def claim(content_id: int, expected: bool) -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            assert (
-                await ContentRepository(uow.connection).claim_orphan_delete(
-                    content_id,
-                    now_ms=10,
-                    lease_owner="plan-test",
-                    lease_ttl_ms=100,
-                )
-                is expected
+    async def claim(
+        connection: AsyncConnection, content_id: int, expected: bool
+    ) -> tuple[object, ...]:
+        claimed = await ContentRepository(connection).claim_orphan_delete(
+            content_id,
+            now_ms=10,
+            lease_owner="plan-test",
+            lease_ttl_ms=100,
+        )
+        assert claimed is expected
+        row = (
+            await connection.execute(
+                select(content_objects).where(content_objects.c.id == content_id)
             )
+        ).one()
+        return claimed, *tuple(row)
 
-    storage_statements = await capture(database, storage_candidates)
-    free_statements = await capture(database, lambda: claim(1, True))
-    blocked_statements = await capture(database, lambda: claim(2, False))
     lanes = (
-        ("D1.storage_reclaim_candidates", storage_statements),
-        ("D1.claim_orphan_delete.reclaimable", free_statements),
-        ("D1.claim_orphan_delete.blocked", blocked_statements),
+        ("D1.storage_reclaim_candidates", storage_candidates),
+        ("D1.claim_orphan_delete.reclaimable", lambda connection: claim(connection, 1, True)),
+        ("D1.claim_orphan_delete.blocked", lambda connection: claim(connection, 2, False)),
     )
-    for lane, statements in lanes:
+    captured = []
+    for lane, action in lanes:
+        result, statements = await _capture_business(database, action)
+        captured.append((lane, action, result, statements))
+    for lane, _action, _result, statements in captured:
         await _explain_with_evidence(
             database,
             lane=f"{lane}.without_index",
@@ -315,7 +347,9 @@ async def test_completed_content_plans(
             statement=_one(statements, "download_attempts"),
         )
     await _restore_query_indexes(database, stats_mode)
-    for lane, statements in lanes:
+    for lane, action, before, _before_statements in captured:
+        after, statements = await _capture_business(database, action)
+        _assert_same_business(lane, stats_mode, before, after)
         await _assert_index_plan(
             database,
             lane=lane,
@@ -339,12 +373,18 @@ async def test_detach_unused_sources_plan(
         await _drop_query_indexes(uow.connection)
     await _prepare_plan_database(database, stats_mode)
 
-    async def detach() -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            assert await DownloadRepository(uow.connection).detach_unused_sources(now_ms=10) == 1
+    async def detach(connection: AsyncConnection) -> tuple[object, ...]:
+        detached = await DownloadRepository(connection).detach_unused_sources(now_ms=10)
+        assert detached == 1
+        row = (
+            await connection.execute(
+                select(download_sources).where(download_sources.c.id == 1)
+            )
+        ).one()
+        return detached, *tuple(row)
 
-    statements = await capture(database, detach)
-    statement = _one(statements, "UPDATE download_sources")
+    before, before_statements = await _capture_business(database, detach)
+    statement = _one(before_statements, "UPDATE download_sources")
     await _explain_with_evidence(
         database,
         lane="D2.detach_unused_sources.without_index",
@@ -353,6 +393,8 @@ async def test_detach_unused_sources_plan(
         statement=statement,
     )
     await _restore_query_indexes(database, stats_mode)
+    after, statements = await _capture_business(database, detach)
+    _assert_same_business("D2.detach_unused_sources", stats_mode, before, after)
     await _assert_index_plan(
         database,
         lane="D2.detach_unused_sources",
@@ -360,7 +402,6 @@ async def test_detach_unused_sources_plan(
         table=download_attempts,
         statement=statement,
         index_name="ix_download_attempts_source",
-        allow_index_scan=True,
     )
 
 
@@ -385,12 +426,13 @@ async def test_terminal_cleanup_plan(
         await _drop_query_indexes(uow.connection)
     await _prepare_plan_database(database, stats_mode)
 
-    async def pending_work() -> None:
-        async with database.connection() as connection:
-            assert await DownloadRepository(connection).has_pending_polling_work() is False
+    async def pending_work(connection: AsyncConnection) -> object:
+        pending = await DownloadRepository(connection).has_pending_polling_work()
+        assert pending is False
+        return pending
 
-    statements = await capture(database, pending_work)
-    statement = _one(statements, "SELECT")
+    before, before_statements = await _capture_business(database, pending_work)
+    statement = _one(before_statements, "SELECT")
     await _explain_with_evidence(
         database,
         lane="D3a.has_pending_polling_work.terminal_cleanup.without_index",
@@ -399,6 +441,9 @@ async def test_terminal_cleanup_plan(
         statement=statement,
     )
     await _restore_query_indexes(database, stats_mode)
+    after, statements = await _capture_business(database, pending_work)
+    _assert_same_business("D3a.has_pending_polling_work", stats_mode, before, after)
+    statement = _one(statements, "SELECT")
     plan = await _assert_index_plan(
         database,
         lane="D3a.has_pending_polling_work.terminal_cleanup",
@@ -441,15 +486,13 @@ async def test_completed_attempt_plan(
         await _drop_query_indexes(uow.connection)
     await _prepare_plan_database(database, stats_mode)
 
-    async def find_completed() -> None:
-        async with database.connection() as connection:
-            record = await DownloadRepository(connection).find_completed_attempt(
-                ("rk-target",)
-            )
-            assert record is not None and record.id == ROW_COUNT - 1
+    async def find_completed(connection: AsyncConnection) -> object:
+        record = await DownloadRepository(connection).find_completed_attempt(("rk-target",))
+        assert record is not None and record.id == ROW_COUNT - 1
+        return record
 
-    statements = await capture(database, find_completed)
-    statement = _one(statements, "FROM download_attempts")
+    before, before_statements = await _capture_business(database, find_completed)
+    statement = _one(before_statements, "FROM download_attempts")
     before_plan = await _explain_with_evidence(
         database,
         lane="D3b.find_completed_attempt.without_index",
@@ -460,6 +503,9 @@ async def test_completed_attempt_plan(
     assert any("USE TEMP B-TREE FOR ORDER BY" in line for line in before_plan)
 
     await _restore_query_indexes(database, stats_mode)
+    after, statements = await _capture_business(database, find_completed)
+    _assert_same_business("D3b.find_completed_attempt", stats_mode, before, after)
+    statement = _one(statements, "FROM download_attempts")
     plan = await _assert_index_plan(
         database,
         lane="D3b.find_completed_attempt.single_resource",
@@ -478,7 +524,7 @@ def _pack_status(index: int) -> PackStatus:
 
 
 async def test_pack_owner_plans(plan_database: tuple[SQLiteDatabase, str]) -> None:
-    """D4：最近记录、名称占用、改名 NOT EXISTS 与配额重建共用 owner 索引。"""
+    """D4：owner 查询走 owner 索引，活动签名查询走 signature+owner+id 复合索引。"""
     database, stats_mode = plan_database
     async with SQLiteUnitOfWork(database) as uow:
         await _seed_users(uow.connection)
@@ -500,6 +546,7 @@ async def test_pack_owner_plans(plan_database: tuple[SQLiteDatabase, str]) -> No
                     "owner_id": 1 if index % 2 else 2,
                     "status": _pack_status(index).value,
                     "output_name": f"pack-{index}.zip",
+                    "signature": "sig-shared" if index <= 4000 else f"sig-{index}",
                     "pack_format": "zip",
                     "source_size": 10,
                     "reserved_bytes": (
@@ -523,55 +570,87 @@ async def test_pack_owner_plans(plan_database: tuple[SQLiteDatabase, str]) -> No
         if index % 2 and _pack_status(index) in {PackStatus.PENDING, PackStatus.PACKING}
     }
 
-    async def recent() -> None:
-        async with database.connection() as connection:
-            records = await PackRepository(connection).list_recent_jobs(user_id=1, limit=3)
-            assert [record.id for record in records] == [5999, 5997, 5995]
+    async def recent(connection: AsyncConnection) -> object:
+        records = await PackRepository(connection).list_recent_jobs(user_id=1, limit=3)
+        assert [record.id for record in records] == [5999, 5997, 5995]
+        return records
 
-    async def occupied() -> None:
-        async with database.connection() as connection:
-            names = await DownloadRepository(connection).list_occupied_display_names(1)
-            assert names == {"before.bin", *active_names}
+    async def occupied(connection: AsyncConnection) -> object:
+        names = await DownloadRepository(connection).list_occupied_display_names(1)
+        assert names == {"before.bin", *active_names}
+        return names
 
-    async def rename() -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            await ContentRepository(uow.connection).rename_user_file(
-                user_id=1, file_id=1, new_name="after.bin"
+    async def rename(connection: AsyncConnection) -> tuple[object, ...]:
+        await ContentRepository(connection).rename_user_file(
+            user_id=1, file_id=1, new_name="after.bin"
+        )
+        row = (
+            await connection.execute(select(user_files).where(user_files.c.id == 1))
+        ).one()
+        return tuple(row)
+
+    async def rebuild(connection: AsyncConnection) -> tuple[object, ...]:
+        quota = await QuotaRepository(connection).rebuild(1)
+        assert quota == Quota(100_000, 10, len(active_names))
+        account = (
+            await connection.execute(
+                select(quota_accounts).where(quota_accounts.c.user_id == 1)
             )
+        ).one()
+        return quota, *tuple(account)
 
-    async def rebuild() -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            assert await QuotaRepository(uow.connection).rebuild(1) == Quota(
-                100_000, 10, len(active_names)
-            )
+    async def active_signature(connection: AsyncConnection) -> object:
+        active_id = await PackRepository(connection).find_active_job_id_by_signature(
+            owner_id=1, signature="sig-shared"
+        )
+        assert active_id == 1
+        return active_id
 
     actions = (
-        ("D4.list_recent_jobs", recent, "FROM pack_jobs"),
-        ("D4.list_occupied_display_names", occupied, "FROM pack_jobs"),
-        ("D4.rename_user_file.active_pack_exists", rename, "pack_jobs"),
-        ("D4.quota_rebuild", rebuild, "FROM pack_jobs"),
+        ("D4.list_recent_jobs", recent, "FROM pack_jobs", "ix_pack_jobs_owner_id"),
+        (
+            "D4.list_occupied_display_names",
+            occupied,
+            "FROM pack_jobs",
+            "ix_pack_jobs_owner_id",
+        ),
+        (
+            "D4.rename_user_file.active_pack_exists",
+            rename,
+            "pack_jobs",
+            "ix_pack_jobs_owner_id",
+        ),
+        ("D4.quota_rebuild", rebuild, "FROM pack_jobs", "ix_pack_jobs_owner_id"),
+        (
+            "D4.find_active_job_id_by_signature",
+            active_signature,
+            "FROM pack_jobs",
+            "ix_pack_jobs_signature_owner_id",
+        ),
     )
-    captured: list[tuple[str, Statement]] = []
-    for lane, action, fragment in actions:
-        statements = await capture(database, action)
-        captured.append((lane, _one(statements, fragment)))
-    for lane, statement in captured:
+    captured = []
+    for lane, action, fragment, index_name in actions:
+        result, statements = await _capture_business(database, action)
+        captured.append((lane, action, fragment, index_name, result, statements))
+    for lane, _action, fragment, _index_name, _result, statements in captured:
         await _explain_with_evidence(
             database,
             lane=f"{lane}.without_index",
             stats_mode=stats_mode,
             table=pack_jobs,
-            statement=statement,
+            statement=_one(statements, fragment),
         )
     await _restore_query_indexes(database, stats_mode)
-    for lane, statement in captured:
+    for lane, action, fragment, index_name, before, _statements in captured:
+        after, statements = await _capture_business(database, action)
+        _assert_same_business(lane, stats_mode, before, after)
         await _assert_index_plan(
             database,
             lane=lane,
             stats_mode=stats_mode,
             table=pack_jobs,
-            statement=statement,
-            index_name="ix_pack_jobs_owner_id",
+            statement=_one(statements, fragment),
+            index_name=index_name,
         )
 
 
@@ -617,44 +696,72 @@ async def test_share_owner_plans(plan_database: tuple[SQLiteDatabase, str]) -> N
     await _prepare_plan_database(database, stats_mode)
     owner_ids = list(range(1, ROW_COUNT + 1, 2))
 
-    async def list_all() -> None:
-        async with database.connection() as connection:
-            records = await ShareRepository(connection).list_shares(1)
-            assert [record.id for record in records] == owner_ids
+    async def list_all(connection: AsyncConnection) -> object:
+        records = await ShareRepository(connection).list_shares(1)
+        assert [record.id for record in records] == owner_ids
+        return records
 
-    async def page() -> None:
-        async with database.connection() as connection:
-            records, total = await ShareRepository(connection).page_shares(
-                1, now_ms=10_000, offset=17, limit=11
+    async def page(connection: AsyncConnection) -> object:
+        records, total = await ShareRepository(connection).page_shares(
+            1, now_ms=10_000, offset=17, limit=11
+        )
+        assert total == len(owner_ids)
+        assert [record.id for record in records] == owner_ids[17:28]
+        return records, total
+
+    async def count(connection: AsyncConnection) -> object:
+        total = await ShareRepository(connection).count_shares(1)
+        assert total == len(owner_ids)
+        return total
+
+    async def revoke_all(connection: AsyncConnection) -> object:
+        expected = sum(1 for index in owner_ids if index % 5 != 0)
+        revoked = await ShareRepository(connection).revoke_all_shares(1, now_ms=20_000)
+        assert revoked == expected
+        rows = (
+            await connection.execute(
+                select(share_links)
+                .where(share_links.c.owner_id == 1)
+                .order_by(share_links.c.id)
             )
-            assert total == len(owner_ids)
-            assert [record.id for record in records] == owner_ids[17:28]
+        ).all()
+        return revoked, [tuple(row) for row in rows]
 
-    async def count() -> None:
-        async with database.connection() as connection:
-            assert await ShareRepository(connection).count_shares(1) == len(owner_ids)
-
-    async def revoke_all() -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            expected = sum(1 for index in owner_ids if index % 5 != 0)
-            assert await ShareRepository(uow.connection).revoke_all_shares(
-                1, now_ms=20_000
-            ) == expected
-
-    list_statements = await capture(database, list_all)
-    page_statements = await capture(database, page)
-    count_statements = await capture(database, count)
-    revoke_statements = await capture(database, revoke_all)
+    list_before, list_statements = await _capture_business(database, list_all)
+    page_before, page_statements = await _capture_business(database, page)
+    count_before, count_statements = await _capture_business(database, count)
+    revoke_before, revoke_statements = await _capture_business(database, revoke_all)
     page_queries = matching(page_statements, "share_links")
     assert len(page_queries) == 3
     captured = [
-        ("D5.list_shares", _one(list_statements, "FROM share_links")),
-        ("D5.page_shares.count", page_queries[0]),
-        ("D5.page_shares.page_ids", page_queries[1]),
-        ("D5.count_shares", _one(count_statements, "FROM share_links")),
-        ("D5.revoke_all_shares", _one(revoke_statements, "UPDATE share_links")),
+        (
+            "D5.list_shares",
+            list_all,
+            list_before,
+            "FROM share_links",
+            None,
+            _one(list_statements, "FROM share_links"),
+        ),
+        ("D5.page_shares.count", page, page_before, "share_links", 0, page_queries[0]),
+        ("D5.page_shares.page_ids", page, page_before, "share_links", 1, page_queries[1]),
+        (
+            "D5.count_shares",
+            count,
+            count_before,
+            "FROM share_links",
+            None,
+            _one(count_statements, "FROM share_links"),
+        ),
+        (
+            "D5.revoke_all_shares",
+            revoke_all,
+            revoke_before,
+            "UPDATE share_links",
+            None,
+            _one(revoke_statements, "UPDATE share_links"),
+        ),
     ]
-    for lane, statement in captured:
+    for lane, _action, _before, _fragment, _position, statement in captured:
         await _explain_with_evidence(
             database,
             lane=f"{lane}.without_index",
@@ -663,7 +770,15 @@ async def test_share_owner_plans(plan_database: tuple[SQLiteDatabase, str]) -> N
             statement=statement,
         )
     await _restore_query_indexes(database, stats_mode)
-    for lane, statement in captured:
+    for lane, action, before, fragment, position, _statement in captured:
+        after, statements = await _capture_business(database, action)
+        _assert_same_business(lane, stats_mode, before, after)
+        if position is None:
+            statement = _one(statements, fragment)
+        else:
+            page_queries = matching(statements, fragment)
+            assert len(page_queries) == 3
+            statement = page_queries[position]
         await _assert_index_plan(
             database,
             lane=lane,
@@ -707,16 +822,33 @@ async def test_expire_history_plan(plan_database: tuple[SQLiteDatabase, str]) ->
         await _drop_query_indexes(uow.connection)
     await _prepare_plan_database(database, stats_mode)
 
-    async def expire() -> None:
-        async with SQLiteUnitOfWork(database) as uow:
-            result = await DownloadRepository(uow.connection).expire_history(
-                cutoff_ms=1_000, now_ms=2_000
+    async def expire(connection: AsyncConnection) -> object:
+        result = await DownloadRepository(connection).expire_history(
+            cutoff_ms=1_000, now_ms=2_000
+        )
+        assert result.expired_tasks == ROW_COUNT // 2
+        assert result.detached_sources == 0
+        rows = (
+            await connection.execute(
+                select(
+                    task_subscriptions.c.id,
+                    task_subscriptions.c.status,
+                    task_subscriptions.c.reserved_bytes,
+                    task_subscriptions.c.expired_at_ms,
+                    task_subscriptions.c.updated_at_ms,
+                    task_subscriptions.c.finished_at_ms,
+                ).order_by(task_subscriptions.c.id)
             )
-            assert result.expired_tasks == ROW_COUNT // 2
-            assert result.detached_sources == 0
+        ).all()
+        source = (
+            await connection.execute(
+                select(download_sources).where(download_sources.c.id == 1)
+            )
+        ).one()
+        return result, [tuple(row) for row in rows], tuple(source)
 
-    statements = await capture(database, expire)
-    statement = _one(statements, "UPDATE task_subscriptions")
+    before, before_statements = await _capture_business(database, expire)
+    statement = _one(before_statements, "UPDATE task_subscriptions")
     await _explain_with_evidence(
         database,
         lane="D6.expire_history.without_index",
@@ -725,6 +857,9 @@ async def test_expire_history_plan(plan_database: tuple[SQLiteDatabase, str]) ->
         statement=statement,
     )
     await _restore_query_indexes(database, stats_mode)
+    after, statements = await _capture_business(database, expire)
+    _assert_same_business("D6.expire_history", stats_mode, before, after)
+    statement = _one(statements, "UPDATE task_subscriptions")
     await _assert_index_plan(
         database,
         lane="D6.expire_history",

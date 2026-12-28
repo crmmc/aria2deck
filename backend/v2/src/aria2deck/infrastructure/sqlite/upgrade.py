@@ -67,6 +67,7 @@ _APP_SETTINGS = "app_settings"
 _PACK_COMPRESSION_THREADS_COLUMN = "pack_compression_threads"
 _PACK_JOBS_SIGNATURE_COLUMN = "signature"
 _PACK_JOBS_SIGNATURE_INDEX = "ix_pack_jobs_signature"
+_PACK_JOBS_SIGNATURE_OWNER_INDEX = "ix_pack_jobs_signature_owner_id"
 # zlib 的 deflate 等级上限：旧契约允许 zip 存到 22，升级时钳到这个值。
 _MAX_ZIP_COMPRESSION_LEVEL = 9
 _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
@@ -79,6 +80,7 @@ _QUERY_INDEXES = (
     "ix_download_attempts_unconsumed_status",
     "ix_download_attempts_resource_status_id",
     "ix_pack_jobs_owner_id",
+    "ix_pack_jobs_signature_owner_id",
     "ix_share_links_owner_id",
     "ix_task_subscriptions_status_finished",
     "ix_download_link_tokens_max_expires",
@@ -395,6 +397,11 @@ async def _create_rpc_secret_prefix_index(connection: AsyncConnection) -> None:
 
 async def _create_query_indexes(connection: AsyncConnection) -> None:
     for name in _QUERY_INDEXES:
+        if name == _PACK_JOBS_SIGNATURE_OWNER_INDEX and not await _column_exists(
+            connection, "pack_jobs", _PACK_JOBS_SIGNATURE_COLUMN
+        ):
+            # 独立步骤重放可从 (5,0) 结构开始，签名复合索引需等 (10,0) 的列存在。
+            continue
         await _execute(
             connection,
             f"创建高频查询索引 {name}",

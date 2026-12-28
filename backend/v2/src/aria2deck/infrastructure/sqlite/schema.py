@@ -621,6 +621,12 @@ Index(
 )
 # 准入按签名找同用户活跃任务与可挂接的 DONE 输出；旧行签名为 NULL，等值查询天然不命中。
 Index("ix_pack_jobs_signature", pack_jobs.c.signature)
+Index(
+    "ix_pack_jobs_signature_owner_id",
+    pack_jobs.c.signature,
+    pack_jobs.c.owner_id,
+    pack_jobs.c.id,
+)
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
 Index("ix_pack_jobs_owner_id", pack_jobs.c.owner_id, pack_jobs.c.id.desc())
 Index("ix_share_links_owner_id", share_links.c.owner_id, share_links.c.id)

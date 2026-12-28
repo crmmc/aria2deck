@@ -1225,7 +1225,7 @@ async def test_attach_completed_job_rejects_pending_delete_owner_and_missing_use
 
 
 async def test_signature_lookups_use_persistent_indexes(database: SQLiteDatabase) -> None:
-    """owner+签名查活跃任务走 owner 索引，纯签名查复用产物走签名索引。"""
+    """owner+签名与纯签名查找都直接按签名定位，不被 owner 索引带偏。"""
     owner = await _seed_user(database)
     await _seed_done_job(database, owner, signature=SIGNATURE_A)
     await _seed_scaled_pack_jobs(database, packing=False)
@@ -1241,6 +1241,6 @@ async def test_signature_lookups_use_persistent_indexes(database: SQLiteDatabase
         plans = [await explain(connection, statement) for statement in statements]
     assert len(plans) == 2, [plan[0] for plan in plans]
     active_plan, reusable_plan = plans
-    assert any("ix_pack_jobs_owner_id" in line for line in active_plan), active_plan
+    assert any("ix_pack_jobs_signature_owner_id" in line for line in active_plan), active_plan
     assert any("ix_pack_jobs_signature" in line for line in reusable_plan), reusable_plan
     assert full_scans(active_plan + reusable_plan) == []

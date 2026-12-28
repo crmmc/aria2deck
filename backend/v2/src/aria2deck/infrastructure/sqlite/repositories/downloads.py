@@ -1632,7 +1632,12 @@ class DownloadRepository:
                 task_subscriptions,
                 task_subscriptions.c.attempt_id == download_attempts.c.id,
             )
-            .where(download_attempts.c.source_id == download_sources.c.id)
+            # 同值 BETWEEN 保持等值语义，避免 ANALYZE 后优化器改用全索引扫描。
+            .where(
+                download_attempts.c.source_id.between(
+                    download_sources.c.id, download_sources.c.id
+                )
+            )
         )
         live_history = attempts_for_source.where(
             task_subscriptions.c.status != SubscriptionStatus.EXPIRED
