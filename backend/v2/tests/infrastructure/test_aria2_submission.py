@@ -416,13 +416,13 @@ async def test_jsonrpc_item_fault_maps_to_per_item_failure(
 @pytest.mark.parametrize(
     "result,expected",
     [
-        # 只有在途状态才算已确认：forceRemove 过的 gid，tellStatus 仍返回 status=removed 的字典。
+        # 在途与终态都证明 gid 已被接纳；forceRemove 后的 removed 仍需重提。
         ({"gid": "abc", "status": "active"}, True),
         ({"gid": "abc", "status": "paused"}, True),
         ({"gid": "abc", "status": "waiting"}, True),
         ({"gid": "abc", "status": "removed"}, False),
-        ({"gid": "abc", "status": "complete"}, False),
-        ({"gid": "abc", "status": "error"}, False),
+        ({"gid": "abc", "status": "complete"}, True),
+        ({"gid": "abc", "status": "error"}, True),
         ({"gid": "abc"}, False),
         ({"gid": "other", "status": "active"}, False),
         ([], False),
