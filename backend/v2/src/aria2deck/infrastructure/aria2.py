@@ -102,6 +102,8 @@ class Aria2DownloadControl:
                 body = rejection.read()
             except OSError:
                 raise _stop_failed() from None
+            finally:
+                rejection.close()
             rejected = True
         except OSError:
             raise _stop_failed() from None

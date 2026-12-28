@@ -184,8 +184,11 @@ class MonitoringLogs(logging.Handler):
         if self._fallback:
             self._logger.removeHandler(self._fallback)
         self._logger.setLevel(self._level)
-        await asyncio.to_thread(self._queue.put, None)
-        await asyncio.to_thread(self._thread.join)
+        try:
+            await asyncio.to_thread(self._queue.put, None, True, 0.1)
+        except Full:
+            pass
+        await asyncio.to_thread(self._thread.join, 0.5)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -197,7 +200,7 @@ class MonitoringLogs(logging.Handler):
         while (line := self._queue.get()) is not None:
             try:
                 self._append(line)
-            except OSError:
+            except Exception:  # noqa: BLE001  # 单条日志异常计入 dropped 后继续消费
                 self.dropped += 1
 
     def _append(self, line: bytes) -> None:

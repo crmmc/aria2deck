@@ -98,7 +98,11 @@ async def browse_share(
     limiter.check_public(ip)
     limiter.check_share_access(ip)
     entries, breadcrumbs, total = await service.browse(
-        code, _bearer_token(authorization), path, page, page_size
+        code=code,
+        token=_bearer_token(authorization),
+        path=path,
+        page=page,
+        page_size=page_size,
     )
     return PublicEntryListResponse(
         items=[

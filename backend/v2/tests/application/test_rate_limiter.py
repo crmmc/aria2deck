@@ -265,7 +265,8 @@ async def test_rate_limit_reads_the_latest_settings() -> None:
         ("check_create_torrent", "create_torrent_rate_limit", {"user_id": 1}, 60),
         ("check_create_pack", "create_pack_rate_limit", {"user_id": 1}, 60),
         ("check_aria2_test", "aria2_connection_test_rate_limit", {"user_id": 1}, 60),
-        ("check_rpc", "rpc_rate_limit", {"ip": "192.0.2.1"}, 60),
+        ("check_rpc", "rpc_rate_limit", {"user_id": 1}, 60),
+        ("check_rpc_auth_failure", "rpc_rate_limit", {"ip": "192.0.2.1"}, 60),
         ("check_file_search", "file_search_rate_limit", {"user_id": 1}, 60),
         ("check_create_share", "create_share_rate_limit", {"user_id": 1}, 60),
     ],
@@ -395,7 +396,8 @@ SCOPE_SWEEP_CASES = [
     ("check_create_share", {"user_id": 1}, 60),
     ("check_file_search", {"user_id": 1}, 60),
     ("check_aria2_test", {"user_id": 1}, 60),
-    ("check_rpc", {"ip": "192.0.2.1"}, 60),
+    ("check_rpc", {"user_id": 1}, 60),
+    ("check_rpc_auth_failure", {"ip": "192.0.2.1"}, 60),
     ("check_share_access", {"ip": "192.0.2.1"}, 60),
 ]
 

@@ -343,6 +343,82 @@ async def test_queue_saturation_does_not_block_logging(
         await store.stop()
 
 
+async def test_writer_recovers_after_non_os_errors_and_counts_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitoring_logs.logger, "info", lambda *args: None)
+    store = MonitoringLogs(tmp_path)
+    attempts = 0
+    third_written = Event()
+    written: list[bytes] = []
+
+    def fail_twice(line: bytes) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise RuntimeError("simulated writer failure")
+        written.append(line)
+        third_written.set()
+
+    monkeypatch.setattr(store, "_append", fail_twice)
+    store.start()
+    try:
+        for _ in range(3):
+            store.emit(
+                logging.LogRecord(
+                    "test", logging.INFO, __file__, 1, "应用事件", (), None
+                )
+            )
+        assert await asyncio.to_thread(third_written.wait, 2)
+    finally:
+        await store.stop()
+
+    assert attempts == 3
+    assert store.dropped == 2
+    assert len(written) == 1
+
+
+async def test_stop_is_bounded_when_the_writer_is_dead_and_queue_is_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MonitoringLogs(tmp_path)
+    for _ in range(1024):
+        store._queue.put_nowait(b"pending")
+
+    class DeadThread:
+        def __init__(self) -> None:
+            self.join_timeouts: list[float | None] = []
+
+        def join(self, timeout: float | None = None) -> None:
+            self.join_timeouts.append(timeout)
+
+    dead_thread = DeadThread()
+    monkeypatch.setattr(store, "_thread", dead_thread, raising=False)
+    monkeypatch.setattr(store, "_fallback", None, raising=False)
+    monkeypatch.setattr(store, "_level", store._logger.level, raising=False)
+    put_timeouts: list[float | None] = []
+    original_put = store._queue.put
+
+    def checked_put(
+        item: bytes | None, block: bool = True, timeout: float | None = None
+    ) -> None:
+        put_timeouts.append(timeout)
+        if timeout is None:
+            raise AssertionError("满队列停止必须提供 put 超时")
+        original_put(item, block=block, timeout=timeout)
+
+    monkeypatch.setattr(store._queue, "put", checked_put)
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(store.stop(), timeout=1)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 1
+    assert put_timeouts and all(timeout is not None for timeout in put_timeouts)
+    assert dead_thread.join_timeouts and all(
+        timeout is not None for timeout in dead_thread.join_timeouts
+    )
+
+
 async def test_export_release_after_abort_and_truncation(tmp_path: Path) -> None:
     path = _current(tmp_path)
     path.write_bytes(_line(1))

@@ -508,7 +508,9 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
                 credentials=credentials,
             )
             await account_service.ensure_initial_admin(
-                password=config.initial_admin_password, required=not config.debug
+                password=config.initial_admin_password,
+                required=not config.debug,
+                unavailable_reason=config.initial_admin_password_diagnostic,
             )
             await settings_service.initialize()
             await download_recovery.recover()
@@ -532,7 +534,14 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         allow_all: bool
         allowed_origins: frozenset[str]
 
-    app = FastAPI(title="Aria2Deck V2", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Aria2Deck V2",
+        version="2.0.0",
+        lifespan=lifespan,
+        docs_url="/docs" if config.debug else None,
+        redoc_url="/redoc" if config.debug else None,
+        openapi_url="/openapi.json" if config.debug else None,
+    )
     app.add_middleware(RequestBodyLimitMiddleware)
     app.state.account_service = account_service
     app.state.download_queries = download_queries

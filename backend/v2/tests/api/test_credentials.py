@@ -18,6 +18,20 @@ from tests.api.conftest import (
 COOKIE = "aria2deck_v2_session"
 
 
+def test_complete_rpc_secret_responses_are_not_cacheable(client: TestClient) -> None:
+    create_admin(client)
+    login(client)
+
+    enabled = client.put("/api/v2/credentials/rpc", json={"enabled": True})
+    fetched = client.get("/api/v2/credentials/rpc")
+    refreshed = client.post("/api/v2/credentials/rpc/refresh")
+
+    for response in (enabled, fetched, refreshed):
+        assert response.status_code == 200
+        assert response.json()["secret"]
+        assert response.headers["Cache-Control"] == "no-store"
+
+
 def test_rpc_secret_lifecycle_rotation_and_user_isolation(
     client: TestClient, settings: Settings
 ) -> None:

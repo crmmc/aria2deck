@@ -75,10 +75,10 @@ class AccountRepository:
             rpc_secret_prefix=cast(str | None, row["rpc_secret_prefix"]),
         )
 
-    async def list_rpc_enabled_users(self) -> list[User]:
+    async def list_rpc_enabled_users(self, *, prefix: str) -> list[User]:
         rows = (
             await self.connection.execute(
-                select(users).where(users.c.rpc_secret_ciphertext.is_not(None))
+                select(users).where(users.c.rpc_secret_prefix == prefix)
             )
         ).mappings().all()
         return [self._user(row) for row in rows]

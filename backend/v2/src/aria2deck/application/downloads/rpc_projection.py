@@ -250,7 +250,11 @@ def uris_payload(projection: TaskProjection) -> list[dict[str, str]]:
 
 
 def global_stat_payload(
-    counts: dict[SubscriptionStatus, int], total: int, download_speed: int, upload_speed: int
+    *,
+    counts: dict[SubscriptionStatus, int],
+    total: int,
+    download_speed: int,
+    upload_speed: int,
 ) -> dict[str, str]:
     return {
         "downloadSpeed": str(download_speed),

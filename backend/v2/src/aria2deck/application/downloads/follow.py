@@ -235,6 +235,7 @@ class TorrentFollowService:
 
     async def plan(
         self,
+        *,
         attempt: AttemptRecord,
         source: SourceRecord,
         preparation: ContentPreparation,

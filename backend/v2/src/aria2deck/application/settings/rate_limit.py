@@ -146,9 +146,16 @@ class RateLimiter:
             _AUTHENTICATED_WINDOW_MS,
         )
 
-    def check_rpc(self, ip: str) -> None:
+    def check_rpc(self, *, user_id: int) -> None:
         self._check(
-            ("rpc", ip),
+            ("rpc-user", str(user_id)),
+            self.settings().rpc_rate_limit,
+            _AUTHENTICATED_WINDOW_MS,
+        )
+
+    def check_rpc_auth_failure(self, ip: str) -> None:
+        self._check(
+            ("rpc-auth-fail", ip),
             self.settings().rpc_rate_limit,
             _AUTHENTICATED_WINDOW_MS,
         )

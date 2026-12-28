@@ -27,6 +27,9 @@ from fastapi.testclient import TestClient
 from starlette.routing import Route, WebSocketRoute
 
 from aria2deck.api import dependencies as api_dependencies
+from aria2deck.application.accounts.models import Principal
+from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
+from aria2deck.domain.errors import DomainError, ErrorCode
 
 # 认证依赖：端点签名里出现其中之一，即视为受保护。
 AUTH_DEPENDENCIES = frozenset(
@@ -209,6 +212,31 @@ def test_websocket_requires_session(client: TestClient, app: FastAPI) -> None:
         with client.websocket_connect("/ws/tasks"):
             pass
     assert getattr(caught.value, "code", None) == 4401
+
+
+async def test_required_session_principal_enforces_the_credential_kind_itself() -> None:
+    user = User(
+        id=1,
+        username="session-user",
+        username_key="session-user",
+        password_hash="test-hash",  # noqa: S106  # 测试伪值，不是真实密码
+        status=AccountStatus.ACTIVE,
+        is_admin=False,
+        quota_bytes=100,
+        is_initial_password=False,
+        pending_delete=False,
+        credential_generation=1,
+        created_at_ms=1,
+        updated_at_ms=1,
+    )
+    session = Principal(user, CredentialKind.SESSION)
+    assert await api_dependencies.required_session_principal(session) is session
+
+    with pytest.raises(DomainError) as caught:
+        await api_dependencies.required_session_principal(
+            Principal(user, CredentialKind.API_TOKEN)
+        )
+    assert caught.value.code is ErrorCode.PERMISSION_DENIED
 
 
 def test_guard_counts_are_consistent(app: FastAPI) -> None:

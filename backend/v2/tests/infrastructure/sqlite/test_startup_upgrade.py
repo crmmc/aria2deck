@@ -1,6 +1,8 @@
 """启动自动升级：`(major, minor)` 版本、幂等步骤、备份、拒绝与差异信息。
 
-夹具从当前代码建出的 (13,0) 库反向退回更低版本，不手写任何整库 DDL：
+夹具从当前代码建出的 (13,1) 库反向退回更低版本，不手写任何整库 DDL：
+- (13,0)：删除 RPC 密钥前缀索引；
+- (12,0)：删除分享撤销原因列；
 - (11,0)：把 `torrent_follows` 退回 `source_attempt_id NOT NULL` 形态；
 - (10,0)：删除下载偏好与应用托管跟随两表及开放状态索引；
 - (9,0)：删掉 `pack_jobs.signature` 列与它的索引；
@@ -63,6 +65,7 @@ TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 USERS_INDEX = "ix_users_pending_delete"
 ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
 SIGNATURE_INDEX = "ix_pack_jobs_signature"
+RPC_PREFIX_INDEX = "ix_users_rpc_secret_prefix"
 SIGNATURE_COLUMN = "signature"
 CONTENT_OBJECTS_INDEXES = sorted(
     [ACTIVE_KEY_INDEX, "ix_content_objects_pending_delete", TOMBSTONED_INDEX, "sqlite_autoindex_content_objects_1"]
@@ -194,9 +197,20 @@ async def make_schema_10(path: Path) -> Path:
     return path
 
 
+async def make_schema_13(path: Path) -> Path:
+    """退回 (13,0) 形态：保留撤销原因列，没有 RPC 密钥前缀索引。"""
+    await make_current(path)
+    execute(
+        path,
+        f"DROP INDEX IF EXISTS {RPC_PREFIX_INDEX}",
+        "UPDATE schema_meta SET schema_version = 13, schema_minor = 0",
+    )
+    return path
+
+
 async def make_schema_12(path: Path) -> Path:
     """退回 (12,0) 形态：`share_links` 没有 `revoke_reason` 列。"""
-    await make_current(path)
+    await make_schema_13(path)
     execute(
         path,
         "ALTER TABLE share_links DROP COLUMN revoke_reason",
@@ -358,10 +372,10 @@ async def schema_5(tmp_path: Path) -> AsyncIterator[Path]:
 
 
 def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
-    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (13, 0)
+    assert SCHEMA_CURRENT == (SCHEMA_VERSION, SCHEMA_MINOR_VERSION) == (13, 1)
     assert MINIMUM_VERSION == (5, 0)
     assert [step.version for step in STEPS] == [
-        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0),
+        (6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (13, 1),
     ]
     assert [step.description for step in STEPS] == [
         "新增 schema_minor 列",
@@ -375,9 +389,10 @@ def test_program_version_is_a_tuple_and_steps_ascend_strictly() -> None:
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     ]
     assert [step.rebuilds_referenced_table for step in STEPS] == [
-        False, False, False, False, False, False, True, False, False, False, False,
+        False, False, False, False, False, False, True, False, False, False, False, False,
     ]
 
 
@@ -387,8 +402,8 @@ async def test_follow_tables_upgrade_from_10(tmp_path: Path) -> None:
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.version == (13, 0)
-    assert version_of(path) == (13, 0)
+    assert report.version == (13, 1)
+    assert version_of(path) == (13, 1)
     assert query(
         path,
         "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -497,6 +512,7 @@ async def test_schema_5_upgrades_to_current_with_backup(schema_5: Path) -> None:
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     # 新列追加在表尾：升级库与全新库的 app_settings 建表语句必须逐字相等。
     assert normalized(app_settings_ddl(schema_5)) == normalized(
@@ -658,6 +674,7 @@ async def test_interrupted_after_first_step_runs_every_remaining_step(tmp_path: 
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert new_index_names(path) == NEW_INDEXES
@@ -749,6 +766,7 @@ async def test_interrupted_after_second_step_only_runs_the_last_one(tmp_path: Pa
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings")[-1] == THREADS_COLUMN
@@ -793,7 +811,7 @@ async def test_library_above_the_program_version_is_refused(tmp_path: Path) -> N
 
     message = str(caught.value)
     assert "(13,9)" in message
-    assert "(13,0)" in message
+    assert "(13,1)" in message
     assert "备份恢复" in message
     assert path.read_bytes() == before
     assert backups(path) == []
@@ -830,7 +848,7 @@ def test_startup_refuses_a_library_newer_than_the_program(tmp_path: Path) -> Non
     message = str(caught.value)
     assert "数据库结构与当前 V2 定义不一致" in message
     assert "(13,9)" in message
-    assert "(13,0)" in message
+    assert "(13,1)" in message
 
 
 async def test_schema_meta_without_the_single_row_is_refused(tmp_path: Path) -> None:
@@ -876,6 +894,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert column_names(path, "app_settings").count(THREADS_COLUMN) == 1
@@ -883,7 +902,7 @@ async def test_stale_version_with_the_current_structure_runs_the_missing_steps(
 
 async def test_validation_names_a_version_drift_when_called_directly(tmp_path: Path) -> None:
     path = await make_current(tmp_path / "v2.db")
-    # 程序已是 (13,0)：把 major 退回 8 才能制造版本漂移（结构不动）。
+    # 程序已是 (13,1)：把 major 退回 8 才能制造版本漂移（结构不动）。
     execute(path, "UPDATE schema_meta SET schema_version = 8, schema_minor = 0")
     database = SQLiteDatabase(path)
     try:
@@ -894,7 +913,7 @@ async def test_validation_names_a_version_drift_when_called_directly(tmp_path: P
 
     message = str(caught.value)
     assert "schema 版本为 (8,0)" in message
-    assert "期望 (13,0)" in message
+    assert "期望 (13,1)" in message
 
 
 async def test_backup_failure_is_reported_without_touching_the_database(
@@ -1167,7 +1186,7 @@ async def test_conflicting_index_definition_is_caught_by_the_final_validation(
     # 三条步骤都已提交：拒绝信息与异常携带的已提交步骤必须一致，否则 CLI 会误报「未执行」。
     assert "本次已提交的步骤：" in message
     assert str(backups(schema_5)[0]) in message
-    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0))
+    assert caught.value.committed == ((6, 0), (6, 1), (7, 0), (8, 0), (8, 1), (8, 2), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (13, 1))
     # 版本已写成当前版本，重启只会重复同一条差异：提示必须给出可执行的恢复动作。
     assert "用备份覆盖数据库" in message
 
@@ -1222,6 +1241,7 @@ async def test_repaired_database_continues_from_the_failed_step(
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
     assert new_index_names(schema_5) == NEW_INDEXES
@@ -1328,7 +1348,7 @@ def test_cli_main_prints_both_version_components(
 
     output = capsys.readouterr().out
     assert "5.0" in output
-    assert "13.0" in output
+    assert "13.1" in output
     assert "升级前备份" in output
     assert "新增 schema_minor 列" in output
     assert version_of(schema_5) == SCHEMA_CURRENT
@@ -1444,7 +1464,7 @@ def test_cli_reports_a_final_validation_failure_as_unfinished_once(
         "(9,0) 内容键唯一性限定为 ACTIVE 对象、"
         "(10,0) 新增打包签名列与索引、(11,0) 新增下载偏好与应用托管跟随表、"
         "(12,0) 跟随来源改可空以支持上传种子、"
-        "(13,0) 新增分享撤销原因列。" in error
+        "(13,0) 新增分享撤销原因列、(13,1) 新增 RPC 密钥前缀索引。" in error
     )
     assert version_of(schema_5) == SCHEMA_CURRENT
 
@@ -1534,7 +1554,7 @@ async def test_final_validation_failure_has_the_startup_prefix_once(schema_5: Pa
 
     message = str(caught.value)
     assert STRUCTURE_MISMATCH_PREFIX not in message
-    assert message.startswith("升级到 (13,0) 后结构校验失败：索引 ix_users_pending_delete")
+    assert message.startswith("升级到 (13,1) 后结构校验失败：索引 ix_users_pending_delete")
     assert "定义不同" in message
 
 
@@ -1752,6 +1772,7 @@ async def test_schema_7_share_rows_and_counter_trigger_survive_upgrade(tmp_path:
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     assert query(path, "SELECT id, code, owner_id, user_file_id, file_name, file_size, file_kind, content_key, "
         "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
@@ -1824,6 +1845,7 @@ async def test_bt_stop_timeout_legacy_default_is_raised_to_two_days(tmp_path: Pa
         "新增下载偏好与应用托管跟随表",
         "跟随来源改可空以支持上传种子",
         "新增分享撤销原因列",
+        "新增 RPC 密钥前缀索引",
     )
     assert version_of(path) == SCHEMA_CURRENT
     assert query(path, "SELECT aria2_bt_stop_timeout_seconds FROM app_settings") == [(172800,)]
@@ -1939,7 +1961,7 @@ async def test_upgrade_to_9_0_keeps_rows_references_and_rebuilds_indexes(tmp_pat
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("内容键唯一性限定为 ACTIVE 对象", "新增打包签名列与索引", "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子", "新增分享撤销原因列")
+    assert report.steps == ("内容键唯一性限定为 ACTIVE 对象", "新增打包签名列与索引", "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子", "新增分享撤销原因列", "新增 RPC 密钥前缀索引")
     assert report.backup_path is not None
     assert version_of(path) == SCHEMA_CURRENT
     for table, sql in row_queries.items():
@@ -2019,7 +2041,7 @@ async def test_upgrade_to_10_0_adds_the_signature_column_and_index(tmp_path: Pat
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("新增打包签名列与索引", "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子", "新增分享撤销原因列")
+    assert report.steps == ("新增打包签名列与索引", "新增下载偏好与应用托管跟随表", "跟随来源改可空以支持上传种子", "新增分享撤销原因列", "新增 RPC 密钥前缀索引")
     assert version_of(path) == SCHEMA_CURRENT
     columns_after = column_names(path, "pack_jobs")
     assert columns_after == [*columns_before, SIGNATURE_COLUMN], "新列必须追加在表尾"
@@ -2097,7 +2119,7 @@ async def test_upgrade_11_to_12_makes_follow_source_nullable(tmp_path: Path) -> 
 
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
-    assert report.steps == ("跟随来源改可空以支持上传种子", "新增分享撤销原因列")
+    assert report.steps == ("跟随来源改可空以支持上传种子", "新增分享撤销原因列", "新增 RPC 密钥前缀索引")
     assert version_of(path) == SCHEMA_CURRENT
     assert follow_source_notnull(path) == 0
     assert query(path, "SELECT * FROM torrent_follows ORDER BY id") == before
@@ -2147,7 +2169,7 @@ def seed_share_rows_for_revoke_reason(path: Path) -> list[tuple[object, ...]]:
 
 
 async def test_share_revoke_reason_upgrade_from_12_preserves_existing_shares(tmp_path: Path) -> None:
-    """(12,0) → (13,0)：原有分享逐列保留、原因列为 NULL、新库与升级库 DDL 一致、备份可追溯。"""
+    """(12,0) → 当前版本：原有分享逐列保留、原因列为 NULL、新库与升级库 DDL 一致、备份可追溯。"""
     path = await make_schema_12(tmp_path / "v2.db")
     assert version_of(path) == (12, 0)
     assert "revoke_reason" not in column_names(path, "share_links")
@@ -2156,8 +2178,8 @@ async def test_share_revoke_reason_upgrade_from_12_preserves_existing_shares(tmp
     report = await upgrade_to_current(path, now=FIXED_TIME)
 
     assert report.changed is True
-    assert report.steps == ("新增分享撤销原因列",)
-    assert report.version == (13, 0)
+    assert report.steps == ("新增分享撤销原因列", "新增 RPC 密钥前缀索引")
+    assert report.version == (13, 1)
     assert report.backup_path is not None
     assert report.backup_path.name == "v2-pre-upgrade-12.0-20261206T023000Z.db"
     assert query(report.backup_path, "SELECT schema_version, schema_minor FROM schema_meta") == [(12, 0)]
@@ -2169,7 +2191,7 @@ async def test_share_revoke_reason_upgrade_from_12_preserves_existing_shares(tmp
         "created_at_ms, last_accessed_at_ms FROM share_links ORDER BY id",
     ) == before
 
-    assert version_of(path) == (13, 0)
+    assert version_of(path) == (13, 1)
     assert column_names(path, "share_links")[-1] == "revoke_reason"
     assert query(
         path,
@@ -2230,6 +2252,92 @@ async def test_share_revoke_reason_step_rolls_back_when_failed(
         "password_hash, expires_at_ms, max_downloads, download_count, revoked_at_ms, "
         "created_at_ms, last_accessed_at_ms FROM share_links ORDER BY id",
     ) == before
+
+    monkeypatch.setattr(upgrade_module, "_execute", run_sql)
+    assert (await upgrade_to_current(path, now=FIXED_TIME)).version == SCHEMA_CURRENT
+
+
+# ---------- (13,1)：users 新增 RPC 密钥前缀普通索引 ----------
+
+
+async def test_rpc_prefix_index_upgrade_preserves_users_and_matches_fresh_schema(
+    tmp_path: Path,
+) -> None:
+    path = await make_schema_13(tmp_path / "v2.db")
+    execute(
+        path,
+        "INSERT INTO users (id, username, username_key, password_hash, is_admin, quota_bytes, "
+        "is_initial_password, rpc_secret_ciphertext, rpc_secret_prefix, credential_generation, "
+        "pending_delete, delete_retry_count, created_at_ms, updated_at_ms) VALUES "
+        "(1, 'rpc-user', 'rpc-user', 'test-hash', 0, 100, 0, 'test-ciphertext', "
+        "'test-prefix', 1, 0, 0, 1, 1)",
+    )
+    before = query(path, "SELECT * FROM users ORDER BY id")
+    assert version_of(path) == (13, 0)
+    assert index_count(path, "users", RPC_PREFIX_INDEX) == 0
+
+    report = await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert report.changed is True
+    assert report.steps == ("新增 RPC 密钥前缀索引",)
+    assert report.version == (13, 1)
+    assert report.backup_path is not None
+    assert report.backup_path.name == "v2-pre-upgrade-13.0-20261206T023000Z.db"
+    assert query(report.backup_path, "SELECT * FROM users ORDER BY id") == before
+    assert index_count(report.backup_path, "users", RPC_PREFIX_INDEX) == 0
+    assert version_of(path) == (13, 1)
+    assert query(path, "SELECT * FROM users ORDER BY id") == before
+    assert index_count(path, "users", RPC_PREFIX_INDEX) == 1
+    assert query(path, "PRAGMA foreign_key_check") == []
+
+    fresh = await make_current(tmp_path / "fresh.db")
+    index_sql = "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?"
+    assert normalized(query(path, index_sql, (RPC_PREFIX_INDEX,))[0][0]) == normalized(
+        query(fresh, index_sql, (RPC_PREFIX_INDEX,))[0][0]
+    )
+    database = SQLiteDatabase(path)
+    try:
+        await validate_database(database)
+    finally:
+        await database.close()
+
+    again = await upgrade_to_current(path, now=FIXED_TIME)
+    assert again.changed is False
+    assert backups(path) == [report.backup_path]
+
+
+async def test_rpc_prefix_index_step_is_idempotent_when_reapplied(tmp_path: Path) -> None:
+    path = await make_schema_13(tmp_path / "v2.db")
+    step = step_at((13, 1))
+
+    await _apply_step_and_write_version(path, step)
+    await _apply_step_and_write_version(path, step)
+
+    assert version_of(path) == (13, 1)
+    assert index_count(path, "users", RPC_PREFIX_INDEX) == 1
+
+
+async def test_rpc_prefix_index_step_rolls_back_when_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = await make_schema_13(tmp_path / "v2.db")
+    before = query(path, "SELECT * FROM users ORDER BY id")
+    run_sql = upgrade_module._execute
+
+    async def fail_at_rpc_prefix_index(connection, operation, statement, parameters=None):
+        if operation == "创建 RPC 密钥前缀索引":
+            await run_sql(connection, operation, "INVALID SQL")
+            return
+        await run_sql(connection, operation, statement, parameters)
+
+    monkeypatch.setattr(upgrade_module, "_execute", fail_at_rpc_prefix_index)
+    with pytest.raises(UpgradeRefused, match="创建 RPC 密钥前缀索引") as caught:
+        await upgrade_to_current(path, now=FIXED_TIME)
+
+    assert str(backups(path)[0]) in str(caught.value)
+    assert version_of(path) == (13, 0)
+    assert index_count(path, "users", RPC_PREFIX_INDEX) == 0
+    assert query(path, "SELECT * FROM users ORDER BY id") == before
 
     monkeypatch.setattr(upgrade_module, "_execute", run_sql)
     assert (await upgrade_to_current(path, now=FIXED_TIME)).version == SCHEMA_CURRENT

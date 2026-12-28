@@ -973,17 +973,20 @@ async def test_undecryptable_rpc_secret_skips_only_that_user(tmp_path: Path) -> 
         is_initial_password=False,
         quota_bytes=None,
     )
-    async with service.uow_factory() as uow:
-        await AccountRepository(uow.connection).set_rpc_secret(
-            user_id=broken.user.id, ciphertext="not-a-fernet-token", prefix="broken", now_ms=1
-        )
     healthy = await login_principal(service, "healthy", THIRD_PASSWORD)
     rpc = await service.set_rpc_access(healthy, enabled=True)
     assert rpc.secret is not None
+    async with service.uow_factory() as uow:
+        await AccountRepository(uow.connection).set_rpc_secret(
+            user_id=broken.user.id,
+            ciphertext="not-a-fernet-token",
+            prefix=rpc.secret[:12],
+            now_ms=2,
+        )
 
     assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == healthy.user.id
     with pytest.raises(DomainError) as caught:
-        await service.authenticate_rpc_secret("anything")
+        await service.authenticate_rpc_secret(rpc.secret[:12] + "wrong-suffix")
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
 
@@ -1003,6 +1006,89 @@ async def test_authenticate_rpc_secret_never_opens_write_transaction(
     with pytest.raises(DomainError) as caught:
         await service.authenticate_rpc_secret("wrong-secret")
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+
+async def test_rpc_authentication_decrypts_only_the_matching_prefix_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    secrets = [f"rpc-{index:03d}-" + "x" * 24 for index in range(100)]
+    user_ids: list[int] = []
+    async with service.uow_factory() as uow:
+        repository = AccountRepository(uow.connection)
+        for index, raw_secret in enumerate(secrets):
+            user_id = await repository.create_user(
+                username=f"rpc-user-{index}",
+                password_hash=PASSWORD,
+                is_admin=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await repository.set_rpc_secret(
+                user_id=user_id,
+                ciphertext=service.credentials.encrypt(raw_secret),
+                prefix=raw_secret[:12],
+                now_ms=1,
+            )
+            user_ids.append(user_id)
+
+    original_decrypt = service.credentials.decrypt
+    decrypt_count = 0
+
+    def recording_decrypt(ciphertext: str) -> str:
+        nonlocal decrypt_count
+        decrypt_count += 1
+        return original_decrypt(ciphertext)
+
+    monkeypatch.setattr(service.credentials, "decrypt", recording_decrypt)
+    with pytest.raises(DomainError) as caught:
+        await service.authenticate_rpc_secret(secrets[0][:12] + "wrong-suffix")
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert decrypt_count == 1
+
+    decrypt_count = 0
+    assert (await service.authenticate_rpc_secret(secrets[-1])).user.id == user_ids[-1]
+    assert decrypt_count == 1
+
+
+async def test_rpc_authentication_compares_every_prefix_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    prefix = "collision-12"
+    secrets = [prefix + "-first", prefix + "-second"]
+    user_ids: list[int] = []
+    async with service.uow_factory() as uow:
+        repository = AccountRepository(uow.connection)
+        for index, raw_secret in enumerate(secrets):
+            user_id = await repository.create_user(
+                username=f"collision-{index}",
+                password_hash=PASSWORD,
+                is_admin=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await repository.set_rpc_secret(
+                user_id=user_id,
+                ciphertext=service.credentials.encrypt(raw_secret),
+                prefix=prefix,
+                now_ms=1,
+            )
+            user_ids.append(user_id)
+
+    original_decrypt = service.credentials.decrypt
+    decrypt_count = 0
+
+    def recording_decrypt(ciphertext: str) -> str:
+        nonlocal decrypt_count
+        decrypt_count += 1
+        return original_decrypt(ciphertext)
+
+    monkeypatch.setattr(service.credentials, "decrypt", recording_decrypt)
+    assert (await service.authenticate_rpc_secret(secrets[1])).user.id == user_ids[1]
+    assert decrypt_count == 2
 
 
 async def test_status_writes_enforce_self_admin_and_locked_rules(tmp_path: Path) -> None:

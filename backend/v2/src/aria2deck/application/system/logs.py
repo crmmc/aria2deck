@@ -132,10 +132,17 @@ class LogService:
         if cursor is not None and before is not None:
             raise DomainError(ErrorCode.INVALID_INPUT, "只能指定一个日志位置")
         criteria = _Filter(start, end, level, keyword.casefold())
-        return await asyncio.to_thread(self._page, source, criteria, cursor, before)
+        return await asyncio.to_thread(
+            self._page, source=source, criteria=criteria, cursor=cursor, before=before
+        )
 
     def _page(
-        self, source: str, criteria: _Filter, cursor: str | None, before: str | None,
+        self,
+        *,
+        source: str,
+        criteria: _Filter,
+        cursor: str | None,
+        before: str | None,
     ) -> LogPage:
         dropped = self._store.dropped if source == "app" else 0
         forward = cursor is not None

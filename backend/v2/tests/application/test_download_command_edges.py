@@ -2948,7 +2948,10 @@ async def test_magnet_plan_creates_bt_task(tmp_path: Path) -> None:
         )
 
         plan = await follow.plan(
-            attempt, source, preparation, (ManifestEntry("bundle.torrent", len(content)),)
+            attempt=attempt,
+            source=source,
+            preparation=preparation,
+            manifest=(ManifestEntry("bundle.torrent", len(content)),),
         )
 
         assert len(plan.items) == 1
@@ -3012,7 +3015,10 @@ async def test_magnet_plan_with_selection_off_creates_separate_bt_task(
         )
 
         plan = await follow.plan(
-            attempt, source, preparation, (ManifestEntry("bundle.torrent", len(content)),)
+            attempt=attempt,
+            source=source,
+            preparation=preparation,
+            manifest=(ManifestEntry("bundle.torrent", len(content)),),
         )
 
         assert len(plan.items) == 1

@@ -273,7 +273,13 @@ class AccountService:
             )
         return raw_session_id
 
-    async def ensure_initial_admin(self, *, password: str | None, required: bool) -> bool:
+    async def ensure_initial_admin(
+        self,
+        *,
+        password: str | None,
+        required: bool,
+        unavailable_reason: str | None = None,
+    ) -> bool:
         # 派生与哈希都是 PBKDF2，在开写事务前算好；password 为 None 时下面的事务不会走到建用户。
         stored_hash = ""
         if password is not None:
@@ -287,10 +293,10 @@ class AccountService:
                 return False
             if password is None:
                 if required:
-                    raise DomainError(
-                        ErrorCode.CONFIGURATION_INVALID,
-                        "首次启动必须配置至少 16 位的初始管理员密码",
-                    )
+                    message = "首次启动必须配置至少 16 位的初始管理员密码"
+                    if unavailable_reason:
+                        message += f"，{unavailable_reason}"
+                    raise DomainError(ErrorCode.CONFIGURATION_INVALID, message)
                 return False
             if len(password) < 16:
                 raise DomainError(
@@ -542,7 +548,9 @@ class AccountService:
         if not raw_secret.isascii():
             raise _authentication_failed()
         async with self.read_factory() as read:
-            candidates = await self.repository_factory(read).list_rpc_enabled_users()
+            candidates = await self.repository_factory(read).list_rpc_enabled_users(
+                prefix=raw_secret[:12]
+            )
         for user in candidates:
             if user.pending_delete or user.status is not AccountStatus.ACTIVE:
                 continue

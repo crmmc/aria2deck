@@ -65,6 +65,8 @@ def register_static_site(app: FastAPI, *, static_dir: Path) -> None:
 
     @app.get("/{requested_path:path}", include_in_schema=False)
     async def serve_page(requested_path: str, request: Request) -> Response:
+        if requested_path in {"docs", "redoc", "openapi.json"}:
+            raise HTTPException(status_code=404, detail="接口不存在")
         if requested_path == "api" or requested_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="接口不存在")
         if not (static_dir / "index.html").is_file():

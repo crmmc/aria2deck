@@ -159,7 +159,13 @@ class PublicShareService:
             return await repository.list_members(record.id)
 
     async def browse(
-        self, code: str, token: str | None, path: str, page: int, page_size: int
+        self,
+        *,
+        code: str,
+        token: str | None,
+        path: str,
+        page: int,
+        page_size: int,
     ) -> tuple[list[PublicShareEntryView], list[ShareEntryBreadcrumb], int]:
         record = await self._active_share(code)
         self._require_token(record, token)
@@ -204,7 +210,13 @@ class PublicShareService:
         record = await self._active_share(code)
         self._require_token(record, token)
         if record.file_kind == "group":
-            return await self._download_group(code, token, member_id, path, range_header)
+            return await self._download_group(
+                code=code,
+                token=token,
+                member_id=member_id,
+                path=path,
+                range_header=range_header,
+            )
         if member_id is not None:
             raise DomainError(ErrorCode.INVALID_INPUT, "该分享不包含文件组")
         async with self.uow_factory() as uow:
@@ -249,7 +261,12 @@ class PublicShareService:
         )
 
     async def _download_group(
-        self, code: str, token: str | None, member_id: str | None, path: str | None,
+        self,
+        *,
+        code: str,
+        token: str | None,
+        member_id: str | None,
+        path: str | None,
         range_header: str | None,
     ) -> PublicShareDownload:
         if path:

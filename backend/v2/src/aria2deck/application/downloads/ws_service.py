@@ -213,7 +213,9 @@ class WebSocketTaskService:
         try:
             await socket.accept()
             sink = self.broadcast.subscribe(user_id)
-            await self._pump(socket, sink, session_id or "", revoked)
+            await self._pump(
+                socket=socket, sink=sink, session_id=session_id or "", revoked=revoked
+            )
         except Exception as error:  # noqa: BLE001  # 发送异常按 1011 关闭
             logger.warning("WS 连接异常 error_type=%s", type(error).__name__)
             try:
@@ -232,6 +234,7 @@ class WebSocketTaskService:
 
     async def _pump(
         self,
+        *,
         socket: WebSocketLike,
         sink: BroadcastSink,
         session_id: str,
@@ -295,6 +298,8 @@ class WebSocketTaskService:
                 return WS_GOING_AWAY  # 空闲超时：关闭连接。
             except Exception:  # noqa: BLE001  # 对端断开等接收异常按正常结束处理
                 return WS_GOING_AWAY
+            if len(text.encode("utf-8")) > 4096:
+                return 1009
             if text.strip() == "ping":
                 await socket.send_text("pong")
             # 坏消息忽略：不关闭、不回错误。

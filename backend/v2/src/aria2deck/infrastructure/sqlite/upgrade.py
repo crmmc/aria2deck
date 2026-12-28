@@ -374,6 +374,14 @@ async def _add_share_revoke_reason_column(connection: AsyncConnection) -> None:
     )
 
 
+async def _create_rpc_secret_prefix_index(connection: AsyncConnection) -> None:
+    await _execute(
+        connection,
+        "创建 RPC 密钥前缀索引",
+        index_statement_if_not_exists("ix_users_rpc_secret_prefix"),
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -391,6 +399,7 @@ STEPS: tuple[Step, ...] = (
     Step((11, 0), "新增下载偏好与应用托管跟随表", _add_follow_tables),
     Step((12, 0), "跟随来源改可空以支持上传种子", _rebuild_torrent_follows),
     Step((13, 0), "新增分享撤销原因列", _add_share_revoke_reason_column),
+    Step((13, 1), "新增 RPC 密钥前缀索引", _create_rpc_secret_prefix_index),
 )
 
 

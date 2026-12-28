@@ -109,7 +109,7 @@ def test_global_stat_and_version_and_option_payloads() -> None:
     counts[SubscriptionStatus.ACTIVE] = 2
     counts[SubscriptionStatus.WAITING] = 3
     counts[SubscriptionStatus.CANCELLED] = 1
-    stat = global_stat_payload(counts, 6, 111, 22)
+    stat = global_stat_payload(counts=counts, total=6, download_speed=111, upload_speed=22)
     assert stat == {
         "downloadSpeed": "111",
         "uploadSpeed": "22",

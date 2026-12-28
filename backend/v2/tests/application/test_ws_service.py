@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -180,6 +181,37 @@ async def test_heartbeat_bad_messages_and_idle_timeout() -> None:
     # 空闲超过 idle_timeout → 连接关闭。
     await asyncio.wait_for(handle, timeout=1)
     assert socket.closed is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "byte_size", "close_code", "expected_sent"),
+    [
+        ("界" * 1365 + "a", 4096, 1001, ["pong"]),
+        ("界" * 1365 + "aa", 4097, 1009, []),
+    ],
+)
+async def test_receive_loop_enforces_utf8_byte_limit_before_processing_ping(
+    text: str, byte_size: int, close_code: int, expected_sent: list[str]
+) -> None:
+    assert len(text.encode("utf-8")) == byte_size
+    service, _, _ = _service()
+    socket = FakeSocket()
+    await socket.inbox.put(text)
+    if close_code != 1009:
+        await socket.inbox.put("ping")
+
+    result = await asyncio.wait_for(service._receive_loop(socket), timeout=1)
+
+    assert result == close_code
+    assert socket.sent == expected_sent
+
+
+def test_uvicorn_transport_uses_the_same_ws_message_limit() -> None:
+    root = Path(__file__).resolve().parents[4]
+    makefile = (root / "Makefile").read_text()
+    dockerfile = (root / "Dockerfile").read_text()
+    assert makefile.count("--ws-max-size 4096") == 2
+    assert dockerfile.count("--ws-max-size 4096") == 1
 
 
 async def test_queue_overflow_closes_4408_without_partial_update() -> None:

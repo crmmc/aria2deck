@@ -261,11 +261,11 @@ class RecordingFollow:
     def __init__(self, inner: TorrentFollowService, commands: RecordingFollowCommands) -> None:
         self.inner = inner
         self.commands = commands
-        self.args: tuple[object, ...] = ()
+        self.kwargs: dict[str, object] = {}
 
-    async def plan(self, *args: object):
-        self.args = args
-        return await self.inner.plan(*args)
+    async def plan(self, **kwargs: object):
+        self.kwargs = kwargs
+        return await self.inner.plan(**kwargs)
 
     async def on_task_failed(self, *, attempt_id: int) -> None:
         await self.inner.on_task_failed(attempt_id=attempt_id)
@@ -1522,7 +1522,7 @@ async def test_magnet_metadata_complete_without_pause_code_ingests(tmp_path: Pat
         assert attempt.completed_content_id is not None
         assert task.subscription_status is SubscriptionStatus.COMPLETED
         assert state.backend.unpause_calls == []
-        assert follow.args != (), "入库后必须对磁力源任务调用 plan()"
+        assert follow.kwargs != {}, "入库后必须对磁力源任务调用 plan()"
 
 
 async def test_legacy_magnet_with_metadata_pause_still_skips_ingest(tmp_path: Path) -> None:
@@ -3611,7 +3611,7 @@ async def test_follow_plan_reentry_reuses_bt_task(tmp_path: Path) -> None:
         follow = enable_follow(state)
         await complete_torrent_http(state, make_torrent())
         first = await read_follow(state)
-        await follow.inner.plan(*follow.args)
+        await follow.inner.plan(**follow.kwargs)
         second = await read_follow(state)
         assert len(follow.commands.calls) == 1
         assert first is not None and second is not None
@@ -3645,8 +3645,18 @@ async def test_follow_plan_dual_source_pending_serial_reuses_task(tmp_path: Path
         payload = make_torrent([("a.bin", 3), ("b.bin", 5)])
         first_args = await prepare_http_attempt(state, payload, "first")
         second_args = await prepare_http_attempt(state, payload, "second")
-        await follow.inner.plan(*first_args)
-        await follow.inner.plan(*second_args)
+        await follow.inner.plan(
+            attempt=first_args[0],
+            source=first_args[1],
+            preparation=first_args[2],
+            manifest=first_args[3],
+        )
+        await follow.inner.plan(
+            attempt=second_args[0],
+            source=second_args[1],
+            preparation=second_args[2],
+            manifest=second_args[3],
+        )
         async with SQLiteUnitOfWork(state.database) as uow:
             repository = DownloadRepository(uow.connection)
             first = await repository.get_follow(source_attempt_id=first_args[0].id, user_id=state.user_id)
@@ -3674,7 +3684,20 @@ async def test_follow_plan_dual_source_pending_interleaved_uses_duplicate(tmp_pa
             await both_entered.wait()
 
         follow.commands.before_create = coordinate
-        await asyncio.gather(follow.inner.plan(*first_args), follow.inner.plan(*second_args))
+        await asyncio.gather(
+            follow.inner.plan(
+                attempt=first_args[0],
+                source=first_args[1],
+                preparation=first_args[2],
+                manifest=first_args[3],
+            ),
+            follow.inner.plan(
+                attempt=second_args[0],
+                source=second_args[1],
+                preparation=second_args[2],
+                manifest=second_args[3],
+            ),
+        )
         assert len(follow.commands.calls) == 2
         assert follow.commands.results[1].outcome.value == "duplicate"
         async with SQLiteUnitOfWork(state.database) as uow:
