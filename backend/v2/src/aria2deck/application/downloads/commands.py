@@ -921,20 +921,46 @@ class DownloadCommandService:
                         message=str(error),
                     )
                     continue
-                if self.follow is not None:
-                    await self.follow.on_task_cancelled(
-                        user_id=user_id, task_id=task_id
+                except Exception as error:
+                    logger.warning(
+                        "逐项取消失败 user_id=%s task_id=%s error_type=%s",
+                        user_id,
+                        task_id,
+                        type(error).__name__,
                     )
+                    results[index] = DownloadWriteResult(
+                        accepted=False,
+                        task_id=task_id,
+                        error_code=ErrorCode.INVALID_STATE.value,
+                        message="取消未完成，请重试",
+                    )
+                    continue
+                # 取消事务已提交，先固定停止义务，跟随失败不得撤掉停止或改写受理结果。
                 if cancellation.stop_attempt:
                     pending_stops.append((index, cancellation))
                 else:
                     results[index] = DownloadWriteResult(
                         accepted=True, task_id=task_id, stop_confirmed=True
                     )
+                if self.follow is not None:
+                    try:
+                        await self.follow.on_task_cancelled(
+                            user_id=user_id, task_id=task_id
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "取消跟随收口失败 user_id=%s task_id=%s error_type=%s",
+                            user_id,
+                            task_id,
+                            type(error).__name__,
+                        )
         finished = await asyncio.gather(
-            *(self._finish_cancellation(cancellation) for _, cancellation in pending_stops)
+            *(self._finish_cancellation(cancellation) for _, cancellation in pending_stops),
+            return_exceptions=True,
         )
         for (index, _cancellation), result in zip(pending_stops, finished, strict=True):
+            if isinstance(result, BaseException):
+                raise result
             results[index] = result
         return cast(list[DownloadWriteResult], results)
 
@@ -943,12 +969,13 @@ class DownloadCommandService:
         try:
             try:
                 await self.backend.stop(gid=cancellation.gid)
-            except DomainError:
+            except Exception as error:
                 stop_confirmed = False
                 logger.warning(
-                    "取消已受理但引擎未确认停止 attempt_id=%s gid=%s",
+                    "取消已受理但引擎未确认停止 attempt_id=%s gid=%s error_type=%s",
                     cancellation.attempt_id,
                     cancellation.gid,
+                    type(error).__name__,
                 )
             async with self.uow_factory() as uow:
                 repository = self.repository_factory(uow)
@@ -967,4 +994,17 @@ class DownloadCommandService:
                 task_id=cancellation.task_id,
                 error_code=error.code.value,
                 message=str(error),
+            )
+        except Exception as error:
+            logger.warning(
+                "取消停止结算失败 attempt_id=%s gid=%s error_type=%s",
+                cancellation.attempt_id,
+                cancellation.gid,
+                type(error).__name__,
+            )
+            return DownloadWriteResult(
+                accepted=False,
+                task_id=cancellation.task_id,
+                error_code=ErrorCode.INVALID_STATE.value,
+                message="停止结果确认失败，请重试",
             )

@@ -315,6 +315,73 @@ def test_cancel_stop_failure_is_reported_unconfirmed_and_recoverable(client: Tes
     assert _frames(frames) == [(task_id, "cancelled")]
 
 
+def test_batch_response_skips_deleted_detail(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    backend = install_backend(client)
+    created = client.post(
+        "/api/v2/tasks",
+        json={
+            "tasks": [
+                {"uri": f"https://example.com/deleted-detail-{index}"} for index in range(3)
+            ]
+        },
+    ).json()["items"]
+    task_ids = [item["task"]["id"] for item in created]
+    original_get_task = client.app.state.download_queries.get_task
+    deleted: list[int] = []
+
+    async def delete_before_detail(*, user_id: int, task_id: int):
+        if task_id == task_ids[1] and not deleted:
+            deletion = await client.app.state.download_history.delete(
+                user_id=user_id, task_ids=[task_id]
+            )
+            assert deletion[0].accepted is True
+            deleted.append(task_id)
+        return await original_get_task(user_id=user_id, task_id=task_id)
+
+    monkeypatch.setattr(client.app.state.download_queries, "get_task", delete_before_detail)
+    response = client.post("/api/v2/tasks/cancel", json={"task_ids": task_ids})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert deleted == [task_ids[1]]
+    assert (body["accepted_count"], body["rejected_count"]) == (3, 0)
+    assert len(body["items"]) == len(task_ids)
+    assert [item["accepted"] for item in body["items"]] == [True, True, True]
+    assert [item["task"]["id"] if item["task"] is not None else None for item in body["items"]] == [
+        task_ids[0],
+        None,
+        task_ids[2],
+    ]
+    assert body["items"][1]["stop_confirmed"] is True
+    assert len(backend.stop_calls) == 3
+
+
+def test_cancel_batch_response_preserves_other_detail_errors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    install_backend(client)
+    task_id = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/detail-error"}]}
+    ).json()["items"][0]["task"]["id"]
+
+    async def fail_detail(*, user_id: int, task_id: int) -> None:
+        raise DomainError(ErrorCode.INVALID_STATE, "详情读取失败")
+
+    monkeypatch.setattr(client.app.state.download_queries, "get_task", fail_detail)
+    response = client.post("/api/v2/tasks/cancel", json={"task_ids": [task_id]})
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "invalid_state", "message": "详情读取失败"}
+    }
+
+
 def test_magnet_duplicates_across_hex_and_base32(client: TestClient) -> None:
     """磁力内部的归一：hex 与 Base32 写法是同一个 bt:v1:<hash>:metadata 元数据任务。"""
     create_admin(client)

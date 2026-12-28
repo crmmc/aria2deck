@@ -21,7 +21,7 @@ from ..domain.downloads import (
     SubscriptionStatus,
     public_error_code,
 )
-from ..domain.errors import public_error_message
+from ..domain.errors import DomainError, ErrorCode, public_error_message
 from ..domain.quota import available_user_bytes
 from .contracts import (
     DiskSpaceResponse,
@@ -182,7 +182,11 @@ async def _write_result(
     if include_task and result.task_id is not None and (
         result.accepted or result.outcome is not None
     ):
-        task = _task(await queries.get_task(user_id=user_id, task_id=result.task_id))
+        try:
+            task = _task(await queries.get_task(user_id=user_id, task_id=result.task_id))
+        except DomainError as error:
+            if error.code is not ErrorCode.NOT_FOUND:
+                raise
     return TaskWriteResultResponse(
         accepted=result.accepted,
         task=task,
