@@ -8,9 +8,10 @@ from .engine import SQLiteDatabase
 
 
 class SQLiteReadSession:
-    """事务外只读连接：检出 → 执行 → 归还，不开 BEGIN IMMEDIATE，也不提交。
+    """Deferred 只读事务：检出 → BEGIN → 执行 → rollback → 归还，不开 BEGIN IMMEDIATE。
 
     worker 用它在开写事务之前预判有没有待办；判定仍在写事务内的条件 UPDATE 里复核。
+    同一事务内的多条查询共享第一条 SELECT 固定的快照。
     归还之前不得再开写事务：连接池只有 2 个连接，边读边写会把池抽干。
     """
 
@@ -28,8 +29,16 @@ class SQLiteReadSession:
         connection = await self.database.engine.connect()
         try:
             await connection.exec_driver_sql("PRAGMA query_only=ON")
+            await connection.exec_driver_sql("BEGIN DEFERRED")
         except BaseException:
-            await connection.close()
+            try:
+                await connection.rollback()
+            finally:
+                try:
+                    # PRAGMA 已生效后进入也可能失败，归还共享连接前同样恢复可写。
+                    await connection.exec_driver_sql("PRAGMA query_only=OFF")
+                finally:
+                    await connection.close()
             raise
         self._connection = connection
         return self

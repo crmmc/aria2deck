@@ -834,7 +834,9 @@ def test_invalid_credentials_are_rate_limited_per_ip_with_read_only_queries(
     ]
     assert per_request[0] > 0 and per_request == [per_request[0]] * 4
     assert all(
-        sql.strip().upper().startswith(("SELECT", "PRAGMA QUERY_ONLY"))
+        sql.strip().upper().startswith(
+            ("SELECT", "PRAGMA QUERY_ONLY", "BEGIN DEFERRED", "ROLLBACK")
+        )
         for sql in statements
     )
 

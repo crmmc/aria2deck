@@ -81,6 +81,27 @@ async def test_read_session_rejects_dml_and_restores_the_same_physical_connectio
         )
 
 
+async def test_read_session_keeps_one_snapshot_across_queries(
+    database: SQLiteDatabase,
+) -> None:
+    async with SQLiteReadSession(database) as session:
+        before = (await session.connection.execute(text("SELECT COUNT(*) FROM users"))).scalar_one()
+        async with SQLiteUnitOfWork(database) as uow:
+            await AccountRepository(uow.connection).create_user(
+                username="committed-during-read",
+                password_hash=TEST_HASH,
+                is_admin=True,
+                quota_bytes=10,
+                now_ms=1,
+            )
+        after = (await session.connection.execute(text("SELECT COUNT(*) FROM users"))).scalar_one()
+
+        assert (before, after) == (0, 0)
+
+    async with database.connection() as connection:
+        assert (await connection.execute(text("SELECT COUNT(*) FROM users"))).scalar_one() == 1
+
+
 async def test_read_session_query_only_failure_closes_connection(
     database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -98,6 +119,38 @@ async def test_read_session_query_only_failure_closes_connection(
         async with SQLiteReadSession(database):
             pass
     assert database.engine.pool.checkedout() == 0
+
+
+async def test_read_session_entry_failure_after_pragma_restores_writability(
+    database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = AsyncConnection.exec_driver_sql
+
+    async def fail_after_query_only(
+        self: AsyncConnection, statement: str, *args: object, **kwargs: object
+    ) -> object:
+        result = await original(self, statement, *args, **kwargs)
+        if statement == "PRAGMA query_only=ON":
+            raise RuntimeError("测试只读设置后的进入失败")
+        return result
+
+    monkeypatch.setattr(AsyncConnection, "exec_driver_sql", fail_after_query_only)
+    with pytest.raises(RuntimeError, match="测试只读设置后的进入失败"):
+        async with SQLiteReadSession(database):
+            pass
+    assert database.engine.pool.checkedout() == 0
+
+    async with SQLiteUnitOfWork(database) as uow:
+        assert (await uow.connection.execute(text("PRAGMA query_only"))).scalar_one() == 0
+        await AccountRepository(uow.connection).create_user(
+            username="writable-after-entry-failure",
+            password_hash=TEST_HASH,
+            is_admin=True,
+            quota_bytes=10,
+            now_ms=1,
+        )
+    async with database.connection() as connection:
+        assert (await connection.execute(text("SELECT COUNT(*) FROM users"))).scalar_one() == 1
 
 
 async def test_begin_failure_closes_the_connection(database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch) -> None:

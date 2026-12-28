@@ -499,6 +499,33 @@ async def test_physical_delete_runs_after_transaction_commit(
     )
 
 
+async def test_delete_isolates_stat_oserror_per_item(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage_paths = [harness.write_file(bytes([index]) * (index + 1)) for index in range(5)]
+    original = harness.store.stat_canonical
+
+    async def fail_third(path: str) -> object:
+        if path == storage_paths[2]:
+            raise OSError("simulated stat permission failure")
+        return await original(path)
+
+    monkeypatch.setattr(harness.store, "stat_canonical", fail_third)
+    outcomes = await harness.service().delete(storage_paths)
+
+    assert [(item.storage_path, item.accepted) for item in outcomes] == [
+        (path, index != 2) for index, path in enumerate(storage_paths)
+    ]
+    assert outcomes[2].error_code == ErrorCode.INVALID_STATE.value
+    assert outcomes[2].message == "文件系统操作失败，请稍后重试"
+    assert all(
+        not (harness.downloads / path).exists()
+        for index, path in enumerate(storage_paths)
+        if index != 2
+    )
+    assert (harness.downloads / storage_paths[2]).exists()
+
+
 async def test_delete_isolates_oserror_per_item_and_unmarks_for_retry(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:

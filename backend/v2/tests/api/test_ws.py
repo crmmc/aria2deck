@@ -298,7 +298,9 @@ def test_invalid_cookie_handshake_is_rate_limited_per_ip_with_read_only_queries(
         [4401, 4401, 4401, 4429], True, True
     )
     assert all(
-        sql.strip().upper().startswith(("SELECT", "PRAGMA QUERY_ONLY"))
+        sql.strip().upper().startswith(
+            ("SELECT", "PRAGMA QUERY_ONLY", "BEGIN DEFERRED", "ROLLBACK")
+        )
         for sql in statements
     )
 

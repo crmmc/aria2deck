@@ -438,6 +438,13 @@ class DiskOrphanService:
             return DeleteOutcome(
                 storage_path, False, error_code=error.code.value, message=str(error)
             )
+        except OSError:
+            return DeleteOutcome(
+                storage_path,
+                False,
+                error_code=ErrorCode.INVALID_STATE.value,
+                message="文件系统操作失败，请稍后重试",
+            )
         try:
             # 复核与打标记在同一写事务提交前完成，提交后锁外删字节，finally 必解除标记。
             async with self.uow_factory() as uow:
