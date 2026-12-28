@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
-from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy import insert, select, text, update
 
 from aria2deck.application.downloads.models import ManifestEntry
 from aria2deck.domain.downloads import (
@@ -269,113 +269,6 @@ async def test_adopt_display_name_allocates_per_user_without_touching_other_occu
             await uow.connection.execute(select(user_files.c.display_name).order_by(user_files.c.id))
         ).scalars().all()
         assert names == ["Movie.mkv", "Movie.mkv", "Movie (2).mkv"]
-
-
-
-async def test_completed_content_supports_instant_attachment_after_reopen(
-    database: SQLiteDatabase,
-) -> None:
-    user_id = await create_user(database)
-    source_id = await source(database)
-    async with SQLiteUnitOfWork(database) as uow:
-        downloads = DownloadRepository(uow.connection)
-        content = ContentRepository(uow.connection)
-        content_id = await content.create_object(
-            kind="file", digest="ab" * 32, size=10, storage_path="objects/done", now_ms=1
-        )
-        attempt_id = await downloads.create_attempt(
-            source_id=source_id, resource_key="http:key", gid=GID, now_ms=1
-        )
-        subscription_id = await downloads.create_subscription(
-            attempt_id=attempt_id,
-            user_id=user_id,
-            reserved_bytes=10,
-            display_name="file",
-            display_uri=None,
-            now_ms=1,
-            status=SubscriptionStatus.WAITING,
-        )
-    await database.close()
-
-    reopened = SQLiteDatabase(database.path)
-    async with SQLiteUnitOfWork(reopened) as uow:
-        downloads = DownloadRepository(uow.connection)
-        assert (await downloads.get_attempt(attempt_id)).status is AttemptStatus.QUEUED
-        await downloads.complete_attempt(attempt_id, content_id=content_id, now_ms=2)
-        assert (await downloads.get_attempt(attempt_id)).completed_content_id == content_id
-        task = await downloads.get_task(user_id=user_id, task_id=subscription_id)
-        assert task.completed_content_id == content_id
-        completed_content_id = await downloads.find_completed_content_id("http:key")
-        assert completed_content_id == content_id
-        file_id = await ContentRepository(uow.connection).add_user_file(
-            user_id=user_id,
-            content_id=completed_content_id,
-            display_name="instant",
-            now_ms=3,
-        )
-        assert file_id > 0
-        status = (
-            await uow.connection.execute(
-                select(task_subscriptions.c.status).where(
-                    task_subscriptions.c.id == subscription_id
-                )
-            )
-        ).scalar_one()
-        assert status == SubscriptionStatus.COMPLETED
-    await reopened.close()
-
-
-async def test_terminal_attempts_keep_independent_completed_content_links(
-    database: SQLiteDatabase,
-) -> None:
-    source_id = await source(database)
-    async with SQLiteUnitOfWork(database) as uow:
-        downloads = DownloadRepository(uow.connection)
-        content = ContentRepository(uow.connection)
-        first_content = await content.create_object(
-            kind="file", digest="ab" * 32, size=10, storage_path="objects/first", now_ms=1
-        )
-        second_content = await content.create_object(
-            kind="file", digest="cd" * 32, size=20, storage_path="objects/second", now_ms=1
-        )
-        first = await downloads.create_attempt(
-            source_id=source_id, resource_key="http:key", gid=GID, now_ms=1
-        )
-        await downloads.complete_attempt(first, content_id=first_content, now_ms=2)
-        second = await downloads.create_attempt(
-            source_id=source_id,
-            resource_key="http:key",
-            gid="fedcba0987654321",
-            now_ms=3,
-        )
-        await downloads.complete_attempt(second, content_id=second_content, now_ms=4)
-
-        assert (await downloads.get_attempt(first)).completed_content_id == first_content
-        assert (await downloads.get_attempt(second)).completed_content_id == second_content
-        assert await downloads.find_completed_content_id("http:key") == second_content
-
-
-async def test_physical_content_delete_preserves_history_but_disables_instant_attachment(
-    database: SQLiteDatabase,
-) -> None:
-    source_id = await source(database)
-    async with SQLiteUnitOfWork(database) as uow:
-        downloads = DownloadRepository(uow.connection)
-        content_id = await ContentRepository(uow.connection).create_object(
-            kind="file", digest="ab" * 32, size=10, storage_path="objects/done", now_ms=1
-        )
-        attempt_id = await downloads.create_attempt(
-            source_id=source_id, resource_key="http:key", gid=GID, now_ms=1
-        )
-        await downloads.complete_attempt(attempt_id, content_id=content_id, now_ms=2)
-        await uow.connection.execute(
-            delete(content_objects).where(content_objects.c.id == content_id)
-        )
-
-        attempt = await downloads.get_attempt(attempt_id)
-        assert attempt.status is AttemptStatus.COMPLETED
-        assert attempt.completed_content_id is None
-        assert await downloads.find_completed_content_id("http:key") is None
 
 
 async def test_completion_reaches_shared_waiting_and_paused_subscriptions(
@@ -660,9 +553,14 @@ async def test_has_pending_polling_work_matches_the_three_candidate_lists(
 
         assert await judge() is expected
         plan = await explain(uow.connection, (await capture(database, judge))[0])
-    # 三个 EXISTS 子查询都走 status 索引；外层是常量行，没有尝试表的整表扫描。
-    assert sum("USING INDEX ix_download_attempts_status" in line for line in plan) == 3, plan
-    assert not [line for line in plan if line.startswith("SCAN download_attempts")], plan
+    # 前两个 live 谓词走旧 status 索引，第三段终态清理只遍历未消费部分索引。
+    assert sum("USING INDEX ix_download_attempts_status" in line for line in plan) == 2, plan
+    terminal_plan = plan[plan.index("SCALAR SUBQUERY 3") + 1 :]
+    assert any(
+        "SEARCH download_attempts USING INDEX ix_download_attempts_unconsumed_status" in line
+        for line in terminal_plan
+    ), terminal_plan
+    assert not [line for line in terminal_plan if line.startswith("SCAN download_attempts")], terminal_plan
 
 
 async def test_mark_uncertain_never_downgrades_submitted(

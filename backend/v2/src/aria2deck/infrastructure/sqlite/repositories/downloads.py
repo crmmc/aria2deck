@@ -366,23 +366,6 @@ class DownloadRepository:
             )
         )
 
-    async def find_completed_content_id(self, resource_key: str) -> int | None:
-        value = (
-            await self.connection.execute(
-                select(download_attempts.c.completed_content_id)
-                .join(
-                    content_objects,
-                    content_objects.c.id == download_attempts.c.completed_content_id,
-                )
-                .where(download_attempts.c.resource_key == resource_key)
-                .where(download_attempts.c.status == AttemptStatus.COMPLETED)
-                .where(content_objects.c.deletion_state == ContentDeletionState.ACTIVE)
-                .order_by(download_attempts.c.id.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        return None if value is None else int(value)
-
     async def retarget_pending_selection(
         self,
         *,
@@ -1632,7 +1615,12 @@ class DownloadRepository:
                 task_subscriptions,
                 task_subscriptions.c.attempt_id == download_attempts.c.id,
             )
-            .where(download_attempts.c.source_id == download_sources.c.id)
+            # 同值 BETWEEN 保持等值语义，避免 ANALYZE 后优化器改用全索引扫描。
+            .where(
+                download_attempts.c.source_id.between(
+                    download_sources.c.id, download_sources.c.id
+                )
+            )
         )
         live_history = attempts_for_source.where(
             task_subscriptions.c.status != SubscriptionStatus.EXPIRED

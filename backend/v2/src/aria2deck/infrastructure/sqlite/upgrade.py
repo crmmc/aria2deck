@@ -67,12 +67,25 @@ _APP_SETTINGS = "app_settings"
 _PACK_COMPRESSION_THREADS_COLUMN = "pack_compression_threads"
 _PACK_JOBS_SIGNATURE_COLUMN = "signature"
 _PACK_JOBS_SIGNATURE_INDEX = "ix_pack_jobs_signature"
+_PACK_JOBS_SIGNATURE_OWNER_INDEX = "ix_pack_jobs_signature_owner_id"
 # zlib 的 deflate 等级上限：旧契约允许 zip 存到 22，升级时钳到这个值。
 _MAX_ZIP_COMPRESSION_LEVEL = 9
 _CONTENT_OBJECTS_TOMBSTONED_INDEX = "ix_content_objects_tombstoned"
 _CONTENT_OBJECTS_PENDING_DELETE_INDEX = "ix_content_objects_pending_delete"
 _USERS_PENDING_DELETE_INDEX = "ix_users_pending_delete"
 _CONTENT_OBJECTS_ACTIVE_KEY_INDEX = "uq_content_objects_active_key"
+_QUERY_INDEXES = (
+    "ix_download_attempts_completed_content_pending",
+    "ix_download_attempts_source",
+    "ix_download_attempts_unconsumed_status",
+    "ix_download_attempts_resource_status_id",
+    "ix_pack_jobs_owner_id",
+    "ix_pack_jobs_signature_owner_id",
+    "ix_share_links_owner_id",
+    "ix_task_subscriptions_status_finished",
+    "ix_download_link_tokens_max_expires",
+    "ix_download_link_tokens_last_used",
+)
 _BACKUP_SUFFIX = "-pre-upgrade"
 _MAX_BACKUP_CANDIDATES = 100
 # `PRAGMA integrity_check` 每个问题返回一行，损坏严重时可能几十行：错误信息只列前几条。
@@ -237,10 +250,10 @@ async def _add_share_members(connection: AsyncConnection) -> None:
             "复制现有分享记录",
             "INSERT INTO share_links (id, code, owner_id, user_file_id, file_name, file_size, "
             "file_kind, content_key, password_hash, expires_at_ms, max_downloads, "
-            "download_count, revoked_at_ms, created_at_ms, last_accessed_at_ms) "
+            "download_count, revoked_at_ms, created_at_ms) "
             "SELECT id, code, owner_id, user_file_id, file_name, file_size, file_kind, "
             "content_key, password_hash, expires_at_ms, max_downloads, download_count, "
-            "revoked_at_ms, created_at_ms, last_accessed_at_ms FROM share_links_v7",
+            "revoked_at_ms, created_at_ms FROM share_links_v7",
         ),
         ("移除旧分享表", "DROP TABLE share_links_v7"),
         ("重建旧分享索引", index_statement("ix_share_links_active_file")),
@@ -307,10 +320,10 @@ async def _rebuild_content_objects_active_key(connection: AsyncConnection) -> No
             "复制现有内容对象",
             "INSERT INTO content_objects (id, content_key, kind, digest, size, storage_path, "
             "deletion_state, delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
-            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms) "
+            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms) "
             "SELECT id, content_key, kind, digest, size, storage_path, deletion_state, "
             "delete_lease_owner, delete_lease_expires_at_ms, delete_retry_count, "
-            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms, deleted_at_ms "
+            "next_delete_attempt_at_ms, tombstone_path, created_at_ms, updated_at_ms "
             "FROM content_objects_v8",
         ),
         ("移除旧内容对象表", "DROP TABLE content_objects_v8"),
@@ -382,6 +395,35 @@ async def _create_rpc_secret_prefix_index(connection: AsyncConnection) -> None:
     )
 
 
+async def _create_query_indexes(connection: AsyncConnection) -> None:
+    for name in _QUERY_INDEXES:
+        if name == _PACK_JOBS_SIGNATURE_OWNER_INDEX and not await _column_exists(
+            connection, "pack_jobs", _PACK_JOBS_SIGNATURE_COLUMN
+        ):
+            # 独立步骤重放可从 (5,0) 结构开始，签名复合索引需等 (10,0) 的列存在。
+            continue
+        await _execute(
+            connection,
+            f"创建高频查询索引 {name}",
+            index_statement_if_not_exists(name),
+        )
+
+
+async def _drop_dead_columns(connection: AsyncConnection) -> None:
+    if await _column_exists(connection, "content_objects", "deleted_at_ms"):
+        await _execute(
+            connection,
+            "删除 content_objects.deleted_at_ms 列",
+            "ALTER TABLE content_objects DROP COLUMN deleted_at_ms",
+        )
+    if await _column_exists(connection, "share_links", "last_accessed_at_ms"):
+        await _execute(
+            connection,
+            "删除 share_links.last_accessed_at_ms 列",
+            "ALTER TABLE share_links DROP COLUMN last_accessed_at_ms",
+        )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -400,6 +442,8 @@ STEPS: tuple[Step, ...] = (
     Step((12, 0), "跟随来源改可空以支持上传种子", _rebuild_torrent_follows),
     Step((13, 0), "新增分享撤销原因列", _add_share_revoke_reason_column),
     Step((13, 1), "新增 RPC 密钥前缀索引", _create_rpc_secret_prefix_index),
+    Step((13, 2), "新增高频查询索引", _create_query_indexes),
+    Step((14, 0), "删除内容删除时间与分享访问时间死列", _drop_dead_columns),
 )
 
 

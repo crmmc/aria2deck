@@ -95,7 +95,7 @@ class DownloadLinkRepository:
             delete(download_link_tokens).where(
                 or_(
                     download_link_tokens.c.max_expires_at_ms <= now_ms,
-                    download_link_tokens.c.last_used_ms + idle_ms <= now_ms,
+                    download_link_tokens.c.last_used_ms <= now_ms - idle_ms,
                 )
             )
         )
