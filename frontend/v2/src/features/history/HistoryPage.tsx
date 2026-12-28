@@ -218,10 +218,10 @@ export function HistoryPage() {
       const result = await deleteHistory(ids);
       // 与单条删除一致：迟到响应不得在卸载后提示或触发刷新
       if (!mountedRef.current) return;
-      // items 按请求顺序回位；accepted 项以 task.id 为准，缺 task 时按序号配对。
+      // items 按请求顺序回位；accepted 项以 task_id 为准，缺失时按序号配对。
       const deletedIds = new Set(
         result.items
-          .map((item, index) => (item.accepted ? (item.task?.id ?? ids[index]) : null))
+          .map((item, index) => (item.accepted ? (item.task_id ?? item.task?.id ?? ids[index]) : null))
           .filter((value): value is number => value !== null),
       );
       setSelectedRecords(new Set());
@@ -230,15 +230,15 @@ export function HistoryPage() {
         const nameById = new Map(selectedList.map((r) => [r.id, r.taskName]));
         setBatchFailures(
           result.items
-            .map((item, index) => ({ item, id: item.task?.id ?? ids[index] }))
+            .map((item, index) => ({ item, id: item.task_id ?? item.task?.id ?? ids[index] }))
             .filter(({ item }) => !item.accepted)
             .map(({ item, id }) => ({
-              label: item.task?.name ?? nameById.get(id) ?? `任务 ${id}`,
+              label: `${item.task?.name ?? nameById.get(id) ?? "未知任务"}（任务 ${id}）`,
               reason: item.error?.message ?? "未知错误",
             })),
         );
         showToast(
-          `已删除 ${result.accepted_count} 条，${result.rejected_count} 条删除失败`,
+          `本次处理 ${result.processed_count} 条，成功 ${result.accepted_count} 条，失败 ${result.rejected_count} 条，剩余 ${result.remaining_count} 条`,
           "warning",
         );
       } else {

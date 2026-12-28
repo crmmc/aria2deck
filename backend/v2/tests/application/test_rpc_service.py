@@ -5,12 +5,14 @@ from pathlib import Path
 
 import pytest
 
+from aria2deck.application.downloads.history import HistoryService
 from aria2deck.application.downloads.models import (
     DownloadRecord,
     DownloadWriteResult,
     ObservedFile,
     TaskProjection,
 )
+from aria2deck.application.downloads.projection import TaskProjector
 from aria2deck.application.downloads.rpc_projection import VirtualGidSpace
 from aria2deck.application.downloads.rpc_service import (
     RPC_METHODS,
@@ -19,10 +21,12 @@ from aria2deck.application.downloads.rpc_service import (
 )
 from aria2deck.domain.downloads import AttemptStatus, SubscriptionStatus
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.infrastructure.observations import InMemoryDownloadObservations
 from tests.application.test_download_command_edges import (
     _assert_loop_runs_while_parse_blocked,
     runtime,
 )
+from tests.application.test_history_edges import Repository, UoW
 from tests.download_fakes import make_torrent
 
 USER_ID = 1
@@ -139,6 +143,37 @@ class FakeHistory:
     async def delete(self, *, user_id: int, task_ids: list[int]) -> list:
         self.deleted.extend(task_ids)
         return [DownloadWriteResult(accepted=True, task_id=task_id) for task_id in task_ids]
+
+
+class RecordingHistoryRepository(Repository):
+    def __init__(self, records: list[DownloadRecord], *, fail_once: int | None = None) -> None:
+        super().__init__(records)
+        self.attempts: list[int] = []
+        self.fail_once = fail_once
+
+    async def delete_history(self, *, user_id: int, task_id: int, now_ms: int) -> bool:
+        self.attempts.append(task_id)
+        if task_id == self.fail_once:
+            self.fail_once = None
+            raise DomainError(ErrorCode.UPSTREAM_FAILURE, "存储后端暂不可用")
+        return await super().delete_history(user_id=user_id, task_id=task_id, now_ms=now_ms)
+
+
+def _purge_service(
+    records: list[DownloadRecord], *, fail_once: int | None = None
+) -> tuple[Aria2RpcService, RecordingHistoryRepository]:
+    repository = RecordingHistoryRepository(records, fail_once=fail_once)
+    service, _gids = _service(records)
+    service.history = HistoryService(
+        uow_factory=UoW,
+        repository_factory=lambda _uow: repository,
+        projector=TaskProjector(
+            observations=InMemoryDownloadObservations(), clock_ms=lambda: 1000
+        ),
+        clock_ms=lambda: 10**12,
+        retention_days=lambda: 30,
+    )
+    return service, repository
 
 
 def _service(records: list[DownloadRecord]) -> tuple:
@@ -382,6 +417,71 @@ async def test_remove_and_purge_download_result_clear_terminal_only() -> None:
 
     assert await service.dispatch("aria2.purgeDownloadResult", [], user_id=USER_ID) == "OK"
     assert service.history.deleted == [1, 1, 2], "清本人全部终态订阅，不影响进行中"
+
+
+async def test_purge_batch_truncates_first_one_thousand_then_remaining() -> None:
+    records = [
+        *[
+            _record(task_id, SubscriptionStatus.COMPLETED)
+            for task_id in range(1, 1002)
+        ],
+        _record(1002, SubscriptionStatus.ACTIVE),
+    ]
+    service, repository = _purge_service(records)
+
+    assert await service.dispatch("aria2.purgeDownloadResult", [], user_id=USER_ID) == "OK"
+
+    assert repository.attempts == list(range(1, 1001))
+    assert [record.id for record in records] == [1001, 1002]
+
+    assert await service.dispatch("aria2.purgeDownloadResult", [], user_id=USER_ID) == "OK"
+
+    assert repository.attempts[1000:] == [1001]
+    assert [record.id for record in records] == [1002]
+
+
+async def test_purge_batch_partial_failure_occupies_slots_and_is_retried() -> None:
+    records = [
+        *[
+            _record(task_id, SubscriptionStatus.COMPLETED)
+            for task_id in range(1, 1002)
+        ],
+        _record(1002, SubscriptionStatus.ACTIVE),
+    ]
+    service, repository = _purge_service(records, fail_once=500)
+
+    with pytest.raises(RpcMethodError) as caught:
+        await service.dispatch("aria2.purgeDownloadResult", [], user_id=USER_ID)
+
+    assert caught.value.code == 1
+    assert str(caught.value) == (
+        "清空终态历史部分失败：本次处理 1000 条，成功 999 条，失败 1 条，剩余 2 条。"
+        "失败任务 500，首个原因：存储后端暂不可用"
+    )
+    assert repository.attempts == list(range(1, 1001))
+    assert [record.id for record in records] == [500, 1001, 1002]
+
+    assert await service.dispatch("aria2.purgeDownloadResult", [], user_id=USER_ID) == "OK"
+
+    assert repository.attempts[1000:] == [500, 1001]
+    assert [record.id for record in records] == [1002]
+
+
+async def test_purge_batch_partial_failure_is_not_reported_as_ok() -> None:
+    records = [
+        _record(1, SubscriptionStatus.COMPLETED),
+        _record(2, SubscriptionStatus.FAILED),
+    ]
+    service, repository = _purge_service(records, fail_once=1)
+
+    with pytest.raises(RpcMethodError) as caught:
+        await service.dispatch("aria2.purgeDownloadResult", [], user_id=USER_ID)
+
+    assert caught.value.code == 1
+    assert "失败任务 1" in str(caught.value)
+    assert "存储后端暂不可用" in str(caught.value)
+    assert repository.attempts == [1, 2]
+    assert [record.id for record in records] == [1]
 
 
 class RecordingCommands(FakeCommands):

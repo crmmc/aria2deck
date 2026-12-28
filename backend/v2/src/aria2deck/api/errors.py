@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -113,6 +114,94 @@ def error_responses(*status_codes: int) -> dict[int | str, dict[str, object]]:
     return {status: ERROR_RESPONSES[status] for status in status_codes}
 
 
+_LOCATION_PREFIXES = frozenset({"body", "query", "path", "header", "cookie"})
+_NUMERIC_RULES = {
+    "greater_than": ("大于", "gt"),
+    "greater_than_equal": ("大于等于", "ge"),
+    "less_than": ("小于", "lt"),
+    "less_than_equal": ("小于等于", "le"),
+}
+_EXPECTED_TYPES = {
+    "list_type": "数组",
+    "string_type": "字符串",
+    "int_type": "整数",
+    "int_parsing": "整数",
+    "float_type": "数字",
+    "float_parsing": "数字",
+    "bool_type": "布尔值",
+    "bool_parsing": "布尔值",
+    "dict_type": "对象",
+    "model_type": "对象",
+}
+_CURRENT_TYPES = {
+    str: "字符串",
+    list: "数组",
+    tuple: "数组",
+    dict: "对象",
+    int: "整数",
+    float: "数字",
+    bool: "布尔值",
+    type(None): "空值",
+}
+
+
+def _validation_field(location: Sequence[object]) -> str:
+    field = ""
+    for part in location:
+        if isinstance(part, str) and part in _LOCATION_PREFIXES and not field:
+            continue
+        if isinstance(part, int):
+            field += f"[{part}]"
+        else:
+            field = f"{field}.{part}" if field else str(part)
+    return field or "请求"
+
+
+def _validation_item_message(
+    *,
+    location: Sequence[object],
+    kind: str,
+    context: Mapping[str, object],
+    value: object,
+) -> str:
+    field = _validation_field(location)
+    if kind == "missing":
+        return f"{field} 为必填字段，当前缺失"
+    if kind in {"too_short", "too_long", "string_too_short", "string_too_long"}:
+        is_array = kind in {"too_short", "too_long"} and context.get("field_type") == "List"
+        noun = "数量" if is_array else "长度"
+        unit = "条" if is_array else "字符"
+        is_short = kind in {"too_short", "string_too_short"}
+        limit_key = "min_length" if is_short else "max_length"
+        comparison = "不能少于" if is_short else "不能超过"
+        actual_length = context.get(
+            "actual_length", len(value) if isinstance(value, str) else 0
+        )
+        return (
+            f"{field} {noun}{comparison} {context[limit_key]}，"
+            f"当前 {actual_length} {unit}"
+        )
+    if kind in _NUMERIC_RULES:
+        comparison, limit_key = _NUMERIC_RULES[kind]
+        return f"{field} 必须{comparison} {context[limit_key]}，当前 {value}"
+    expected = _EXPECTED_TYPES.get(kind)
+    if expected is not None:
+        return f"{field} 必须是{expected}，当前为{_CURRENT_TYPES.get(type(value), '其它类型')}"
+    return f"{field} 取值或类型无效，当前为{_CURRENT_TYPES.get(type(value), '其它类型')}"
+
+
+def _validation_message(error: RequestValidationError) -> str:
+    return "；".join(
+        _validation_item_message(
+            location=item["loc"],
+            kind=item["type"],
+            context=item.get("ctx") or {},
+            value=item.get("input"),
+        )
+        for item in error.errors()
+    )
+
+
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError) -> JSONResponse:
@@ -128,10 +217,10 @@ def install_error_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    async def validation_error(_request: Request, error: RequestValidationError) -> JSONResponse:
         return JSONResponse(
             status_code=422,
-            content=error_content(ErrorCode.INVALID_INPUT, "请求参数无效"),
+            content=error_content(ErrorCode.INVALID_INPUT, _validation_message(error)),
         )
 
     @app.exception_handler(HTTPException)

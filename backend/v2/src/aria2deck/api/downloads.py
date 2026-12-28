@@ -28,6 +28,7 @@ from .contracts import (
     DownloadPreferencesRequest,
     DownloadPreferencesResponse,
     ErrorBody,
+    HistoryDeleteResponse,
     HistoryItemResponse,
     HistoryListResponse,
     TaskActionRequest,
@@ -386,7 +387,7 @@ async def list_history(
 
 @router.delete(
     "/history",
-    response_model=TaskBatchResponse,
+    response_model=HistoryDeleteResponse,
     responses=error_responses(401, 422, 429, 500),
 )
 async def delete_history(
@@ -394,7 +395,14 @@ async def delete_history(
     principal: Principal = Depends(required_principal),
     service: HistoryService = Depends(download_history),
     queries: DownloadQueryService = Depends(download_queries),
-) -> TaskBatchResponse:
+) -> HistoryDeleteResponse:
     results = await service.delete(user_id=principal.user.id, task_ids=payload.task_ids)
-    return await _batch_response(results, queries, user_id=principal.user.id, include_task=False)
+    batch = await _batch_response(results, queries, user_id=principal.user.id, include_task=False)
+    return HistoryDeleteResponse(
+        items=batch.items,
+        accepted_count=batch.accepted_count,
+        rejected_count=batch.rejected_count,
+        processed_count=len(batch.items),
+        remaining_count=batch.rejected_count,
+    )
 

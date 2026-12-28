@@ -421,6 +421,11 @@ class TaskBatchResponse(BaseModel):
     rejected_count: int
 
 
+class HistoryDeleteResponse(TaskBatchResponse):
+    processed_count: int
+    remaining_count: int
+
+
 class TaskSelectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     selected_file_indexes: list[int] = Field(min_length=1, max_length=10000)

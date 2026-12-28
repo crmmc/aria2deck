@@ -204,6 +204,22 @@ async def test_history_delete_validates_batch_and_returns_item_failures() -> Non
     assert [result.accepted for result in results] == [True, False, False]
 
 
+@pytest.mark.parametrize(
+    ("task_ids", "current"),
+    [([], 0), (list(range(1, 1002)), 1001)],
+    ids=["empty", "above-limit"],
+)
+async def test_detailed_error_history_batch_size(
+    task_ids: list[int], current: int
+) -> None:
+    service, _repository = make_service([])
+
+    with pytest.raises(DomainError) as caught:
+        await service.delete(user_id=1, task_ids=task_ids)
+
+    assert str(caught.value) == f"每批必须包含 1 到 1000 条历史，当前 {current} 条"
+
+
 async def test_history_worker_expires_before_sleeping(monkeypatch: pytest.MonkeyPatch) -> None:
     service, repository = make_service([])
 

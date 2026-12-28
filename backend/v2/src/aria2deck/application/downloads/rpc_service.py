@@ -457,7 +457,17 @@ class Aria2RpcService:
             if record.subscription_status not in LIVE_SUBSCRIPTION_STATUSES
         ]
         if terminal:
-            await self.history.delete(user_id=user_id, task_ids=terminal)
+            results = await self.history.delete(user_id=user_id, task_ids=terminal[:1000])
+            failed = [result for result in results if not result.accepted]
+            if failed:
+                accepted = len(results) - len(failed)
+                failed_ids = "、".join(str(result.task_id) for result in failed)
+                first = failed[0]
+                raise _bad(
+                    f"清空终态历史部分失败：本次处理 {len(results)} 条，成功 {accepted} 条，"
+                    f"失败 {len(failed)} 条，剩余 {len(terminal) - accepted} 条。"
+                    f"失败任务 {failed_ids}，首个原因：{first.message or '删除失败'}"
+                )
         return "OK"
 
     # --- 系统（RPC-28/29） ---

@@ -644,11 +644,106 @@ def test_invalid_write_requests_use_uniform_validation(client: TestClient, paylo
     assert response.json()["error"]["code"] == "invalid_input"
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "expected"),
+    [
+        (
+            "POST",
+            "/api/v2/tasks",
+            {"tasks": []},
+            "tasks 数量不能少于 1，当前 0 条",
+        ),
+        (
+            "POST",
+            "/api/v2/tasks",
+            {"tasks": [{"uri": f"https://example.com/{index}"} for index in range(31)]},
+            "tasks 数量不能超过 30，当前 31 条",
+        ),
+        (
+            "POST",
+            "/api/v2/tasks",
+            {"tasks": [{"uri": ""}]},
+            "tasks[0].uri 长度不能少于 1，当前 0 字符",
+        ),
+        (
+            "DELETE",
+            "/api/v2/history",
+            {"task_ids": list(range(1, 1002))},
+            "task_ids 数量不能超过 1000，当前 1001 条",
+        ),
+    ],
+    ids=["array-empty", "tasks-limit", "string-empty", "history-limit"],
+)
+def test_detailed_error_array_and_string_lengths(
+    client: TestClient,
+    method: str,
+    path: str,
+    payload: object,
+    expected: str,
+) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.request(method, path, json=payload)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid_input", "message": expected}
+    }
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"page": 0}, "page 必须大于等于 1，当前 0"),
+        ({"page_size": 101}, "page_size 必须小于等于 100，当前 101"),
+        ({"q": "x" * 201}, "q 长度不能超过 200，当前 201 字符"),
+    ],
+    ids=["number-minimum", "number-maximum", "string-maximum"],
+)
+def test_detailed_error_number_ranges_and_string_maximum(
+    client: TestClient, params: dict[str, object], expected: str
+) -> None:
+    create_admin(client)
+    login(client)
+
+    response = client.get("/api/v2/history", params=params)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid_input", "message": expected}
+    }
+
+
+def test_detailed_error_type_identifies_field_without_echoing_sensitive_input(
+    client: TestClient,
+) -> None:
+    create_admin(client)
+    login(client)
+    marker = "sensitive-input-marker"
+    sensitive = "https://user:password@example.invalid/private?token=" + marker
+
+    response = client.request(
+        "DELETE", "/api/v2/history", json={"task_ids": sensitive}
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid_input",
+            "message": "task_ids 必须是数组，当前为字符串",
+        }
+    }
+    assert sensitive not in response.text
+    assert marker not in response.text
+
+
 def test_write_openapi_includes_partial_and_whole_failure_contracts(app: FastAPI) -> None:
     paths = app.openapi()["paths"]
     assert paths["/api/v2/tasks"]["post"]["responses"]["502"]["content"]["application/json"]["schema"]["$ref"].endswith("ErrorResponse")
     assert paths["/api/v2/tasks/torrent/preview"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("TorrentPreviewResponse")
     assert paths["/api/v2/tasks/cancel"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("TaskBatchResponse")
+    assert paths["/api/v2/history"]["delete"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("HistoryDeleteResponse")
     assert "/api/v2/internal/fetch/{attempt_id}/{source_index}" not in paths
 
 

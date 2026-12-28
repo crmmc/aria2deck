@@ -163,7 +163,10 @@ class HistoryService:
         self, *, user_id: int, task_ids: list[int]
     ) -> list[DownloadWriteResult]:
         if not 1 <= len(task_ids) <= 1000:
-            raise DomainError(ErrorCode.INVALID_INPUT, "每批必须包含 1 到 1000 条历史")
+            raise DomainError(
+                ErrorCode.INVALID_INPUT,
+                f"每批必须包含 1 到 1000 条历史，当前 {len(task_ids)} 条",
+            )
         results: list[DownloadWriteResult] = []
         for task_id in task_ids:
             try:
