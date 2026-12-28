@@ -1989,6 +1989,7 @@
         "id",
         "max_downloads",
         "member_count",
+        "revoke_reason",
         "status"
       ],
       "required": [
@@ -2018,6 +2019,7 @@
         "id",
         "max_downloads",
         "member_count",
+        "revoke_reason",
         "status"
       ],
       "required": [

@@ -364,6 +364,16 @@ async def _add_follow_tables(connection: AsyncConnection) -> None:
     )
 
 
+async def _add_share_revoke_reason_column(connection: AsyncConnection) -> None:
+    if await _column_exists(connection, "share_links", "revoke_reason"):
+        return
+    await _execute(
+        connection,
+        "为 share_links 增加 revoke_reason 列",
+        "ALTER TABLE share_links ADD COLUMN revoke_reason TEXT",
+    )
+
+
 STEPS: tuple[Step, ...] = (
     Step((6, 0), "新增 schema_minor 列", _add_schema_minor_column),
     Step((6, 1), "新增删除候选与待删除用户的部分索引", _create_deletion_indexes),
@@ -380,6 +390,7 @@ STEPS: tuple[Step, ...] = (
     Step((10, 0), "新增打包签名列与索引", _add_pack_signature_column),
     Step((11, 0), "新增下载偏好与应用托管跟随表", _add_follow_tables),
     Step((12, 0), "跟随来源改可空以支持上传种子", _rebuild_torrent_follows),
+    Step((13, 0), "新增分享撤销原因列", _add_share_revoke_reason_column),
 )
 
 

@@ -402,3 +402,63 @@ async def test_sweep_bounds_empty_and_tiny_limiter_unaffected() -> None:
             pass
     assert len(limiter._buckets) == 1
     assert len(limiter._sweep_keys) == len(limiter._queued_keys) == 1
+
+
+async def test_share_lockout_failure_counter_accumulates_per_code_and_resets_after_one_hour() -> None:
+    now_ms = 0
+    limiter = RateLimiter(settings=lambda: SystemSettings(), clock_ms=lambda: now_ms)
+
+    assert limiter.share_password_failure_count("code-a") == 0
+    assert [limiter.register_share_password_failure("code-a") for _ in range(50)] == list(range(1, 51))
+    assert limiter.register_share_password_failure("code-b") == 1
+    assert limiter.share_password_failure_count("code-a") == 50
+    # 读取失败次数不递增、不延长窗口：反复读取保持原值。
+    assert limiter.share_password_failure_count("code-a") == 50
+
+    now_ms = 3_599_999
+    assert limiter.share_password_failure_count("code-a") == 50
+    assert limiter.register_share_password_failure("code-a") == 51
+    now_ms = 3_600_000
+    assert limiter.share_password_failure_count("code-a") == 0
+    assert limiter.register_share_password_failure("code-a") == 1
+    assert limiter.share_password_failure_count("code-b") == 0
+
+
+async def test_share_lockout_counter_keeps_ip_buckets_independent() -> None:
+    now_ms = 0
+    settings = SystemSettings(public_api_rate_limit=10, share_access_rate_limit=10)
+    limiter = RateLimiter(settings=lambda: settings, clock_ms=lambda: now_ms)
+
+    limiter.check_share_access("192.0.2.1")
+    assert limiter.register_share_password_failure("code-a") == 1
+    limiter.check_share_access("192.0.2.2")
+    assert limiter.register_share_password_failure("code-a") == 2
+    limiter.check_public("192.0.2.1")
+    assert limiter.register_share_password_failure("code-a") == 3
+    assert ("share-password-fail", "code-a") in limiter._buckets
+    assert ("share-password-fail", "code-a") not in {
+        ("share-access", "192.0.2.1"),
+        ("share-access", "192.0.2.2"),
+        ("public-api", "192.0.2.1"),
+    }
+    for _ in range(5):
+        limiter.check_share_access("192.0.2.1")
+    assert limiter.share_password_failure_count("code-a") == 3
+
+
+async def test_share_lockout_failure_bucket_is_reclaimed_by_amortized_sweep() -> None:
+    now_ms = 0
+    settings = SystemSettings(public_api_rate_limit=10_000)
+    limiter = RateLimiter(settings=lambda: settings, clock_ms=lambda: now_ms)
+
+    limiter.register_share_password_failure("code-a")
+    key = ("share-password-fail", "code-a")
+    assert key in limiter._buckets
+    now_ms = 3_600_000
+    for _ in range(64):
+        limiter.check_public("198.51.100.1")
+
+    assert key not in limiter._buckets
+    assert key not in limiter._queued_keys
+    assert key not in limiter._sweep_keys
+    assert limiter.share_password_failure_count("code-a") == 0

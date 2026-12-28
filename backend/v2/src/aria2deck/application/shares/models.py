@@ -26,6 +26,7 @@ class ShareRecord:
     created_at_ms: int
     file_pending_delete: bool
     member_count: int | None = None
+    revoke_reason: str | None = None
 
     def as_domain(self) -> Share:
         return Share(
@@ -64,6 +65,7 @@ class ShareView:
     created_at_ms: int
     has_password: bool
     member_count: int | None = None
+    revoke_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

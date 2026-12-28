@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 from ...domain.content import ContentKind
 from ...domain.errors import DomainError, ErrorCode
-from ...domain.shares import plan_share_download, require_password, require_share_available
+from ...domain.shares import (
+    SHARE_PASSWORD_FAILURE_LIMIT,
+    SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS_EXHAUSTED,
+    plan_share_download,
+    require_password,
+    require_share_available,
+)
 from ..library.download import DOWNLOAD_HANDOFF_GRACE_MS
 from ..library.models import ContentEntryRecord, DownloadTarget, UserFileRecord
 from ..ports import UnitOfWork
@@ -21,6 +28,14 @@ from .models import (
 )
 from .tokens import ShareAccessTokenStore
 
+logger = logging.getLogger(__name__)
+
+
+class SharePasswordFailureCounter(Protocol):
+    def share_password_failure_count(self, code: str) -> int: ...
+
+    def register_share_password_failure(self, code: str) -> int: ...
+
 
 class ShareRepositoryPort(Protocol):
     async def find_share_by_code(self, code: str) -> ShareRecord | None: ...
@@ -32,6 +47,10 @@ class ShareRepositoryPort(Protocol):
     async def increment_download_count(
         self, share_id: int, *, expected_count: int, now_ms: int
     ) -> None: ...
+
+    async def revoke_share_for_attempts(
+        self, share_id: int, *, reason: str, now_ms: int
+    ) -> bool: ...
 
 
 class ContentRepositoryPort(Protocol):
@@ -65,6 +84,7 @@ class PublicShareService:
         content_repository_factory: ContentRepositoryFactory,
         tokens: ShareAccessTokenStore,
         clock_ms: ClockMs,
+        password_failures: SharePasswordFailureCounter,
         handoff_grace_ms: int = DOWNLOAD_HANDOFF_GRACE_MS,
     ) -> None:
         self.uow_factory = uow_factory
@@ -72,6 +92,7 @@ class PublicShareService:
         self.content_repository_factory = content_repository_factory
         self.tokens = tokens
         self.clock_ms = clock_ms
+        self.password_failures = password_failures
         self.handoff_grace_ms = handoff_grace_ms
 
     async def info(self, code: str) -> PublicShareInfoView:
@@ -101,8 +122,30 @@ class PublicShareService:
 
     async def verify(self, code: str, password: str | None) -> tuple[str, int]:
         record = await self._active_share(code)
-        await asyncio.to_thread(require_password, record.password_hash, code, password)
+        try:
+            await asyncio.to_thread(
+                require_password, record.password_hash, code, password
+            )
+        except DomainError as error:
+            if error.code is ErrorCode.INVALID_CREDENTIALS:
+                await self._record_password_failure(record)
+            raise
         return self.tokens.issue(code)
+
+    async def _record_password_failure(self, record: ShareRecord) -> None:
+        """在同一写事务内完成计数判断与达阈值撤销：撤销失败时事务回滚且计数不前进。"""
+        revoked = False
+        async with self.uow_factory() as uow:
+            failures = self.password_failures.share_password_failure_count(record.code)
+            if failures + 1 >= SHARE_PASSWORD_FAILURE_LIMIT:
+                revoked = await self.repository_factory(uow).revoke_share_for_attempts(
+                    record.id,
+                    reason=SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS_EXHAUSTED,
+                    now_ms=self.clock_ms(),
+                )
+            self.password_failures.register_share_password_failure(record.code)
+        if revoked:
+            logger.warning("分享验密失败次数达到上限，已自动撤销 share_id=%s", record.id)
 
     async def members(self, code: str, token: str) -> list[ShareMemberView]:
         async with self.uow_factory() as uow:

@@ -482,6 +482,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         content_repository_factory=content_repository,
         tokens=share_tokens,
         clock_ms=_clock_ms,
+        password_failures=rate_limiter,
     )
     health_service = HealthService(
         database_check=partial(_database_is_ready, database),

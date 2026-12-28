@@ -85,6 +85,7 @@ def _view(record: ShareRecord, now_ms: int) -> ShareView:
         created_at_ms=record.created_at_ms,
         has_password=record.password_hash is not None,
         member_count=record.member_count,
+        revoke_reason=record.revoke_reason,
     )
 
 

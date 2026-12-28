@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 from ...domain.errors import DomainError, ErrorCode
 from ...domain.settings import SystemSettings
+from ...domain.shares import SHARE_PASSWORD_FAILURE_WINDOW_MS
 
 _AUTHENTICATED_WINDOW_MS = 60_000
 _LOGIN_WINDOW_MS = 300_000
@@ -117,6 +118,49 @@ class RateLimiter:
             _AUTHENTICATED_WINDOW_MS,
         )
 
+    def register_share_password_failure(self, code: str) -> int:
+        """按分享码累计窗口内验密失败次数并返回递增后的计数（不因达上限抛错）。"""
+        return self._increase_count(
+            ("share-password-fail", code), SHARE_PASSWORD_FAILURE_WINDOW_MS
+        )
+
+    def share_password_failure_count(self, code: str) -> int:
+        """仅读取分享码在当前窗口内的失败次数，不递增也不延长窗口。"""
+        return self._current_count(
+            ("share-password-fail", code), SHARE_PASSWORD_FAILURE_WINDOW_MS
+        )
+
+    def _record_operation(self, now_ms: int) -> None:
+        self._operations_since_sweep += 1
+        if self._operations_since_sweep >= _SWEEP_INTERVAL:
+            self._operations_since_sweep = 0
+            self._sweep(now_ms)
+
+    def _current_count(self, key: tuple[str, ...], window_ms: int) -> int:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            return 0
+        window_started_ms, count, _ = bucket
+        if self.clock_ms() >= window_started_ms + window_ms:
+            return 0
+        return count
+
+    def _increase_count(self, key: tuple[str, ...], window_ms: int) -> int:
+        """在 key 的当前窗口内递增计数并返回新值；窗口过期则从 1 重新开始。"""
+        now_ms = self.clock_ms()
+        self._record_operation(now_ms)
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            self._buckets[key] = (now_ms, 1, window_ms)
+            self._queue_key(key)
+            return 1
+        window_started_ms, count, _ = bucket
+        if now_ms >= window_started_ms + window_ms:
+            self._buckets[key] = (now_ms, 1, window_ms)
+            return 1
+        self._buckets[key] = (window_started_ms, count + 1, window_ms)
+        return count + 1
+
     def _queue_key(self, key: tuple[str, ...]) -> None:
         if key not in self._queued_keys:
             self._queued_keys.add(key)
@@ -138,10 +182,7 @@ class RateLimiter:
 
     def _check(self, key: tuple[str, ...], limit: int, window_ms: int) -> None:
         now_ms = self.clock_ms()
-        self._operations_since_sweep += 1
-        if self._operations_since_sweep >= _SWEEP_INTERVAL:
-            self._operations_since_sweep = 0
-            self._sweep(now_ms)
+        self._record_operation(now_ms)
         bucket = self._buckets.get(key)
         if bucket is None:
             self._buckets[key] = (now_ms, 1, window_ms)

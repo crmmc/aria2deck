@@ -2,7 +2,7 @@ import { memo, useCallback } from "react";
 
 import { formatBytes } from "@/shared/lib/format";
 import { Icon } from "@/shared/components/Icon";
-import { getEffectiveStatus, type ShareRecordView } from "../model";
+import { getEffectiveStatus, getShareStatusLabel, type ShareRecordView } from "../model";
 
 interface ShareCardProps {
   record: ShareRecordView;
@@ -28,7 +28,7 @@ export const ShareCard = memo(function ShareCard({
   const handleDeleteClick = useCallback(() => onDelete(record.id), [record.id, onDelete]);
 
   const currentStatus = getEffectiveStatus(record);
-  const statusText = currentStatus === "active" ? "活跃" : currentStatus === "expired" ? "已过期" : "已失效";
+  const statusText = getShareStatusLabel(record);
   const statusClass = currentStatus === "active" ? "task-status-complete" : currentStatus === "expired" ? "task-status-cancelled" : "task-status-error";
 
   return (

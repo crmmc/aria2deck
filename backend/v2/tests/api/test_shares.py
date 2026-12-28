@@ -1,8 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+
 from fastapi.testclient import TestClient
 
-from tests.api.conftest import OTHER_PASSWORD, THIRD_PASSWORD, create_admin, create_user, login
+from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.repositories.shares import ShareRepository
+from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
+from tests.api.conftest import (
+    OTHER_PASSWORD,
+    THIRD_PASSWORD,
+    create_admin,
+    create_user,
+    login,
+    portal_client,
+)
 from tests.api.test_files import seed_file
 from tests.api.test_public_shares import _seed_directory
 
@@ -186,3 +198,67 @@ def test_group_create_accepts_exactly_one_full_page(client: TestClient, settings
     members = client.get(f"/api/s/{share['code']}/members").json()["items"]
     assert [row["member_id"] for row in members] == list(range(1, 101))
     assert [row["name"] for row in members] == [f"file-{index}" for index in range(1, 101)]
+
+
+async def _mark_attempts_exhausted(settings, share_id: int) -> None:
+    database = SQLiteDatabase(settings.database_path)
+    try:
+        async with SQLiteUnitOfWork(database) as uow:
+            await ShareRepository(uow.connection).revoke_share_for_attempts(
+                share_id,
+                reason="password_attempts_exhausted",
+                now_ms=123,
+            )
+    finally:
+        await database.close()
+
+
+def test_share_lockout_owner_list_exposes_revoke_reason_for_non_admin_owner(
+    client: TestClient, settings
+) -> None:
+    _, user_id = _setup(client)
+    assert client.get("/api/v2/auth/me").json()["is_admin"] is False
+    _, file_id = seed_file(settings, user_id=user_id, index=1, payload=b"data")
+    exhausted = _create(client, file_id, expires_in_seconds=3600, password=SHARE_PASSWORD).json()
+    manual = _create(client, file_id, expires_in_seconds=3600).json()
+    active = _create(client, file_id, expires_in_seconds=3600, password=SHARE_PASSWORD).json()
+    assert client.post("/api/v2/shares/revoke", json={"share_ids": [manual["id"]]}).status_code == 200
+
+    early = {item["id"]: item for item in client.get("/api/v2/shares").json()["items"]}
+    assert early[manual["id"]]["revoke_reason"] is None
+    assert early[active["id"]]["revoke_reason"] is None
+
+    asyncio.run(_mark_attempts_exhausted(settings, int(exhausted["id"])))
+    items = {item["id"]: item for item in client.get("/api/v2/shares").json()["items"]}
+    assert items[exhausted["id"]]["status"] == "revoked"
+    assert items[exhausted["id"]]["revoke_reason"] == "password_attempts_exhausted"
+    assert items[manual["id"]]["status"] == "revoked"
+    assert items[manual["id"]]["revoke_reason"] is None
+    assert items[active["id"]]["status"] == "active"
+    assert items[active["id"]]["revoke_reason"] is None
+    assert set(items[exhausted["id"]]) == {
+        "id",
+        "code",
+        "file_name",
+        "file_size",
+        "file_kind",
+        "status",
+        "expires_at_ms",
+        "max_downloads",
+        "download_count",
+        "created_at_ms",
+        "has_password",
+        "revoke_reason",
+    }
+
+    filtered = client.get("/api/v2/shares", params={"status": "revoked"}).json()["items"]
+    assert {item["id"] for item in filtered} == {exhausted["id"], manual["id"]}
+
+    anon = portal_client(client, client=("203.0.113.20", 1234))
+    auto_info = anon.get(f"/api/s/{exhausted['code']}/info")
+    manual_info = anon.get(f"/api/s/{manual['code']}/info")
+    assert auto_info.status_code == manual_info.status_code == 410
+    assert auto_info.json() == manual_info.json() == {
+        "error": {"code": "share_revoked", "message": "分享已撤销"}
+    }
+    assert "revoke_reason" not in auto_info.json()

@@ -10,6 +10,9 @@ export type ShareEffectiveStatus = "active" | "expired" | "revoked";
 
 export type ShareFilterStatus = "all" | ShareEffectiveStatus;
 
+/** 分享验密失败达到上限后的永久撤销原因标识（仅用于展示区分）。 */
+export const SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS = "password_attempts_exhausted";
+
 export interface ShareRecordView {
   id: number;
   shareCode: string;
@@ -23,6 +26,8 @@ export interface ShareRecordView {
   createdAtMs: number;
   /** C14 映射后的基础状态。 */
   status: ShareEffectiveStatus;
+  /** 后端自动撤销原因；为空表示主动撤销或旧数据。 */
+  revokeReason: string | null;
 }
 
 /**
@@ -49,7 +54,17 @@ export function toShareRecordView(item: ShareItemResponse): ShareRecordView {
     downloadCount: item.download_count,
     createdAtMs: item.created_at_ms,
     status: toShareEffectiveStatus(item.status),
+    revokeReason: item.revoke_reason ?? null,
   };
+}
+
+/** 列表徽标文案：仅验密失败达上限的永久撤销显示「领取次数耗尽」，其余撤销保持「已失效」。 */
+export function getShareStatusLabel(record: ShareRecordView): string {
+  const status = getEffectiveStatus(record);
+  if (status === "active") return "活跃";
+  if (status === "expired") return "已过期";
+  if (record.revokeReason === SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS) return "领取次数耗尽";
+  return "已失效";
 }
 
 /** 归档参考 getEffectiveStatus：active 叠加本地过期（到期时间或下载次数达标）后视为 expired。 */

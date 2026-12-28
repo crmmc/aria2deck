@@ -782,3 +782,66 @@ def test_group_share_revoke_delete_and_legacy_member_route(client: TestClient, s
     assert anon.get(f"{base}/members").status_code == 404
     assert anon.get(f"/api/s/{legacy}/info").status_code == 200
     assert client.get("/api/v2/files").json()["total"] == 2
+
+
+def test_share_lockout_cross_ip_failures_auto_revoke_with_generic_errors(
+    client: TestClient, settings
+) -> None:
+    user_id = _setup(client)
+    file_id = seed_file(settings, user_id=user_id, index=40, payload=b"payload")[1]
+    auto_code = _make_share(client, file_id, expires_in_seconds=3600, password=PASSWORD)
+    manual_code = _make_share(client, file_id, expires_in_seconds=3600, password=PASSWORD)
+    manual_id = next(
+        item["id"] for item in client.get("/api/v2/shares").json()["items"] if item["code"] == manual_code
+    )
+    assert client.post("/api/v2/shares/revoke", json={"share_ids": [manual_id]}).status_code == 200
+
+    anon_a = portal_client(client, client=("203.0.113.10", 1234))
+    anon_b = portal_client(client, client=("203.0.113.11", 1234))
+    for index in range(49):
+        portal = anon_a if index % 2 == 0 else anon_b
+        wrong = portal.post(f"/api/s/{auto_code}/verify", json={"password": "猜测"})
+        assert wrong.status_code == 403, wrong.text
+        assert wrong.json()["error"]["code"] == "password_invalid"
+    observer = portal_client(client, client=("203.0.113.12", 1234))
+    assert observer.get(f"/api/s/{auto_code}/info").status_code == 200
+
+    # 第 50 次失败来自另一个来源 IP，与前 49 次合并累计触发永久取消。
+    wrong = anon_b.post(f"/api/s/{auto_code}/verify", json={"password": "猜测"})
+    assert wrong.status_code == 403
+    assert wrong.json()["error"]["code"] == "password_invalid"
+
+    async def read_share(code: str) -> tuple[object, object]:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with database.connection() as conn:
+                row = (
+                    await conn.execute(
+                        text("SELECT revoked_at_ms, revoke_reason FROM share_links WHERE code = :code"),
+                        {"code": code},
+                    )
+                ).one()
+                return row[0], row[1]
+        finally:
+            await database.close()
+
+    revoked_at, reason = asyncio.run(read_share(auto_code))
+    assert revoked_at is not None
+    assert reason == "password_attempts_exhausted"
+
+    checks = (
+        lambda portal, code: portal.get(f"/api/s/{code}/info"),
+        lambda portal, code: portal.post(f"/api/s/{code}/verify", json={"password": PASSWORD}),
+        lambda portal, code: portal.get(f"/api/s/{code}/entries"),
+        lambda portal, code: portal.get(f"/api/s/{code}/download"),
+    )
+    for call in checks:
+        auto_response = call(observer, auto_code)
+        manual_response = call(observer, manual_code)
+        assert auto_response.status_code == manual_response.status_code == 410
+        assert auto_response.json() == manual_response.json() == {
+            "error": {"code": "share_revoked", "message": "分享已撤销"}
+        }
+        assert "revoke_reason" not in auto_response.text
+        assert "password_attempts_exhausted" not in auto_response.text
+        assert "领取次数耗尽" not in auto_response.text
