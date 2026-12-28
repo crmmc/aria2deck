@@ -191,7 +191,10 @@ class SafeHttpClient:
             response.release()
             if location is None:
                 raise _redirect_rejected(strict, "上游重定向缺少目标")
-            following = urljoin(current, location)
+            try:
+                following = urljoin(current, location)
+            except ValueError:
+                raise _redirect_rejected(strict, "上游重定向地址无效") from None
             validate_public_url(following)
             if _origin(following) != _origin(current):
                 # Source headers are authentication context, not redirect payloads.
@@ -217,34 +220,35 @@ class SafeHttpClient:
             )
         )
         session = self._session(timeout)
+        response: aiohttp.ClientResponse | None = None
         try:
             response, _final_url = await self._follow(
                 session, url, headers, method="GET", max_redirects=_MAX_REDIRECTS, strict=False
             )
             if response.status == 413:
                 response.release()
+                response = None
                 raise DomainError(ErrorCode.TASK_TOO_LARGE, "上游内容超过大小限制")
             if response.status not in {200, 206}:
+                response.release()
+                response = None
                 raise _upstream_error()
             return self._response(session, response)
-        except DomainError:
+        except BaseException as error:
+            if response is not None:
+                response.close()
             await session.close()
+            if isinstance(error, TimeoutError | aiohttp.ClientError | OSError | UnicodeError):
+                raise _upstream_error() from None
             raise
-        except (TimeoutError, aiohttp.ClientError, OSError, UnicodeError):
-            await session.close()
-            raise _upstream_error() from None
 
     def _response(
         self, session: aiohttp.ClientSession, response: aiohttp.ClientResponse
     ) -> UpstreamResponse:
-        try:
-            length = _content_length(response.headers.get("Content-Length"))
-            total = length
-            if response.status == 206:
-                total = _content_range_total(response.headers.get("Content-Range", ""))
-        except DomainError:
-            response.close()
-            raise
+        length = _content_length(response.headers.get("Content-Length"))
+        total = length
+        if response.status == 206:
+            total = _content_range_total(response.headers.get("Content-Range", ""))
 
         async def close() -> None:
             response.close()
