@@ -126,7 +126,9 @@ async def change_password(
     response: Response,
     principal: Principal = Depends(required_session_principal),
     service: AccountService = Depends(account_service),
+    limiter: RateLimiter = Depends(rate_limiter),
 ) -> OkResponse:
+    limiter.check_password_change(user_id=principal.user.id)
     session_id = await service.change_password(
         principal,
         old_password_hash=payload.old_password,

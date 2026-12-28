@@ -74,6 +74,14 @@ class RateLimiter:
             _LOGIN_WINDOW_MS,
         )
 
+    def check_password_change(self, *, user_id: int) -> None:
+        """改密按用户尝试计数，成功、失败与初始密码分支共用账户安全额度。"""
+        self._check(
+            ("password-change", str(user_id)),
+            self.settings().account_security_rate_limit,
+            _LOGIN_WINDOW_MS,
+        )
+
     def check_authenticated(self, *, user_id: int) -> None:
         self._check(
             ("authenticated-api", str(user_id)),

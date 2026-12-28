@@ -429,6 +429,187 @@ def _recording_verify_password(app: FastAPI, monkeypatch: pytest.MonkeyPatch) ->
     return calls
 
 
+def _recording_change_password(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """包装真实改密服务并记录调用，业务密码写入与会话轮换仍由原实现执行。"""
+    calls: list[str] = []
+    original = app.state.account_service.change_password
+
+    async def recording(*args: object, **kwargs: object) -> str:
+        calls.append("change_password")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.account_service, "change_password", recording)
+    return calls
+
+
+def test_password_change_rate_limit_counts_success_and_failure_then_skips_service_and_hash(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 2}
+    ).status_code == 200
+    service_calls = _recording_change_password(app, monkeypatch)
+    verify_calls = _recording_verify_password(app, monkeypatch)
+
+    failure = client.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    )
+    success = client.post(
+        "/api/v2/auth/password",
+        json={"old_password": PASSWORD, "new_password": OTHER_PASSWORD},
+    )
+    assert failure.status_code == 401
+    assert success.status_code == 200
+    assert len(service_calls) == 2
+    assert len(verify_calls) == 2
+
+    blocked = client.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    )
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"] == "300"
+    assert blocked.json() == {
+        "error": {"code": "rate_limited", "message": "请求过于频繁，请稍后重试"}
+    }
+    assert len(service_calls) == 2, "第 N+1 次请求不得进入改密服务"
+    assert len(verify_calls) == 2, "第 N+1 次请求不得执行旧密码慢哈希校验"
+    assert client.get("/api/v2/auth/me").status_code == 200  # 普通已登录桶未被改密桶耗尽
+
+
+def test_password_change_rate_limit_shares_user_bucket_across_ips_and_isolates_users(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    admin_session = login(client)
+    create_user(client, username="user", password=THIRD_PASSWORD)
+    user_client = portal_client(client, client=("192.0.2.20", 56_000))
+    login(user_client, username="user", password=THIRD_PASSWORD)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 1}
+    ).status_code == 200
+    service_calls = _recording_change_password(app, monkeypatch)
+    verify_calls = _recording_verify_password(app, monkeypatch)
+
+    first = portal_client(client, client=("192.0.2.1", 56_001))
+    first.cookies.set(COOKIE, admin_session)
+    assert first.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    ).status_code == 401
+
+    second_ip = portal_client(client, client=("198.51.100.1", 56_002))
+    second_ip.cookies.set(COOKIE, admin_session)
+    blocked = second_ip.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    )
+    assert blocked.status_code == 429
+    assert len(service_calls) == 1
+    assert len(verify_calls) == 1
+
+    other_user = user_client.post(
+        "/api/v2/auth/password",
+        json={"old_password": PASSWORD, "new_password": OTHER_PASSWORD},
+    )
+    assert other_user.status_code == 401, "另一用户仍有自己的完整改密额度"
+    assert len(service_calls) == 2
+    assert len(verify_calls) == 2
+
+
+def test_password_change_rate_limit_counts_initial_password_branch(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert client.post(
+        "/api/v2/users",
+        json={
+            "username": "admin",
+            "password": PASSWORD,
+            "is_admin": True,
+            "is_initial_password": True,
+        },
+    ).status_code == 201
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 1}
+    ).status_code == 200
+    service_calls = _recording_change_password(app, monkeypatch)
+    verify_calls = _recording_verify_password(app, monkeypatch)
+
+    changed = client.post(
+        "/api/v2/auth/password", json={"new_password": OTHER_PASSWORD}
+    )
+    assert changed.status_code == 200
+    assert len(service_calls) == 1
+    assert len(verify_calls) == 0, "初始密码免旧密码分支本身不校验旧密码"
+
+    blocked = client.post(
+        "/api/v2/auth/password", json={"new_password": THIRD_PASSWORD}
+    )
+    assert blocked.status_code == 429
+    assert blocked.json() == {
+        "error": {"code": "rate_limited", "message": "请求过于频繁，请稍后重试"}
+    }
+    assert len(service_calls) == 1, "初始密码分支已计数，后续请求不能绕过限流进入服务"
+    assert len(verify_calls) == 0
+
+
+def test_password_change_rate_limit_reads_lower_setting_and_resets_after_window(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = 1_000_000
+    monkeypatch.setattr(app.state.rate_limiter, "clock_ms", lambda: now_ms)
+    create_admin(client)
+    login(client)
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 3}
+    ).status_code == 200
+    service_calls = _recording_change_password(app, monkeypatch)
+    verify_calls = _recording_verify_password(app, monkeypatch)
+
+    assert client.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    ).status_code == 401
+    assert client.patch(
+        "/api/v2/settings", json={"account_security_rate_limit": 1}
+    ).status_code == 200
+
+    blocked = client.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    )
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"] == "300"
+    assert blocked.json() == {
+        "error": {"code": "rate_limited", "message": "请求过于频繁，请稍后重试"}
+    }
+    assert len(service_calls) == 1
+    assert len(verify_calls) == 1
+
+    now_ms += 299_999
+    boundary = client.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    )
+    assert boundary.status_code == 429
+    assert boundary.headers["Retry-After"] == "1"
+    assert len(service_calls) == 1
+    assert len(verify_calls) == 1
+
+    now_ms += 1
+    reopened = client.post(
+        "/api/v2/auth/password",
+        json={"old_password": OTHER_PASSWORD, "new_password": THIRD_PASSWORD},
+    )
+    assert reopened.status_code == 401
+    assert len(service_calls) == 2
+    assert len(verify_calls) == 2
+
+
 def test_login_account_bucket_blocks_cross_ip_after_double_limit_and_skips_hash(
     client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
