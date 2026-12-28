@@ -1269,6 +1269,7 @@ class HangingPreflightClient:
         self.inflight = 0
         self.max_inflight = 0
         self.call_added = asyncio.Event()
+        self.urls: list[str] = []
 
     async def preflight(
         self,
@@ -1279,6 +1280,7 @@ class HangingPreflightClient:
         limits: PreflightLimits,
     ) -> PreflightOutcome:
         self.calls += 1
+        self.urls.append(url)
         self.call_added.set()
         self.inflight += 1
         self.max_inflight = max(self.max_inflight, self.inflight)
@@ -1389,26 +1391,28 @@ async def test_preflight_user_limit_keeps_global_limit_across_five_users() -> No
 
 
 async def test_preflight_user_limit_large_batch_does_not_block_another_user() -> None:
+    """单用户并发 4 批、每批 30 任务 × 11 来源：旧逻辑会占满全局 4 槽饿死他人，
+    新逻辑该用户同时只执行 1 个预检，另一用户立即进入执行。"""
     client = HangingPreflightClient()
     preflight = HttpPreflight(client=client)
-    batch = asyncio.create_task(
-        preflight.payload(
-            user_id=1,
-            uris=tuple(f"https://batch.example/{index}" for index in range(30 * 11)),
-            options={},
-            max_bytes=0,
+    uris = tuple(f"https://batch.example/{index}" for index in range(30 * 11))
+    batches = [
+        asyncio.create_task(
+            preflight.payload(user_id=1, uris=uris, options={}, max_bytes=0)
         )
-    )
+        for _ in range(4)
+    ]
     other = asyncio.create_task(_user_source(preflight, 2, "https://other.example/a"))
     try:
         await _wait_for_calls(client, 2)
-        assert not batch.done()
-        assert not other.done()
-        assert client.max_inflight == 2
+        await asyncio.sleep(0)
+        assert (client.calls, client.max_inflight) == (2, 2)
+        assert sorted(client.urls) == ["https://batch.example/0", "https://other.example/a"]
+        assert all(not task.done() for task in [*batches, other])
     finally:
-        batch.cancel()
-        other.cancel()
-        await asyncio.gather(batch, other, return_exceptions=True)
+        for task in [*batches, other]:
+            task.cancel()
+        await asyncio.gather(*batches, other, return_exceptions=True)
     assert preflight._user_slots == {}
 
 
@@ -1460,6 +1464,7 @@ async def test_preflight_user_limit_waiting_cancellation_releases_state() -> Non
 
 
 def test_preflight_user_limit_default_total_budget_remains_60_seconds() -> None:
+    """基线保护：60 秒是旧默认值，本用例在 A2 修复前也通过，不属于回归用例。"""
     assert PreflightLimits().total_timeout_seconds == 60.0
 
 

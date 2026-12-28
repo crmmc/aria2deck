@@ -1043,6 +1043,46 @@ async def test_recovery_preflight_user_timeout_keeps_submission_uncertain() -> N
     assert backend.submit_calls == []
 
 
+@pytest.mark.parametrize(
+    ("age_ms", "expected_failure_codes"),
+    [
+        # 提交年龄在 60 秒提交预算内：预检排队超时只进入 uncertain，保留重试语义。
+        (100, []),
+        (59_999, []),
+        # 达到或超过 60 秒提交预算：uncertain 后按 submission_timeout 结算失败。
+        (60_000, ["submission_timeout"]),
+        (60_001, ["submission_timeout"]),
+    ],
+)
+async def test_recovery_preflight_user_timeout_settles_by_submission_age(
+    age_ms: int, expected_failure_codes: list[str]
+) -> None:
+    """预检排队超时按提交年龄分流：预算内可重试，达到预算结算失败。"""
+    now_ms = 100_000
+    repository = Repository(
+        [replace(legacy_http_submission(), created_at_ms=now_ms - age_ms)]
+    )
+    backend = FakeSubmissionBackend()
+    backend.confirm_default = False
+    recovery = service(
+        repository,
+        backend,
+        preflight=HangingPreflightClient(),
+        preflight_limits=PreflightLimits(total_timeout_seconds=0.01),
+    )
+    recovery.clock_ms = lambda: now_ms
+
+    result = await recovery.recover_pending()
+
+    assert result.uncertain == 1
+    assert result.failed == len(expected_failure_codes)
+    assert repository.uncertain == [2]
+    assert repository.failed == ([2] if expected_failure_codes else [])
+    assert repository.failure_codes == expected_failure_codes
+    assert repository.failure_gids == (["000000000000000a"] if expected_failure_codes else [])
+    assert backend.submit_calls == []
+
+
 @pytest.mark.parametrize("reverse_insertion", [False, True])
 async def test_recovery_preflight_user_is_minimum_active_subscriber(
     tmp_path: Path, reverse_insertion: bool, monkeypatch: pytest.MonkeyPatch
