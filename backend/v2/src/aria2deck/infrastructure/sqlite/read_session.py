@@ -25,7 +25,13 @@ class SQLiteReadSession:
         return self._connection
 
     async def __aenter__(self) -> SQLiteReadSession:
-        self._connection = await self.database.engine.connect()
+        connection = await self.database.engine.connect()
+        try:
+            await connection.exec_driver_sql("PRAGMA query_only=ON")
+        except BaseException:
+            await connection.close()
+            raise
+        self._connection = connection
         return self
 
     async def __aexit__(
@@ -35,5 +41,12 @@ class SQLiteReadSession:
         traceback: TracebackType | None,
     ) -> None:
         connection = self.connection
-        self._connection = None
-        await connection.close()
+        try:
+            await connection.rollback()
+        finally:
+            try:
+                # 与写会话共享连接池：归还原物理连接前必须撤掉只读状态。
+                await connection.exec_driver_sql("PRAGMA query_only=OFF")
+            finally:
+                self._connection = None
+                await connection.close()

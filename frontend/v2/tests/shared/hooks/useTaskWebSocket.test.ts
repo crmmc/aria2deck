@@ -173,6 +173,46 @@ describe("useTaskWebSocket", () => {
     expect(socket.send).not.toHaveBeenCalled();
   });
 
+  it("首次握手的 onerror 不主动关闭以保留服务端业务关闭码", async () => {
+    const onUnauthorized = jest.fn();
+    renderHook(() => useTaskWebSocket(() => undefined, { onUnauthorized }));
+    await settle();
+    const socket = sockets[0];
+
+    act(() => socket.onerror?.());
+
+    expect(socket.close).not.toHaveBeenCalled();
+    act(() => socket.onclose?.({ code: 4401 }));
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("首次握手未触发 onopen 时 4401 仍登出且不重连", async () => {
+    const onUnauthorized = jest.fn();
+    const pollFallback = jest.fn();
+    renderHook(() => useTaskWebSocket(() => undefined, { onUnauthorized, pollFallback }));
+    await settle();
+
+    expect(sockets).toHaveLength(1);
+    act(() => sockets[0].onclose?.({ code: 4401 }));
+    act(() => jest.advanceTimersByTime(60000));
+
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(sockets).toHaveLength(1);
+    expect(pollFallback).not.toHaveBeenCalled();
+  });
+
+  it("首次握手未触发 onopen 时 4429 保持限流重连策略", async () => {
+    const onUnauthorized = jest.fn();
+    renderHook(() => useTaskWebSocket(() => undefined, { onUnauthorized }));
+    await settle();
+
+    act(() => sockets[0].onclose?.({ code: 4429 }));
+    act(() => jest.advanceTimersByTime(3000));
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(2);
+  });
+
   it("未传 onUnauthorized 时 4401 触发全局未授权处理器一次且不重连、不轮询", async () => {
     const globalHandler = jest.fn();
     setUnauthorizedHandler(globalHandler);

@@ -83,11 +83,50 @@ def _projection(record: DownloadRecord) -> TaskProjection:
 class FakeQueries:
     def __init__(self, records: list[DownloadRecord]) -> None:
         self.records = records
+        self.detail_calls: list[int] = []
+        self.list_user_records_calls = 0
+        self.record_lookups: list[tuple[int | None, str]] = []
+        self.rpc_pages: list[tuple[tuple[SubscriptionStatus, ...], int, int]] = []
 
     async def list_user_records(self, *, user_id: int) -> list[DownloadRecord]:
-        return [record for record in self.records if True]
+        self.list_user_records_calls += 1
+        return list(self.records)
+
+    async def find_user_record(
+        self, *, user_id: int, task_id: int | None, gid: str
+    ) -> DownloadRecord | None:
+        self.record_lookups.append((task_id, gid))
+        for record in self.records:
+            if task_id is not None and record.id == task_id:
+                return record
+            if gid is not None and record.gid == gid:
+                return record
+        return None
+
+    async def list_rpc_tasks(
+        self,
+        *,
+        user_id: int,
+        statuses: tuple[SubscriptionStatus, ...],
+        offset: int,
+        num: int,
+    ) -> list[TaskProjection]:
+        from aria2deck.application.downloads.rpc_projection import slice_window
+
+        self.rpc_pages.append((statuses, offset, num))
+        matched = sorted(
+            (
+                record
+                for record in self.records
+                if record.subscription_status in statuses
+            ),
+            key=lambda record: record.id,
+        )
+        selected = matched if num < 0 else slice_window(matched, offset, num)
+        return [_projection(record) for record in selected]
 
     async def get_task(self, *, user_id: int, task_id: int) -> TaskProjection:
+        self.detail_calls.append(task_id)
         for record in self.records:
             if record.id == task_id:
                 return _projection(record)
@@ -295,6 +334,43 @@ async def test_tell_waiting_offset_and_bounds() -> None:
     assert len(negative) == 2
     beyond = await service.dispatch("aria2.tellWaiting", [99, 5], user_id=USER_ID)
     assert beyond == []
+
+
+async def test_rpc_page_projects_only_twenty_current_records_without_full_scan() -> None:
+    records = [_record(index, SubscriptionStatus.WAITING) for index in range(1, 401)]
+    service, gids = _service(records)
+
+    first = await service.dispatch("aria2.tellWaiting", [0, 20], user_id=USER_ID)
+    second = await service.dispatch("aria2.tellWaiting", [20, 20], user_id=USER_ID)
+
+    assert [item["gid"] for item in first] == [gids.virtual_gid(index) for index in range(1, 21)]
+    assert [item["gid"] for item in second] == [gids.virtual_gid(index) for index in range(21, 41)]
+    assert not {item["gid"] for item in first} & {item["gid"] for item in second}
+    assert service.queries.detail_calls == []
+    assert service.queries.list_user_records_calls == 0
+    assert len(service.queries.rpc_pages) == 2
+
+    service.queries.records.extend(
+        _record(index, SubscriptionStatus.WAITING) for index in range(401, 801)
+    )
+    doubled = await service.dispatch("aria2.tellWaiting", [0, 20], user_id=USER_ID)
+    assert len(doubled) == 20
+    assert service.queries.detail_calls == []
+
+
+async def test_gid_lookup_uses_exact_record_queries_without_full_scan() -> None:
+    records = [_record(index, SubscriptionStatus.ACTIVE) for index in range(1, 401)]
+    service, gids = _service(records)
+    virtual = gids.virtual_gid(7)
+
+    by_virtual = await service.dispatch("aria2.tellStatus", [virtual], user_id=USER_ID)
+    by_raw = await service.dispatch("aria2.tellStatus", [RAW_GID], user_id=USER_ID)
+
+    assert by_virtual["gid"] == virtual
+    assert by_raw["gid"] == RAW_GID
+    assert service.queries.list_user_records_calls == 0
+    assert service.queries.record_lookups == [(7, virtual), (None, RAW_GID)]
+    assert service.queries.detail_calls == [7, 1]
 
 
 async def test_get_files_uris_and_projection_safety() -> None:

@@ -403,6 +403,8 @@ class DownloadRepository:
         attempt_update = await self.connection.execute(
             update(download_attempts)
             .where(download_attempts.c.id == attempt_id)
+            .where(download_attempts.c.status == AttemptStatus.PAUSED)
+            .where(download_attempts.c.error_code == "selection_paused")
             .values(resource_key=new_key, error_code=None)
         )
         if attempt_update.rowcount != 1:
@@ -442,6 +444,8 @@ class DownloadRepository:
             update(download_attempts)
             .where(download_attempts.c.id == attempt_id)
             .where(download_attempts.c.source_id == source_id)
+            .where(download_attempts.c.status == AttemptStatus.PAUSED)
+            .where(download_attempts.c.error_code == "selection_paused")
             .values(source_id=target_source_id, resource_key=new_key, error_code=None)
         )
         if attempt_update.rowcount != 1:
@@ -750,12 +754,12 @@ class DownloadRepository:
         page: int,
         page_size: int,
         cursor: TaskCursor | None = None,
+        search: str = "",
     ) -> tuple[list[DownloadRecord], int, bool]:
-        """无搜索条件的单页查询：复合状态筛选、排序、分页与 COUNT 全部下推到 SQL。
+        """单页查询：有效状态、搜索、排序、游标与分页全部下推到 SQL。
 
-        语义与全量投影后过滤一致（_EFFECTIVE_TASK_STATUS 即 effective_task_status
-        的同构 CASE）。搜索不走这里：Unicode casefold 无法下推到 SQLite LIKE，
-        搜索路径保持服务层精确语义。
+        `casefold` 是连接建立时注册的 Python Unicode 折叠函数，参数仍由 SQLAlchemy 绑定，
+        因而与服务层原来的 `str.casefold` 子串匹配保持一致。
         """
         column = _TASK_SORT_COLUMNS[sort]
         ascending = order == "asc"
@@ -764,6 +768,18 @@ class DownloadRepository:
         if statuses is not None:
             where.append(
                 _EFFECTIVE_TASK_STATUS.in_([status.value for status in statuses])
+            )
+        if search:
+            where.append(
+                or_(
+                    func.instr(func.casefold(task_subscriptions.c.display_name), search) > 0,
+                    func.instr(
+                        func.casefold(
+                            func.coalesce(task_subscriptions.c.display_uri, "")
+                        ),
+                        search,
+                    ) > 0,
+                )
             )
         join = task_subscriptions.join(
             download_attempts,
@@ -797,6 +813,62 @@ class DownloadRepository:
         rows = [self._task(row) for row in result.mappings().all()]
         has_more = len(rows) > page_size
         return rows[:page_size], total, has_more
+
+    async def page_rpc_tasks(
+        self,
+        *,
+        user_id: int,
+        statuses: tuple[SubscriptionStatus, ...],
+        offset: int,
+        num: int,
+    ) -> list[DownloadRecord]:
+        """aria2 分桶窗口：按订阅 id 升序筛选，负 offset 的窗口在 SQL 定位后倒序。"""
+        where = [
+            task_subscriptions.c.user_id == user_id,
+            _EFFECTIVE_TASK_STATUS.in_([status.value for status in statuses]),
+        ]
+        query = self._task_query().where(*where).order_by(task_subscriptions.c.id.asc())
+        if num < 0:
+            result = await self.connection.execute(query)
+            return [self._task(row) for row in result.mappings().all()]
+
+        join = task_subscriptions.join(
+            download_attempts,
+            download_attempts.c.id == task_subscriptions.c.attempt_id,
+        )
+        total = int(
+            (
+                await self.connection.execute(
+                    select(func.count()).select_from(join).where(*where)
+                )
+            ).scalar_one()
+        )
+        size = max(num, 0)
+        reverse = offset < 0
+        if reverse:
+            end = total + offset
+            if end < 0:
+                return []
+            start = max(end - size + 1, 0)
+            limit = end - start + 1
+        else:
+            start = min(offset, total)
+            limit = min(size, total - start)
+        if limit <= 0:
+            return []
+        result = await self.connection.execute(query.limit(limit).offset(start))
+        records = [self._task(row) for row in result.mappings().all()]
+        return list(reversed(records)) if reverse else records
+
+    async def find_task_by_gid(self, *, user_id: int, gid: str) -> DownloadRecord | None:
+        row = (
+            await self.connection.execute(
+                self._task_query()
+                .where(task_subscriptions.c.user_id == user_id)
+                .where(download_attempts.c.gid == gid)
+            )
+        ).mappings().first()
+        return None if row is None else self._task(row)
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord:
         row = (
@@ -982,6 +1054,7 @@ class DownloadRepository:
         *,
         state: FollowState,
         now_ms: int,
+        expected_state: FollowState | None = None,
     ) -> None:
         values: dict[str, object] = {
             "bt_task_id": new_task_id,
@@ -992,11 +1065,16 @@ class DownloadRepository:
         # PENDING_SELECTION 等状态不动这一列，待选择任务取消后重试仍保持先选文件。
         if state is FollowState.FOLLOWED:
             values["requires_selection"] = False
-        await self.connection.execute(
+        statement = (
             update(torrent_follows)
             .where(torrent_follows.c.bt_task_id == old_task_id)
             .values(**values)
         )
+        if expected_state is not None:
+            statement = statement.where(torrent_follows.c.state == expected_state)
+        result = await self.connection.execute(statement)
+        if expected_state is not None and result.rowcount == 0:
+            raise DomainError(ErrorCode.STALE_EVENT, "待选择跟随状态已变化")
 
     async def list_live_subscription_owners(
         self, attempt_id: int

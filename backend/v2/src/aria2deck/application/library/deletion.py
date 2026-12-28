@@ -81,6 +81,11 @@ class ContentDeletionWorker:
             candidates = await self.repository_factory(read).list_deletion_candidates(
                 owner=self.owner, now_ms=now_ms
             )
+        current_ids = {candidate.content_id for candidate in candidates}
+        stale_ids = (self.failure_counts.keys() | self.next_attempt_ms.keys()) - current_ids
+        for content_id in stale_ids:
+            self.failure_counts.pop(content_id, None)
+            self.next_attempt_ms.pop(content_id, None)
         for candidate in candidates:
             if self.next_attempt_ms.get(candidate.content_id, 0) > now_ms:
                 continue

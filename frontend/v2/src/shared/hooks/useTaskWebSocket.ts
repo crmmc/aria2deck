@@ -183,8 +183,10 @@ export function useTaskWebSocket(
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const current = new WebSocket(`${protocol}://${window.location.host}/ws/tasks`);
       let lastPongAt = Date.now();
+      let opened = false;
       socket = current;
       current.onopen = () => {
+        opened = true;
         disconnected = false;
         resyncRequired = pollRef.current !== undefined;
         attemptRef.current = 0;
@@ -234,7 +236,7 @@ export function useTaskWebSocket(
         scheduleReconnect(policy);
       };
       current.onerror = () => {
-        current.close();
+        if (opened) current.close();
       };
     };
 

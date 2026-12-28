@@ -23,6 +23,7 @@ from aria2deck.domain.errors import ErrorCode
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.bootstrap import initialize_database
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
+from aria2deck.infrastructure.sqlite.read_session import SQLiteReadSession
 from aria2deck.infrastructure.sqlite.repositories.content import (
     DELETE_LEASE_OWNER,
     DELETE_LEASE_TTL_MS,
@@ -60,6 +61,7 @@ class Harness:
         return DiskOrphanService(
             store=self.store,
             uow_factory=lambda: SQLiteUnitOfWork(self.database),
+            read_factory=lambda: SQLiteReadSession(self.database),
             repository_factory=lambda uow: ContentRepository(uow.connection),
             queue=self.queue,
             library_commands=self.library_commands,
@@ -190,6 +192,33 @@ async def test_enqueue_reports_per_item_results_and_is_idempotent(harness: Harne
 
     again = await service.enqueue([valid])
     assert [(item.accepted, item.state) for item in again] == [(True, QueueState.QUEUED)]
+
+
+async def test_enqueue_rejects_registered_path_before_reading_or_hashing(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage_path = harness.write_file(b"registered")
+    digest = storage_path.rpartition("-")[2]
+    async with SQLiteUnitOfWork(harness.database) as uow:
+        await ContentRepository(uow.connection).create_object(
+            kind="file", digest=digest, size=10, storage_path=storage_path, now_ms=1
+        )
+    stat_calls: list[str] = []
+    original_stat = harness.store.stat_canonical
+
+    async def recording_stat(path: str) -> object:
+        stat_calls.append(path)
+        return await original_stat(path)
+
+    monkeypatch.setattr(harness.store, "stat_canonical", recording_stat)
+    outcomes = await harness.service().enqueue([storage_path])
+
+    assert len(outcomes) == 1
+    assert outcomes[0].accepted is False
+    assert outcomes[0].error_code == ErrorCode.CONTENT_BUSY.value
+    assert outcomes[0].message == "该路径已登记入库"
+    assert stat_calls == []
+    assert harness.queue.get(storage_path) is None
 
 
 async def test_delete_removes_an_unregistered_entry_and_reports_freed_bytes(
@@ -470,26 +499,34 @@ async def test_physical_delete_runs_after_transaction_commit(
     )
 
 
-async def test_delete_unmarks_path_when_physical_delete_fails(
+async def test_delete_isolates_oserror_per_item_and_unmarks_for_retry(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    storage_path = harness.write_file(b"abc")
+    storage_paths = [harness.write_file(bytes([index]) * (index + 1)) for index in range(5)]
     original = harness.store.physical_delete
 
-    async def failing_delete(path: str) -> None:
-        raise OSError("simulated rmtree failure")
+    async def fail_third(path: str) -> None:
+        if path == storage_paths[2]:
+            raise OSError("simulated rmtree failure")
+        await original(path)
 
-    monkeypatch.setattr(harness.store, "physical_delete", failing_delete)
-    with pytest.raises(OSError, match="simulated rmtree failure"):
-        await harness.service().delete([storage_path])
+    monkeypatch.setattr(harness.store, "physical_delete", fail_third)
+    outcomes = await harness.service().delete(storage_paths)
 
-    assert harness.store.is_deleting(storage_path) is False, "rmtree 失败也必须在 finally 解除标记"
-    assert (harness.downloads / storage_path).read_bytes() == b"abc"
+    assert [item.accepted for item in outcomes] == [True, True, False, True, True]
+    assert outcomes[2].error_code == ErrorCode.INVALID_STATE.value
+    assert outcomes[2].message == "文件系统操作失败，请稍后重试"
+    assert all(
+        not (harness.downloads / path).exists()
+        for index, path in enumerate(storage_paths) if index != 2
+    )
+    assert (harness.downloads / storage_paths[2]).exists()
+    assert harness.store.is_deleting(storage_paths[2]) is False
 
     monkeypatch.setattr(harness.store, "physical_delete", original)
-    retry = await harness.service().delete([storage_path])
+    retry = await harness.service().delete([storage_paths[2]])
     assert retry[0].accepted is True
-    assert harness.store.is_deleting(storage_path) is False
+    assert harness.store.is_deleting(storage_paths[2]) is False
 
 
 async def _admit(harness: Harness, storage_path: str) -> int:

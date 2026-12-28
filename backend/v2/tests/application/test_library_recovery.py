@@ -100,6 +100,27 @@ async def _seed_pending_scenario(tmp_path: Path) -> tuple:
     return database, clock, store, user_id, content_id, file_id, commands
 
 
+async def test_backoff_state_is_pruned_to_current_candidates(tmp_path: Path) -> None:
+    database, clock, store, _user_id, content_id, file_id, commands = (
+        await _seed_pending_scenario(tmp_path)
+    )
+    await commands.delete_user_file(user_id=_user_id, file_id=file_id)
+    worker = _worker(database, clock, store)
+    stale_ids = set(range(10_000, 10_100))
+    worker.failure_counts = {content_id: 2, **{item: 3 for item in stale_ids}}
+    worker.next_attempt_ms = {
+        content_id: clock() + 60_000,
+        **{item: clock() + 60_000 for item in stale_ids},
+    }
+
+    await worker.step_once()
+
+    assert worker.failure_counts == {content_id: 2}
+    assert worker.next_attempt_ms == {content_id: clock() + 60_000}
+    assert not stale_ids & worker.failure_counts.keys()
+    assert not stale_ids & worker.next_attempt_ms.keys()
+
+
 async def test_recovery_after_reference_removal_without_lease(tmp_path: Path) -> None:
     """a. 删引用后中断：pending_delete 但租约为空（写入方中断的残留形态）。"""
     database, clock, store, user_id, content_id, file_id, commands = (

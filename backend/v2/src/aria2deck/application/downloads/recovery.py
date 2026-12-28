@@ -230,12 +230,12 @@ class DownloadRecoveryService:
         for gid in stops:
             try:
                 await self.backend.stop(gid=gid)
+                async with self.uow_factory() as uow:
+                    # 已取消或失败的 GID 都不是 live 资源，按稳定值确认停止。
+                    await self.repository_factory(uow).confirm_stopped_gid(gid)
             except DomainError:
                 uncertain += 1
                 continue
-            async with self.uow_factory() as uow:
-                # 已取消或失败的 GID 都不是 live 资源，按稳定值确认停止。
-                await self.repository_factory(uow).confirm_stopped_gid(gid)
             stopped += 1
         return RecoveryReport(recovered, uncertain, stopped, failed)
 
@@ -287,6 +287,7 @@ class DownloadRecoveryService:
                 try:
                     await self.lifecycle.purge_orphans()
                 except DomainError:
+                    # 孤儿枚举或清理失败时放弃本轮，不得阻断启动；下轮恢复会重新评估。
                     pass
         return report
 

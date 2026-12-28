@@ -41,7 +41,19 @@ class DownloadReadRepository(Protocol):
         page: int,
         page_size: int,
         cursor: TaskCursor | None = None,
+        search: str = "",
     ) -> tuple[list[DownloadRecord], int, bool]: ...
+
+    async def page_rpc_tasks(
+        self,
+        *,
+        user_id: int,
+        statuses: tuple[SubscriptionStatus, ...],
+        offset: int,
+        num: int,
+    ) -> list[DownloadRecord]: ...
+
+    async def find_task_by_gid(self, *, user_id: int, gid: str) -> DownloadRecord | None: ...
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord: ...
 
@@ -131,85 +143,41 @@ class DownloadQueryService:
             statuses = (status,)
         else:
             statuses = tuple(status)
-        if not search.strip().casefold():
-            async with self.uow_factory() as uow:
-                records, total, has_more = await self.repository_factory(uow).page_tasks(
-                    user_id=user_id,
-                    statuses=statuses,
-                    sort=sort,
-                    order=order,
-                    page=page,
-                    page_size=page_size,
-                    cursor=task_cursor,
-                )
-            return TaskPage(
-                items=[self.projector.project(record) for record in records],
-                total=total,
+        keyword = search.strip().casefold()
+        async with self.uow_factory() as uow:
+            records, total, has_more = await self.repository_factory(uow).page_tasks(
+                user_id=user_id,
+                statuses=statuses,
+                sort=sort,
+                order=order,
                 page=page,
                 page_size=page_size,
-                next_cursor=_next_task_cursor(
-                    records[-1] if records else None,
-                    sort=sort,
-                    order=order,
-                    has_more=has_more,
-                ),
+                cursor=task_cursor,
+                search=keyword,
             )
-        # 搜索保持服务层精确语义（Unicode casefold 无法下推到 SQLite LIKE）。
-        async with self.uow_factory() as uow:
-            records = await self.repository_factory(uow).list_tasks(
-                user_id=user_id, sort=sort, order=order
-            )
-        tasks = [self.projector.project(record) for record in records]
-        if statuses is not None:
-            tasks = [task for task in tasks if task.status in statuses]
-        keyword = search.strip().casefold()
-        tasks = [
-            task
-            for task in tasks
-            if keyword in task.name.casefold()
-            or (
-                task.display_uri is not None
-                and keyword in task.display_uri.casefold()
-            )
-        ]
-        total = len(tasks)
-        if task_cursor is not None:
-            tasks = [
-                task
-                for task in tasks
-                if (task.created_at_ms, task.id) < (task_cursor.created_at_ms, task_cursor.id)
-            ]
-        start = (page - 1) * page_size
-        if task_cursor is not None:
-            start = 0
-        end = start + page_size
-        page_items = tasks[start:end]
         return TaskPage(
-            items=page_items,
+            items=[self.projector.project(record) for record in records],
             total=total,
             page=page,
             page_size=page_size,
             next_cursor=_next_task_cursor(
-                page_items[-1] if page_items else None,
+                records[-1] if records else None,
                 sort=sort,
                 order=order,
-                has_more=end < len(tasks),
-            )
+                has_more=has_more,
+            ),
         )
 
-    async def get_task(self, *, user_id: int, task_id: int) -> TaskProjection:
-        async with self.uow_factory() as uow:
-            record = await self.repository_factory(uow).get_task(
-                user_id=user_id, task_id=task_id
-            )
-            projection = self.projector.project(record)
-            if projection.files or record.completed_content_id is None:
-                return projection
-            contents = self.content_repository_factory(uow)
-            content = await contents.get_object(record.completed_content_id)
-            files: tuple[ObservedFile, ...]
-            if content.kind is ContentKind.FILE:
-                files = (
+    async def _project_record(self, uow: UnitOfWork, record: DownloadRecord) -> TaskProjection:
+        projection = self.projector.project(record)
+        if projection.files or record.completed_content_id is None:
+            return projection
+        contents = self.content_repository_factory(uow)
+        content = await contents.get_object(record.completed_content_id)
+        if content.kind is ContentKind.FILE:
+            return replace(
+                projection,
+                files=(
                     ObservedFile(
                         name=projection.name,
                         total_bytes=content.size,
@@ -218,22 +186,55 @@ class DownloadQueryService:
                         relpath=projection.name,
                         index=1,
                     ),
-                )
-            else:
-                files = tuple(
-                    ObservedFile(
-                        name=entry.path,
-                        total_bytes=entry.size,
-                        completed_bytes=entry.size,
-                        selected=True,
-                        relpath=entry.path,
-                        index=index,
-                    )
-                    for index, entry in enumerate(
-                        await contents.list_files(content.id), start=1
-                    )
-                )
+                ),
+            )
+        files = tuple(
+            ObservedFile(
+                name=entry.path,
+                total_bytes=entry.size,
+                completed_bytes=entry.size,
+                selected=True,
+                relpath=entry.path,
+                index=index,
+            )
+            for index, entry in enumerate(await contents.list_files(content.id), start=1)
+        )
         return replace(projection, files=files)
+
+    async def get_task(self, *, user_id: int, task_id: int) -> TaskProjection:
+        async with self.uow_factory() as uow:
+            record = await self.repository_factory(uow).get_task(
+                user_id=user_id, task_id=task_id
+            )
+            return await self._project_record(uow, record)
+
+    async def list_rpc_tasks(
+        self,
+        *,
+        user_id: int,
+        statuses: tuple[SubscriptionStatus, ...],
+        offset: int,
+        num: int,
+    ) -> list[TaskProjection]:
+        async with self.uow_factory() as uow:
+            records = await self.repository_factory(uow).page_rpc_tasks(
+                user_id=user_id, statuses=statuses, offset=offset, num=num
+            )
+            return [await self._project_record(uow, record) for record in records]
+
+    async def find_user_record(
+        self, *, user_id: int, task_id: int | None, gid: str
+    ) -> DownloadRecord | None:
+        async with self.uow_factory() as uow:
+            repository = self.repository_factory(uow)
+            if task_id is None:
+                return await repository.find_task_by_gid(user_id=user_id, gid=gid)
+            try:
+                return await repository.get_task(user_id=user_id, task_id=task_id)
+            except DomainError as error:
+                if error.code is ErrorCode.NOT_FOUND:
+                    return None
+                raise
 
     async def list_user_records(self, *, user_id: int) -> list[DownloadRecord]:
         """RPC/WS 适配用的原始记录视图（含真实 GID，仅在服务端解析，绝不外发）。"""

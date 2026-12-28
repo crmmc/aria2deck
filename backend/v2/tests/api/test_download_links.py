@@ -13,7 +13,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event, text
 
 from aria2deck.api.download_headers import DOWNLOAD_CONTENT_TYPE, content_disposition
+from aria2deck.api.files import _open_link_download
+from aria2deck.application.library.download_links import LinkGrant
 from aria2deck.bootstrap import create_app
+from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.accounts import AccountRepository
@@ -538,6 +541,53 @@ def test_missing_file_request_still_slides_persisted_usage(
     store.clock_ms = lambda: issued_at + 40 * 60 * 1000  # type: ignore[assignment, union-attr]
     assert anon.get(gone_path).status_code == 404
     assert _link_last_used(app, settings, gone_path) == store.clock_ms()
+
+
+async def test_open_link_download_cancellation_skips_compensation() -> None:
+    grant = LinkGrant(1, 2, None, 1, "digest", 3)
+
+    class CancelledService:
+        async def open_download(self, **kwargs: object) -> object:
+            raise asyncio.CancelledError
+
+    class RecordingLinks:
+        calls = 0
+
+        async def mark_used(self, grant: LinkGrant) -> None:
+            self.calls += 1
+
+    links = RecordingLinks()
+    with pytest.raises(asyncio.CancelledError):
+        await _open_link_download(grant, None, CancelledService(), links)  # type: ignore[arg-type]
+
+    assert links.calls == 0
+
+
+async def test_open_link_download_preserves_original_error_when_renewal_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    grant = LinkGrant(1, 2, None, 1, "digest", 3)
+    original = DomainError(ErrorCode.NOT_FOUND, "原业务错误")
+
+    class FailingService:
+        async def open_download(self, **kwargs: object) -> object:
+            raise original
+
+    class BrokenLinks:
+        calls = 0
+
+        async def mark_used(self, grant: LinkGrant) -> None:
+            self.calls += 1
+            raise RuntimeError("续期失败")
+
+    links = BrokenLinks()
+    with caplog.at_level("WARNING"):
+        with pytest.raises(DomainError) as caught:
+            await _open_link_download(grant, None, FailingService(), links)  # type: ignore[arg-type]
+
+    assert caught.value is original
+    assert links.calls == 1
+    assert "下载链接补偿续期失败 error_type=RuntimeError" in caplog.text
 
 
 # ---------- R11 用户状态联动失效 ----------

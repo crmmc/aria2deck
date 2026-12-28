@@ -781,7 +781,7 @@ class MachineStatsResponse(BaseModel):
 
 class ShareCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    user_file_id: int | None = None
+    user_file_id: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)] | None = None
     user_file_ids: list[Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]] | None = Field(
         default=None, min_length=2, max_length=100
     )
@@ -819,7 +819,9 @@ class ShareListResponse(BaseModel):
 
 class ShareBatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    share_ids: list[int] = Field(min_length=1, max_length=1000)
+    share_ids: list[Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]] = Field(
+        min_length=1, max_length=1000
+    )
 
 
 class ShareBatchItemResponse(BaseModel):

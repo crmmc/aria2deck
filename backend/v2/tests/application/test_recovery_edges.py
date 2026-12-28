@@ -654,6 +654,30 @@ async def test_recovery_stop_success_and_failure_are_counted() -> None:
     assert result.uncertain == 1
 
 
+async def test_stop_confirmation_failure_isolated_and_worker_can_run_next_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeSubmissionBackend()
+    repository = Repository([], ["first", "bad", "last"])
+
+    async def confirm_with_one_failure(gid: str) -> None:
+        if gid == "bad":
+            raise DomainError(ErrorCode.RPC_UNAVAILABLE, "数据库暂不可用")
+        repository.confirmed_stops.append(gid)
+        repository.stops.remove(gid)
+
+    monkeypatch.setattr(repository, "confirm_stopped_gid", confirm_with_one_failure)
+    recovery = service(repository, backend)
+
+    first = await recovery.recover_pending()
+    second = await recovery.recover_pending()
+
+    assert (first.stopped, first.uncertain) == (2, 1)
+    assert (second.stopped, second.uncertain) == (0, 1)
+    assert repository.confirmed_stops == ["first", "last"]
+    assert backend.stop_calls.count("bad") == 2
+
+
 async def test_recovery_stops_run_outside_submission_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = FakeSubmissionBackend()
     started = asyncio.Event()
@@ -768,6 +792,14 @@ async def test_orphan_enumeration_failure_is_non_destructive_and_does_not_abort_
     result = await service(Repository([]), FakeSubmissionBackend(), lifecycle=lifecycle).recover()
     assert result == RecoveryReport()
     assert events[-1] == "orphans"
+
+
+def test_orphan_cleanup_exception_has_explicit_non_blocking_reason() -> None:
+    source = Path(
+        "src/aria2deck/application/downloads/recovery.py"
+    ).read_text(encoding="utf-8")
+
+    assert "孤儿枚举或清理失败时放弃本轮，不得阻断启动" in source
 
 
 async def test_submission_timeout_keeps_stop_uncertain_and_broadcasts_failure() -> None:

@@ -2384,6 +2384,45 @@ async def test_follow_task_failed_missing_gid_closes_pending_follow(tmp_path: Pa
         assert failed_attempt.error_code == "aria2_gid_missing"
 
 
+async def test_confirm_selection_rolls_back_when_cancel_wins_during_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime(tmp_path) as (service, user_id, _principal, backend):
+        pending, follow, attempt, _payload = await pending_selection(service, user_id, backend)
+        original_snapshot = follow.backend.snapshot
+        snapshot_started = asyncio.Event()
+        release_snapshot = asyncio.Event()
+
+        async def guarded_snapshot(*, gid: str, attempt_id: int) -> DownloadObservation | None:
+            snapshot_started.set()
+            await release_snapshot.wait()
+            return await original_snapshot(gid=gid, attempt_id=attempt_id)
+
+        monkeypatch.setattr(follow.backend, "snapshot", guarded_snapshot)
+        confirmation = asyncio.create_task(
+            follow.confirm_selection(
+                user_id=user_id, task_id=pending.task_id, selected_file_indexes=[1]
+            )
+        )
+        await asyncio.wait_for(snapshot_started.wait(), timeout=1)
+        cancelled = await service.cancel(user_id=user_id, task_ids=[pending.task_id])
+        assert cancelled[0].accepted is True
+        release_snapshot.set()
+
+        try:
+            await confirmation
+        except DomainError as error:
+            assert error.code is ErrorCode.STALE_EVENT
+
+        async with service.uow_factory() as uow:
+            repository = DownloadRepository(uow.connection)
+            record = await repository.get_follow_for_task(pending.task_id)
+            changed_attempt = await repository.get_attempt(attempt.id)
+        assert record.state is FollowState.CANCELLED
+        assert changed_attempt.status is AttemptStatus.CANCELLED
+        assert backend.selection_operations == []
+
+
 async def test_confirm_selection_rejects_empty(tmp_path: Path) -> None:
     async with runtime(tmp_path) as (service, user_id, _principal, backend):
         pending, follow, _attempt, _payload = await pending_selection(service, user_id, backend)

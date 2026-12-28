@@ -116,12 +116,26 @@ def test_global_stat_and_version_and_option_payloads() -> None:
         "numActive": "2",
         "numWaiting": "3",
         "numStopped": "1",
-        "numStoppedTotal": "6",
+        "numStoppedTotal": "1",
     }
     version = version_payload()
     assert version["version"] and "aria2.rpc.multiCall" in version["enabledFeatures"]
     options = option_payload()
     assert "dir" in options and "secret" not in " ".join(options).lower()
+
+
+def test_global_stat_stopped_total_excludes_three_live_tasks() -> None:
+    counts = {status: 0 for status in SubscriptionStatus}
+    counts[SubscriptionStatus.ACTIVE] = 1
+    counts[SubscriptionStatus.WAITING] = 1
+    counts[SubscriptionStatus.PAUSED] = 1
+    counts[SubscriptionStatus.COMPLETED] = 1
+    counts[SubscriptionStatus.CANCELLED] = 1
+
+    stat = global_stat_payload(counts=counts, total=5, download_speed=0, upload_speed=0)
+
+    assert stat["numStopped"] == "2"
+    assert stat["numStoppedTotal"] == "2"
 
 
 def test_basename_handles_nested_and_windows_separators() -> None:

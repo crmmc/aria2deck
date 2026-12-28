@@ -116,16 +116,16 @@ def _handle(service, socket, *, session=SESSION, origin=None, ip="1.2.3.4"):
     return service.handle(socket, session_id=session, origin=origin, ip=ip)
 
 
-async def test_unauthenticated_and_bad_origin_close_before_accept() -> None:
+async def test_handshake_rejections_accept_before_business_close() -> None:
     service, _, _ = _service()
     no_cookie = FakeSocket()
     await _handle(service, no_cookie, session=None)
-    assert no_cookie.closed == 4401 and not no_cookie.accepted
+    assert no_cookie.closed == 4401 and no_cookie.accepted
 
     service, _, _ = _service(allowed_origins=frozenset({"https://app.example"}))
     bad_origin = FakeSocket()
     await _handle(service, bad_origin, origin="https://evil.example")
-    assert bad_origin.closed == 4403 and not bad_origin.accepted
+    assert bad_origin.closed == 4403 and bad_origin.accepted
 
     good_origin = FakeSocket()
     handle = asyncio.create_task(
@@ -154,7 +154,7 @@ async def test_connection_quotas_per_user_and_ip() -> None:
     service, _, _ = _service(registry=registry)
     sixth = FakeSocket()
     await _handle(service, sixth)
-    assert sixth.closed == 4429 and not sixth.accepted
+    assert sixth.closed == 4429 and sixth.accepted
 
     for _socket, task in sockets:
         await asyncio.sleep(0.25)  # 空闲超时自然关闭。
@@ -543,7 +543,7 @@ async def test_invalid_handshakes_are_rate_limited_per_ip_after_authentication()
     for index, socket in enumerate(sockets):
         await service.handle(socket, session_id=f"random-{index}", origin=None, ip="5.6.7.8")
     assert [socket.closed for socket in sockets] == [4401, 4401, 4401, 4429]
-    assert not any(socket.accepted for socket in sockets)
+    assert all(socket.accepted for socket in sockets)
     assert auth.calls == 4
 
 

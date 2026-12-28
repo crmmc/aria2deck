@@ -32,8 +32,8 @@ def _connect(client: TestClient, **kwargs):
 def test_ws_requires_session_cookie(client: TestClient) -> None:
     create_admin(client)
     with pytest.raises(WebSocketDisconnect) as caught:
-        with _connect(client):
-            pass
+        with _connect(client) as socket:
+            socket.receive_text()
     assert caught.value.code == 4401
 
 
@@ -42,15 +42,15 @@ def test_ws_origin_check(client: TestClient, app: FastAPI) -> None:
     login(client)
     app.state.ws_service.allowed_origins = frozenset({"https://app.example"})
     with pytest.raises(WebSocketDisconnect) as caught:
-        with _connect(client, headers={"Origin": "https://evil.example"}):
-            pass
+        with _connect(client, headers={"Origin": "https://evil.example"}) as socket:
+            socket.receive_text()
     assert caught.value.code == 4403
 
 
 def test_ws_unknown_path_closes_4404(client: TestClient) -> None:
     with pytest.raises(WebSocketDisconnect) as caught:
-        with client.websocket_connect("/ws/other"):
-            pass
+        with client.websocket_connect("/ws/other") as socket:
+            socket.receive_text()
     assert caught.value.code == 4404
 
 
@@ -253,8 +253,8 @@ def test_ws_connection_limit_per_user(client: TestClient) -> None:
             stack.enter_context(_connect(client))
         # 裸 .close() 不驱动服务端收尾，必须走完整 with 语义，否则 portal 卸载挂死。
         with pytest.raises(WebSocketDisconnect) as caught:
-            with _connect(client):
-                pass
+            with _connect(client) as socket:
+                socket.receive_text()
     assert caught.value.code == 4429
 
 
@@ -281,8 +281,8 @@ def test_invalid_cookie_handshake_is_rate_limited_per_ip_with_read_only_queries(
     try:
         for _ in range(4):
             with pytest.raises(WebSocketDisconnect) as caught:
-                with _connect(client, headers=_session_headers(secrets.token_urlsafe(32))):
-                    pass
+                with _connect(client, headers=_session_headers(secrets.token_urlsafe(32))) as socket:
+                    socket.receive_text()
             codes.append(caught.value.code)
             statements_per_handshake.append(len(statements))
     finally:
@@ -297,7 +297,10 @@ def test_invalid_cookie_handshake_is_rate_limited_per_ip_with_read_only_queries(
     assert (codes, per_handshake[0] > 0, per_handshake == [per_handshake[0]] * 4) == (
         [4401, 4401, 4401, 4429], True, True
     )
-    assert all(sql.strip().upper().startswith("SELECT") for sql in statements)
+    assert all(
+        sql.strip().upper().startswith(("SELECT", "PRAGMA QUERY_ONLY"))
+        for sql in statements
+    )
 
 
 def test_valid_ws_handshake_ignores_exhausted_public_ip_bucket(client: TestClient) -> None:

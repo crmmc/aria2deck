@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aria2deck.domain.errors import DomainError, ErrorCode
@@ -56,6 +57,47 @@ async def test_read_session_only_exposes_connection_inside_context(database: SQL
     assert database.engine.pool.checkedout() == 0, "只读会话退出时必须归还连接"
     with pytest.raises(RuntimeError):
         _ = session.connection
+
+
+async def test_read_session_rejects_dml_and_restores_the_same_physical_connection(
+    database: SQLiteDatabase,
+) -> None:
+    async with SQLiteReadSession(database) as session:
+        raw = (await session.connection.get_raw_connection()).driver_connection
+        assert (await session.connection.execute(text("PRAGMA query_only"))).scalar_one() == 1
+        with pytest.raises(OperationalError, match="readonly|read-only"):
+            await session.connection.execute(
+                text("INSERT INTO schema_meta (id, schema_version, schema_minor) "
+                     "VALUES (:id, :version, 0)"),
+                {"id": 2, "version": 12},
+            )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        assert (await uow.connection.get_raw_connection()).driver_connection is raw
+        assert (await uow.connection.execute(text("PRAGMA query_only"))).scalar_one() == 0
+        await AccountRepository(uow.connection).create_user(
+            username="writable", password_hash=TEST_HASH, is_admin=True,
+            quota_bytes=10, now_ms=1,
+        )
+
+
+async def test_read_session_query_only_failure_closes_connection(
+    database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = AsyncConnection.exec_driver_sql
+
+    async def fail_query_only(
+        self: AsyncConnection, statement: str, *args: object, **kwargs: object
+    ) -> object:
+        if statement == "PRAGMA query_only=ON":
+            raise RuntimeError("测试只读设置失败")
+        return await original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncConnection, "exec_driver_sql", fail_query_only)
+    with pytest.raises(RuntimeError, match="测试只读设置失败"):
+        async with SQLiteReadSession(database):
+            pass
+    assert database.engine.pool.checkedout() == 0
 
 
 async def test_begin_failure_closes_the_connection(database: SQLiteDatabase, monkeypatch: pytest.MonkeyPatch) -> None:

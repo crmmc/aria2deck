@@ -142,6 +142,7 @@ class FollowRepository(Protocol):
         *,
         state: FollowState,
         now_ms: int,
+        expected_state: FollowState | None = None,
     ) -> None: ...
 
     async def retarget_pending_selection(
@@ -536,6 +537,25 @@ class TorrentFollowService:
             )
         async with self.uow_factory() as uow:
             repository = self.repository_factory(uow)
+            current_record = await repository.get_task(user_id=user_id, task_id=task_id)
+            current_attempt = await repository.get_attempt(record.attempt_id)
+            current_follow = await repository.get_follow_for_task(task_id)
+            if (
+                effective_task_status(
+                    current_record.subscription_status, current_record.attempt_status
+                )
+                is not SubscriptionStatus.PAUSED
+                or current_attempt.status is not AttemptStatus.PAUSED
+                or current_attempt.error_code != "selection_paused"
+                or current_follow is None
+                or current_follow.state is not FollowState.PENDING_SELECTION
+                or current_follow.info_hash is None
+                or current_follow.file_count is None
+            ):
+                raise DomainError(ErrorCode.STALE_EVENT, "文件选择已确认或任务状态已变化")
+            record = current_record
+            attempt = current_attempt
+            follow = current_follow
             selected_json = payload_json(indexes)
             existing_source = await repository.find_source(target_key)
             if existing_source is None:
@@ -573,6 +593,7 @@ class TorrentFollowService:
                 task_id,
                 state=FollowState.APPLYING_SELECTION,
                 now_ms=self.clock_ms(),
+                expected_state=FollowState.PENDING_SELECTION,
             )
         await self.backend.change_option(
             gid=attempt.gid,

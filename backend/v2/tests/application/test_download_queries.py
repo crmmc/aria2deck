@@ -61,13 +61,25 @@ class ReadRepository:
         self.records = records
         self.sort_calls: list[tuple[str, str]] = []
         self.page_calls: list[tuple[tuple[str, ...] | None, int, int]] = []
+        self.list_calls = 0
 
     async def list_tasks(
         self, *, user_id: int, sort: str = "updated_at", order: str = "desc"
     ) -> list[DownloadRecord]:
         assert user_id == 7
+        self.list_calls += 1
         self.sort_calls.append((sort, order))
-        return self.records
+        names = {
+            "created_at": lambda record: record.created_at_ms,
+            "updated_at": lambda record: record.updated_at_ms,
+            "name": lambda record: record.name,
+            "size": lambda record: record.total_bytes or 0,
+        }
+        return sorted(
+            self.records,
+            key=lambda record: (names[sort](record), record.id),
+            reverse=order == "desc",
+        )
 
     async def page_tasks(
         self,
@@ -79,6 +91,7 @@ class ReadRepository:
         page: int,
         page_size: int,
         cursor: TaskCursor | None = None,
+        search: str = "",
     ) -> tuple[list[DownloadRecord], int, bool]:
         """假件内复刻仓储契约：按复合有效态过滤 + 排序 + 分页，语义同 SQL 版。"""
         assert user_id == 7
@@ -101,6 +114,14 @@ class ReadRepository:
                 for r in rows
                 if effective_task_status(r.subscription_status, r.attempt_status) in wanted
             ]
+        if search:
+            rows = [
+                r
+                for r in rows
+                if search in r.name.casefold()
+                or (r.display_uri is not None and search in r.display_uri.casefold())
+            ]
+        total = len(rows)
         if cursor is not None:
             rows = [
                 r for r in rows
@@ -116,7 +137,7 @@ class ReadRepository:
                 page_size,
             )
         )
-        return rows[start : start + page_size], len(rows), start + page_size < len(rows)
+        return rows[start : start + page_size], total, start + page_size < len(rows)
 
     async def get_task(self, *, user_id: int, task_id: int) -> DownloadRecord:
         assert user_id == 7
@@ -190,7 +211,9 @@ def record(
     )
 
 
-def service(records: list[DownloadRecord]) -> DownloadQueryService:
+def service(
+    records: list[DownloadRecord], *, repository: ReadRepository | None = None
+) -> DownloadQueryService:
     observations = InMemoryDownloadObservations()
     observations.put(
         DownloadObservation(
@@ -205,7 +228,7 @@ def service(records: list[DownloadRecord]) -> DownloadQueryService:
     )
     return DownloadQueryService(
         uow_factory=FakeUoW,
-        repository_factory=lambda _uow: ReadRepository(records),
+        repository_factory=lambda _uow: repository or ReadRepository(records),
         content_repository_factory=lambda uow: ContentRepository(uow.connection),
         pack_repository_factory=lambda _uow: EmptyPackRepository(),
         account_repository_factory=lambda _uow: QuotaRepository(),
@@ -269,6 +292,27 @@ async def test_query_service_owns_filter_search_and_page_boundaries() -> None:
         user_id=7, status=None, search="missing", page=1, page_size=20
     )
     assert missing.items == []
+
+
+async def test_search_pages_in_repository_without_loading_all_records() -> None:
+    records = [
+        record(index, f"Task {index:03d}", SubscriptionStatus.COMPLETED)
+        for index in range(1, 401)
+    ]
+    repository = ReadRepository(records)
+    queries = service(records, repository=repository)
+
+    first = await queries.list_tasks(
+        user_id=7, status=None, search="task", page=1, page_size=20
+    )
+    second = await queries.list_tasks(
+        user_id=7, status=None, search="task", page=2, page_size=20
+    )
+
+    assert [task.id for task in first.items] == list(range(400, 380, -1))
+    assert [task.id for task in second.items] == list(range(380, 360, -1))
+    assert first.total == second.total == 400
+    assert repository.list_calls == 0
 
 
 async def test_query_service_cursor_search_and_rejects_invalid_combinations() -> None:

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from aria2deck.application.downloads.models import DownloadObservation, ObservedFile, TaskProjection
 from aria2deck.application.downloads.recovery import RecoveryReport
@@ -215,6 +215,57 @@ def rpc_client(client: TestClient) -> TestClient:
     client.app.state.download_commands.backend = backend
     client.app.state.download_recovery.backend = backend
     return client
+
+
+def test_rpc_page_sql_reads_only_current_page(rpc_client: TestClient) -> None:
+    user_id = int(rpc_client.get("/api/v2/auth/me").json()["id"])
+    database = rpc_client.app.state.download_queries.uow_factory().database
+
+    async def seed() -> list[int]:
+        task_ids: list[int] = []
+        async with SQLiteUnitOfWork(database) as uow:
+            repository = DownloadRepository(uow.connection)
+            for index in range(400):
+                key = f"http:rpc-page:{index}"
+                source_id = await repository.create_source(
+                    kind="http", resource_key=key, payload_json="{}", options_json="{}",
+                    selected_file_indexes_json=None, display_name=f"page-{index:03d}",
+                    display_uri=None, now_ms=index + 1,
+                )
+                attempt_id = await repository.create_attempt(
+                    source_id=source_id, resource_key=key, gid=f"{index:016x}", now_ms=index + 1,
+                )
+                task_ids.append(
+                    await repository.create_subscription(
+                        attempt_id=attempt_id, user_id=user_id, reserved_bytes=0,
+                        display_name=f"page-{index:03d}", display_uri=None,
+                        now_ms=index + 1, status="waiting",
+                    )
+                )
+        return task_ids
+
+    if rpc_client.portal is None:
+        raise RuntimeError("TestClient portal 未启动")
+    task_ids = rpc_client.portal.call(seed)
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "task_subscriptions" in statement:
+            statements.append(statement)
+
+    engine = database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        response = _rpc(rpc_client, "aria2.tellWaiting", [0, 20])
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    result = response.json()["result"]
+    gids = rpc_client.app.state.aria2_rpc_service.gids
+    assert [item["gid"] for item in result] == [
+        gids.virtual_gid(task_id) for task_id in task_ids[:20]
+    ]
+    assert len(statements) == 2, "单页只允许一次 COUNT 与一次当前页 SELECT"
 
 
 def test_completed_single_file_is_projected_after_observation_is_empty(
