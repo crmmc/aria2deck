@@ -29,6 +29,24 @@ def bare_app(tmp_path: Path) -> FastAPI:
     return create_app(settings=settings)
 
 
+@pytest.mark.parametrize(("debug", "expected_status"), [(True, 200), (False, 404)])
+def test_openapi_documentation_is_available_only_in_debug_mode(
+    tmp_path: Path, debug: bool, expected_status: int
+) -> None:
+    settings = Settings(
+        database_path=tmp_path / "data" / "v2.db",
+        download_directory=tmp_path / "downloads",
+        static_directory=tmp_path / "static",
+        debug=debug,
+        credential_pepper="test-pepper-" + "p" * 32,
+        initial_admin_password="test-initial-" + "p" * 16,
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(path).status_code == expected_status
+        assert client.get("/api/health/live").status_code == 200
+
+
 def test_readiness_uses_details_when_available(client: TestClient) -> None:
     """详情回调返回错误时，就绪探针必须 503 并带上错误列表。"""
 

@@ -222,6 +222,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         uow_factory=uow_factory, repository_factory=content_repository, clock_ms=_clock_ms
     )
     session_revocations = InMemorySessionRevocationBus()
+    rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     account_service = AccountService(
         uow_factory=uow_factory,
         read_factory=read_factory,
@@ -234,8 +235,8 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         poll_interval_seconds=(
             poll_override if poll_override is not None else account_deletion_poll_default
         ),
+        login_account_limiter=rate_limiter,
     )
-    rate_limiter = RateLimiter(settings=settings_service.current, clock_ms=_clock_ms)
     safe_http = SafeHttpClient()
     http_preflight = HttpPreflight(client=safe_http)
     tracker_service = TrackerService(
@@ -482,6 +483,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         content_repository_factory=content_repository,
         tokens=share_tokens,
         clock_ms=_clock_ms,
+        password_failures=rate_limiter,
     )
     health_service = HealthService(
         database_check=partial(_database_is_ready, database),
@@ -506,7 +508,9 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
                 credentials=credentials,
             )
             await account_service.ensure_initial_admin(
-                password=config.initial_admin_password, required=not config.debug
+                password=config.initial_admin_password,
+                required=not config.debug,
+                unavailable_reason=config.initial_admin_password_diagnostic,
             )
             await settings_service.initialize()
             await download_recovery.recover()
@@ -530,7 +534,14 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         allow_all: bool
         allowed_origins: frozenset[str]
 
-    app = FastAPI(title="Aria2Deck V2", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Aria2Deck V2",
+        version="2.0.0",
+        lifespan=lifespan,
+        docs_url="/docs" if config.debug else None,
+        redoc_url="/redoc" if config.debug else None,
+        openapi_url="/openapi.json" if config.debug else None,
+    )
     app.add_middleware(RequestBodyLimitMiddleware)
     app.state.account_service = account_service
     app.state.download_queries = download_queries

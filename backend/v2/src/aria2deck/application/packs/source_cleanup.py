@@ -157,7 +157,12 @@ class SourceCleanupWorker:
                 # 同一事务：先把本来源标为 deleted（解除自身对引用删除的阻塞），
                 # 再走切片①的引用删除语义；任一步失败整体回滚，下一轮重试。
                 await pack_repository.set_source_cleanup(source.id, status="deleted")
-                await self._remove_reference(uow, job.owner_id, source.snapshot.user_file_id, now_ms)
+                await self._remove_reference(
+                    uow=uow,
+                    user_id=job.owner_id,
+                    file_id=source.snapshot.user_file_id,
+                    now_ms=now_ms,
+                )
             elif decision is SourceCleanupDecision.KEEP:
                 await pack_repository.set_source_cleanup(source.id, status="kept")
             else:
@@ -172,7 +177,7 @@ class SourceCleanupWorker:
         )
 
     async def _remove_reference(
-        self, uow: UnitOfWork, user_id: int, file_id: int, now_ms: int
+        self, *, uow: UnitOfWork, user_id: int, file_id: int, now_ms: int
     ) -> None:
         content = self.content_repository_factory(uow)
         record = await content.get_user_file(user_id=user_id, file_id=file_id)

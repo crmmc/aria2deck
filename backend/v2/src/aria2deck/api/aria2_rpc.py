@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass, field
 from typing import cast
 
 from fastapi import APIRouter, Depends, Request
@@ -11,7 +12,7 @@ from ..application.accounts.models import Principal
 from ..application.accounts.service import AccountService
 from ..application.downloads.rpc_service import Aria2RpcService, RpcMethodError
 from ..application.settings.rate_limit import RateLimiter
-from ..domain.errors import DomainError, public_error_message
+from ..domain.errors import DomainError, ErrorCode, public_error_message
 from .dependencies import account_service, client_ip, rate_limiter
 from .rpc_cors import cors_headers
 
@@ -22,6 +23,16 @@ router = APIRouter(tags=["aria2-rpc"])
 MAX_BATCH = 20
 _JSON_RPC_VERSION = "2.0"
 _TOKEN_PREFIX = "token:"  # noqa: S105  # JSON-RPC 参数前缀标记，非密钥
+
+
+@dataclass(frozen=True)
+class _PreparedItem:
+    payload_id: object
+    method: str = ""
+    params: list[object] = field(default_factory=list)
+    principal: Principal | None = None
+    response: dict[str, object] | None = None
+    notification: bool = False
 
 
 def _result(payload_id: object, result: object) -> dict[str, object]:
@@ -158,11 +169,44 @@ async def aria2_jsonrpc(
             status_code=200, content=_error(None, -32700, "请求体不是合法 JSON"), headers=headers
         )
 
-    # 限流按实际执行数计费：单请求 1、batch 按项数、multicall 按子调用数（RPC-04）。
+    rpc_service: Aria2RpcService = request.app.state.aria2_rpc_service
+    ip = client_ip(request)
     try:
-        for _ in range(_request_cost(body)):
-            limiter.check_rpc(client_ip(request))
+        if isinstance(body, list):
+            if not body:
+                _charge_auth_failure(limiter, ip, _request_cost(body))
+                return JSONResponse(
+                    status_code=200,
+                    content=_error(None, -32600, "批量请求不能为空"),
+                    headers=headers,
+                )
+            if len(body) > MAX_BATCH:
+                _charge_auth_failure(limiter, ip, _request_cost(body))
+                return JSONResponse(
+                    status_code=200,
+                    content=_error(None, -32600, f"批量请求最多 {MAX_BATCH} 项"),
+                    headers=headers,
+                )
+            prepared_items = [
+                await _prepare_item(item, service, limiter, ip) for item in body
+            ]
+            responses = [
+                response
+                for prepared in prepared_items
+                if (response := await _handle_item(prepared, rpc_service)) is not None
+            ]
+            if not responses:
+                return Response(status_code=204, headers=headers)
+            return JSONResponse(status_code=200, content=responses, headers=headers)
+
+        prepared = await _prepare_item(body, service, limiter, ip)
+        response = await _handle_item(prepared, rpc_service)
+        if response is None:
+            return Response(status_code=204, headers=headers)
+        return JSONResponse(status_code=200, content=response, headers=headers)
     except DomainError as error:
+        if error.code is not ErrorCode.RATE_LIMITED:
+            raise
         retry_after = error.retry_after_seconds or 1
         if _all_legal_notifications(body):
             return Response(status_code=204, headers=headers)
@@ -172,54 +216,70 @@ async def aria2_jsonrpc(
             headers={**headers, "Retry-After": str(retry_after)},
         )
 
-    rpc_service: Aria2RpcService = request.app.state.aria2_rpc_service
-    if isinstance(body, list):
-        if not body:
-            return JSONResponse(
-                status_code=200, content=_error(None, -32600, "批量请求不能为空"), headers=headers
-            )
-        if len(body) > MAX_BATCH:
-            return JSONResponse(
-                status_code=200,
-                content=_error(None, -32600, f"批量请求最多 {MAX_BATCH} 项"),
-                headers=headers,
-            )
-        responses = [
-            response
-            for item in body
-            if (response := await _handle_item(item, service, rpc_service)) is not None
-        ]
-        if not responses:
-            return Response(status_code=204, headers=headers)
-        return JSONResponse(status_code=200, content=responses, headers=headers)
 
-    response = await _handle_item(body, service, rpc_service)
-    if response is None:
-        return Response(status_code=204, headers=headers)
-    return JSONResponse(status_code=200, content=response, headers=headers)
+def _charge_execution(limiter: RateLimiter, principal: Principal, cost: int) -> None:
+    # 单请求 1、batch 逐项、multicall 按子调用数计费，所有项目计费完成后才执行副作用。
+    for _ in range(cost):
+        limiter.check_rpc(user_id=principal.user.id)
 
 
-async def _handle_item(
-    item: object, service: AccountService, rpc_service: Aria2RpcService
-) -> dict[str, object] | None:
-    """Handle one request object; None = notification with no error (no response)."""
+def _charge_auth_failure(limiter: RateLimiter, ip: str, cost: int) -> None:
+    for _ in range(cost):
+        limiter.check_rpc_auth_failure(ip)
+
+
+async def _prepare_item(
+    item: object, service: AccountService, limiter: RateLimiter, ip: str
+) -> _PreparedItem:
     payload_id = _payload_id(item)
     payload = _valid_envelope(item)
     if payload is None:
-        return _error(payload_id, -32600, "请求信封不符合 JSON-RPC 2.0")
+        _charge_auth_failure(limiter, ip, _request_cost(item))
+        return _PreparedItem(
+            payload_id, response=_error(payload_id, -32600, "请求信封不符合 JSON-RPC 2.0")
+        )
     method = str(payload["method"])
     params, secret = _extract_secret(payload)
+    notification = _is_notification(payload)
     if not secret:
-        # 缺 token：带 id → code 1；通知（无 id）→ 不产生响应。
-        return None if _is_notification(payload) else _error(payload_id, 1, "缺少 RPC 访问令牌")
+        _charge_auth_failure(limiter, ip, _request_cost(item))
+        return _PreparedItem(
+            payload_id,
+            response=None if notification else _error(payload_id, 1, "缺少 RPC 访问令牌"),
+        )
     try:
         principal = await service.authenticate_rpc_secret(secret)
     except DomainError:
-        return None if _is_notification(payload) else _error(payload_id, 1, "RPC 访问令牌无效")
-    if _is_notification(payload):
-        await _execute(method, _params_list(params), payload_id, principal, rpc_service)
-        return None  # 通知：副作用执行，不产生响应。
-    return await _execute(method, _params_list(params), payload_id, principal, rpc_service)
+        _charge_auth_failure(limiter, ip, _request_cost(item))
+        return _PreparedItem(
+            payload_id,
+            response=None if notification else _error(payload_id, 1, "RPC 访问令牌无效"),
+        )
+    _charge_execution(limiter, principal, _request_cost(item))
+    return _PreparedItem(
+        payload_id,
+        method=method,
+        params=_params_list(params),
+        principal=principal,
+        notification=notification,
+    )
+
+
+async def _handle_item(
+    prepared: _PreparedItem, rpc_service: Aria2RpcService
+) -> dict[str, object] | None:
+    """Handle one prepared request object; None = notification with no response."""
+    principal = prepared.principal
+    if principal is None:
+        return prepared.response
+    if prepared.notification:
+        await _execute(
+            prepared.method, prepared.params, prepared.payload_id, principal, rpc_service
+        )
+        return None
+    return await _execute(
+        prepared.method, prepared.params, prepared.payload_id, principal, rpc_service
+    )
 
 
 async def _execute(
@@ -281,6 +341,6 @@ async def _multicall_child(
         return {"faultCode": error.code, "faultString": public_error_message(str(error))}
     except DomainError as error:
         return {"faultCode": 1, "faultString": public_error_message(str(error))}
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:  # noqa: BLE001  # RPC 子调用内部异常须转换为协议错误，日志只记类型且不泄露原文
         logger.warning("RPC 子调用错误 method=%s error_type=%s", method, type(error).__name__)
         return {"faultCode": -32603, "faultString": "服务器内部错误"}

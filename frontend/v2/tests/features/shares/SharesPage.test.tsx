@@ -70,11 +70,14 @@ function batchResponse(
   };
 }
 
-function setup(handler: (url: string, init?: { method?: string; body?: string }) => unknown) {
+function setup(
+  handler: (url: string, init?: { method?: string; body?: string }) => unknown,
+  me: UserResponse = ME,
+) {
   mockFetch.mockReset();
   window.localStorage.clear();
   mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
-    if (url === "/api/v2/auth/me") return json(200, ME);
+    if (url === "/api/v2/auth/me") return json(200, me);
     if (url === "/api/v2/public/site-info") return json(200, SITE_INFO);
     const result = handler(url, init);
     // handler 已构造完整 response 时直接透传，不被二次包装。
@@ -225,6 +228,31 @@ describe("SharesPage（V1 分享管理页）", () => {
     expect(screen.getByText("share-file-2.zip")).toBeInTheDocument();
     expect(screen.getByText("share-file-3.zip")).toBeInTheDocument();
     expect(screen.queryByText("share-file-1.zip")).not.toBeInTheDocument();
+  });
+
+  it("普通非管理员所有者看到领取次数耗尽，归入已失效筛选，主动撤销仍为已失效", async () => {
+    const exhaustedItem = {
+      ...share(1, { status: "revoked" }),
+      revoke_reason: "password_attempts_exhausted",
+    };
+    setup(
+      () => list([exhaustedItem, share(2, { status: "revoked" }), share(3)]),
+      { ...ME, id: 2, username: "user", is_admin: false },
+    );
+    expect(await screen.findByText("share-file-1.zip")).toBeInTheDocument();
+    const card = (id: number) =>
+      screen.getByText(`share-file-${id}.zip`).closest(".share-card-item")!;
+    expect(card(1).textContent).toContain("领取次数耗尽");
+    expect(card(1).textContent).not.toContain("已失效");
+    expect(card(2).textContent).toContain("已失效");
+    expect(card(2).textContent).not.toContain("领取次数耗尽");
+    expect(card(3).textContent).toContain("活跃");
+    expect(screen.getByRole("tab", { name: "已失效 2" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /^已失效/ }));
+    expect(screen.getByText("share-file-1.zip")).toBeInTheDocument();
+    expect(screen.getByText("share-file-2.zip")).toBeInTheDocument();
+    expect(screen.queryByText("share-file-3.zip")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("阈值");
   });
 
   it("有密码分享显示锁定图标提示", async () => {

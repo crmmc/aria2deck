@@ -352,6 +352,49 @@ async def test_revoke_delete_and_revoke_all_semantics(database: SQLiteDatabase) 
         assert await shares.count_shares(owner) == 1
 
 
+async def test_revoke_share_for_attempts_records_reason_once_and_keeps_first_time(
+    database: SQLiteDatabase,
+) -> None:
+    owner = await create_user(database)
+    owned_file = await file_id(database, owner)
+    reason = "password_attempts_exhausted"
+    async with SQLiteUnitOfWork(database) as uow:
+        shares = ShareRepository(uow.connection)
+        auto = await shares.create_share(
+            user_id=owner, user_file_id=owned_file, code="auto", password_hash=None,
+            expires_at_ms=None, max_downloads=None, now_ms=1,
+        )
+        manual = await shares.create_share(
+            user_id=owner, user_file_id=owned_file, code="manual", password_hash=None,
+            expires_at_ms=None, max_downloads=None, now_ms=1,
+        )
+        created = await shares.get_share(auto)
+        assert created.revoke_reason is None
+
+        assert await shares.revoke_share_for_attempts(auto, reason=reason, now_ms=10) is True
+        first = await shares.get_share(auto)
+        assert (first.revoked_at_ms, first.revoke_reason) == (10, reason)
+        # 重复触发保留首次撤销时间与原因，不报错。
+        assert await shares.revoke_share_for_attempts(auto, reason="other", now_ms=20) is False
+        repeated = await shares.get_share(auto)
+        assert (repeated.revoked_at_ms, repeated.revoke_reason) == (10, reason)
+        # 主动撤销不能覆盖已自动撤销的时间与原因；它自身不写原因。
+        assert await shares.revoke_share(auto, owner_id=owner, now_ms=30) is False
+        assert await shares.revoke_share_for_attempts(999_999, reason=reason, now_ms=30) is False
+        assert await shares.revoke_share(manual, owner_id=owner, now_ms=5) is True
+        manual_record = await shares.get_share(manual)
+        assert (manual_record.revoked_at_ms, manual_record.revoke_reason) == (5, None)
+
+        revoked, revoked_total = await shares.page_shares(owner, now_ms=30, status=ShareStatus.REVOKED)
+        assert revoked_total == 2
+        assert {record.code: record.revoke_reason for record in revoked} == {
+            "auto": reason,
+            "manual": None,
+        }
+        found = await shares.find_share_by_code("auto")
+        assert found is not None and found.revoke_reason == reason
+
+
 async def test_page_shares_filters_status_and_paginates(database: SQLiteDatabase) -> None:
     owner = await create_user(database)
     target = await file_id(database, owner)

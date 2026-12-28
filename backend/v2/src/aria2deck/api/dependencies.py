@@ -29,7 +29,7 @@ from ..application.system.connectivity import BackendConnectivity
 from ..application.system.logs import LogService
 from ..application.system.machine import MachineStatsService
 from ..application.system.monitoring import MonitoringService
-from ..domain.accounts import Permission, authorize_admin_session
+from ..domain.accounts import Permission, authorize_admin_session, require_session
 from ..domain.errors import DomainError, ErrorCode
 
 SESSION_COOKIE = "aria2deck_v2_session"
@@ -193,7 +193,9 @@ async def required_session_principal(
     principal: Principal | None = Depends(optional_principal),
     _session: Annotated[str | None, Security(SESSION_COOKIE_SCHEME)] = None,
 ) -> Principal:
-    return _require_principal(principal)
+    principal = _require_principal(principal)
+    require_session(principal.kind)
+    return principal
 
 
 def required_admin_principal(

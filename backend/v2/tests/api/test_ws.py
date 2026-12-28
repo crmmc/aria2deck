@@ -54,6 +54,28 @@ def test_ws_unknown_path_closes_4404(client: TestClient) -> None:
     assert caught.value.code == 4404
 
 
+def test_ws_message_limit_is_4096_utf8_bytes(client: TestClient) -> None:
+    create_admin(client)
+    login(client)
+    boundary = "界" * 1365 + "a"
+    oversized = "界" * 1365 + "aa"
+    assert len(boundary.encode("utf-8")) == 4096
+    assert len(oversized.encode("utf-8")) == 4097
+
+    with _connect(client) as socket:
+        socket.send_text(boundary)
+        socket.send_text("ping")
+        assert socket.receive_text() == "pong"
+        socket.send_text("ping")
+        assert socket.receive_text() == "pong"
+
+    with pytest.raises(WebSocketDisconnect) as caught:
+        with _connect(client) as socket:
+            socket.send_text(oversized)
+            socket.receive_text()
+    assert caught.value.code == 1009
+
+
 def test_ws_heartbeat_and_push_matching_rest(client: TestClient, app: FastAPI) -> None:
     create_admin(client)
     login(client)

@@ -797,6 +797,7 @@ class ShareItemResponse(BaseModel):
     created_at_ms: int
     has_password: bool
     member_count: int | None = None
+    revoke_reason: str | None = None
 
 
 class ShareCreatedResponse(ShareItemResponse):

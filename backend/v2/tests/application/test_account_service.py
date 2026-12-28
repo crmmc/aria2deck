@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,9 +13,10 @@ from sqlalchemy import text
 
 from aria2deck.api.contracts import SettingsUpdateRequest
 from aria2deck.api.settings import public_site_info, update_settings
-from aria2deck.application.accounts.models import Principal
+from aria2deck.application.accounts.models import Principal, RpcAccess
 from aria2deck.application.accounts.service import AccountService
-from aria2deck.application.ports import RevocationReason, SessionRevocation
+from aria2deck.application.ports import RevocationReason, SessionRevocation, UnitOfWork
+from aria2deck.application.settings.rate_limit import RateLimiter
 from aria2deck.domain.accounts import AccountStatus, CredentialKind, User
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
@@ -283,7 +285,7 @@ async def current_principal(service: AccountService, user_id: int) -> Principal:
 async def test_settings_service_requires_initialization_then_updates_atomically(
     tmp_path: Path,
 ) -> None:
-    app, account_service = await make_service(tmp_path)
+    app, account_service = await make_service(tmp_path, initialize_settings=False)
     service = app.state.settings_service
     with pytest.raises(DomainError) as caught:
         service.current()
@@ -444,6 +446,139 @@ async def test_login_gates_frozen_and_locked_after_the_password_check(tmp_path: 
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
 
+def _controllable_limiter(
+    account_security_rate_limit: int = 10,
+) -> tuple[RateLimiter, dict[str, int]]:
+    clock = {"now_ms": 0}
+    settings = SystemSettings(account_security_rate_limit=account_security_rate_limit)
+    limiter = RateLimiter(settings=lambda: settings, clock_ms=lambda: clock["now_ms"])
+    return limiter, clock
+
+
+async def test_login_account_bucket_counts_expected_failures_once_and_ignores_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    limiter, _clock = _controllable_limiter()
+    service.login_account_limiter = limiter
+    admin = await create_admin(service)
+    user = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+
+    # 用户不存在、密码错误、冻结、锁定各计一次。
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="ghost", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert limiter.login_account_failure_count("ghost") == 1
+    assert limiter.login_account_failure_count("user") == 0
+
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=THIRD_PASSWORD)
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert limiter.login_account_failure_count("user") == 1
+
+    await set_status(service, user.user.id, AccountStatus.FROZEN)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.ACCOUNT_FROZEN
+    assert limiter.login_account_failure_count("user") == 2
+
+    await set_status(service, user.user.id, AccountStatus.LOCKED)
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert caught.value.code is ErrorCode.ACCOUNT_LOCKED
+    assert limiter.login_account_failure_count("user") == 3
+
+    # 成功登录不递增也不清零。
+    await set_status(service, user.user.id, AccountStatus.ACTIVE)
+    logged_in = await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert logged_in.view.user.id == user.user.id
+    assert limiter.login_account_failure_count("user") == 3
+
+    # 大小写与首尾空白归一化后归入同一账号桶。
+    with pytest.raises(DomainError):
+        await service.login(username=" USER ", password_hash=THIRD_PASSWORD)
+    assert limiter.login_account_failure_count("user") == 4
+    assert limiter.login_account_failure_count("admin") == 0
+
+    # 系统内部异常不被当作认证失败计数。
+    async def broken_get_user(self: AccountRepository, user_id: int) -> User:
+        raise DomainError(ErrorCode.INVALID_STATE, "模拟仓储读取失败")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(AccountRepository, "get_user", broken_get_user)
+        with pytest.raises(DomainError) as caught:
+            await service.login(username="user", password_hash=OTHER_PASSWORD)
+        assert caught.value.code is ErrorCode.INVALID_STATE
+    assert limiter.login_account_failure_count("user") == 4
+
+    # 密码校验过程中的非预期异常同样不计数。
+    with monkeypatch.context() as scoped:
+        def broken_verify(password_hash: str, stored: str) -> bool:
+            raise RuntimeError("模拟哈希校验异常")
+
+        scoped.setattr(service.credentials, "verify_password", broken_verify)
+        with pytest.raises(RuntimeError, match="模拟哈希校验异常"):
+            await service.login(username="user", password_hash=OTHER_PASSWORD)
+    assert limiter.login_account_failure_count("user") == 4
+
+    # 输入格式错误也不是预期认证失败。
+    with pytest.raises(DomainError) as caught:
+        await service.login(username="user", password_hash="bad")  # noqa: S106  # 测试非法哈希格式边界
+    assert caught.value.code is ErrorCode.INVALID_INPUT
+    assert limiter.login_account_failure_count("user") == 4
+
+
+async def test_login_account_bucket_blocks_before_hash_and_resets_after_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    limiter, clock = _controllable_limiter(account_security_rate_limit=1)  # 额度 2N = 2
+    service.login_account_limiter = limiter
+    admin = await create_admin(service)
+    view = await service.create_user(
+        admin,
+        username="user",
+        password_hash=OTHER_PASSWORD,
+        is_admin=False,
+        is_initial_password=False,
+        quota_bytes=100,
+    )
+
+    for _ in range(2):
+        with pytest.raises(DomainError) as caught:
+            await service.login(username="user", password_hash=THIRD_PASSWORD)
+        assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert limiter.login_account_failure_count("user") == 2
+
+    calls: list[str] = []
+    original = service.credentials.verify_password
+
+    def recording(password_hash: str, stored: str) -> bool:
+        calls.append(stored)
+        return original(password_hash, stored)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(service.credentials, "verify_password", recording)
+        with pytest.raises(DomainError) as caught:
+            await service.login(username="user", password_hash=OTHER_PASSWORD)
+        assert caught.value.code is ErrorCode.RATE_LIMITED
+        assert caught.value.retry_after_seconds == 300
+        assert calls == [], "达到上限后不得再执行密码哈希"
+    assert limiter.login_account_failure_count("user") == 2
+
+    clock["now_ms"] = 300_000
+    result = await service.login(username=" USER ", password_hash=OTHER_PASSWORD)
+    assert result.view.user.id == view.user.id
+    assert limiter.login_account_failure_count("user") == 0
+
+
 def _inject_after_read_phase(
     monkeypatch: pytest.MonkeyPatch,
     service: AccountService,
@@ -476,6 +611,7 @@ def _another_service(service: AccountService) -> AccountService:
         revocation_bus=service.revocation_bus,
         sleep=service.sleep,
         poll_interval_seconds=service.poll_interval_seconds,
+        login_account_limiter=service.login_account_limiter,
     )
 
 
@@ -651,6 +787,172 @@ async def test_freeze_revokes_sessions_publishes_and_blocks_session_api_token_an
     assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == user.user.id
 
 
+def _rpc_digest(value: str | None) -> str | None:
+    return None if value is None else hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+async def _authenticated_rpc_user_id(service: AccountService, secret: str | None) -> int | None:
+    if secret is None:
+        return None
+    try:
+        return (await service.authenticate_rpc_secret(secret)).user.id
+    except DomainError as error:
+        if error.code is ErrorCode.UNAUTHENTICATED:
+            return None
+        raise
+
+
+async def _current_rpc_digest(service: AccountService, user_id: int) -> str | None:
+    async with service.read_factory() as read:
+        user = await service.repository_factory(read).get_user(user_id)
+    ciphertext = user.rpc_secret_ciphertext
+    return _rpc_digest(None if ciphertext is None else service.credentials.decrypt(ciphertext))
+
+
+async def _run_interleaved_rpc_requests(
+    service: AccountService,
+    monkeypatch: pytest.MonkeyPatch,
+    first_request: Callable[[], Awaitable[RpcAccess]],
+    second_request: Callable[[], Awaitable[RpcAccess]],
+) -> tuple[RpcAccess, RpcAccess]:
+    """第一个请求在写事务前暂停，第二个请求完整提交后再放行第一个。"""
+    real_uow_factory = service.uow_factory
+    first_before_write = asyncio.Event()
+    release_first = asyncio.Event()
+    entries = 0
+
+    @asynccontextmanager
+    async def controlled_uow() -> AsyncIterator[UnitOfWork]:
+        nonlocal entries
+        entries += 1
+        if entries == 1:
+            first_before_write.set()
+            await release_first.wait()
+        async with real_uow_factory() as uow:
+            yield uow
+
+    monkeypatch.setattr(service, "uow_factory", controlled_uow)
+    first_task = asyncio.ensure_future(first_request())
+    await first_before_write.wait()
+    try:
+        second_result = await second_request()
+    finally:
+        release_first.set()
+        first_result = await first_task
+    assert entries == 2
+    return first_result, second_result
+
+
+async def test_rpc_secret_conditional_enable_returns_current_valid_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    first = await login_principal(service, "admin", PASSWORD)
+    second = await login_principal(service, "admin", PASSWORD)
+
+    first_result, second_result = await _run_interleaved_rpc_requests(
+        service,
+        monkeypatch,
+        lambda: service.set_rpc_access(first, enabled=True),
+        lambda: service.set_rpc_access(second, enabled=True),
+    )
+
+    first_digest = _rpc_digest(first_result.secret)
+    second_digest = _rpc_digest(second_result.secret)
+    current_digest = await _current_rpc_digest(service, admin.user.id)
+    first_authenticated, second_authenticated = await asyncio.gather(
+        _authenticated_rpc_user_id(service, first_result.secret),
+        _authenticated_rpc_user_id(service, second_result.secret),
+    )
+    actual = {
+        "shared_null_snapshot": (
+            first.user.rpc_secret_ciphertext is None
+            and second.user.rpc_secret_ciphertext is None
+        ),
+        "same_response": first_digest == second_digest,
+        "first_is_current": first_digest == current_digest,
+        "second_is_current": second_digest == current_digest,
+        "first_authenticated": first_authenticated == admin.user.id,
+        "second_authenticated": second_authenticated == admin.user.id,
+    }
+    assert actual == dict.fromkeys(actual, True)
+
+
+async def test_rpc_secret_conditional_refresh_returns_current_valid_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    initial = await service.set_rpc_access(admin, enabled=True)
+    first = await login_principal(service, "admin", PASSWORD)
+    second = await login_principal(service, "admin", PASSWORD)
+
+    first_result, second_result = await _run_interleaved_rpc_requests(
+        service,
+        monkeypatch,
+        lambda: service.refresh_rpc_access(first),
+        lambda: service.refresh_rpc_access(second),
+    )
+
+    first_digest = _rpc_digest(first_result.secret)
+    second_digest = _rpc_digest(second_result.secret)
+    current_digest = await _current_rpc_digest(service, admin.user.id)
+    first_authenticated, second_authenticated, old_authenticated = await asyncio.gather(
+        _authenticated_rpc_user_id(service, first_result.secret),
+        _authenticated_rpc_user_id(service, second_result.secret),
+        _authenticated_rpc_user_id(service, initial.secret),
+    )
+    first_snapshot = first.user.rpc_secret_ciphertext
+    second_snapshot = second.user.rpc_secret_ciphertext
+    actual = {
+        "shared_ciphertext_snapshot": (
+            first_snapshot is not None
+            and _rpc_digest(first_snapshot) == _rpc_digest(second_snapshot)
+        ),
+        "same_response": first_digest == second_digest,
+        "first_is_current": first_digest == current_digest,
+        "second_is_current": second_digest == current_digest,
+        "first_authenticated": first_authenticated == admin.user.id,
+        "second_authenticated": second_authenticated == admin.user.id,
+        "old_secret_rejected": old_authenticated is None,
+    }
+    assert actual == dict.fromkeys(actual, True)
+
+
+@pytest.mark.parametrize("failure", ["read", "decrypt"])
+async def test_rpc_secret_conditional_conflict_preserves_read_and_decrypt_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    _app, service = await make_service(tmp_path)
+    admin = await create_admin(service)
+    await service.set_rpc_access(admin, enabled=True)
+    stale = await login_principal(service, "admin", PASSWORD)
+    current = await login_principal(service, "admin", PASSWORD)
+    latest = await service.refresh_rpc_access(current)
+
+    if failure == "read":
+
+        async def broken_get_user(_self: AccountRepository, _user_id: int) -> User:
+            raise DomainError(ErrorCode.INVALID_STATE, "模拟读取失败")
+
+        monkeypatch.setattr(AccountRepository, "get_user", broken_get_user)
+    else:
+
+        def broken_decrypt(_ciphertext: str) -> str:
+            raise DomainError(ErrorCode.INVALID_STATE, "模拟解密失败")
+
+        monkeypatch.setattr(service.credentials, "decrypt", broken_decrypt)
+
+    with pytest.raises(DomainError) as caught:
+        await service.refresh_rpc_access(stale)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert str(caught.value) == ("模拟读取失败" if failure == "read" else "模拟解密失败")
+
+    monkeypatch.undo()
+    assert await _authenticated_rpc_user_id(service, latest.secret) == admin.user.id
+
+
 # --- 回归：某个用户的 RPC 密文不可解时，只跳过该用户，不能阻断其后所有用户认证。 ---
 async def test_undecryptable_rpc_secret_skips_only_that_user(tmp_path: Path) -> None:
     _app, service = await make_service(tmp_path)
@@ -671,17 +973,20 @@ async def test_undecryptable_rpc_secret_skips_only_that_user(tmp_path: Path) -> 
         is_initial_password=False,
         quota_bytes=None,
     )
-    async with service.uow_factory() as uow:
-        await AccountRepository(uow.connection).set_rpc_secret(
-            user_id=broken.user.id, ciphertext="not-a-fernet-token", prefix="broken", now_ms=1
-        )
     healthy = await login_principal(service, "healthy", THIRD_PASSWORD)
     rpc = await service.set_rpc_access(healthy, enabled=True)
     assert rpc.secret is not None
+    async with service.uow_factory() as uow:
+        await AccountRepository(uow.connection).set_rpc_secret(
+            user_id=broken.user.id,
+            ciphertext="not-a-fernet-token",
+            prefix=rpc.secret[:12],
+            now_ms=2,
+        )
 
     assert (await service.authenticate_rpc_secret(rpc.secret)).user.id == healthy.user.id
     with pytest.raises(DomainError) as caught:
-        await service.authenticate_rpc_secret("anything")
+        await service.authenticate_rpc_secret(rpc.secret[:12] + "wrong-suffix")
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
 
 
@@ -701,6 +1006,89 @@ async def test_authenticate_rpc_secret_never_opens_write_transaction(
     with pytest.raises(DomainError) as caught:
         await service.authenticate_rpc_secret("wrong-secret")
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
+
+
+async def test_rpc_authentication_decrypts_only_the_matching_prefix_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    secrets = [f"rpc-{index:03d}-" + "x" * 24 for index in range(100)]
+    user_ids: list[int] = []
+    async with service.uow_factory() as uow:
+        repository = AccountRepository(uow.connection)
+        for index, raw_secret in enumerate(secrets):
+            user_id = await repository.create_user(
+                username=f"rpc-user-{index}",
+                password_hash=PASSWORD,
+                is_admin=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await repository.set_rpc_secret(
+                user_id=user_id,
+                ciphertext=service.credentials.encrypt(raw_secret),
+                prefix=raw_secret[:12],
+                now_ms=1,
+            )
+            user_ids.append(user_id)
+
+    original_decrypt = service.credentials.decrypt
+    decrypt_count = 0
+
+    def recording_decrypt(ciphertext: str) -> str:
+        nonlocal decrypt_count
+        decrypt_count += 1
+        return original_decrypt(ciphertext)
+
+    monkeypatch.setattr(service.credentials, "decrypt", recording_decrypt)
+    with pytest.raises(DomainError) as caught:
+        await service.authenticate_rpc_secret(secrets[0][:12] + "wrong-suffix")
+    assert caught.value.code is ErrorCode.UNAUTHENTICATED
+    assert decrypt_count == 1
+
+    decrypt_count = 0
+    assert (await service.authenticate_rpc_secret(secrets[-1])).user.id == user_ids[-1]
+    assert decrypt_count == 1
+
+
+async def test_rpc_authentication_compares_every_prefix_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, service = await make_service(tmp_path)
+    await create_admin(service)
+    prefix = "collision-12"
+    secrets = [prefix + "-first", prefix + "-second"]
+    user_ids: list[int] = []
+    async with service.uow_factory() as uow:
+        repository = AccountRepository(uow.connection)
+        for index, raw_secret in enumerate(secrets):
+            user_id = await repository.create_user(
+                username=f"collision-{index}",
+                password_hash=PASSWORD,
+                is_admin=False,
+                quota_bytes=100,
+                now_ms=1,
+            )
+            await repository.set_rpc_secret(
+                user_id=user_id,
+                ciphertext=service.credentials.encrypt(raw_secret),
+                prefix=prefix,
+                now_ms=1,
+            )
+            user_ids.append(user_id)
+
+    original_decrypt = service.credentials.decrypt
+    decrypt_count = 0
+
+    def recording_decrypt(ciphertext: str) -> str:
+        nonlocal decrypt_count
+        decrypt_count += 1
+        return original_decrypt(ciphertext)
+
+    monkeypatch.setattr(service.credentials, "decrypt", recording_decrypt)
+    assert (await service.authenticate_rpc_secret(secrets[1])).user.id == user_ids[1]
+    assert decrypt_count == 2
 
 
 async def test_status_writes_enforce_self_admin_and_locked_rules(tmp_path: Path) -> None:

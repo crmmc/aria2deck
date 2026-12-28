@@ -5,7 +5,7 @@ import hmac
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from typing import cast
+from typing import Protocol, cast
 
 from ...domain.accounts import (
     AccountStatus,
@@ -53,6 +53,17 @@ UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 RepositoryFactory = Callable[[UnitOfWork], AccountRepositoryPort]
 Sleep = Callable[[float], Awaitable[object]]
 
+# 预期认证失败：密码错误、用户不存在、冻结、锁定。系统内部异常不进入本集合，不计账号失败。
+_LOGIN_ACCOUNT_FAILURE_CODES = frozenset(
+    {ErrorCode.UNAUTHENTICATED, ErrorCode.ACCOUNT_FROZEN, ErrorCode.ACCOUNT_LOCKED}
+)
+
+
+class LoginAccountLimiter(Protocol):
+    def check_login_account(self, username: str) -> None: ...
+
+    def register_login_account_failure(self, username: str) -> int: ...
+
 
 def _authentication_failed() -> DomainError:
     return DomainError(ErrorCode.UNAUTHENTICATED, "用户名或密码错误")
@@ -78,6 +89,7 @@ class AccountService:
         revocation_bus: SessionRevocationBus | None = None,
         sleep: Sleep = asyncio.sleep,
         poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
+        login_account_limiter: LoginAccountLimiter,
     ) -> None:
         self.uow_factory = uow_factory
         self.read_factory = read_factory
@@ -89,6 +101,7 @@ class AccountService:
         self.revocation_bus = revocation_bus
         self.sleep = sleep
         self.poll_interval_seconds = poll_interval_seconds
+        self.login_account_limiter = login_account_limiter
 
     async def _view(self, repository: AccountRepositoryPort, user: User) -> UserView:
         return UserView(user, await repository.get_quota(user.id))
@@ -132,6 +145,16 @@ class AccountService:
         return Principal(user, CredentialKind.API_TOKEN)
 
     async def login(self, *, username: str, password_hash: str) -> LoginResult:
+        self.login_account_limiter.check_login_account(username)
+        try:
+            return await self._login(username=username, password_hash=password_hash)
+        except DomainError as error:
+            if error.code not in _LOGIN_ACCOUNT_FAILURE_CODES:
+                raise
+            self.login_account_limiter.register_login_account_failure(username)
+            raise
+
+    async def _login(self, *, username: str, password_hash: str) -> LoginResult:
         validate_password_hash(password_hash)
         async with self.read_factory() as read:
             user = await self.repository_factory(read).find_user_by_username(username.strip())
@@ -250,7 +273,13 @@ class AccountService:
             )
         return raw_session_id
 
-    async def ensure_initial_admin(self, *, password: str | None, required: bool) -> bool:
+    async def ensure_initial_admin(
+        self,
+        *,
+        password: str | None,
+        required: bool,
+        unavailable_reason: str | None = None,
+    ) -> bool:
         # 派生与哈希都是 PBKDF2，在开写事务前算好；password 为 None 时下面的事务不会走到建用户。
         stored_hash = ""
         if password is not None:
@@ -264,10 +293,10 @@ class AccountService:
                 return False
             if password is None:
                 if required:
-                    raise DomainError(
-                        ErrorCode.CONFIGURATION_INVALID,
-                        "首次启动必须配置至少 16 位的初始管理员密码",
-                    )
+                    message = "首次启动必须配置至少 16 位的初始管理员密码"
+                    if unavailable_reason:
+                        message += f"，{unavailable_reason}"
+                    raise DomainError(ErrorCode.CONFIGURATION_INVALID, message)
                 return False
             if len(password) < 16:
                 raise DomainError(
@@ -519,7 +548,9 @@ class AccountService:
         if not raw_secret.isascii():
             raise _authentication_failed()
         async with self.read_factory() as read:
-            candidates = await self.repository_factory(read).list_rpc_enabled_users()
+            candidates = await self.repository_factory(read).list_rpc_enabled_users(
+                prefix=raw_secret[:12]
+            )
         for user in candidates:
             if user.pending_delete or user.status is not AccountStatus.ACTIVE:
                 continue
@@ -536,16 +567,19 @@ class AccountService:
                 return Principal(user, CredentialKind.RPC_SECRET)
         raise _authentication_failed()
 
-    async def rpc_access(self, principal: Principal) -> RpcAccess:
-        require_session(principal.kind)
-        ciphertext = principal.user.rpc_secret_ciphertext
+    def _rpc_access_from_user(self, user: User) -> RpcAccess:
+        ciphertext = user.rpc_secret_ciphertext
         if ciphertext is None:
             return RpcAccess(False, None, None)
         return RpcAccess(
             True,
-            principal.user.rpc_secret_prefix,
+            user.rpc_secret_prefix,
             self.credentials.decrypt(ciphertext),
         )
+
+    async def rpc_access(self, principal: Principal) -> RpcAccess:
+        require_session(principal.kind)
+        return self._rpc_access_from_user(principal.user)
 
     async def set_rpc_access(self, principal: Principal, *, enabled: bool) -> RpcAccess:
         require_session(principal.kind)
@@ -555,14 +589,19 @@ class AccountService:
             return RpcAccess(False, None, None)
         raw_secret = self.credentials.new_rpc_secret() if enabled else None
         async with self.uow_factory() as uow:
-            await self.repository_factory(uow).set_rpc_secret(
+            repository = self.repository_factory(uow)
+            written = await repository.set_rpc_secret(
                 user_id=principal.user.id,
                 ciphertext=(
                     self.credentials.encrypt(raw_secret) if raw_secret is not None else None
                 ),
                 prefix=raw_secret[:12] if raw_secret is not None else None,
                 now_ms=self.clock_ms(),
+                conditional=enabled,
             )
+            if not written:
+                current = await repository.get_user(principal.user.id)
+                return self._rpc_access_from_user(current)
         return RpcAccess(
             enabled,
             raw_secret[:12] if raw_secret is not None else None,
@@ -571,16 +610,22 @@ class AccountService:
 
     async def refresh_rpc_access(self, principal: Principal) -> RpcAccess:
         require_session(principal.kind)
-        if principal.user.rpc_secret_ciphertext is None:
+        expected_ciphertext = principal.user.rpc_secret_ciphertext
+        if expected_ciphertext is None:
             raise DomainError(ErrorCode.INVALID_STATE, "RPC 访问尚未开启")
         raw_secret = self.credentials.new_rpc_secret()
         async with self.uow_factory() as uow:
-            await self.repository_factory(uow).set_rpc_secret(
+            repository = self.repository_factory(uow)
+            written = await repository.set_rpc_secret(
                 user_id=principal.user.id,
                 ciphertext=self.credentials.encrypt(raw_secret),
                 prefix=raw_secret[:12],
                 now_ms=self.clock_ms(),
+                expected_ciphertext=expected_ciphertext,
             )
+            if not written:
+                current = await repository.get_user(principal.user.id)
+                return self._rpc_access_from_user(current)
         return RpcAccess(True, raw_secret[:12], raw_secret)
 
     async def invalidate_credentials(

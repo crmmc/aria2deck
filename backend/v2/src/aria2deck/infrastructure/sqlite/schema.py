@@ -23,8 +23,8 @@ from sqlalchemy.sql import text
 
 # 版本是 (major, minor) 元组：改表结构（表、列、约束、触发器）升 major，只加索引或可重放
 # 的数据修正升 minor。所有比较按元组，不按单个数比大小。
-SCHEMA_VERSION = 12
-SCHEMA_MINOR_VERSION = 0
+SCHEMA_VERSION = 13
+SCHEMA_MINOR_VERSION = 1
 # 程序版本按元组比较；拆成两个常量是为了让人一眼看出这次改的是结构还是索引。
 SCHEMA_CURRENT = (SCHEMA_VERSION, SCHEMA_MINOR_VERSION)
 metadata = MetaData()
@@ -405,6 +405,7 @@ share_links = Table(
     Column("revoked_at_ms", BigInteger),
     Column("created_at_ms", BigInteger, nullable=False),
     Column("last_accessed_at_ms", BigInteger),
+    Column("revoke_reason", Text),
     UniqueConstraint("code", name="uq_share_links_code"),
     CheckConstraint("file_size >= 0", name="ck_share_file_size"),
     CheckConstraint("file_kind IN ('file', 'directory', 'group')", name="ck_share_file_kind"),
@@ -605,6 +606,7 @@ Index(
 Index("ix_pack_jobs_signature", pack_jobs.c.signature)
 Index("ix_pack_sources_cleanup", pack_sources.c.cleanup_status, pack_sources.c.pack_id)
 Index("ix_download_link_tokens_user", download_link_tokens.c.user_id)
+Index("ix_users_rpc_secret_prefix", users.c.rpc_secret_prefix)
 Index(
     "ix_users_pending_delete",
     users.c.id,

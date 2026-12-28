@@ -14,7 +14,12 @@ from ..ports import UnitOfWork
 from .commands import SubmissionBackend, TrackerProvider
 from .lifecycle import DownloadLifecycleService
 from .models import AttemptRecord, Submission
-from .preflight import HttpPreflight, http_payload_uris, payload_json
+from .preflight import (
+    HttpPreflight,
+    PreflightTimeoutError,
+    http_payload_uris,
+    payload_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +47,8 @@ class RecoveryRepository(Protocol):
     async def list_recovery_submissions(self) -> list[Submission]: ...
 
     async def list_submitted_http(self) -> list[Submission]: ...
+
+    async def get_preflight_user_id(self, attempt_id: int) -> int | None: ...
 
     async def rewrite_http_payload(self, source_id: int, payload_json: str) -> None: ...
 
@@ -150,7 +157,13 @@ class DownloadRecoveryService:
         try:
             uris = http_payload_uris(source.payload)
             original = source.payload.get("original_uris")
+            async with self.read_factory() as read:
+                user_id = await self.repository_factory(read).get_preflight_user_id(
+                    submission.attempt_id
+                )
             result = await self.preflight.payload(
+                # 升级遗留的无活跃订阅 attempt 使用稳定的系统桶，不占真实用户额度。
+                user_id=user_id or 0,
                 uris=uris,
                 options=source.options,
                 max_bytes=self.settings().max_task_size,
@@ -160,6 +173,8 @@ class DownloadRecoveryService:
                 await self.repository_factory(uow).rewrite_http_payload(
                     source.id, payload_json(result.as_payload())
                 )
+        except PreflightTimeoutError:
+            raise
         except DomainError as error:
             return submission, error.code.value
         return replace(submission, source=replace(source, payload=result.as_payload())), None

@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
+from aria2deck.application.settings.rate_limit import RateLimiter
+from aria2deck.application.shares import access as access_module
 from aria2deck.application.shares.access import PublicShareService
 from aria2deck.application.shares.manage import ShareManageService
 from aria2deck.application.shares.models import ShareRecord
 from aria2deck.application.shares.tokens import ShareAccessTokenStore
 from aria2deck.domain.content import ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
+from aria2deck.domain.settings import SystemSettings
 from aria2deck.domain.shares import ShareStatus
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
@@ -98,6 +103,7 @@ class ShareWorld:
         self.root = root
         self.store = store
         self.tokens = ShareAccessTokenStore(clock_ms=clock)
+        self.rate_limiter = RateLimiter(settings=lambda: SystemSettings(), clock_ms=clock)
         self.manage = ShareManageService(
             uow_factory=lambda: SQLiteUnitOfWork(database),
             repository_factory=lambda uow: ShareRepository(uow.connection),
@@ -109,6 +115,7 @@ class ShareWorld:
             content_repository_factory=lambda uow: ContentRepository(uow.connection),
             tokens=self.tokens,
             clock_ms=clock,
+            password_failures=self.rate_limiter,
         )
 
 
@@ -118,6 +125,22 @@ async def _world(tmp_path: Path) -> tuple[ShareWorld, int]:
     root.mkdir()
     user_id = await _user(database)
     return ShareWorld(database, clock, root), user_id
+
+
+async def _guarded_share(world: ShareWorld, user_id: int, index: int = 1):
+    _, file_id = await _seed_file(world.database, world.root, user_id, index, b"payload")
+    return await world.manage.create(
+        user_id,
+        user_file_id=file_id,
+        expires_in_seconds=3600,
+        max_downloads=None,
+        password=SHARE_PASSWORD,
+    )
+
+
+async def _share_record(world: ShareWorld, share_id: int) -> ShareRecord:
+    async with SQLiteUnitOfWork(world.database) as uow:
+        return await ShareRepository(uow.connection).get_share(share_id)
 
 
 def test_token_store_lifecycle_binding_and_capacity() -> None:
@@ -344,36 +367,56 @@ async def test_browse_requires_token_and_directory(tmp_path: Path) -> None:
     _, dir_file = await _seed_directory(world.database, world.root, user_id, 2)
     # 无密码分享：凭分享码直接浏览（V1 语义，token 被忽略）。
     open_shared = await world.manage.create(user_id, user_file_id=dir_file, expires_in_seconds=None, max_downloads=None, password=None)
-    entries, breadcrumbs, total = await world.public.browse(open_shared.code, "", "", 1, 10)
+    entries, breadcrumbs, total = await world.public.browse(
+        code=open_shared.code, token="", path="", page=1, page_size=10
+    )
     assert total == 1
     assert [(entry.name, entry.kind) for entry in entries] == [("docs", ContentKind.DIRECTORY)]
     assert [crumb.name for crumb in breadcrumbs] == ["dir-2"]
-    nested, _, nested_total = await world.public.browse(open_shared.code, "", "docs", 1, 10)
+    nested, _, nested_total = await world.public.browse(
+        code=open_shared.code, token="", path="docs", page=1, page_size=10
+    )
     assert nested_total == 1
     assert nested[0].path == "docs/child.bin"
     with pytest.raises(DomainError) as caught:
-        await world.public.browse(open_shared.code, "", "docs/child.bin", 1, 10)
+        await world.public.browse(
+            code=open_shared.code, token="", path="docs/child.bin", page=1, page_size=10
+        )
     assert caught.value.code is ErrorCode.NOT_FOUND
 
     # 有密码分享：token 门生效（错误/跨分享/缺失一律 401；单文件浏览 422）。
     guarded = await world.manage.create(user_id=user_id, user_file_id=file_id, expires_in_seconds=None, max_downloads=None, password=SHARE_PASSWORD)
     guarded_dir = await world.manage.create(user_id=user_id, user_file_id=dir_file, expires_in_seconds=None, max_downloads=None, password=SHARE_PASSWORD)
     with pytest.raises(DomainError) as caught:
-        await world.public.browse(guarded_dir.code, "", "", 1, 10)
+        await world.public.browse(
+            code=guarded_dir.code, token="", path="", page=1, page_size=10
+        )
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
     with pytest.raises(DomainError) as caught:
-        await world.public.browse(guarded_dir.code, "bad-token", "", 1, 10)
+        await world.public.browse(
+            code=guarded_dir.code,
+            token="bad-token",  # noqa: S106  # 测试伪令牌
+            path="",
+            page=1,
+            page_size=10,
+        )
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
     other_token, _ = world.tokens.issue(guarded.code)
     with pytest.raises(DomainError) as caught:
-        await world.public.browse(guarded_dir.code, other_token, "", 1, 10)
+        await world.public.browse(
+            code=guarded_dir.code, token=other_token, path="", page=1, page_size=10
+        )
     assert caught.value.code is ErrorCode.UNAUTHENTICATED
     token, _ = await world.public.verify(guarded.code, SHARE_PASSWORD)
     with pytest.raises(DomainError) as caught:
-        await world.public.browse(guarded.code, token, "", 1, 10)
+        await world.public.browse(
+            code=guarded.code, token=token, path="", page=1, page_size=10
+        )
     assert caught.value.code is ErrorCode.INVALID_INPUT
     dir_token, _ = await world.public.verify(guarded_dir.code, SHARE_PASSWORD)
-    assert await world.public.browse(guarded_dir.code, dir_token, "", 1, 10) is not None
+    assert await world.public.browse(
+        code=guarded_dir.code, token=dir_token, path="", page=1, page_size=10
+    ) is not None
 
 
 async def test_download_decision_matrix_and_handoff(
@@ -793,3 +836,279 @@ async def test_group_share_code_collision_creates_no_record(tmp_path: Path, monk
     assert caught.value.code is ErrorCode.DUPLICATE_RESOURCE
     shares, total = await world.manage.list_shares(owner, status=None, page=1, page_size=20)
     assert total == 1 and shares == [legacy.view]
+
+
+async def test_share_lockout_success_not_counted_and_50th_failure_revokes_permanently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, user_id = await _world(tmp_path)
+    share = await _guarded_share(world, user_id)
+    token, _ = await world.public.verify(share.code, SHARE_PASSWORD)
+    assert world.rate_limiter.share_password_failure_count(share.code) == 0
+
+    for attempt in range(1, 50):
+        with pytest.raises(DomainError) as caught:
+            await world.public.verify(share.code, SHARE_WRONG)
+        assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+        assert world.rate_limiter.share_password_failure_count(share.code) == attempt
+        record = await _share_record(world, share.view.id)
+        assert record.revoked_at_ms is None
+        assert record.revoke_reason is None
+
+    assert await world.public.info(share.code) is not None
+
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+
+    revoked = await _share_record(world, share.view.id)
+    assert revoked.revoked_at_ms == world.clock()
+    assert revoked.revoke_reason == "password_attempts_exhausted"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 50
+
+    revoked_views, revoked_total = await world.manage.list_shares(
+        user_id, status=ShareStatus.REVOKED, page=1, page_size=20
+    )
+    assert revoked_total == 1
+    assert revoked_views[0].status is ShareStatus.REVOKED
+    assert revoked_views[0].revoke_reason == "password_attempts_exhausted"
+    active_views, active_total = await world.manage.list_shares(
+        user_id, status=ShareStatus.ACTIVE, page=1, page_size=20
+    )
+    assert active_total == 0 and active_views == []
+
+    calls: list[str] = []
+
+    def counting_require(expected_hash: str | None, code: str, supplied: str | None) -> None:
+        calls.append(code)
+        access_module.require_password(expected_hash, code, supplied)
+
+    monkeypatch.setattr(access_module, "require_password", counting_require)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_PASSWORD)
+    assert caught.value.code is ErrorCode.SHARE_REVOKED
+    assert calls == []
+    assert world.rate_limiter.share_password_failure_count(share.code) == 50
+
+    with pytest.raises(DomainError) as caught:
+        await world.public.info(share.code)
+    assert caught.value.code is ErrorCode.SHARE_REVOKED
+    with pytest.raises(DomainError) as caught:
+        await world.public.download(share.code, token, None, None)
+    assert caught.value.code is ErrorCode.SHARE_REVOKED
+    assert (await _share_record(world, share.view.id)).download_count == 0
+
+    world.clock.advance(3_600_001)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_PASSWORD)
+    assert caught.value.code is ErrorCode.SHARE_REVOKED
+    assert (await _share_record(world, share.view.id)).revoked_at_ms == revoked.revoked_at_ms
+
+
+async def test_share_lockout_ignores_non_credential_errors(tmp_path: Path) -> None:
+    world, user_id = await _world(tmp_path)
+    _, plain_file = await _seed_file(world.database, world.root, user_id, 1, b"plain")
+    plain = await world.manage.create(
+        user_id,
+        user_file_id=plain_file,
+        expires_in_seconds=3600,
+        max_downloads=None,
+        password=None,
+    )
+    guarded = await _guarded_share(world, user_id, 2)
+
+    for _ in range(60):
+        with pytest.raises(DomainError) as caught:
+            await world.public.verify(plain.code, SHARE_PASSWORD)
+        assert caught.value.code is ErrorCode.INVALID_INPUT
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(guarded.code, None)
+    assert caught.value.code is ErrorCode.MISSING_CREDENTIALS
+
+    assert world.rate_limiter.share_password_failure_count(plain.code) == 0
+    assert world.rate_limiter.share_password_failure_count(guarded.code) == 0
+    assert (await _share_record(world, guarded.view.id)).revoked_at_ms is None
+
+
+async def test_share_lockout_success_does_not_clear_failure_count(tmp_path: Path) -> None:
+    world, user_id = await _world(tmp_path)
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    share = await world.manage.create(
+        user_id,
+        user_file_id=file_id,
+        expires_in_seconds=None,
+        max_downloads=None,
+        password=SHARE_PASSWORD,
+    )
+    for _ in range(3):
+        world.rate_limiter.register_share_password_failure(share.code)
+
+    token, _ = await world.public.verify(share.code, SHARE_PASSWORD)
+    assert token
+    assert world.rate_limiter.share_password_failure_count(share.code) == 3
+
+    for _ in range(46):
+        world.rate_limiter.register_share_password_failure(share.code)
+    assert world.rate_limiter.share_password_failure_count(share.code) == 49
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms == world.clock()
+    assert record.revoke_reason == "password_attempts_exhausted"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 50
+
+
+async def test_share_lockout_failures_reset_after_one_hour_window(tmp_path: Path) -> None:
+    world, user_id = await _world(tmp_path)
+    _, file_id = await _seed_file(world.database, world.root, user_id, 1, b"payload")
+    share = await world.manage.create(
+        user_id,
+        user_file_id=file_id,
+        expires_in_seconds=None,
+        max_downloads=None,
+        password=SHARE_PASSWORD,
+    )
+    for _ in range(49):
+        world.rate_limiter.register_share_password_failure(share.code)
+    assert (await _share_record(world, share.view.id)).revoked_at_ms is None
+
+    world.clock.advance(3_600_000)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+    assert world.rate_limiter.share_password_failure_count(share.code) == 1
+    assert (await _share_record(world, share.view.id)).revoked_at_ms is None
+
+    for _ in range(48):
+        world.rate_limiter.register_share_password_failure(share.code)
+    assert world.rate_limiter.share_password_failure_count(share.code) == 49
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+    revoked = await _share_record(world, share.view.id)
+    assert revoked.revoked_at_ms == world.clock()
+    assert revoked.revoke_reason == "password_attempts_exhausted"
+
+
+async def test_share_lockout_concurrent_threshold_failures_keep_first_revocation_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, user_id = await _world(tmp_path)
+    share = await _guarded_share(world, user_id)
+    for _ in range(48):
+        world.rate_limiter.register_share_password_failure(share.code)
+    original_require = access_module.require_password
+    original_revoke = ShareRepository.revoke_share_for_attempts
+    barrier = threading.Barrier(4)
+    initial_now_ms = world.clock()
+    revocation_results: list[bool] = []
+
+    def synchronized_require(expected_hash: str | None, code: str, supplied: str | None) -> None:
+        barrier.wait(timeout=5)
+        original_require(expected_hash, code, supplied)
+
+    async def advance_clock_after_first_revoke(
+        self: ShareRepository, share_id: int, *, reason: str, now_ms: int
+    ) -> bool:
+        revoked = await original_revoke(self, share_id, reason=reason, now_ms=now_ms)
+        revocation_results.append(revoked)
+        if len(revocation_results) == 1:
+            world.clock.advance(5_000)
+        return revoked
+
+    monkeypatch.setattr(access_module, "require_password", synchronized_require)
+    monkeypatch.setattr(ShareRepository, "revoke_share_for_attempts", advance_clock_after_first_revoke)
+    results = await asyncio.gather(
+        *(world.public.verify(share.code, SHARE_WRONG) for _ in range(4)),
+        return_exceptions=True,
+    )
+    assert all(isinstance(error, DomainError) for error in results)
+    assert [error.code for error in results if isinstance(error, DomainError)] == [
+        ErrorCode.INVALID_CREDENTIALS
+    ] * 4
+    assert revocation_results == [True, False, False]
+    revoked = await _share_record(world, share.view.id)
+    first_revoked_at = revoked.revoked_at_ms
+    assert first_revoked_at == initial_now_ms
+    assert world.clock() == initial_now_ms + 5_000
+    assert revoked.revoke_reason == "password_attempts_exhausted"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 52
+
+    world.clock.advance(5_000)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.SHARE_REVOKED
+    after = await _share_record(world, share.view.id)
+    assert after.revoked_at_ms == first_revoked_at
+    assert after.revoke_reason == "password_attempts_exhausted"
+
+
+async def test_share_lockout_revocation_commit_failure_leaves_no_partial_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, user_id = await _world(tmp_path)
+    share = await _guarded_share(world, user_id)
+    for _ in range(49):
+        world.rate_limiter.register_share_password_failure(share.code)
+    original_commit = AsyncConnection.commit
+    commit_calls = 0
+
+    async def fail_revocation_commit(self: AsyncConnection) -> None:
+        nonlocal commit_calls
+        commit_calls += 1
+        if commit_calls == 2:
+            raise RuntimeError("模拟撤销提交失败")
+        await original_commit(self)
+
+    monkeypatch.setattr(AsyncConnection, "commit", fail_revocation_commit)
+    with pytest.raises(RuntimeError, match="模拟撤销提交失败"):
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert commit_calls == 2
+
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms is None
+    assert record.revoke_reason is None
+    available = await world.public.info(share.code)
+    assert available.file_name == "file-1.bin"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 49
+
+    monkeypatch.setattr(AsyncConnection, "commit", original_commit)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms == world.clock()
+    assert record.revoke_reason == "password_attempts_exhausted"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 50
+
+
+async def test_share_lockout_revocation_write_failure_leaves_no_partial_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, user_id = await _world(tmp_path)
+    share = await _guarded_share(world, user_id)
+    for _ in range(49):
+        world.rate_limiter.register_share_password_failure(share.code)
+    original_revoke = ShareRepository.revoke_share_for_attempts
+
+    async def failing_revoke(self: ShareRepository, share_id: int, *, reason: str, now_ms: int) -> bool:
+        raise RuntimeError("模拟撤销写入失败")
+
+    monkeypatch.setattr(ShareRepository, "revoke_share_for_attempts", failing_revoke)
+    with pytest.raises(RuntimeError, match="模拟撤销写入失败"):
+        await world.public.verify(share.code, SHARE_WRONG)
+
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms is None
+    assert record.revoke_reason is None
+    assert world.rate_limiter.share_password_failure_count(share.code) == 49
+
+    monkeypatch.setattr(ShareRepository, "revoke_share_for_attempts", original_revoke)
+    with pytest.raises(DomainError) as caught:
+        await world.public.verify(share.code, SHARE_WRONG)
+    assert caught.value.code is ErrorCode.INVALID_CREDENTIALS
+    record = await _share_record(world, share.view.id)
+    assert record.revoked_at_ms == world.clock()
+    assert record.revoke_reason == "password_attempts_exhausted"
+    assert world.rate_limiter.share_password_failure_count(share.code) == 50

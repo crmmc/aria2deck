@@ -16,6 +16,7 @@ from aria2deck.infrastructure.sqlite.repositories.settings import SettingsReposi
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
 RPC_SECRET = "rpc-" + "test-" * 5
+INITIAL_PASSWORD = "test-ldtcbe-" + "p" * 20  # noqa: S105  # 测试伪值
 
 
 def environment(tmp_path: Path) -> dict[str, str]:
@@ -46,6 +47,68 @@ def test_debug_configuration_is_independent_and_creates_only_v2_directories(tmp_
     assert settings.database_path.parent.is_dir()
     assert settings.download_directory.is_dir()
     assert not settings.static_directory.exists()
+
+
+@pytest.mark.parametrize(
+    ("file_kind", "expected_reason"),
+    [
+        ("missing", "文件不存在"),
+        ("symlink", "符号链接"),
+        ("directory", "不是普通文件"),
+        ("empty", "文件内容为空"),
+    ],
+)
+def test_empty_database_initial_password_error_identifies_the_configured_source(
+    tmp_path: Path, file_kind: str, expected_reason: str
+) -> None:
+    path = tmp_path / "delivery" / "initial-password"
+    if file_kind == "symlink":
+        path.parent.mkdir()
+        path.symlink_to(tmp_path / "elsewhere")
+    elif file_kind == "directory":
+        path.mkdir(parents=True)
+    elif file_kind == "empty":
+        path.parent.mkdir()
+        path.write_text("")
+    env = production_environment(tmp_path) | {
+        "ARIA2DECK_INITIAL_ADMIN_PASSWORD": "",
+        "ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE": str(path),
+    }
+
+    with pytest.raises(DomainError) as caught:
+        with TestClient(create_app(settings=Settings.from_env(env))):
+            pass
+
+    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    message = str(caught.value)
+    assert "ARIA2DECK_INITIAL_ADMIN_PASSWORD" in message
+    assert "ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE" in message
+    assert str(path) in message
+    assert expected_reason in message
+
+
+def test_existing_database_restart_ignores_deleted_password_delivery_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_nginx_reload(self: object, limits: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "aria2deck.infrastructure.nginx.NginxConfigReloader.apply", no_nginx_reload
+    )
+    initial_env = production_environment(tmp_path) | {
+        "ARIA2DECK_INITIAL_ADMIN_PASSWORD": INITIAL_PASSWORD
+    }
+    with TestClient(create_app(settings=Settings.from_env(initial_env))) as client:
+        assert client.get("/api/health/live").status_code == 200
+
+    missing_path = tmp_path / "delivery" / "initial-password"
+    restart_env = production_environment(tmp_path) | {
+        "ARIA2DECK_INITIAL_ADMIN_PASSWORD": "",
+        "ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE": str(missing_path),
+    }
+    with TestClient(create_app(settings=Settings.from_env(restart_env))) as client:
+        assert client.get("/api/health/live").status_code == 200
 
 
 def test_nginx_locations_file_is_an_internal_deployment_setting(tmp_path: Path) -> None:

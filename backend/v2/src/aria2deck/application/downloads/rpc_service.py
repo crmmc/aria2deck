@@ -178,7 +178,9 @@ def _select_file_indexes(value: object) -> list[int]:
     raise _bad("select-file 参数无效")
 
 
-def _int_param(params: list[object], position: int, name: str, default: int) -> int:
+def _int_param(
+    *, params: list[object], position: int, name: str, default: int
+) -> int:
     if len(params) <= position:
         return default
     return _coerce_int(params[position], name)
@@ -342,19 +344,33 @@ class Aria2RpcService:
     async def _aria2_tellActive(self, params: list[object], user_id: int) -> list[dict[str, object]]:
         keys = _keys_of(params, 0)
         _ignore_extra_params("aria2.tellActive", params, 1)
-        return await self._tell_bucket(user_id, _ACTIVE_BUCKET, 0, -1, keys)
+        return await self._tell_bucket(
+            user_id=user_id, bucket=_ACTIVE_BUCKET, offset=0, num=-1, keys=keys
+        )
 
     async def _aria2_tellWaiting(self, params: list[object], user_id: int) -> list[dict[str, object]]:
-        offset = _int_param(params, 0, "offset", 0)
-        num = _int_param(params, 1, "num", 0)
+        offset = _int_param(params=params, position=0, name="offset", default=0)
+        num = _int_param(params=params, position=1, name="num", default=0)
         _ignore_extra_params("aria2.tellWaiting", params, 3)
-        return await self._tell_bucket(user_id, _WAITING_BUCKET, offset, num, _keys_of(params, 2))
+        return await self._tell_bucket(
+            user_id=user_id,
+            bucket=_WAITING_BUCKET,
+            offset=offset,
+            num=num,
+            keys=_keys_of(params, 2),
+        )
 
     async def _aria2_tellStopped(self, params: list[object], user_id: int) -> list[dict[str, object]]:
-        offset = _int_param(params, 0, "offset", 0)
-        num = _int_param(params, 1, "num", 0)
+        offset = _int_param(params=params, position=0, name="offset", default=0)
+        num = _int_param(params=params, position=1, name="num", default=0)
         _ignore_extra_params("aria2.tellStopped", params, 3)
-        return await self._tell_bucket(user_id, _STOPPED_BUCKET, offset, num, _keys_of(params, 2))
+        return await self._tell_bucket(
+            user_id=user_id,
+            bucket=_STOPPED_BUCKET,
+            offset=offset,
+            num=num,
+            keys=_keys_of(params, 2),
+        )
 
     async def _aria2_getFiles(self, params: list[object], user_id: int) -> list[dict[str, str]]:
         gid = self._require_gid(params)
@@ -374,7 +390,10 @@ class Aria2RpcService:
         _ignore_extra_params("aria2.getGlobalStat", params, 0)
         stats = await self.queries.stats(user_id=user_id)
         return global_stat_payload(
-            stats.counts, stats.total, stats.download_speed, stats.upload_speed
+            counts=stats.counts,
+            total=stats.total,
+            download_speed=stats.download_speed,
+            upload_speed=stats.upload_speed,
         )
 
     async def _aria2_getVersion(self, params: list[object], user_id: int) -> dict[str, object]:
@@ -468,6 +487,7 @@ class Aria2RpcService:
 
     async def _tell_bucket(
         self,
+        *,
         user_id: int,
         bucket: frozenset[str],
         offset: int,

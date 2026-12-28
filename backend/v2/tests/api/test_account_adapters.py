@@ -86,6 +86,7 @@ async def test_account_adapters_map_real_service_results(tmp_path: Path) -> None
         changed_response,
         principal=principal,
         service=service,
+        limiter=app.state.rate_limiter,
     )
     assert changed.ok is True
     rotated = await service.authenticate_session(raw_session(changed_response))

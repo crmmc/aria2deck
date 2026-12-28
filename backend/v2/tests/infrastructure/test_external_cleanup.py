@@ -17,7 +17,12 @@ from aria2deck.application.packs.cleanup import PackUserCleanup
 from aria2deck.bootstrap import create_app
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.settings import SystemSettings
-from aria2deck.infrastructure.aria2 import Aria2DownloadControl
+from aria2deck.infrastructure.aria2 import (
+    Aria2DownloadControl,
+)
+from aria2deck.infrastructure.aria2 import (
+    _RpcRejected as ControlRpcRejected,
+)
 from aria2deck.infrastructure.config import Settings
 from aria2deck.infrastructure.content_store import DownloadContentStore
 from aria2deck.infrastructure.pack_writer import PackWriterControl
@@ -177,6 +182,43 @@ async def test_aria2_stop_accepts_a_missing_gid_carried_by_a_non_200_response(
     await Aria2DownloadControl(settings=SystemSettings).stop(gid=GID)
 
     assert [call["method"] for call in calls] == expected
+
+
+@pytest.mark.parametrize("read_failure", [False, True], ids=["protocol-error", "read-error"])
+async def test_http_error_response_is_closed_even_when_reading_fails(
+    monkeypatch: pytest.MonkeyPatch, read_failure: bool
+) -> None:
+    rejection = http_error(rpc_payload("aria2.forceRemove", error=NOT_FOUND))
+    close_count = 0
+    original_close = rejection.close
+
+    def counted_close() -> None:
+        nonlocal close_count
+        close_count += 1
+        original_close()
+
+    def broken_read() -> bytes:
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr(rejection, "close", counted_close)
+    if read_failure:
+        monkeypatch.setattr(rejection, "read", broken_read)
+
+    def reject(request: Request, timeout: float) -> FakeResponse:
+        raise rejection
+
+    monkeypatch.setattr("aria2deck.infrastructure.aria2.urlopen", reject)
+    control = Aria2DownloadControl(settings=SystemSettings)
+    if read_failure:
+        with pytest.raises(DomainError) as caught:
+            control._call(SystemSettings(), "aria2.forceRemove", GID)
+        assert caught.value.code is ErrorCode.INVALID_STATE
+    else:
+        with pytest.raises(ControlRpcRejected) as caught:
+            control._call(SystemSettings(), "aria2.forceRemove", GID)
+        assert caught.value.missing_gid
+
+    assert close_count == 1
 
 
 async def test_aria2_stop_keeps_failing_closed_on_a_non_200_unauthorized_response(

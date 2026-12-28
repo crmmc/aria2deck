@@ -75,10 +75,10 @@ class AccountRepository:
             rpc_secret_prefix=cast(str | None, row["rpc_secret_prefix"]),
         )
 
-    async def list_rpc_enabled_users(self) -> list[User]:
+    async def list_rpc_enabled_users(self, *, prefix: str) -> list[User]:
         rows = (
             await self.connection.execute(
-                select(users).where(users.c.rpc_secret_ciphertext.is_not(None))
+                select(users).where(users.c.rpc_secret_prefix == prefix)
             )
         ).mappings().all()
         return [self._user(row) for row in rows]
@@ -397,18 +397,28 @@ class AccountRepository:
         ciphertext: str | None,
         prefix: str | None,
         now_ms: int,
-    ) -> None:
+        expected_ciphertext: str | None = None,
+        conditional: bool = True,
+    ) -> bool:
+        statement = update(users).where(users.c.id == user_id)
+        if conditional:
+            statement = statement.where(
+                users.c.rpc_secret_ciphertext.is_(None)
+                if expected_ciphertext is None
+                else users.c.rpc_secret_ciphertext == expected_ciphertext
+            )
         result = await self.connection.execute(
-            update(users)
-            .where(users.c.id == user_id)
-            .values(
+            statement.values(
                 rpc_secret_ciphertext=ciphertext,
                 rpc_secret_prefix=prefix,
                 updated_at_ms=now_ms,
             )
         )
-        if result.rowcount != 1:
-            raise DomainError(ErrorCode.NOT_FOUND, "用户不存在")
+        if result.rowcount == 1:
+            return True
+        # 条件不命中与用户不存在都表现为零行，保留既有的不存在错误。
+        await self.get_user(user_id)
+        return False
 
     async def invalidate_credentials(self) -> tuple[int, int]:
         token_count = int(

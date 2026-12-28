@@ -269,7 +269,7 @@ def plan_uri_download(uri: str, options: Mapping[str, object]) -> UriPlan:
 
 
 async def prepare_uri_download(
-    plan: UriPlan, *, preflight: HttpPreflight, max_bytes: int
+    plan: UriPlan, *, user_id: int, preflight: HttpPreflight, max_bytes: int
 ) -> PreparedDownload:
     resource, options = plan.resource, plan.options
     if resource.kind != "http":
@@ -287,6 +287,7 @@ async def prepare_uri_download(
     mirrors = cast(list[str], options["mirrors"])
     originals = (resource.canonical_uri, *mirrors)
     result = await preflight.payload(
+        user_id=user_id,
         uris=originals, options=options, max_bytes=max_bytes, original_uris=originals
     )
     return PreparedDownload(
@@ -690,7 +691,10 @@ class DownloadCommandService:
                     seen.add(plan.charge_key)
                 prepared.append(
                     await prepare_uri_download(
-                        plan, preflight=self.preflight, max_bytes=self.settings().max_task_size
+                        plan,
+                        user_id=user_id,
+                        preflight=self.preflight,
+                        max_bytes=self.settings().max_task_size,
                     )
                 )
             except DomainError as error:
@@ -842,7 +846,9 @@ class DownloadCommandService:
         )
         if prepared.kind == "http" and prepared.payload.get("preflighted") is not True:
             # 升级前的 HTTP 来源：重提前预检并改写共享来源的载荷，否则 aria2 直连拿不到预检后的最终地址。
-            prepared = await self._preflight_legacy_http(source, prepared)
+            prepared = await self._preflight_legacy_http(
+                user_id=user_id, source=source, prepared=prepared
+            )
         async with self.submission_lock:
             registered = await self._register(
                 user_id=user_id,
@@ -868,11 +874,12 @@ class DownloadCommandService:
             return result
 
     async def _preflight_legacy_http(
-        self, source: SourceRecord, prepared: PreparedDownload
+        self, *, user_id: int, source: SourceRecord, prepared: PreparedDownload
     ) -> PreparedDownload:
         uris = http_payload_uris(prepared.payload)
         original = prepared.payload.get("original_uris")
         result = await self.preflight.payload(
+            user_id=user_id,
             uris=uris,
             options=prepared.options,
             max_bytes=self.settings().max_task_size,

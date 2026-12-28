@@ -339,6 +339,17 @@ describe("公开分享页 · V1 失效与错误卡片", () => {
     expect(screen.queryByText("分享链接已过期，请联系分享者重新分享")).toBeNull();
   });
 
+  it("匿名访问只展示通用失效提示，不暴露领取次数耗尽、阈值或失败次数", async () => {
+    setup(() => json(410, { error: { code: "share_revoked", message: "分享已撤销" } }));
+    expect(await screen.findByText("该分享已失效")).toBeInTheDocument();
+    expect(screen.getByText("分享已撤销")).toBeInTheDocument();
+    expect(screen.getByText("⏰")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("领取次数耗尽");
+    expect(document.body.textContent).not.toContain("阈值");
+    expect(document.body.textContent).not.toContain("attempts_exhausted");
+    expect(document.body.textContent).not.toContain("50");
+  });
+
   it("D18 验密返回 403 时停留提取码表单并显示后端原提示，不显示失效卡", async () => {
     setup((url, init) => {
       if (init?.method === "POST" && url.includes("/verify")) {

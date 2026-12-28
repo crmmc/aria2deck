@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import pytest
 
+from aria2deck.api.errors import STATUS_BY_ERROR_CODE, domain_error_status
 from aria2deck.domain.errors import DomainError, ErrorCode
+
+
+def test_every_domain_error_has_an_explicit_http_status() -> None:
+    assert set(STATUS_BY_ERROR_CODE) == set(ErrorCode)
+    error = DomainError(ErrorCode.MANIFEST_UNAVAILABLE, "下载完成清单暂时无法核对")
+    assert domain_error_status(error) == 503
 
 
 def test_domain_error_has_stable_machine_code_and_chinese_message() -> None:

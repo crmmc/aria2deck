@@ -19,6 +19,7 @@ from aria2deck.infrastructure.sqlite.schema import (
     app_settings,
     download_attempts,
     index_statement,
+    share_links,
     tracker_cache,
     users,
 )
@@ -136,8 +137,8 @@ async def test_schema_version_mismatch_is_not_migrated(tmp_path: Path) -> None:
     assert caught.value.code is ErrorCode.SCHEMA_MISMATCH
     # 高版本库拒绝启动时打印两个版本号，并提示用备份恢复。
     message = str(caught.value)
-    assert "(99,0)" in message
-    assert "(12,0)" in message
+    assert "(99,1)" in message
+    assert "(13,1)" in message
     assert "备份恢复" in message
     async with db.connection() as connection:
         assert (await connection.execute(text("SELECT schema_version FROM schema_meta"))).scalar_one() == 99
@@ -207,7 +208,22 @@ async def test_fresh_database_defaults_new_accounts_to_active(database: SQLiteDa
         await connection.commit()
         status = (await connection.execute(text("SELECT status FROM users"))).scalar_one()
     assert status == "active"
-    assert SCHEMA_CURRENT == (12, 0)
+    assert SCHEMA_CURRENT == (13, 1)
+
+
+def test_share_links_revoke_reason_is_nullable_text_column() -> None:
+    column = share_links.c.revoke_reason
+    assert column.nullable is True
+    assert column.default is None
+
+
+def test_rpc_secret_prefix_lookup_uses_a_plain_index() -> None:
+    index = next(
+        (item for item in users.indexes if item.name == "ix_users_rpc_secret_prefix"), None
+    )
+    assert index is not None
+    assert index.unique is False
+    assert list(index.columns.keys()) == ["rpc_secret_prefix"]
 
 
 def test_users_status_column_is_required_with_active_default() -> None:

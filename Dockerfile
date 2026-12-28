@@ -71,4 +71,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 USER 1000:1000
 
 # 下载 token 会出现在 URL 中，应用访问日志保持关闭。
-CMD ["sh", "-c", "uv run --no-sync uvicorn aria2deck.main:app --host ${ARIA2DECK_HOST:-0.0.0.0} --port ${ARIA2DECK_PORT:-8001} --no-access-log"]
+CMD ["sh", "-c", "uv run --no-sync uvicorn aria2deck.main:app --host ${ARIA2DECK_HOST:-0.0.0.0} --port ${ARIA2DECK_PORT:-8001} --ws-max-size 4096 --no-access-log"]

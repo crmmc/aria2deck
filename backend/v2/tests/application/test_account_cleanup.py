@@ -136,6 +136,7 @@ async def make_service(
     download_control: DownloadControlPort | None = None,
     pack_control: PackControlPort | None = None,
     pack_prepared_store: RecordingPreparedStore | None = None,
+    initialize_settings: bool = True,
 ) -> tuple[FastAPI, AccountService]:
     settings = Settings(
         database_path=tmp_path / "data" / "v2.db",
@@ -157,6 +158,8 @@ async def make_service(
     pack_cleanup.prepared_store = pack_prepared_store or RecordingPreparedStore(
         tmp_path / "downloads"
     )
+    if initialize_settings:
+        await app.state.settings_service.initialize()
     return app, service
 
 

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -19,7 +20,13 @@ from aria2deck.infrastructure.sqlite.engine import SQLiteDatabase
 from aria2deck.infrastructure.sqlite.repositories.content import ContentRepository
 from aria2deck.infrastructure.sqlite.repositories.downloads import DownloadRepository
 from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
-from tests.api.conftest import create_admin, login
+from tests.api.conftest import (
+    OTHER_PASSWORD,
+    THIRD_PASSWORD,
+    create_admin,
+    create_user,
+    login,
+)
 from tests.download_fakes import FakeSubmissionBackend, make_torrent
 
 WRONG_SECRET = "错误令牌"  # noqa: S105  # 测试夹具令牌，非凭据
@@ -580,15 +587,15 @@ def test_rate_limited_mixed_batch_keeps_batch_error(rpc_client: TestClient) -> N
     assert "Retry-After" in limited_mixed.headers
 
 
+def _consume_only_rpc_auth_failure_quota(rpc_client: TestClient) -> None:
+    """用非法信封消耗 rpc_rate_limit=1 的认证失败 IP 桶，不触碰合法用户桶。"""
+    consumed = rpc_client.post("/aria2/jsonrpc", json=42)
+    assert consumed.json()["error"]["code"] == -32600
+
+
 def test_rate_limited_invalid_envelope_without_id_keeps_error(rpc_client: TestClient) -> None:
     rpc_client.patch("/api/v2/settings", json={"rpc_rate_limit": 1})
-    token = f"token:{_secret()}"
-
-    consume = rpc_client.post(
-        "/aria2/jsonrpc",
-        json={"jsonrpc": "2.0", "id": "consume", "method": "system.listMethods", "params": [token]},
-    )
-    assert consume.status_code == 200
+    _consume_only_rpc_auth_failure_quota(rpc_client)
 
     limited_invalid = rpc_client.post("/aria2/jsonrpc", json={"jsonrpc": "2.0"})
     # 非法信封（无 method）不是合法通知：维持明确的 -32000 协议错误。
@@ -658,7 +665,7 @@ def test_rate_limited_batch_with_invalid_item_keeps_error(rpc_client: TestClient
 
 def test_rate_limited_empty_batch_keeps_error(rpc_client: TestClient) -> None:
     rpc_client.patch("/api/v2/settings", json={"rpc_rate_limit": 1})
-    _consume_only_rpc_quota(rpc_client)
+    _consume_only_rpc_auth_failure_quota(rpc_client)
 
     limited_empty = rpc_client.post("/aria2/jsonrpc", json=[])
     # 空批不是合法通知：维持限流错误（非限流路径仍由既有 -32600 处理）。
@@ -668,7 +675,7 @@ def test_rate_limited_empty_batch_keeps_error(rpc_client: TestClient) -> None:
 
 def test_rate_limited_non_object_body_keeps_error(rpc_client: TestClient) -> None:
     rpc_client.patch("/api/v2/settings", json={"rpc_rate_limit": 1})
-    _consume_only_rpc_quota(rpc_client)
+    _consume_only_rpc_auth_failure_quota(rpc_client)
 
     limited_scalar = rpc_client.post("/aria2/jsonrpc", json=42)
     assert limited_scalar.status_code == 200
@@ -753,6 +760,48 @@ def test_multicall_wrapper_and_nesting_rejection(rpc_client: TestClient) -> None
         },
     )
     assert oversized.json()["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("failure_kind", ["wrong-token", "missing-token"])
+def test_rpc_authentication_failures_use_a_separate_ip_bucket_from_user_execution(
+    client: TestClient, failure_kind: str
+) -> None:
+    create_admin(client)
+    login(client)
+    create_user(client)
+    create_user(client, "other", password=THIRD_PASSWORD)
+    assert client.patch("/api/v2/settings", json={"rpc_rate_limit": 1}).status_code == 200
+
+    secrets: dict[str, str] = {}
+    for username, password in (("user", OTHER_PASSWORD), ("other", THIRD_PASSWORD)):
+        login(client, username, password)
+        response = client.put("/api/v2/credentials/rpc", json={"enabled": True})
+        secrets[username] = response.json()["secret"]
+    client.cookies.clear()
+
+    def call(payload_id: str, username: str | None = None) -> object:
+        params = [] if username is None else [f"token:{secrets[username]}"]
+        if failure_kind == "wrong-token" and payload_id.startswith("invalid"):
+            params = ["token:wrong-secret"]
+        return client.post(
+            "/aria2/jsonrpc",
+            json={
+                "jsonrpc": "2.0",
+                "id": payload_id,
+                "method": "system.listMethods",
+                "params": params,
+            },
+        )
+
+    assert call("invalid-1").json()["error"]["code"] == 1
+    invalid_limited = call("invalid-2")
+    assert invalid_limited.json()["error"]["code"] == -32000
+    assert "Retry-After" in invalid_limited.headers
+
+    assert "result" in call("user-1", "user").json()
+    user_limited = call("user-2", "user")
+    assert user_limited.json()["error"]["code"] == -32000
+    assert "result" in call("other-1", "other").json()
 
 
 def test_rate_limit_returns_200_with_error_and_retry_after(client: TestClient) -> None:
@@ -1098,6 +1147,26 @@ def test_multicall_nested_adduri_filters_client_options(rpc_client: TestClient) 
     nested = body["result"][0]
     assert isinstance(nested, list), body
     assert len(nested[0]) == 16
+
+
+def test_adduri_preflight_user_uses_authenticated_rpc_user(
+    rpc_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pause_workers(rpc_client)
+    user_id = int(rpc_client.get("/api/v2/auth/me").json()["id"])
+    preflight = rpc_client.app.state.download_commands.preflight
+    recording = AsyncMock(wraps=preflight.payload)
+    monkeypatch.setattr(preflight, "payload", recording)
+
+    created = _rpc(
+        rpc_client, "aria2.addUri", [["https://example.com/rpc-preflight-user.bin"]]
+    )
+
+    assert "result" in created.json(), created.text
+    backend = rpc_client.app.state.download_commands.backend
+    assert isinstance(backend, FakeSubmissionBackend)
+    assert backend.submit_calls == [], "RPC 的 aria2 提交仍由恢复循环处理"
+    assert [call.kwargs["user_id"] for call in recording.await_args_list] == [user_id]
 
 
 def test_adduri_creates_and_is_idempotent(rpc_client: TestClient, settings) -> None:

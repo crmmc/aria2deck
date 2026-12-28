@@ -255,6 +255,13 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 </details>
 
 <details>
+<summary><strong>aria2 连接测试</strong></summary>
+
+系统设置中的连接测试仅管理员可用。管理员可指定任意符合 HTTP(S) URL 规则的 aria2 地址，包括回环和内网地址。默认回环地址 `http://127.0.0.1:6800/jsonrpc` 是正常配置，该能力用于连接已有 aria2，不套用下载来源的公网预检规则。
+
+</details>
+
+<details>
 <summary><strong>健康检查</strong></summary>
 
 - `GET /api/health` 与 `GET /api/health/live` 只表示服务进程存活，不检查依赖。

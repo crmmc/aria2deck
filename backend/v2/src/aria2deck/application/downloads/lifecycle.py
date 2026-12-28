@@ -208,6 +208,7 @@ class ObservationSink(Protocol):
 class FollowPort(Protocol):
     async def plan(
         self,
+        *,
         attempt: AttemptRecord,
         source: SourceRecord,
         preparation: ContentPreparation,
@@ -751,7 +752,10 @@ class DownloadLifecycleService:
                 current_attempt = await repository.get_attempt(attempt.id)
                 source = await repository.get_source_for_attempt(attempt.id)
             follow_plan = await self.follow.plan(
-                current_attempt, source, preparation, manifest
+                attempt=current_attempt,
+                source=source,
+                preparation=preparation,
+                manifest=manifest,
             )
         try:
             async with self.uow_factory() as uow:

@@ -386,6 +386,7 @@ export interface ShareItemResponse {
   created_at_ms: number;
   has_password: boolean;
   member_count?: number;
+  revoke_reason?: string | null;
 }
 
 export interface ShareListResponse {

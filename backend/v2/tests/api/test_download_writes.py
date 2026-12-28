@@ -6,6 +6,7 @@ import socket
 import time
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -897,6 +898,25 @@ def test_torrent_with_idna_label_too_long_tracker_is_accepted_unchanged(
 
 
 # --- A3：添加前 GET 预检的风控拒绝走逐项业务失败契约 ---
+
+
+def test_preflight_user_uses_current_rest_principal(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_admin(client)
+    login(client)
+    install_backend(client)
+    user_id = int(client.get("/api/v2/auth/me").json()["id"])
+    preflight = client.app.state.download_commands.preflight
+    recording = AsyncMock(wraps=preflight.payload)
+    monkeypatch.setattr(preflight, "payload", recording)
+
+    response = client.post(
+        "/api/v2/tasks", json={"tasks": [{"uri": "https://example.com/rest-preflight-user.bin"}]}
+    )
+
+    assert response.status_code == 200, response.text
+    assert [call.kwargs["user_id"] for call in recording.await_args_list] == [user_id]
 
 
 @pytest.mark.parametrize(

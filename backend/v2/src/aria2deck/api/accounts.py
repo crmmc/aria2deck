@@ -86,7 +86,7 @@ async def login(
     service: AccountService = Depends(account_service),
     limiter: RateLimiter = Depends(rate_limiter),
 ) -> UserResponse:
-    limiter.check_login(client_ip(request), payload.username)
+    limiter.check_login_ip(client_ip(request))
     result = await service.login(username=payload.username, password_hash=payload.password)
     _set_session_cookie(request, response, service, result.session_id)
     return _user(result.view)
@@ -126,7 +126,9 @@ async def change_password(
     response: Response,
     principal: Principal = Depends(required_session_principal),
     service: AccountService = Depends(account_service),
+    limiter: RateLimiter = Depends(rate_limiter),
 ) -> OkResponse:
+    limiter.check_password_change(user_id=principal.user.id)
     session_id = await service.change_password(
         principal,
         old_password_hash=payload.old_password,
@@ -235,9 +237,11 @@ async def delete_user(
     responses=error_responses(401, 403, 409, 429, 500),
 )
 async def get_rpc_access(
+    response: Response,
     principal: Principal = Depends(required_session_principal),
     service: AccountService = Depends(account_service),
 ) -> RpcAccessResponse:
+    response.headers["Cache-Control"] = "no-store"
     return _rpc(await service.rpc_access(principal))
 
 
@@ -248,9 +252,11 @@ async def get_rpc_access(
 )
 async def set_rpc_access(
     payload: RpcAccessUpdateRequest,
+    response: Response,
     principal: Principal = Depends(required_session_principal),
     service: AccountService = Depends(account_service),
 ) -> RpcAccessResponse:
+    response.headers["Cache-Control"] = "no-store"
     return _rpc(await service.set_rpc_access(principal, enabled=payload.enabled))
 
 
@@ -260,9 +266,11 @@ async def set_rpc_access(
     responses=error_responses(401, 403, 404, 409, 429, 500),
 )
 async def refresh_rpc_access(
+    response: Response,
     principal: Principal = Depends(required_session_principal),
     service: AccountService = Depends(account_service),
 ) -> RpcAccessResponse:
+    response.headers["Cache-Control"] = "no-store"
     return _rpc(await service.refresh_rpc_access(principal))
 
 

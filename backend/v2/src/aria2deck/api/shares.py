@@ -37,6 +37,7 @@ def _share(view: ShareView) -> ShareItemResponse:
         download_count=view.download_count,
         created_at_ms=view.created_at_ms,
         has_password=view.has_password,
+        revoke_reason=view.revoke_reason,
     )
     if view.member_count is not None:
         fields.member_count = view.member_count

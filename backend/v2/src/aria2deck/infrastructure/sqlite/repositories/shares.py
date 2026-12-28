@@ -92,6 +92,7 @@ class ShareRepository:
             created_at_ms=int(record["created_at_ms"]),
             file_pending_delete=not record["available"],
             member_count=record["member_count"],
+            revoke_reason=record["revoke_reason"],
         )
 
     @staticmethod
@@ -335,6 +336,17 @@ class ShareRepository:
             .where(share_links.c.owner_id == owner_id)
             .where(share_links.c.revoked_at_ms.is_(None))
             .values(revoked_at_ms=now_ms)
+        )
+        return result.rowcount == 1
+
+    async def revoke_share_for_attempts(
+        self, share_id: int, *, reason: str, now_ms: int
+    ) -> bool:
+        result = await self.connection.execute(
+            update(share_links)
+            .where(share_links.c.id == share_id)
+            .where(share_links.c.revoked_at_ms.is_(None))
+            .values(revoked_at_ms=now_ms, revoke_reason=reason)
         )
         return result.rowcount == 1
 

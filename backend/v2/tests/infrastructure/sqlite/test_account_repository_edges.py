@@ -68,6 +68,33 @@ async def test_account_repository_missing_rows_and_conditional_writes(
         assert not await repository.hard_delete_user(user_id)
 
 
+async def test_rpc_secret_candidates_are_narrowed_by_prefix(
+    database: SQLiteDatabase,
+) -> None:
+    first_id = await create_user(database)
+    async with SQLiteUnitOfWork(database) as uow:
+        repository = AccountRepository(uow.connection)
+        second_id = await repository.create_user(
+            username="second",
+            password_hash=HASH,
+            is_admin=False,
+            quota_bytes=100,
+            now_ms=1,
+        )
+        await repository.set_rpc_secret(
+            user_id=first_id, ciphertext="first-ciphertext", prefix="first-prefix", now_ms=1
+        )
+        await repository.set_rpc_secret(
+            user_id=second_id, ciphertext="second-ciphertext", prefix="second-prefix", now_ms=1
+        )
+
+        matching = await repository.list_rpc_enabled_users(prefix="second-prefix")
+        missing = await repository.list_rpc_enabled_users(prefix="missing-prefix")
+
+    assert [user.id for user in matching] == [second_id]
+    assert missing == []
+
+
 async def test_token_repository_round_trip_and_missing_delete(
     database: SQLiteDatabase,
 ) -> None:

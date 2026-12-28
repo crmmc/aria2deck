@@ -9,18 +9,38 @@ from ..domain.errors import DomainError, ErrorCode
 from ..domain.settings import SystemSettings
 
 
-def _initial_password(env: Mapping[str, str]) -> str | None:
+def _initial_password(env: Mapping[str, str]) -> tuple[str | None, str | None]:
     password = env.get("ARIA2DECK_INITIAL_ADMIN_PASSWORD")
     filename = env.get("ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE")
-    if password or not filename:
-        return password or None
+    if password:
+        return password, None
+    direct = (
+        "直接变量 ARIA2DECK_INITIAL_ADMIN_PASSWORD="
+        + ("为空" if password is not None else "未设置")
+    )
+    if not filename:
+        return None, direct + "，FILE 变量 ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE=未设置"
     path = Path(filename)
+    source = direct + f"，FILE 变量 ARIA2DECK_INITIAL_ADMIN_PASSWORD_FILE，实际路径={path}"
+    reason = None
+    if path.is_symlink():
+        reason = "符号链接，拒绝读取"
+    elif not path.exists():
+        reason = "文件不存在"
+    elif not path.is_file():
+        reason = "不是普通文件"
+    if reason is not None:
+        return None, source + f"，读取原因={reason}"
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        return path.read_text(encoding="utf-8").rstrip("\r\n") or None
-    except (OSError, UnicodeError):
-        raise DomainError(ErrorCode.CONFIGURATION_INVALID, "初始管理员密码文件读取失败") from None
+        value = path.read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeError) as error:
+        raise DomainError(
+            ErrorCode.CONFIGURATION_INVALID,
+            "初始管理员密码文件读取失败，" + source + f"，读取原因={type(error).__name__}",
+        ) from None
+    if not value:
+        return None, source + "，读取原因=文件内容为空"
+    return value, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +54,7 @@ class Settings:
     aria2_rpc_secret: str | None = field(default=None, repr=False)
     credential_pepper: str | None = field(default=None, repr=False)
     initial_admin_password: str | None = field(default=None, repr=False)
+    initial_admin_password_diagnostic: str | None = field(default=None, repr=False)
     session_ttl_seconds: int = 43200
     # CORS 来源：无 settings 列可用（不改 schema），取环境变量。
     # ARIA2C_RPC_ALLOW_ALL_ORIGINS=true → 任意来源模式（*，无 credentials）；
@@ -94,6 +115,7 @@ class Settings:
             raise DomainError(
                 ErrorCode.CONFIGURATION_INVALID, "aria2 RPC 地址或密钥配置无效"
             ) from None
+        initial_password, initial_diagnostic = _initial_password(env)
         return cls(
             database_path=(
                 Path(database_value).expanduser()
@@ -109,7 +131,8 @@ class Settings:
             nginx_locations_file=Path(nginx_locations).expanduser() if nginx_locations else None,
             aria2_rpc_secret=aria2_rpc_secret,
             credential_pepper=pepper,
-            initial_admin_password=_initial_password(env),
+            initial_admin_password=initial_password,
+            initial_admin_password_diagnostic=initial_diagnostic,
             rpc_allow_all_origins=env.get("ARIA2C_RPC_ALLOW_ALL_ORIGINS", "").strip().lower()
             in {"1", "true", "yes"},
             rpc_allowed_origins=frozenset(

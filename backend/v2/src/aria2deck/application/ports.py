@@ -125,7 +125,7 @@ class AccountRepositoryPort(Protocol):
     async def touch_api_token(self, *, token_id: int, now_ms: int) -> None: ...
 
 
-    async def list_rpc_enabled_users(self) -> list[User]: ...
+    async def list_rpc_enabled_users(self, *, prefix: str) -> list[User]: ...
 
     async def set_rpc_secret(
         self,
@@ -134,7 +134,9 @@ class AccountRepositoryPort(Protocol):
         ciphertext: str | None,
         prefix: str | None,
         now_ms: int,
-    ) -> None: ...
+        expected_ciphertext: str | None = None,
+        conditional: bool = True,
+    ) -> bool: ...
 
     async def invalidate_credentials(self) -> tuple[int, int]: ...
 
