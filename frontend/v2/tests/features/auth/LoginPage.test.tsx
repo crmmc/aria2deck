@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { LoginPage } from "@/features/auth/LoginPage";
@@ -259,6 +259,93 @@ describe("LoginPage", () => {
       </MemoryRouter>,
     );
     expect(await screen.findByText("免登回文件页")).toBeInTheDocument();
+  });
+
+  const LOGIN_REDIRECT_CASES = [
+    {
+      title: "same-origin URL with query and hash",
+      from: "/files?locate_id=12&locate_history_id=9#entry-3",
+      expected: "/files?locate_id=12&locate_history_id=9#entry-3",
+      page: "安全文件页",
+    },
+    {
+      title: "protocol-relative cross-origin URL",
+      from: "//evil.example/files?locate_id=12",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "backslash cross-origin URL",
+      from: String.raw`\\evil.example\files?locate_id=12`,
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "absolute cross-origin URL",
+      from: "https://evil.example/files?locate_id=12#entry-3",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "unparseable URL",
+      from: "http://[",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "login page URL",
+      from: "/login?next=/files",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+  ];
+
+  function LoginRedirectProbe() {
+    const location = useLocation();
+    return (
+      <span data-testid="login-redirect-target">
+        {location.pathname}{location.search}{location.hash}
+      </span>
+    );
+  }
+
+  function renderLoginFrom(from: string, alreadyAuthenticated: boolean) {
+    routeMocks({
+      [alreadyAuthenticated ? "/api/v2/auth/me" : "/api/v2/auth/login"]: json(200, ME),
+    });
+    const origin = window.location.origin;
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/login", state: { from } }]}>
+        <AppProviders>
+          <LoginRedirectProbe />
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/tasks" element={<div>安全任务页</div>} />
+            <Route path="/files" element={<div>安全文件页</div>} />
+          </Routes>
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    if (!alreadyAuthenticated) fillAndSubmit("admin", "pw");
+    return origin;
+  }
+
+  async function expectLoginRedirect(expected: string, page: string, origin: string) {
+    await waitFor(() => {
+      expect(screen.getByTestId("login-redirect-target").textContent).toBe(expected);
+    });
+    expect(screen.getByText(page)).toBeInTheDocument();
+    expect(window.location.origin).toBe(origin);
+  }
+
+  it.each(LOGIN_REDIRECT_CASES)("resolves $title after successful login", async ({ from, expected, page }) => {
+    const origin = renderLoginFrom(from, false);
+    await expectLoginRedirect(expected, page, origin);
+  });
+
+  it.each(LOGIN_REDIRECT_CASES)("resolves $title for an already-authenticated user", async ({ from, expected, page }) => {
+    const origin = renderLoginFrom(from, true);
+    await expectLoginRedirect(expected, page, origin);
   });
 
   // ============ G6 初始密码登录引导 ============

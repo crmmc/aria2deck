@@ -4,6 +4,7 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useAuth } from "@/shared/auth/hooks";
 import { AppLayout } from "@/app/layouts/AppLayout";
 import { LoginPage } from "@/features/auth/LoginPage";
+import { resolveLoginRedirect } from "@/features/auth/model";
 import { TasksPage } from "@/features/tasks/TasksPage";
 import { HistoryPage } from "@/features/history/HistoryPage";
 import { FilesPage } from "@/features/files/FilesPage";
@@ -28,9 +29,10 @@ function RequireAuth({ children }: { children: ReactNode }) {
     );
   }
   // 初始化的网络/服务器错误交给 AppLayout 的「连接失败 + 重试」分支，只有未认证才跳登录。
-  // from 带上 search，登录后回到原页时文件定位等站内查询参数不丢。
+  // from 先做同源过滤，并保留站内 search/hash 定位参数。
   if (user === null && error === null) {
-    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+    const from = resolveLoginRedirect(location.pathname + location.search + location.hash);
+    return <Navigate to="/login" replace state={{ from }} />;
   }
   return <>{children}</>;
 }

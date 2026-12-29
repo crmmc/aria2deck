@@ -5,6 +5,7 @@ import { useAuth } from "@/shared/auth/hooks";
 import { ApiRequestError } from "@/shared/api/client";
 import { passwordClientHash } from "@/shared/lib/crypto";
 import { useSiteTitle } from "@/shared/lib/siteTitle";
+import { resolveLoginRedirect } from "@/features/auth/model";
 
 function EyeIcon() {
   return (
@@ -72,7 +73,7 @@ export function LoginPage() {
       return <Navigate to="/profile?initial_password=1" replace />;
     }
     const from = (location.state as { from?: string } | null)?.from;
-    return <Navigate to={from && from !== "/login" ? from : "/tasks"} replace />;
+    return <Navigate to={resolveLoginRedirect(from)} replace />;
   }
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -90,7 +91,7 @@ export function LoginPage() {
         return;
       }
       const from = (location.state as { from?: string } | null)?.from;
-      navigate(from && from !== "/login" ? from : "/tasks", { replace: true });
+      navigate(resolveLoginRedirect(from), { replace: true });
     } catch (caught) {
       if (caught instanceof ApiRequestError) {
         // 冻结/锁定用独立错误码，不能靠文案匹配；401 仍统一为通用密码错误。
