@@ -828,7 +828,7 @@ describe("HistoryPage 补齐分支", () => {
     await screen.findByText("已删除 1 条历史记录");
   });
 
-  it("错误信息缺失时提示文案回退为空串", async () => {
+  it("响应体解析失败转成受控中文错误，不再回退空串", async () => {
     mockFetch.mockImplementation(async (url: string) => {
       if (url === "/api/v2/auth/me") return json(200, ME);
       if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
@@ -836,14 +836,16 @@ describe("HistoryPage 补齐分支", () => {
         return {
           status: 200,
           ok: true,
-          // 响应体解析失败且抛出非 Error 值：页面取不到 message，回退空串。
+          // G4.1：成功但非 JSON 的响应体在 client 层转成受控 ApiRequestError（中文文案）。
           json: () => Promise.reject("raw failure"),
         };
       }
       return json(200, {});
     });
     renderPage();
-    expect(await screen.findByText("加载历史失败:")).toBeInTheDocument();
+    expect(
+      await screen.findByText("加载历史失败: 服务器返回了无效数据，请稍后重试"),
+    ).toBeInTheDocument();
   });
 
   it("过期请求的失败结果被丢弃", async () => {
