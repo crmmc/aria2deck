@@ -251,9 +251,16 @@ describe("ProfilePage 初始密码提示", () => {
     setup(() => RPC_ON, ME_INITIAL);
     renderPageWithLocation("/profile?initial_password=1&from=login");
     const dialog = await screen.findByRole("dialog", { name: "初始密码安全提醒" });
-    expect(
-      within(dialog).getByText(/您当前使用的是管理员设置的初始密码/),
-    ).toBeInTheDocument();
+    const message = within(dialog).getByText(/您当前使用的是管理员设置的初始密码/);
+    expect(message).toHaveClass("initial-password-alert-message");
+    expect(message).not.toHaveAttribute("style");
+    const componentsCss = readFileSync(
+      resolve(__dirname, "../../../src/styles/legacy/06-components.css"),
+      "utf8",
+    );
+    expect(componentsCss).toMatch(
+      /\.initial-password-alert-message\s*\{[^}]*font-size:\s*var\(--text-notice\);/s,
+    );
     // 参数消费后从地址栏摘掉，其它查询参数保留。
     await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent("?from=login"));
     fireEvent.click(within(dialog).getByRole("button", { name: "我知道了" }));

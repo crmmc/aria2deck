@@ -16,7 +16,7 @@ export function InitialPasswordAlert({ open, onClose }: InitialPasswordAlertProp
       contentClassName="modal-content max-w-400"
     >
       <div className="alert alert-danger mb-4">
-        <p className="text-center m-0" style={{ fontSize: '15px' }}>
+        <p className="text-center m-0 initial-password-alert-message">
           您当前使用的是管理员设置的初始密码，为了账户安全，请尽快修改为您自己的密码。
         </p>
       </div>

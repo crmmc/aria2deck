@@ -9,6 +9,8 @@
   --primary-hover: #0077ed;
   --danger: #ff3b30;
   --success: #34c759;
+  --success-strong: #20883b;
+  --button-foreground: #fff;
   --warning: #ff9500;
   --info: #0a84ff;
   --gray: #8e8e93;
@@ -36,6 +38,7 @@
   --text-xs: 12px;
   --text-sm: 13px;
   --text-base: 14px;
+  --text-notice: 15px;
   --text-md: 16px;
   --text-lg: 18px;
   --text-xl: 24px;

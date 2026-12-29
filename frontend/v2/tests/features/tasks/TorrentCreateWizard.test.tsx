@@ -1,4 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createTorrent, fetchDownloadPreferences } from "@/features/tasks/api";
 import { TorrentCreateWizard } from "@/features/tasks/components/TorrentCreateWizard";
 import type { TorrentPreviewResponse, TaskResponse } from "@/shared/api/types";
@@ -119,6 +121,14 @@ describe("TorrentCreateWizard", () => {
     fireEvent.click(screen.getByRole("button", { name: "确认" }));
     const banner = await screen.findByRole("alert");
     expect(banner).toHaveTextContent("任务已存在");
+    expect(banner).not.toHaveAttribute("style");
+    const tasksCss = readFileSync(
+      resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"),
+      "utf8",
+    );
+    expect(tasksCss).toMatch(
+      /\.torrent-submit-error\s*\{[^}]*flex:\s*1 1 100%;[^}]*margin-bottom:\s*0\.5rem;/s,
+    );
     expect(onError).toHaveBeenCalledWith("任务已存在");
     await waitFor(() => expect(screen.getByRole("button", { name: "确认" })).not.toBeDisabled());
   });

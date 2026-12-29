@@ -1,4 +1,6 @@
 import { act, render, screen, fireEvent } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { PaginationControls } from "@/shared/components/PaginationControls";
 import { ToolbarGroup, ToolbarSearchInput, ToolbarShell } from "@/shared/components/Toolbar";
 
@@ -164,6 +166,52 @@ describe("PaginationControls", () => {
       } else {
         Object.defineProperty(globalThis, "ResizeObserver", { value: original, configurable: true });
       }
+    }
+  });
+  it("静态分页布局由分区 CSS 规则承担", () => {
+    render(<PaginationControls currentPage={50} pageSize={10} totalFiles={1000} onPageChange={jest.fn()} />);
+    expect(screen.getByText("共 1000 项")).toHaveClass("pagination-total");
+    expect(screen.getByText("共 1000 项")).not.toHaveAttribute("style");
+    expect(document.querySelector("[data-pagination-pages='true']")).toHaveClass("pagination-pages");
+    expect(document.querySelector("[data-pagination-pages='true']")).not.toHaveAttribute("style");
+    expect(screen.getByRole("button", { name: "50" })).toHaveClass("pagination-page-number");
+    expect(screen.getByRole("button", { name: "50" })).not.toHaveAttribute("style");
+    expect(screen.getAllByText("…")[0]).toHaveClass("pagination-ellipsis");
+    expect(screen.getAllByText("…")[0]).not.toHaveAttribute("style");
+    expect(screen.getByRole("button", { name: "首页" })).not.toHaveAttribute("style");
+    expect(screen.getByRole("button", { name: "末页" })).not.toHaveAttribute("style");
+
+    const css = readFileSync(
+      resolve(__dirname, "../../../src/styles/legacy/05-utilities.css"),
+      "utf8",
+    );
+    expect(css).toMatch(/\.pagination-total\s*\{[^}]*margin-left:\s*var\(--space-1\);/s);
+    expect(css).toMatch(/\.pagination-pages\s*\{[^}]*margin-left:\s*var\(--space-2\);/s);
+    expect(css).toMatch(/\.pagination-page-number\s*\{[^}]*min-width:\s*32px;/s);
+    expect(css).toMatch(/\.pagination-ellipsis\s*\{[^}]*pointer-events:\s*none;/s);
+    expect(css).toMatch(/\[data-pagination-pages="true"\] > \.button:first-child\s*\{[^}]*border-radius:\s*4px 0 0 4px;/s);
+    expect(css).toMatch(/\[data-pagination-pages="true"\] > \.button:last-child\s*\{[^}]*border-radius:\s*0 4px 4px 0;/s);
+  });
+
+  it("审计范围内的颜色与字号复用设计变量", () => {
+    const tokens = readFileSync(
+      resolve(__dirname, "../../../src/styles/legacy/02-tokens.css"),
+      "utf8",
+    );
+    const base = readFileSync(
+      resolve(__dirname, "../../../src/styles/legacy/04-base.css"),
+      "utf8",
+    );
+    expect(tokens).toContain("--text-notice: 15px;");
+    expect(tokens).toContain("--button-foreground: #fff;");
+    expect(tokens).toContain("--success-strong: #20883b;");
+    expect(base).toContain("color: var(--button-foreground);");
+    expect(base).toContain("color: var(--success-strong);");
+    expect(base).not.toMatch(/color:\s*#(?:1d1d1f|fff|20883b);/);
+
+    for (const file of ["04-base.css", "05-utilities.css", "07-tasks.css"]) {
+      const css = readFileSync(resolve(__dirname, "../../../src/styles/legacy", file), "utf8");
+      expect(css).not.toMatch(/font-size:\s*(?:12|13|14|16|18|24|28|32)px;/);
     }
   });
 });

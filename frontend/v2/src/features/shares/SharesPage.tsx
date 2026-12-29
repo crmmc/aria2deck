@@ -1,5 +1,3 @@
-"use client";
-
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 
 import { useToast } from "@/shared/components/toast-context";

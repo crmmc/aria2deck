@@ -659,6 +659,10 @@ body.col-resizing {
   border: 1px solid rgba(0, 113, 227, 0.2);
 }
 
+.initial-password-alert-message {
+  font-size: var(--text-notice);
+}
+
 /* Divider */
 .divider-v {
   width: 1px;
@@ -2725,6 +2729,16 @@ body.col-resizing {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* Public share */
+.share-header-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.public-share-card {
+  max-width: 520px;
 }
 
 /* Confirm Modal */

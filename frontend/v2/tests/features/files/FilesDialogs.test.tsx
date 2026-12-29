@@ -270,6 +270,22 @@ describe("CreateShareDialog", () => {
     createShareMock.mockReset();
   });
 
+  it("固定宽度复用 w-full，不保留静态内联样式", async () => {
+    createShareMock.mockResolvedValue({ id: 1, code: "Css", has_password: false });
+    withProviders(<CreateShareDialog userFileId={3} fileName="f.txt" onClose={jest.fn()} />);
+    for (const label of ["有效期", "密码", "下载次数限制"]) {
+      expect(screen.getByLabelText(label)).toHaveClass("w-full");
+      expect(screen.getByLabelText(label)).not.toHaveAttribute("style");
+    }
+    const createButton = screen.getByRole("button", { name: "创建分享" });
+    expect(createButton).toHaveClass("w-full");
+    expect(createButton).not.toHaveAttribute("style");
+    fireEvent.click(createButton);
+    await screen.findByLabelText("分享链接");
+    expect(screen.getByRole("button", { name: "关闭" })).toHaveClass("w-full");
+    expect(screen.getByRole("button", { name: "关闭" })).not.toHaveAttribute("style");
+  });
+
   it("创建成功展示链接与密码", async () => {
     createShareMock.mockResolvedValue({ id: 1, code: "Xy9", has_password: true });
     withProviders(<CreateShareDialog userFileId={3} fileName="f.txt" onClose={jest.fn()} />);
