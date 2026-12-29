@@ -332,9 +332,11 @@
       "get": {
         "parameters": [
           "file_id",
+          "order",
           "page",
           "page_size",
-          "path"
+          "path",
+          "sort"
         ],
         "responses": {
           "200": "FileEntryListResponse",

@@ -430,6 +430,162 @@ def test_directory_entries_contract(client: TestClient, settings: Settings) -> N
     )
 
 
+def set_entry_modified_at(
+    settings: Settings,
+    *,
+    content_id: int,
+    name: str,
+    modified_at_ms: int | None,
+) -> None:
+    async def write() -> None:
+        database = SQLiteDatabase(settings.database_path)
+        try:
+            async with SQLiteUnitOfWork(database) as uow:
+                await uow.connection.execute(
+                    text(
+                        "UPDATE content_entries SET modified_at_ms = :ms "
+                        "WHERE content_id = :cid AND parent_path = '' AND name = :name"
+                    ),
+                    {"ms": modified_at_ms, "cid": content_id, "name": name},
+                )
+        finally:
+            await database.close()
+
+    asyncio.run(write())
+
+
+def test_directory_entries_sort_globally_before_paging(
+    client: TestClient, settings: Settings
+) -> None:
+    """F4：排序发生在分页前。201 个文件按大小降序，名称顺序第 2 页的全局最大文件进入第 1 页首位。"""
+    _, user_id = setup_users(client)
+    content_id, dir_file = seed_directory(
+        settings,
+        user_id=user_id,
+        index=2,
+        entries=[("", f"f{index:03d}.bin", "file", index) for index in range(201)],
+    )
+    assert content_id > 0
+
+    first = client.get(
+        f"/api/v2/files/{dir_file}/entries",
+        params={"path": "", "page": 1, "page_size": 200, "sort": "size", "order": "desc"},
+    )
+    assert first.status_code == 200
+    body = first.json()
+    assert body["total"] == 201
+    assert body["items"][0]["name"] == "f200.bin", "全局最大文件必须进入第 1 页首位"
+
+    second = client.get(
+        f"/api/v2/files/{dir_file}/entries",
+        params={"path": "", "page": 2, "page_size": 200, "sort": "size", "order": "desc"},
+    )
+    assert second.status_code == 200
+    names = [item["name"] for item in body["items"]] + [
+        item["name"] for item in second.json()["items"]
+    ]
+    assert len(names) == len(set(names)) == 201, "跨页无重复、无遗漏"
+
+
+def test_directory_entries_modified_at_sort_uses_real_time_and_nulls_last(
+    client: TestClient, settings: Settings
+) -> None:
+    """F4：时间排序用真实 modified_at_ms（名称序与时间序相反），NULL 在两种方向都固定最后。"""
+    _, user_id = setup_users(client)
+    content_id, dir_file = seed_directory(
+        settings,
+        user_id=user_id,
+        index=2,
+        entries=[
+            ("", "a.bin", "file", 3),
+            ("", "b.bin", "file", 1),
+            ("", "c.bin", "file", 2),
+            ("", "子目录", "directory", 0),
+        ],
+    )
+    # b 最早、c 居中、a 无时间：目录仍优先，NULL 的 a 在升降序中都位于有时间条目之后。
+    set_entry_modified_at(settings, content_id=content_id, name="b.bin", modified_at_ms=100)
+    set_entry_modified_at(settings, content_id=content_id, name="c.bin", modified_at_ms=200)
+    set_entry_modified_at(settings, content_id=content_id, name="a.bin", modified_at_ms=None)
+
+    newest = client.get(
+        f"/api/v2/files/{dir_file}/entries",
+        params={"sort": "modified_at_ms", "order": "desc"},
+    )
+    oldest = client.get(
+        f"/api/v2/files/{dir_file}/entries",
+        params={"sort": "modified_at_ms", "order": "asc"},
+    )
+    assert newest.status_code == oldest.status_code == 200
+    assert [item["name"] for item in newest.json()["items"]] == ["子目录", "c.bin", "b.bin", "a.bin"]
+    assert [item["name"] for item in oldest.json()["items"]] == ["子目录", "b.bin", "c.bin", "a.bin"]
+
+
+def test_directory_entries_default_order_matches_legacy_name_sort(
+    client: TestClient, settings: Settings
+) -> None:
+    """F4：不传排序参数保持旧顺序（目录优先、名称升序），与显式 name/asc 一致。"""
+    _, user_id = setup_users(client)
+    _, dir_file = seed_directory(
+        settings,
+        user_id=user_id,
+        index=2,
+        entries=[
+            ("", "b-bin", "directory", 0),
+            ("", "c.bin", "file", 2),
+            ("", "a-bin", "directory", 0),
+            ("", "b.bin", "file", 3),
+        ],
+    )
+
+    legacy = client.get(f"/api/v2/files/{dir_file}/entries", params={"path": ""})
+    explicit = client.get(
+        f"/api/v2/files/{dir_file}/entries", params={"path": "", "sort": "name", "order": "asc"}
+    )
+    reversed_page = client.get(
+        f"/api/v2/files/{dir_file}/entries", params={"path": "", "sort": "name", "order": "desc"}
+    )
+    assert legacy.status_code == explicit.status_code == reversed_page.status_code == 200
+    expected = ["a-bin", "b-bin", "b.bin", "c.bin"]
+    assert [item["name"] for item in legacy.json()["items"]] == expected
+    assert [item["name"] for item in explicit.json()["items"]] == expected
+    assert [item["name"] for item in reversed_page.json()["items"]] == [
+        "b-bin",
+        "a-bin",
+        "c.bin",
+        "b.bin",
+    ]
+
+
+@pytest.mark.parametrize(
+    "params,field",
+    [
+        ({"sort": "created_at"}, "sort"),
+        ({"sort": "type"}, "sort"),
+        ({"sort": "storage_path"}, "sort"),
+        ({"order": "random"}, "order"),
+        ({"sort": "size", "order": "sideways"}, "order"),
+    ],
+)
+def test_directory_entries_reject_invalid_sort_params(
+    client: TestClient, settings: Settings, params: dict[str, str], field: str
+) -> None:
+    """F4：排序字段与方向只接受白名单，非法值返回中文参数错误。"""
+    _, user_id = setup_users(client)
+    _, dir_file = seed_directory(
+        settings,
+        user_id=user_id,
+        index=2,
+        entries=[("", "a.bin", "file", 3)],
+    )
+
+    response = client.get(f"/api/v2/files/{dir_file}/entries", params=params)
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "invalid_input"
+    assert body["error"]["message"].startswith(f"{field} 取值或类型无效")
+
+
 def test_rename_contract(client: TestClient, settings: Settings) -> None:
     _, user_id = setup_users(client)
     _, file_id = seed_file(settings, user_id=user_id, index=1, name="one.bin")

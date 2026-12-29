@@ -114,8 +114,12 @@ export function FileToolbar({
             <option value="created_at-asc">时间 (最早)</option>
             <option value="name-asc">名称 (A-Z)</option>
             <option value="name-desc">名称 (Z-A)</option>
-            <option value="type-asc">类型 (A-Z)</option>
-            <option value="type-desc">类型 (Z-A)</option>
+            {!isInsideFolder && (
+              <>
+                <option value="type-asc">类型 (A-Z)</option>
+                <option value="type-desc">类型 (Z-A)</option>
+              </>
+            )}
             <option value="size-desc">大小 (最大)</option>
             <option value="size-asc">大小 (最小)</option>
           </select>

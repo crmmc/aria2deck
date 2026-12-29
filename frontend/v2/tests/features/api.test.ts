@@ -158,13 +158,15 @@ describe("files api request shapes", () => {
     expect(url.searchParams.get("scope")).toBe("7");
   });
 
-  it("fetchEntries targets the file entries endpoint with path and paging", async () => {
-    await fetchEntries(3, "子目录", 2, 200);
+  it("fetchEntries targets the file entries endpoint with path, paging and sort", async () => {
+    await fetchEntries(3, "子目录", 2, 200, "modified_at_ms", "desc");
     const url = new URL(String(mockFetch.mock.calls[0][0]), "http://localhost");
     expect(url.pathname).toBe("/api/v2/files/3/entries");
     expect(url.searchParams.get("path")).toBe("子目录");
     expect(url.searchParams.get("page")).toBe("2");
     expect(url.searchParams.get("page_size")).toBe("200");
+    expect(url.searchParams.get("sort")).toBe("modified_at_ms");
+    expect(url.searchParams.get("order")).toBe("desc");
   });
 
   it("renameFile patches the file name", async () => {

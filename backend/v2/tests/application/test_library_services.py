@@ -277,6 +277,48 @@ async def test_browse_directory_builds_breadcrumbs_and_rejects_non_directories(
     assert caught.value.code is ErrorCode.NOT_FOUND
 
 
+async def test_browse_directory_sorts_globally_with_real_modified_time(tmp_path: Path) -> None:
+    """F4：排序参数从查询服务传到仓储，时间用真实 modified_at_ms 且 NULL 双向最后。"""
+    database, clock = await _setup(tmp_path)
+    user_id = await _create_user(database, "admin")
+    content_id, dir_file = await _seed_directory(
+        database,
+        user_id,
+        2,
+        [("", "a.bin", "file", 1), ("", "b.bin", "file", 3), ("", "c.bin", "file", 2)],
+    )
+    async with SQLiteUnitOfWork(database) as uow:
+        # b 最早、c 居中、a 无时间：名称序 a,b,c 与时间序无关，两种方向 NULL 的 a 都固定在最后。
+        for name, modified in [("b.bin", 100), ("c.bin", 200), ("a.bin", None)]:
+            await uow.connection.execute(
+                text("UPDATE content_entries SET modified_at_ms = :ms WHERE content_id = :cid AND name = :name"),
+                {"ms": modified, "cid": content_id, "name": name},
+            )
+    queries, _, _ = _make_services(database, clock, FakeStore(tmp_path))
+
+    default, _, total = await queries.browse_directory(
+        user_id=user_id, file_id=dir_file, path="", page=1, page_size=10
+    )
+    largest, _, _ = await queries.browse_directory(
+        user_id=user_id, file_id=dir_file, path="", page=1, page_size=10,
+        sort="size", order="desc",
+    )
+    newest, _, _ = await queries.browse_directory(
+        user_id=user_id, file_id=dir_file, path="", page=1, page_size=10,
+        sort="modified_at_ms", order="desc",
+    )
+    oldest, _, _ = await queries.browse_directory(
+        user_id=user_id, file_id=dir_file, path="", page=1, page_size=10,
+        sort="modified_at_ms", order="asc",
+    )
+
+    assert total == 3
+    assert [entry.name for entry in default] == ["a.bin", "b.bin", "c.bin"]
+    assert [entry.name for entry in largest] == ["b.bin", "c.bin", "a.bin"]
+    assert [entry.name for entry in newest] == ["c.bin", "b.bin", "a.bin"]
+    assert [entry.name for entry in oldest] == ["b.bin", "c.bin", "a.bin"]
+
+
 async def test_search_validates_term_scope_and_isolates_users(tmp_path: Path) -> None:
     database, clock = await _setup(tmp_path)
     user_id = await _create_user(database, "admin")

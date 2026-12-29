@@ -206,28 +206,6 @@ export function collectIssuedLinks(links: readonly DownloadLinkItemResponse[]): 
   return { urls, failedCount };
 }
 
-/** 归档参考 排序：文件夹永远在前，然后按字段与方向。 */
-/** 目录内排序：目录优先；created_at 在目录项不可用，回退名称（归档参考 原逻辑）。 */
-export function sortBrowseItems(
-  items: readonly BrowseItemView[],
-  field: SortField,
-  order: SortOrder,
-): BrowseItemView[] {
-  const factor = order === "asc" ? 1 : -1;
-  const effective = field === "created_at" ? "name" : field;
-  return [...items].sort((a, b) => {
-    if (a.isDirectory && !b.isDirectory) return -1;
-    if (!a.isDirectory && b.isDirectory) return 1;
-    let cmp: number;
-    if (effective === "name") cmp = a.name.localeCompare(b.name);
-    else if (effective === "type") {
-      cmp = fileTypeLabel(a.name, a.isDirectory).localeCompare(fileTypeLabel(b.name, b.isDirectory))
-        || a.name.localeCompare(b.name);
-    } else cmp = a.size - b.size;
-    return cmp * factor;
-  });
-}
-
 /** 归档参考 formatDate：`y/m/d hh:mm`。 */
 export function formatFileDate(ms: number): string {
   const date = new Date(ms);

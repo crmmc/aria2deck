@@ -21,7 +21,6 @@ import {
   collectIssuedLinks,
   formatFileDate,
   rootFileFilters,
-  sortBrowseItems,
   toBrowseItemView,
   toFileView,
   toSearchHitView,
@@ -47,6 +46,15 @@ const BATCH_DOWNLOAD_INTERVAL_MS = 1200;
 const INITIAL_ROOT_QUERY: RootFileQuery = {
   page: 1, pageSize: ROOT_PAGE_SIZE, sort: "created_at", order: "desc", filters: "",
 };
+
+// 目录排序独立于根列表：时间选项下推到目录接口的 modified_at_ms，目录视图只出现这三个字段。
+type BrowseSortField = Exclude<SortField, "type">;
+const BROWSE_SORT_PARAM: Record<BrowseSortField, "name" | "size" | "modified_at_ms"> = {
+  name: "name",
+  size: "size",
+  created_at: "modified_at_ms",
+};
+const DEFAULT_BROWSE_SORT: { field: BrowseSortField; order: SortOrder } = { field: "name", order: "asc" };
 
 interface HistoryFileLocation {
   fileId: number;
@@ -111,6 +119,8 @@ export function FilesPage() {
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browsePage, setBrowsePage] = useState(1);
   const [browseTotal, setBrowseTotal] = useState(0);
+  const [browseSort, setBrowseSort] = useState(DEFAULT_BROWSE_SORT);
+  const browseSortRef = useRef(DEFAULT_BROWSE_SORT);
   const browseRequestIdRef = useRef(0);
   const isInsideFolder = browseContext !== null;
 
@@ -126,15 +136,10 @@ export function FilesPage() {
 
   const activeFilterCount = conditions.filter((condition) => condition.value !== "").length;
 
-  const sortedBrowseContents = useMemo(
-    () => sortBrowseItems(browseContents, sortField, sortOrder),
-    [browseContents, sortField, sortOrder],
-  );
-
   const rootSelectionIds = useMemo(() => files.map((file) => file.id), [files]);
   const browseSelectionIds = useMemo(
-    () => sortedBrowseContents.map((item) => browseItemKey(browseContext?.path ?? [], item.name)),
-    [browseContext, sortedBrowseContents],
+    () => browseContents.map((item) => browseItemKey(browseContext?.path ?? [], item.name)),
+    [browseContext, browseContents],
   );
   const rootSelection = useListSelection(rootSelectionIds);
   const browseSelection = useListSelection(browseSelectionIds);
@@ -274,6 +279,12 @@ export function FilesPage() {
   }, []);
 
   const changeSort = (sort: SortField, order: SortOrder) => {
+    if (isInsideFolder) {
+      // 目录排序独立维护：只重发目录第 1 页请求，根列表页码、排序与筛选不被改写。
+      if (sort === "type") return;
+      changeBrowseSort(sort, order);
+      return;
+    }
     const query = rootQueryRef.current;
     if (query.sort !== sort || query.order !== order) {
       void loadFiles({ ...query, page: 1, sort, order });
@@ -322,13 +333,16 @@ export function FilesPage() {
   }, [toolbarSearchKeyword, searchGlobal, browseContext, showToast]);
 
   // 目录浏览分页加载：requestId 守卫丢弃过期响应；contents、total 和 page 只在成功后一起提交，
-  // 导航失败时保留旧页的行与页码。
+  // 导航失败时保留旧页的行与页码。排序下推到后端：全局排序后再分页，页面直接用返回顺序。
   const loadBrowsePage = useCallback(
     async (fileId: number, path: string | undefined, page: number) => {
       const requestId = ++browseRequestIdRef.current;
       setBrowseLoading(true);
       try {
-        const result = await fetchEntries(fileId, path ?? "", page, BROWSE_PAGE_SIZE);
+        const { field, order } = browseSortRef.current;
+        const result = await fetchEntries(
+          fileId, path ?? "", page, BROWSE_PAGE_SIZE, BROWSE_SORT_PARAM[field], order,
+        );
         if (requestId !== browseRequestIdRef.current) return null;
         setBrowseContents(result.items.map(toBrowseItemView));
         setBrowseTotal(result.total);
@@ -344,15 +358,43 @@ export function FilesPage() {
     [],
   );
 
-  // 退出目录视图：作废在途目录请求并清空分页状态
+  // 退出目录视图：作废在途目录请求、清空分页状态并复位目录排序（下次进入从默认名称升序开始）
   const clearBrowseState = useCallback(() => {
     browseRequestIdRef.current += 1;
+    browseSortRef.current = DEFAULT_BROWSE_SORT;
+    setBrowseSort(DEFAULT_BROWSE_SORT);
     setBrowseContext(null);
     setBrowseContents([]);
     clearBrowseSelection();
     setBrowseTotal(0);
     setBrowsePage(1);
   }, [clearBrowseSelection]);
+
+  // 目录内改变排序：回到目录第 1 页并携带新排序请求；根列表的查询状态（页码、排序、筛选）不被改写。
+  const changeBrowseSort = (field: BrowseSortField, order: SortOrder) => {
+    const current = browseSortRef.current;
+    if (current.field === field && current.order === order) return;
+    browseSortRef.current = { field, order };
+    setBrowseSort(browseSortRef.current);
+    if (!browseContext) return;
+    const path = browseContext.path.length > 0 ? browseContext.path.join("/") : undefined;
+    clearBrowseSelection();
+    loadBrowsePage(browseContext.fileId, path, 1).catch((err) => {
+      showToast(`排序失败: ${(err as Error).message}`, "error");
+    });
+  };
+
+  const handleBrowseSort = (field: SortField) => changeSort(
+    field,
+    browseSort.field === field
+      ? (browseSort.order === "asc" ? "desc" : "asc")
+      : (field === "name" ? "asc" : "desc"),
+  );
+
+  const getBrowseSortIcon = (field: SortField): SortDirection => {
+    if (browseSort.field !== field) return "none";
+    return browseSort.order;
+  };
 
   const locateInsideFolder = useCallback(async (item: SearchHitView, trigger: Element) => {
     const segments = item.entryPath?.split("/").filter(Boolean) ?? [];
@@ -769,6 +811,8 @@ export function FilesPage() {
   const returnToRoot = () => {
     searchCloseTargetRef.current = null;
     clearBrowseState();
+    // 目录浏览期间根列表查询未被改写：按进入前保存的原页码、排序与筛选重读一次，表头与数据一致。
+    void loadFiles();
   };
 
   // Browse file selection helpers
@@ -820,8 +864,8 @@ export function FilesPage() {
           isInsideFolder={isInsideFolder}
           browseContext={browseContext}
           browseContents={browseContents}
-          sortField={sortField}
-          sortOrder={sortOrder}
+          sortField={isInsideFolder ? browseSort.field : sortField}
+          sortOrder={isInsideFolder ? browseSort.order : sortOrder}
           toolbarSearchKeyword={toolbarSearchKeyword}
           searchGlobal={searchGlobal}
           searchLoading={searchLoading}
@@ -850,11 +894,10 @@ export function FilesPage() {
             browseLoading={browseLoading}
             browseContext={browseContext}
             browseContents={browseContents}
-            sortedBrowseContents={sortedBrowseContents}
             selectedBrowseFiles={selectedBrowseFiles}
             highlightName={highlightName}
-            onSort={handleSort}
-            getSortIcon={getSortIcon}
+            onSort={handleBrowseSort}
+            getSortIcon={getBrowseSortIcon}
             onToggleAllBrowseFiles={toggleAllBrowseFiles}
             onToggleBrowseFileSelection={toggleBrowseItemSelection}
             onSelectionKeyDown={handleBrowseSelectionKeyDown}

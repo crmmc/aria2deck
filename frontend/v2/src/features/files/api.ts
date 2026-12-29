@@ -54,11 +54,15 @@ export async function fetchEntries(
   path: string,
   page: number,
   pageSize: number,
+  sort: "name" | "size" | "modified_at_ms",
+  order: SortOrder,
 ): Promise<FileEntryListResponse> {
   const params = new URLSearchParams({
     path,
     page: String(page),
     page_size: String(pageSize),
+    sort,
+    order,
   });
   return api.get<FileEntryListResponse>(`/api/v2/files/${fileId}/entries?${params.toString()}`);
 }

@@ -18,7 +18,6 @@ function baseProps() {
     browseLoading: false,
     browseContext: CONTEXT,
     browseContents: ITEMS,
-    sortedBrowseContents: ITEMS,
     selectedBrowseFiles: new Set<string>(),
     highlightName: null as string | null,
     onSort: jest.fn(),
@@ -59,7 +58,7 @@ describe("BrowseFolderView 状态", () => {
   });
 
   it("空目录显示空状态", () => {
-    render(<BrowseFolderView {...baseProps()} browseContents={[]} sortedBrowseContents={[]} />);
+    render(<BrowseFolderView {...baseProps()} browseContents={[]} />);
     expect(screen.getByText("文件夹为空")).toBeInTheDocument();
     expect(screen.getByText("此文件夹中没有文件")).toBeInTheDocument();
   });

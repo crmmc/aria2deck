@@ -5,7 +5,6 @@ import { SearchModal } from "@/features/files/components/SearchModal";
 import { createShare } from "@/features/files/api";
 import {
   formatFileDate,
-  sortBrowseItems,
   toSearchHitView,
 } from "@/features/files/model";
 import type { SearchHitView } from "@/features/files/model";
@@ -58,15 +57,6 @@ afterEach(() => {
 });
 
 describe("model", () => {
-  it("sortBrowseItems created_at 回退名称", () => {
-    const items = [
-      { name: "b.bin", size: 2, isDirectory: false },
-      { name: "子目录", size: 0, isDirectory: true },
-      { name: "a.bin", size: 1, isDirectory: false },
-    ];
-    expect(sortBrowseItems(items, "created_at", "asc").map((i) => i.name)).toEqual(["子目录", "a.bin", "b.bin"]);
-  });
-
   it("toSearchHitView 由 path 推导 entryPath", () => {
     const root = toSearchHitView({ user_file_id: 1, display_name: "a.txt", path: "", kind: "file", size: 1 });
     expect(root.entryPath).toBeNull();
@@ -87,16 +77,6 @@ describe("model", () => {
     const entry = toSearchHitView({ user_file_id: 7, display_name: "album", path: "x.txt", kind: "file", size: 10 });
     const keyOf = (hit: SearchHitView) => `${hit.userFileId}-${hit.entryPath ?? ""}-${hit.name}`;
     expect(keyOf(root)).not.toBe(keyOf(entry));
-  });
-
-  it("sortBrowseItems 按大小排序（created_at 以外的字段）", () => {
-    const items = [
-      { name: "b.bin", size: 30, isDirectory: false },
-      { name: "a.bin", size: 10, isDirectory: false },
-      { name: "子目录", size: 0, isDirectory: true },
-    ];
-    expect(sortBrowseItems(items, "size", "asc").map((i) => i.name)).toEqual(["子目录", "a.bin", "b.bin"]);
-    expect(sortBrowseItems(items, "size", "desc").map((i) => i.name)).toEqual(["子目录", "b.bin", "a.bin"]);
   });
 
   it("formatFileDate 输出 y/m/d hh:mm", () => {

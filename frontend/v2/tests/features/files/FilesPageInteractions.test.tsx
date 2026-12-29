@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { gsap } from "gsap";
 import { Link, MemoryRouter } from "react-router-dom";
 
@@ -2716,10 +2717,11 @@ describe("FilesPage 多选快捷键", () => {
       if (url.includes("/entries")) {
         const path = new URL(String(url), "http://localhost").searchParams.get("path");
         if (path === "") {
+          // 后端默认顺序：目录优先、名称升序（页面不再客户端重排，直接用返回顺序）。
           return entriesEnvelope([
+            { name: "子目录", path: "子目录", kind: "directory", size: 0 },
             { name: "a.png", path: "a.png", kind: "file", size: 100 },
             { name: "b.png", path: "b.png", kind: "file", size: 200 },
-            { name: "子目录", path: "子目录", kind: "directory", size: 0 },
           ]);
         }
         return entriesEnvelope([{ name: "内层.png", path: `${path}/内层.png`, kind: "file", size: 300 }]);
@@ -2731,7 +2733,7 @@ describe("FilesPage 多选快捷键", () => {
     fireEvent.click(screen.getByRole("button", { name: "浏览" }));
     await screen.findByText("a.png");
 
-    // 目录优先排序：子目录, b.png, a.png。
+    // 目录优先、名称升序：子目录, a.png, b.png。
     fireEvent.click(desktopBoxes()[1]);
     fireEvent.click(desktopBoxes()[2], { shiftKey: true });
     await waitFor(() => expect(bulkBar()).toHaveTextContent("已选 2 项"));
@@ -2888,5 +2890,140 @@ it("只把当前页选中的普通文件提交为一个分享组", async () => {
   expect(requests).toHaveLength(1);
   expect(JSON.parse(requests[0][1].body)).toEqual({
     user_file_ids: [11, 12], expires_in_seconds: 604800, max_downloads: null, password: null,
+  });
+});
+
+describe("FilesPage 目录排序（F4）", () => {
+  const entriesCalls = () =>
+    mockFetch.mock.calls.map(([url]) => String(url)).filter((url) => url.includes("/entries"));
+  const rootListCalls = () =>
+    mockFetch.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/v2/files?"));
+  const lastEntriesUrl = () => entriesCalls()[entriesCalls().length - 1];
+
+  it("目录请求始终携带 sort/order，时间选项映射 modified_at_ms，切换排序不发根列表请求", async () => {
+    const entryNameBySort: Record<string, string> = {
+      "name|asc": "名称序.txt",
+      "size|desc": "大小序.txt",
+      "modified_at_ms|desc": "时间序.txt",
+    };
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([fileItem(2, "素材", { kind: "directory" })]);
+      }
+      if (url.includes("/entries")) {
+        const params = new URL(String(url), "http://localhost").searchParams;
+        const key = `${params.get("sort")}|${params.get("order")}`;
+        return entriesEnvelope([{ name: entryNameBySort[key] ?? "未知.txt", path: "x.txt", kind: "file", size: 1 }]);
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    const rootCallsBeforeBrowse = rootListCalls().length;
+
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("名称序.txt");
+    // 进入目录发第 1 页请求，显式携带默认 name/asc。
+    expect(lastEntriesUrl()).toContain("sort=name");
+    expect(lastEntriesUrl()).toContain("order=asc");
+    expect(lastEntriesUrl()).toContain("page=1");
+
+    fireEvent.change(screen.getByLabelText("排序方式"), { target: { value: "size-desc" } });
+    await screen.findByText("大小序.txt");
+    expect(lastEntriesUrl()).toContain("sort=size");
+    expect(lastEntriesUrl()).toContain("order=desc");
+    expect(lastEntriesUrl()).toContain("page=1");
+
+    fireEvent.change(screen.getByLabelText("排序方式"), { target: { value: "created_at-desc" } });
+    await screen.findByText("时间序.txt");
+    expect(lastEntriesUrl()).toContain("sort=modified_at_ms");
+    expect(lastEntriesUrl()).toContain("order=desc");
+    // 目录内切换排序全程不重查根列表，控件显示的是目录排序。
+    expect(rootListCalls().length).toBe(rootCallsBeforeBrowse);
+    expect(screen.getByLabelText("排序方式")).toHaveValue("created_at-desc");
+  });
+
+  it("目录翻页后切换排序回到第 1 页", async () => {
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([fileItem(2, "素材", { kind: "directory" })]);
+      }
+      if (url.includes("/entries")) {
+        const params = new URL(String(url), "http://localhost").searchParams;
+        const page = params.get("page") ?? "1";
+        const sort = params.get("sort") ?? "name";
+        return entriesEnvelope([{ name: `第${page}页-${sort}.txt`, path: "x.txt", kind: "file", size: 1 }], 400);
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("第1页-name.txt");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("第2页-name.txt");
+
+    fireEvent.change(screen.getByLabelText("排序方式"), { target: { value: "size-desc" } });
+    await screen.findByText("第1页-size.txt");
+    expect(lastEntriesUrl()).toContain("page=1");
+    expect(lastEntriesUrl()).toContain("sort=size");
+    expect(screen.queryByText("第2页-name.txt")).not.toBeInTheDocument();
+  });
+
+  it("从根第 3 页带筛选进目录改排序：根列表零请求，返回按原第 3 页原排序筛选重读 1 次", async () => {
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        const params = new URL(String(url), "http://localhost").searchParams;
+        const page = Number(params.get("page") ?? "1");
+        const items = page === 3
+          ? [fileItem(2, "素材", { kind: "directory" })]
+          : [fileItem(30 + page, `根第${page}页.txt`)];
+        return filesEnvelope(items, 25, page);
+      }
+      if (url.includes("/entries")) {
+        return entriesEnvelope([{ name: "目录项.txt", path: "目录项.txt", kind: "file", size: 1 }], 400);
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("根第1页.txt");
+    // 根列表切到名称升序，并加一个「类型 ≠ zip」筛选，再翻到第 3 页。
+    fireEvent.change(screen.getByLabelText("排序方式"), { target: { value: "name-asc" } });
+    await screen.findByText("根第1页.txt");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "筛选" }));
+    await user.click(screen.getByRole("button", { name: "＋ 添加条件" }));
+    await user.click(screen.getByRole("button", { name: "条件 1 规则" }));
+    await user.click(screen.getByRole("option", { name: "≠" }));
+    await user.click(screen.getByRole("button", { name: "条件 1 指标" }));
+    await user.click(screen.getByRole("option", { name: "zip" }));
+    await screen.findByText("筛选结果共 25 项");
+
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("根第2页.txt");
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("素材");
+
+    const rootCallsBeforeBrowse = rootListCalls().length;
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("目录项.txt");
+    // 目录内翻页再改排序：只发目录请求，根列表请求数不变。
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByText("共 400 项");
+    fireEvent.change(screen.getByLabelText("排序方式"), { target: { value: "size-desc" } });
+    await waitFor(() => expect(entriesCalls().length).toBeGreaterThan(2));
+    expect(rootListCalls().length).toBe(rootCallsBeforeBrowse);
+
+    fireEvent.click(screen.getByRole("button", { name: /根目录/ }));
+    // 返回根目录：恰好重读 1 次，按原第 3 页、原排序与原筛选。
+    await waitFor(() => expect(rootListCalls().length).toBe(rootCallsBeforeBrowse + 1));
+    const reread = rootListCalls()[rootListCalls().length - 1];
+    expect(reread).toContain("page=3");
+    expect(reread).toContain("sort=name");
+    expect(reread).toContain("order=asc");
+    expect(reread).toContain("type_ne=zip");
+    await screen.findByText("素材");
+    expect(screen.getByLabelText("排序方式")).toHaveValue("name-asc");
+    expect(screen.getByRole("button", { name: "3" })).toHaveClass("primary");
   });
 });

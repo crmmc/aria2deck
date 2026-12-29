@@ -188,6 +188,170 @@ async def test_list_files_returns_only_real_entries_sorted_by_path(
     ]
 
 
+async def test_entry_listing_sorts_entire_directory_before_paging(
+    database: SQLiteDatabase,
+) -> None:
+    """F4：排序发生在分页前。201 个文件按大小降序时，名称顺序第 2 页的全局最大文件必须落在第 1 页首位。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        content_id = await repo.create_object(
+            kind="directory", digest=HASH, size=sum(range(201)), storage_path="objects/dir201", now_ms=1,
+        )
+        for index in range(201):
+            await repo.add_entry(
+                content_id=content_id, parent_path="", name=f"f{index:03d}.bin",
+                entry_kind="file", size=index, now_ms=1,
+            )
+        first, total = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=200, sort="size", order="desc",
+        )
+        second, second_total = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=200, limit=200, sort="size", order="desc",
+        )
+
+    assert total == second_total == 201
+    assert first[0].name == "f200.bin", "全局最大文件必须进入第 1 页首位"
+    combined = [entry.name for entry in (*first, *second)]
+    assert len(combined) == len(set(combined)) == 201, "跨页无重复、无遗漏"
+    assert combined == [f"f{index:03d}.bin" for index in range(200, -1, -1)]
+
+
+@pytest.mark.parametrize("sort", ["name", "size", "modified_at_ms"])
+@pytest.mark.parametrize("order", ["asc", "desc"])
+async def test_entry_listing_keeps_directories_first_for_every_sort(
+    database: SQLiteDatabase, sort: str, order: str,
+) -> None:
+    """F4：任何白名单字段与方向下，目录都排在文件之前。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        content_id = await repo.create_object(
+            kind="directory", digest=HASH, size=8, storage_path="objects/dirs-first", now_ms=1,
+        )
+        for name, entry_kind, size in [
+            ("m-dir", "directory", 0),
+            ("a.bin", "file", 3),
+            ("z-dir", "directory", 0),
+            ("b.bin", "file", 1),
+        ]:
+            await repo.add_entry(
+                content_id=content_id, parent_path="", name=name,
+                entry_kind=entry_kind, size=size, now_ms=1,
+            )
+        page, total = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=10,
+            sort=sort, order=order,  # type: ignore[arg-type]
+        )
+
+    # 目录恒在前；name 方向作用于同组内部（desc 时 z-dir 先于 m-dir），
+    # size/modified_at_ms 同值时按名称升序稳定次序。
+    expected = {
+        ("name", "asc"): ["m-dir", "z-dir", "a.bin", "b.bin"],
+        ("name", "desc"): ["z-dir", "m-dir", "b.bin", "a.bin"],
+        ("size", "asc"): ["m-dir", "z-dir", "b.bin", "a.bin"],
+        ("size", "desc"): ["m-dir", "z-dir", "a.bin", "b.bin"],
+        ("modified_at_ms", "asc"): ["m-dir", "z-dir", "a.bin", "b.bin"],
+        ("modified_at_ms", "desc"): ["m-dir", "z-dir", "a.bin", "b.bin"],
+    }[(sort, order)]
+    assert total == 4
+    assert [entry.name for entry in page] == expected
+
+
+async def test_entry_listing_modified_at_uses_real_time_and_nulls_stay_last(
+    database: SQLiteDatabase,
+) -> None:
+    """F4：时间排序用真实字段（名称顺序与时间顺序相反），NULL 在升降序中都固定在最后。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        content_id = await repo.create_object(
+            kind="directory", digest=HASH, size=6, storage_path="objects/by-time", now_ms=1,
+        )
+        for name, size in [("a.bin", 3), ("b.bin", 1), ("c.bin", 2)]:
+            await repo.add_entry(
+                content_id=content_id, parent_path="", name=name,
+                entry_kind="file", size=size, now_ms=1,
+            )
+        # b 最早、c 居中、a 无时间：名称序 a,b,c 与时间序无关，时间序 b,c,a(a 最后)。
+        for name, modified in [("b.bin", 100), ("c.bin", 200), ("a.bin", None)]:
+            await uow.connection.execute(
+                text("UPDATE content_entries SET modified_at_ms = :ms WHERE content_id = :cid AND name = :name"),
+                {"ms": modified, "cid": content_id, "name": name},
+            )
+        newest, _ = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=10,
+            sort="modified_at_ms", order="desc",
+        )
+        oldest, _ = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=10,
+            sort="modified_at_ms", order="asc",
+        )
+
+    assert [entry.name for entry in newest] == ["c.bin", "b.bin", "a.bin"]
+    assert [entry.name for entry in oldest] == ["b.bin", "c.bin", "a.bin"]
+
+
+async def test_entry_listing_breaks_ties_by_name_across_pages(
+    database: SQLiteDatabase,
+) -> None:
+    """F4：大小或时间相同的条目按名称升序形成稳定次序，翻页不重复不遗漏。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        content_id = await repo.create_object(
+            kind="directory", digest=HASH, size=25, storage_path="objects/ties", now_ms=1,
+        )
+        for name, size in [("b.bin", 5), ("a.bin", 5), ("c.bin", 5), ("z.bin", 9)]:
+            await repo.add_entry(
+                content_id=content_id, parent_path="", name=name,
+                entry_kind="file", size=size, now_ms=1,
+            )
+        page_one, total = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=3, sort="size", order="desc",
+        )
+        page_two, _ = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=3, limit=3, sort="size", order="desc",
+        )
+
+    assert total == 4
+    combined = [entry.name for entry in (*page_one, *page_two)]
+    assert combined == ["z.bin", "a.bin", "b.bin", "c.bin"], "同大小按名称升序稳定分页"
+
+
+async def test_entry_listing_default_order_matches_legacy_name_sort(
+    database: SQLiteDatabase,
+) -> None:
+    """F4：不传排序参数时保持旧的（目录优先、名称升序）顺序，与显式 name/asc 一致。"""
+    async with SQLiteUnitOfWork(database) as uow:
+        repo = ContentRepository(uow.connection)
+        content_id = await repo.create_object(
+            kind="directory", digest=HASH, size=4, storage_path="objects/default-order", now_ms=1,
+        )
+        for name, entry_kind, size in [
+            ("b-bin", "directory", 0),
+            ("c.bin", "file", 2),
+            ("a-bin", "directory", 0),
+            ("b.bin", "file", 3),
+        ]:
+            await repo.add_entry(
+                content_id=content_id, parent_path="", name=name,
+                entry_kind=entry_kind, size=size, now_ms=1,
+            )
+        default, _ = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=10,
+        )
+        explicit, _ = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=10,
+            sort="name", order="asc",
+        )
+        reversed_names, _ = await repo.list_entries(
+            content_id=content_id, parent_path="", offset=0, limit=10,
+            sort="name", order="desc",
+        )
+
+    expected = ["a-bin", "b-bin", "b.bin", "c.bin"]
+    assert [entry.name for entry in default] == expected
+    assert [entry.name for entry in explicit] == expected
+    assert [entry.name for entry in reversed_names] == ["b-bin", "a-bin", "c.bin", "b.bin"]
+
+
 async def test_pending_delete_content_rejects_new_references(database: SQLiteDatabase) -> None:
     user_id = await create_user(database)
     content_id = await object_id(database)

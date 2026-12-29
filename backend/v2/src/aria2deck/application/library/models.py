@@ -155,6 +155,11 @@ class RootFileQuery:
     locate_history_id: int | None = None
 
 
+# 目录条目白名单排序：字段限定 content_entries 已有列，方向只有 asc/desc。
+DirectoryEntrySort = Literal["name", "size", "modified_at_ms"]
+DirectoryEntryOrder = Literal["asc", "desc"]
+
+
 @dataclass(frozen=True, slots=True)
 class RootFilePage:
     items: list[UserFileView]

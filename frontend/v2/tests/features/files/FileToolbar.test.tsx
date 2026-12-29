@@ -53,6 +53,46 @@ describe("FileToolbar 筛选入口与排序选项", () => {
     fireEvent.change(select, { target: { value: "type-asc" } });
     expect(props.onSortChange).toHaveBeenCalledWith("type", "asc");
   });
+
+  it("根列表提供 8 个排序组合（含类型）", () => {
+    render(<FileToolbar {...baseProps()} />);
+    const select = screen.getByLabelText("排序方式") as HTMLSelectElement;
+    expect([...select.options].map((option) => option.value)).toEqual([
+      "created_at-desc",
+      "created_at-asc",
+      "name-asc",
+      "name-desc",
+      "type-asc",
+      "type-desc",
+      "size-desc",
+      "size-asc",
+    ]);
+  });
+
+  it("目录内只提供名称、大小、时间共 6 个排序组合，取值来自目录排序", () => {
+    const props = baseProps();
+    render(
+      <FileToolbar
+        {...props}
+        isInsideFolder
+        browseContext={BROWSE}
+        sortField="size"
+        sortOrder="desc"
+      />,
+    );
+    const select = screen.getByLabelText("排序方式") as HTMLSelectElement;
+    expect([...select.options].map((option) => option.value)).toEqual([
+      "created_at-desc",
+      "created_at-asc",
+      "name-asc",
+      "name-desc",
+      "size-desc",
+      "size-asc",
+    ]);
+    expect(select.value).toBe("size-desc");
+    fireEvent.change(select, { target: { value: "created_at-asc" } });
+    expect(props.onSortChange).toHaveBeenCalledWith("created_at", "asc");
+  });
 });
 
 describe("FileToolbar 面包屑", () => {
