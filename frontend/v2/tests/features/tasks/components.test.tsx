@@ -253,6 +253,7 @@ describe("AddTaskForm", () => {
         uri="https://a"
         error={null}
         isSubmitting={false}
+        isTorrentPreviewing={false}
         uriInputRef={uriRef as never}
         torrentInputRef={torrentRef as never}
         onUriChange={jest.fn()}
@@ -271,6 +272,29 @@ describe("AddTaskForm", () => {
     expect(onBatchAdd).toHaveBeenCalledTimes(1);
     fireEvent.submit(document.querySelector("form")!);
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it("种子预览中禁用文件输入与上传按钮并显示处理中提示", () => {
+    const uriRef = { current: null };
+    const torrentRef = { current: null };
+    render(
+      <AddTaskForm
+        uri=""
+        error={null}
+        isSubmitting={false}
+        isTorrentPreviewing
+        uriInputRef={uriRef as never}
+        torrentInputRef={torrentRef as never}
+        onUriChange={jest.fn()}
+        onSubmit={jest.fn()}
+        onTorrentUpload={jest.fn()}
+        onBatchAdd={jest.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("上传种子文件")).toBeDisabled();
+    const uploadButton = screen.getByRole("button", { name: "解析中..." });
+    expect(uploadButton).toBeDisabled();
+    expect(uploadButton).toHaveTextContent("解析中...");
   });
 });
 

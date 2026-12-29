@@ -840,6 +840,327 @@ describe("TasksPage FileReader 异常路径", () => {
   });
 });
 
+describe("TasksPage 种子预览竞态（F5）", () => {
+  const CONTENT_A = "torrent-alpha-content";
+  const CONTENT_B = "torrent-beta-content";
+  const BASE64_A = Buffer.from(CONTENT_A, "utf-8").toString("base64");
+  const BASE64_B = Buffer.from(CONTENT_B, "utf-8").toString("base64");
+  const PREVIEW_A = {
+    info_hash: "aa".repeat(20),
+    name: "alpha-pack",
+    total_size: 100,
+    files: [{ index: 1, path: "alpha/a.bin", size: 100 }],
+    default_selection: [1],
+  };
+  const PREVIEW_B = {
+    info_hash: "bb".repeat(20),
+    name: "beta-pack",
+    total_size: 200,
+    files: [{ index: 1, path: "beta/b.bin", size: 200 }],
+    default_selection: [1],
+  };
+
+  type PendingRead = { name: string; resolve: () => void };
+
+  /** 可控 FileReader：readAsDataURL 只登记待放行读取，由用例决定完成时机。 */
+  class ControlledFileReader {
+    static reads: PendingRead[] = [];
+    result: string | ArrayBuffer | null = null;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    static reset() {
+      ControlledFileReader.reads = [];
+    }
+
+    readAsDataURL(file: File) {
+      const base64 = file.name === "alpha.torrent" ? BASE64_A : BASE64_B;
+      ControlledFileReader.reads.push({
+        name: file.name,
+        resolve: () => {
+          this.result = `data:application/x-bittorrent;base64,${base64}`;
+          this.onload?.();
+        },
+      });
+    }
+  }
+
+  let originalFileReader: typeof FileReader;
+
+  beforeEach(() => {
+    originalFileReader = globalThis.FileReader;
+    ControlledFileReader.reset();
+    Object.defineProperty(globalThis, "FileReader", {
+      value: ControlledFileReader,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, "FileReader", {
+      value: originalFileReader,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  /** 预览接口挂起：按请求体内的 torrent base64 登记 resolver，记录到达顺序。 */
+  function setupPreviewRace() {
+    const previewCalls: string[] = [];
+    const previewResolvers = new Map<string, (value: unknown) => void>();
+    let createBody: string | null = null;
+    mockFetch.mockReset();
+    window.localStorage.clear();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/tasks/stats") return json(200, STATS);
+      if (url === "/api/v2/tasks/torrent/preview" && init?.method === "POST") {
+        const body = JSON.parse(init.body as string) as { torrent: string };
+        previewCalls.push(body.torrent);
+        return new Promise((resolve) => {
+          previewResolvers.set(body.torrent, resolve);
+        });
+      }
+      if (url === "/api/v2/tasks/torrent" && init?.method === "POST") {
+        createBody = init.body as string;
+        return json(200, { accepted: true, task: task(31, "queued"), outcome: "created", error: null, stop_confirmed: null });
+      }
+      if (url.startsWith("/api/v2/tasks") && (!init?.method || init.method === "GET")) {
+        return json(200, tasksEnvelope([]));
+      }
+      return json(404, { error: { code: "not_found", message: "未找到" } });
+    });
+    return { previewCalls, previewResolvers, getCreateBody: () => createBody };
+  }
+
+  async function releaseRead(name: string) {
+    const entry = ControlledFileReader.reads.find((read) => read.name === name);
+    if (!entry) throw new Error(`没有待放行的读取: ${name}`);
+    await act(async () => {
+      entry.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function fileA() {
+    return new File([CONTENT_A], "alpha.torrent", { type: "application/x-bittorrent" });
+  }
+
+  function fileB() {
+    return new File([CONTENT_B], "beta.torrent", { type: "application/x-bittorrent" });
+  }
+
+  async function renderRacePage() {
+    renderPage();
+    await screen.findByText("管理您的下载");
+    return screen.getByLabelText("上传种子文件") as HTMLInputElement;
+  }
+
+  it("F5 核心竞态：先 A 后 B、B 先返回 A 后返回，向导与创建请求都属于 B", async () => {
+    const { previewCalls, previewResolvers, getCreateBody } = setupPreviewRace();
+    const input = await renderRacePage();
+    const resolveLog: string[] = [];
+
+    // 先选 A：读取完成后发起预览 A（挂起）。
+    fireEvent.change(input, { target: { files: [fileA()] } });
+    expect(ControlledFileReader.reads.map((read) => read.name)).toEqual(["alpha.torrent"]);
+    await releaseRead("alpha.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A]));
+
+    // 再选 B：读取完成后发起预览 B（挂起）。
+    fireEvent.change(input, { target: { files: [fileB()] } });
+    await releaseRead("beta.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A, BASE64_B]));
+
+    // B 的预览先返回：向导立即展示 B 的内容。
+    await act(async () => {
+      resolveLog.push("B");
+      previewResolvers.get(BASE64_B)!(json(200, PREVIEW_B));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    expect(within(wizard).getByText("beta-pack")).toBeInTheDocument();
+    expect(within(wizard).getByText("b.bin")).toBeInTheDocument();
+    expect(within(wizard).queryByText("a.bin")).toBeNull();
+
+    // A 的预览后返回：不得覆盖 B 的向导。
+    await act(async () => {
+      resolveLog.push("A");
+      previewResolvers.get(BASE64_A)!(json(200, PREVIEW_A));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const latestWizard = screen.getByRole("dialog", { name: "添加 BT 下载任务" });
+    expect(within(latestWizard).getByText("beta-pack")).toBeInTheDocument();
+    expect(within(latestWizard).getByText("b.bin")).toBeInTheDocument();
+    expect(within(latestWizard).queryByText("a.bin")).toBeNull();
+    // 解决顺序证据：请求按 A→B 到达，响应按 B→A 解决，竞态真实存在。
+    expect(resolveLog).toEqual(["B", "A"]);
+
+    // 最终创建请求的种子内容必须与 B 完全一致。
+    fireEvent.click(within(latestWizard).getByRole("button", { name: "确认" }));
+    await waitFor(() => expect(getCreateBody()).not.toBeNull());
+    const createPayload = JSON.parse(getCreateBody()!) as { torrent: string };
+    expect(createPayload.torrent).toBe(BASE64_B);
+  });
+
+  it("F5 旧选择在读取完成时已过期则不再发起预览请求", async () => {
+    const { previewCalls, previewResolvers } = setupPreviewRace();
+    const input = await renderRacePage();
+
+    // 先选 A 再选 B，两次读取都挂起：B 选择后 A 已不再是最新选择。
+    fireEvent.change(input, { target: { files: [fileA()] } });
+    fireEvent.change(input, { target: { files: [fileB()] } });
+    expect(ControlledFileReader.reads.map((read) => read.name)).toEqual(["alpha.torrent", "beta.torrent"]);
+
+    // A 的读取最后才完成：过期选择不得发出预览请求。
+    await releaseRead("alpha.torrent");
+    expect(previewCalls).toEqual([]);
+
+    // B 的读取完成：只有 B 发出预览请求。
+    await releaseRead("beta.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_B]));
+
+    // 收尾放行 B 的预览，保证没有挂起的 Promise 遗留。
+    await act(async () => {
+      previewResolvers.get(BASE64_B)!(json(200, PREVIEW_B));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByRole("dialog", { name: "添加 BT 下载任务" })).toHaveTextContent("beta-pack");
+  });
+
+  it("F5 旧请求的迟到失败不写入最新选择的错误状态", async () => {
+    const { previewCalls, previewResolvers } = setupPreviewRace();
+    const input = await renderRacePage();
+
+    fireEvent.change(input, { target: { files: [fileA()] } });
+    await releaseRead("alpha.torrent");
+    fireEvent.change(input, { target: { files: [fileB()] } });
+    await releaseRead("beta.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A, BASE64_B]));
+
+    // B 先成功：向导展示 B。
+    await act(async () => {
+      previewResolvers.get(BASE64_B)!(json(200, PREVIEW_B));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    expect(within(wizard).getByText("beta-pack")).toBeInTheDocument();
+
+    // A 后失败：错误区不得出现 A 的迟到失败，向导保持 B。
+    await act(async () => {
+      previewResolvers.get(BASE64_A)!(json(500, { error: { code: "invalid_torrent", message: "A 的迟到失败" } }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("A 的迟到失败")).toBeNull();
+    expect(document.querySelector(".form-error")).toBeNull();
+    expect(within(screen.getByRole("dialog", { name: "添加 BT 下载任务" })).getByText("beta-pack")).toBeInTheDocument();
+  });
+
+  it("F5 旧请求的结束分支不提前恢复上传入口（B 仍在处理）", async () => {
+    const { previewCalls, previewResolvers } = setupPreviewRace();
+    const input = await renderRacePage();
+
+    fireEvent.change(input, { target: { files: [fileA()] } });
+    await releaseRead("alpha.torrent");
+    fireEvent.change(input, { target: { files: [fileB()] } });
+    await releaseRead("beta.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A, BASE64_B]));
+
+    // B 是最新选择且仍在预览：文件输入与上传按钮禁用并显示处理中提示。
+    const uploadButton = () => screen.getByRole("button", { name: "解析中..." });
+    expect(input).toBeDisabled();
+    expect(uploadButton()).toBeDisabled();
+
+    // A 的迟到结束（失败）：不能写入错误，也不能提前恢复入口。
+    await act(async () => {
+      previewResolvers.get(BASE64_A)!(json(500, { error: { code: "invalid_torrent", message: "A 迟到失败" } }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("A 迟到失败")).toBeNull();
+    expect(input).toBeDisabled();
+    expect(uploadButton()).toBeDisabled();
+
+    // B 完成：入口恢复，向导展示 B。
+    await act(async () => {
+      previewResolvers.get(BASE64_B)!(json(200, PREVIEW_B));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(input).toBeEnabled();
+    // 向导打开后表单容器带 aria-hidden，按钮查询需包含隐藏子树。
+    expect(screen.getByRole("button", { name: "上传种子", hidden: true })).toBeEnabled();
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    expect(within(wizard).getByText("beta-pack")).toBeInTheDocument();
+  });
+
+  it("F5 加载防重：最新预览挂起时入口禁用，第三次选择不产生新预览请求", async () => {
+    const { previewCalls, previewResolvers } = setupPreviewRace();
+    const input = await renderRacePage();
+
+    fireEvent.change(input, { target: { files: [fileA()] } });
+    await releaseRead("alpha.torrent");
+    fireEvent.change(input, { target: { files: [fileB()] } });
+    await releaseRead("beta.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A, BASE64_B]));
+
+    // 最新一次（B）仍在预览：两个上传入口禁用并显示处理中提示。
+    const uploadButton = screen.getByRole("button", { name: "解析中..." });
+    expect(input).toBeDisabled();
+    expect(uploadButton).toBeDisabled();
+    expect(uploadButton).toHaveTextContent("解析中...");
+
+    // 第三次选择：点击已被禁用的上传按钮被拦截，不产生新的预览请求。
+    fireEvent.click(uploadButton);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(previewCalls).toEqual([BASE64_A, BASE64_B]);
+
+    // B 完成后入口恢复（向导打开后表单容器带 aria-hidden，按钮查询需包含隐藏子树）。
+    await act(async () => {
+      previewResolvers.get(BASE64_B)!(json(200, PREVIEW_B));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "上传种子", hidden: true })).toBeEnabled();
+    expect(await screen.findByRole("dialog", { name: "添加 BT 下载任务" })).toHaveTextContent("beta-pack");
+  });
+
+  it("F5 最新预览失败后显示本次错误、恢复入口并可再次选择成功", async () => {
+    const { previewCalls, previewResolvers } = setupPreviewRace();
+    const input = await renderRacePage();
+
+    fireEvent.change(input, { target: { files: [fileA()] } });
+    await releaseRead("alpha.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A]));
+
+    // 最新请求预览期间：入口禁用。
+    const uploadButton = () => screen.getByRole("button", { name: "解析中..." });
+    expect(input).toBeDisabled();
+    expect(uploadButton()).toBeDisabled();
+
+    // 最新请求失败：错误显示在表单错误区，入口恢复可用。
+    await act(async () => {
+      previewResolvers.get(BASE64_A)!(json(500, { error: { code: "invalid_torrent", message: "种子解析失败" } }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByText("种子解析失败")).toBeInTheDocument();
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "上传种子" })).toBeEnabled();
+
+    // 再次选择 B：读取与预览成功，向导展示 B。
+    fireEvent.change(input, { target: { files: [fileB()] } });
+    await releaseRead("beta.torrent");
+    await waitFor(() => expect(previewCalls).toEqual([BASE64_A, BASE64_B]));
+    await act(async () => {
+      previewResolvers.get(BASE64_B)!(json(200, PREVIEW_B));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByRole("dialog", { name: "添加 BT 下载任务" })).toHaveTextContent("beta-pack");
+  });
+});
+
 describe("TasksPage 单条创建 502 与批量取消 item 配对", () => {
 
   it("批量取消响应缺 task 时按请求顺序回填 id", async () => {

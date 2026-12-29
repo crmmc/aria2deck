@@ -120,6 +120,9 @@ export function TasksPage() {
     torrentBase64: string;
     preview: TorrentPreviewResponse;
   } | null>(null);
+  // F5：每次选择递增序号，读取后、预览成功/失败与 finally 都核对序号，仅最新选择可写状态。
+  const torrentPreviewSeqRef = useRef(0);
+  const [isTorrentPreviewing, setIsTorrentPreviewing] = useState(false);
   const mounted = useMounted();
   const uriInputRef = useRef<HTMLInputElement>(null);
   const torrentInputRef = useRef<HTMLInputElement>(null);
@@ -341,6 +344,9 @@ export function TasksPage() {
         return;
       }
 
+      const requestSeq = ++torrentPreviewSeqRef.current;
+      const isStale = () => requestSeq !== torrentPreviewSeqRef.current;
+      setIsTorrentPreviewing(true);
       try {
         const base64Content = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -362,9 +368,14 @@ export function TasksPage() {
           reader.readAsDataURL(file);
         });
 
+        // 读取完成时已不再是最新选择：丢弃，不再发起预览。
+        if (isStale()) return;
+
         const previewResponse = await previewTorrent(base64Content);
+        if (isStale()) return;
         setTorrentWizard({ torrentBase64: base64Content, preview: previewResponse });
       } catch (err) {
+        if (isStale()) return;
         const message = (err as Error).message;
         // 归档参考：重复种子的提示走 warning Toast，不占表单错误区。
         if (message.includes("您已拥有此文件")) {
@@ -374,8 +385,12 @@ export function TasksPage() {
           setError(message);
         }
       } finally {
-        if (torrentInputRef.current) {
-          torrentInputRef.current.value = "";
+        // 旧请求的结束分支不能恢复入口或清输入：最新请求可能仍在处理。
+        if (!isStale()) {
+          setIsTorrentPreviewing(false);
+          if (torrentInputRef.current) {
+            torrentInputRef.current.value = "";
+          }
         }
       }
     },
@@ -626,6 +641,7 @@ export function TasksPage() {
           uri={uri}
           error={error}
           isSubmitting={isSubmitting}
+          isTorrentPreviewing={isTorrentPreviewing}
           uriInputRef={uriInputRef}
           torrentInputRef={torrentInputRef}
           onUriChange={setUri}

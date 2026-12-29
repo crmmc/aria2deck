@@ -4,6 +4,7 @@ type AddTaskFormProps = {
   uri: string;
   error: string | null;
   isSubmitting: boolean;
+  isTorrentPreviewing: boolean;
   uriInputRef: RefObject<HTMLInputElement>;
   torrentInputRef: RefObject<HTMLInputElement>;
   onUriChange: (value: string) => void;
@@ -16,6 +17,7 @@ export function AddTaskForm({
   uri,
   error,
   isSubmitting,
+  isTorrentPreviewing,
   uriInputRef,
   torrentInputRef,
   onUriChange,
@@ -40,6 +42,7 @@ export function AddTaskForm({
           ref={torrentInputRef}
           accept=".torrent"
           onChange={onTorrentUpload}
+          disabled={isTorrentPreviewing}
           className="hidden"
           aria-label="上传种子文件"
         />
@@ -55,8 +58,9 @@ export function AddTaskForm({
           type="button"
           onClick={() => torrentInputRef.current?.click()}
           title="上传种子文件"
+          disabled={isTorrentPreviewing}
         >
-          上传种子
+          {isTorrentPreviewing ? "解析中..." : "上传种子"}
         </button>
         <button
           className={`button flex-shrink-0${isSubmitting ? " opacity-60" : ""}`}
