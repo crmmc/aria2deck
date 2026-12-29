@@ -6,6 +6,10 @@ type SharesListProps = {
   loading: boolean;
   filteredRecords: ShareRecordView[];
   selectedIds: Set<number>;
+  /** G5.8：单条操作进行中的分享 id，对应卡片操作禁用。 */
+  pendingIds: Set<number>;
+  /** G5.9：当前时间，与页面计数/筛选共用同一个 now。 */
+  nowMs: number;
   onToggleSelection: (id: number) => void;
   onCopyLink: (record: ShareRecordView) => void;
   onRevoke: (id: number) => void;
@@ -16,6 +20,8 @@ export function SharesList({
   loading,
   filteredRecords,
   selectedIds,
+  pendingIds,
+  nowMs,
   onToggleSelection,
   onCopyLink,
   onRevoke,
@@ -63,6 +69,8 @@ export function SharesList({
           key={record.id}
           record={record}
           isSelected={selectedIds.has(record.id)}
+          isPending={pendingIds.has(record.id)}
+          nowMs={nowMs}
           onToggleSelection={onToggleSelection}
           onCopyLink={onCopyLink}
           onRevoke={onRevoke}

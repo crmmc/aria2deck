@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { useToast } from "@/shared/components/toast-context";
 import { useClipboard } from "@/shared/hooks/useClipboard";
@@ -24,6 +24,22 @@ export function SharesPage() {
   const requestIdRef = useRef(0);
   const sharesAbortRef = useRef<AbortController | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  // G5.8：单条失效/删除的进行中 id 集合，在途期间禁用对应操作并防重入。
+  const [pendingIds, setPendingIds] = useState<Set<number>>(new Set());
+  // G5.9：页面维护的当前时间，按最近到期时间推进；计数、筛选与卡片状态共用同一个 now。
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const upcoming = state.records
+      .filter(
+        (record) =>
+          record.status === "active" && record.expiresAtMs !== null && record.expiresAtMs > nowMs,
+      )
+      .map((record) => record.expiresAtMs as number);
+    if (upcoming.length === 0) return undefined;
+    const timer = window.setTimeout(() => setNowMs(Date.now()), Math.min(...upcoming) - nowMs);
+    return () => window.clearTimeout(timer);
+  }, [state.records, nowMs]);
 
   const loadShares = useCallback(async () => {
     // G4.7：新一轮加载替代在途加载，卸载时统一中止，剩余分页不再发出。
@@ -78,7 +94,9 @@ export function SharesPage() {
         danger: true,
       });
       if (!confirmed) return;
-
+      // G5.8：在途期间禁用该行操作，重复点击不发出第二个请求。
+      if (pendingIds.has(id)) return;
+      setPendingIds((prev) => new Set(prev).add(id));
       try {
         const result = await revokeShares([id]);
         const first = result.results[0];
@@ -90,9 +108,15 @@ export function SharesPage() {
         if (mountedRef.current) loadShares();
       } catch (err) {
         showToast("操作失败：" + (err as Error).message, "error");
+      } finally {
+        setPendingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
       }
     },
-    [showConfirm, showToast, loadShares],
+    [showConfirm, showToast, loadShares, pendingIds],
   );
 
   const deleteShare = useCallback(
@@ -104,7 +128,9 @@ export function SharesPage() {
         danger: true,
       });
       if (!confirmed) return;
-
+      // G5.8：在途期间禁用该行操作，重复点击不发出第二个请求。
+      if (pendingIds.has(id)) return;
+      setPendingIds((prev) => new Set(prev).add(id));
       try {
         const result = await deleteShares([id]);
         if (result.rejected_count > 0) {
@@ -115,9 +141,15 @@ export function SharesPage() {
         if (mountedRef.current) loadShares();
       } catch (err) {
         showToast("删除失败：" + (err as Error).message, "error");
+      } finally {
+        setPendingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
       }
     },
-    [showToast, showConfirm, loadShares],
+    [showToast, showConfirm, loadShares, pendingIds],
   );
 
   const revokeAllSharesHandler = useCallback(async () => {
@@ -155,14 +187,14 @@ export function SharesPage() {
   const filterCounts = useMemo<Record<ShareFilterStatus, number>>(() => {
     const counts = { all: state.records.length, active: 0, expired: 0, revoked: 0 };
     state.records.forEach((record) => {
-      counts[getEffectiveStatus(record)] += 1;
+      counts[getEffectiveStatus(record, nowMs)] += 1;
     });
     return counts;
-  }, [state.records]);
+  }, [state.records, nowMs]);
 
   const filteredRecords = useMemo(
-    () => filterRecords(state.records, state.searchKeyword, state.filterStatus),
-    [state.records, state.searchKeyword, state.filterStatus],
+    () => filterRecords(state.records, state.searchKeyword, state.filterStatus, nowMs),
+    [state.records, state.searchKeyword, state.filterStatus, nowMs],
   );
 
   const allVisibleSelected =
@@ -253,6 +285,8 @@ export function SharesPage() {
           loading={state.loading}
           filteredRecords={filteredRecords}
           selectedIds={state.selectedIds}
+          pendingIds={pendingIds}
+          nowMs={nowMs}
           onToggleSelection={toggleRecordSelection}
           onCopyLink={copyLink}
           onRevoke={revokeShare}
