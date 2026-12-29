@@ -169,6 +169,8 @@ export function FilesPage() {
   const [shareSelection, setShareSelection] = useState<ShareSelection | null>(null);
   // Pack dialog state
   const [packDialogOpen, setPackDialogOpen] = useState(false);
+  // 打开弹窗时捕获的选择快照：数量、预估与确认都读它，后台刷新文件列表不影响本次弹窗。
+  const [packFileIds, setPackFileIds] = useState<number[]>([]);
   const [packSize, setPackSize] = useState<number | null>(null);
   const [availableSpace, setAvailableSpace] = useState<number | null>(null);
   const [packOutputName, setPackOutputName] = useState("");
@@ -599,13 +601,14 @@ export function FilesPage() {
       showToast("请先选择要打包的文件", "warning");
       return;
     }
+    const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
+    setPackFileIds(fileIds);
     setPackDialogOpen(true);
     setPackLoading(true);
     setPackSize(null);
     setAvailableSpace(null);
     setPackOutputName("");
     try {
-      const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       const result = await precomputePack(fileIds);
       setPackSize(result.total_size);
       setAvailableSpace(result.available_bytes);
@@ -621,9 +624,8 @@ export function FilesPage() {
     const requestId = ++packCreateRequestIdRef.current;
     setPacking(true);
     try {
-      const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       // 输出名留空由后端按当前打包格式生成 archive.<format>。
-      const created = await createPack(fileIds, packOutputName, packDeleteSource);
+      const created = await createPack(packFileIds, packOutputName, packDeleteSource);
       // 同签名活跃任务存在时后端直接返回它，删除选项以首次提交为准；响应没有复用标识，只能比对不一致。
       const reused = created.delete_source !== packDeleteSource;
       showToast(
@@ -1022,7 +1024,7 @@ export function FilesPage() {
       {/* Pack Dialog */}
       {packDialogOpen && mounted && createPortal(
         <PackDialog
-          selectedCount={selectedFiles.size}
+          selectedCount={packFileIds.length}
           packSize={packSize}
           availableSpace={availableSpace}
           packOutputName={packOutputName}

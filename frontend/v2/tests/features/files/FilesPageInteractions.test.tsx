@@ -2305,6 +2305,124 @@ describe("FilesPage 打包任务身份驱动的完成刷新", () => {
   });
 });
 
+describe("FilesPage 打包弹窗选择快照 (F3)", () => {
+  const otherPackView = (status: "packing" | "done") => ({
+    id: 1, status, step: "compressing", step_progress: status === "done" ? 100 : 50, step_started_at_ms: null,
+    created_at_ms: 1, updated_at_ms: status === "done" ? 2 : 1, finished_at_ms: status === "done" ? 2 : null,
+    error_code: null, error_message: "", delete_source: false, output_name: "archive.zip",
+    output: status === "done" ? { user_file_id: 9, display_name: "archive.zip", size: 100 } : null,
+  });
+
+  const precomputeCalls = () =>
+    mockFetch.mock.calls.filter(([url, init]) => String(url) === "/api/v2/packs/precompute" && init?.method === "POST");
+  const createPackCalls = () =>
+    mockFetch.mock.calls.filter(([url, init]) => String(url) === "/api/v2/packs" && init?.method === "POST");
+  const listCalls = () =>
+    mockFetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v2/files?")).length;
+
+  function selectRootFiles(...names: string[]) {
+    for (const name of names) {
+      const rows = Array.from(document.querySelectorAll<HTMLElement>(".table-row"));
+      const row = rows.find((item) => item.textContent?.includes(name));
+      if (!row) throw new Error(`找不到文件行: ${name}`);
+      fireEvent.click(within(row).getByLabelText("选择文件"));
+    }
+  }
+
+  it("弹窗打开后另一个打包完成刷新列表，数量与预估、确认集合仍用打开时快照", async () => {
+    jest.useFakeTimers();
+    let packPolls = 0;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/auth/me") return json(200, ME);
+      if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
+      if (url === "/api/v2/packs/precompute") {
+        return json(200, { items: [{ user_file_id: 1, accepted: true, display_name: "a.txt", size: 100, error: null }], total_size: 300, available_bytes: 1000 });
+      }
+      if (url === "/api/v2/packs" && init?.method === "POST") {
+        return json(201, { id: 5, status: "pending", step: null, step_progress: 0, step_started_at_ms: null, created_at_ms: 1, updated_at_ms: 1, finished_at_ms: null, error_code: null, error_message: "", delete_source: false, output_name: "archive.zip", output: null });
+      }
+      if (url === "/api/v2/packs?limit=50") {
+        packPolls += 1;
+        return json(200, { items: [otherPackView(packPolls === 1 ? "packing" : "done")] });
+      }
+      return json(200, filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt")]));
+    });
+    try {
+      renderPage();
+      await screen.findByText("a.txt");
+      selectRootFiles("a.txt", "b.txt");
+      fireEvent.click(within(bulkBar()).getByRole("button", { name: "打包" }));
+      await screen.findByRole("dialog", { name: "创建打包任务" });
+      await within(screen.getByRole("dialog", { name: "创建打包任务" })).findByText((_, el) => el?.textContent === "预估大小: 300.0 B");
+      expect(JSON.parse(precomputeCalls()[0][1]!.body as string)).toEqual({ items: [1, 2] });
+
+      // 另一个打包任务 packing → done：轮询触发文件页刷新并清空实时选择（缺陷链真实触发）。
+      const before = listCalls();
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(listCalls()).toBeGreaterThan(before));
+      await waitFor(() => expect(document.querySelector(".bulk-bar")).toBeNull());
+
+      // 实时选择已清空，但弹窗数量、预估与确认仍由打开时快照决定。
+      const dialog = screen.getByRole("dialog", { name: "创建打包任务" });
+      expect(within(dialog).getByText((_, el) => el?.textContent === "已选择 2 个文件")).toBeInTheDocument();
+      expect(within(dialog).getByText((_, el) => el?.textContent === "预估大小: 300.0 B")).toBeInTheDocument();
+      const confirm = within(dialog).getByRole("button", { name: "确认打包" });
+      expect(confirm).toBeEnabled();
+      fireEvent.click(confirm);
+      await waitFor(() => expect(createPackCalls()).toHaveLength(1));
+      const createBody = JSON.parse(createPackCalls()[0][1]!.body as string);
+      expect(createBody).toEqual({ items: [1, 2], output_name: "", delete_source: false });
+      expect(createBody.items).toEqual(JSON.parse(precomputeCalls()[0][1]!.body as string).items);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["b.txt", 2],
+    ["c.txt", 3],
+  ])("关闭弹窗改选 %s 后重开，数量、预估与确认全部只用新选择", async (name, id) => {
+    setup((url, init) => {
+      if (url === "/api/v2/packs/precompute") {
+        return { items: [], total_size: 100, available_bytes: 1000 };
+      }
+      if (url === "/api/v2/packs" && init?.method === "POST") {
+        return { id: 9, status: "pending", step: null, step_progress: 0, step_started_at_ms: null, created_at_ms: 1, updated_at_ms: 1, finished_at_ms: null, error_code: null, error_message: "", delete_source: false, output_name: "archive.zip", output: null };
+      }
+      return filesEnvelope([fileItem(1, "a.txt"), fileItem(2, "b.txt"), fileItem(3, "c.txt")]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+
+    // 第一轮：选两个文件打开，预估用 [1, 2]，随后关闭弹窗。
+    selectRootFiles("a.txt", "b.txt");
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "打包" }));
+    const firstDialog = await screen.findByRole("dialog", { name: "创建打包任务" });
+    await within(firstDialog).findByText((_, el) => el?.textContent === "预估大小: 100.0 B");
+    expect(JSON.parse(precomputeCalls()[0][1]!.body as string)).toEqual({ items: [1, 2] });
+    fireEvent.click(within(firstDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "创建打包任务" })).not.toBeInTheDocument());
+
+    // 改选另一个文件重开：数量、预估与确认全部切换为新集合，不复用上一轮快照。
+    selectRootFiles("a.txt", "b.txt", String(name));
+    fireEvent.click(within(bulkBar()).getByRole("button", { name: "打包" }));
+    const secondDialog = await screen.findByRole("dialog", { name: "创建打包任务" });
+    await within(secondDialog).findByText((_, el) => el?.textContent === "预估大小: 100.0 B");
+    expect(within(secondDialog).getByText((_, el) => el?.textContent === "已选择 1 个文件")).toBeInTheDocument();
+    expect(precomputeCalls()).toHaveLength(2);
+    expect(JSON.parse(precomputeCalls()[1][1]!.body as string)).toEqual({ items: [id] });
+    fireEvent.click(within(secondDialog).getByRole("button", { name: "确认打包" }));
+    await waitFor(() => expect(createPackCalls()).toHaveLength(1));
+    const createBody = JSON.parse(createPackCalls()[0][1]!.body as string);
+    expect(createBody).toEqual({ items: [id], output_name: "", delete_source: false });
+    expect(createBody.items).toEqual(JSON.parse(precomputeCalls()[1][1]!.body as string).items);
+  });
+});
+
 describe("FilesPage 导航竞态（prev 为 null 的回调）", () => {
   /** 进入子目录请求挂起，期间退出目录，再让请求返回：setBrowseContext 的 updater 收到 null。 */
   function hostileSetup(resolveMode: "ok" | "stale-ok" | "stale-error") {
