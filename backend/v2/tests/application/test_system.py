@@ -372,3 +372,43 @@ async def test_health_aggregates_database_and_directory_failures() -> None:
     )
     assert await healthy.errors() == []
     assert await healthy.is_ready()
+
+
+async def test_once_worker_completes_without_restart_and_stays_out_of_readiness() -> None:
+    supervisor = WorkerSupervisor()
+    runs = 0
+
+    async def compensate() -> None:
+        nonlocal runs
+        runs += 1
+
+    supervisor.register("tracker-compensation", compensate, required=False, once=True)
+    assert supervisor.snapshot()[0].state == "pending"
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "tracker-compensation", "done")
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert runs == 1
+    assert supervisor.snapshot()[0].state == "done"
+    assert supervisor.readiness_errors() == []
+    await supervisor.stop()
+    assert supervisor.snapshot()[0].state == "stopped"
+
+
+async def test_once_worker_failure_marks_done_without_restart() -> None:
+    supervisor = WorkerSupervisor(sleep=no_sleep)
+    runs = 0
+
+    async def fail() -> None:
+        nonlocal runs
+        runs += 1
+        raise RuntimeError("boom")
+
+    supervisor.register("tracker-compensation", fail, required=False, once=True)
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "tracker-compensation", "done")
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert runs == 1
+    assert supervisor.snapshot()[0].state == "done"
+    await supervisor.stop()

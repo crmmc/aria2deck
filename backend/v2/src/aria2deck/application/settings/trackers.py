@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from ...domain.accounts import Permission, authorize_admin_session
 from ...domain.settings import SystemSettings, merge_trackers, parse_tracker_text
 from ..accounts.models import Principal
 from ..ports import UnitOfWork
+
+logger = logging.getLogger(__name__)
 
 UowFactory = Callable[[], AbstractAsyncContextManager[UnitOfWork]]
 
@@ -55,6 +58,12 @@ class TrackerService:
         self._refresh_lock = asyncio.Lock()
         # 刷新间隔变更后置位：worker 醒来按当前间隔和上次刷新时间重算到期，不沿用旧睡眠。
         self._wake = asyncio.Event()
+        # 进程内待重建标记：rebuild 抛错或全部源抓取失败时置位，成功清除。相同设置的保存
+        # 据此重试重建；重启后的对齐由启动补偿负责，因此不需要持久化。
+        self._pending_rebuild = False
+
+    def has_pending_rebuild(self) -> bool:
+        return self._pending_rebuild
 
     def wake(self) -> None:
         """刷新间隔变更后调用，让后台刷新按新间隔重算到期；必须在事件循环线程内调用。"""
@@ -87,6 +96,7 @@ class TrackerService:
 
         缓存只保存合并后的 remote 列表，没有「条目来自哪个源」的记录，无法按源裁剪；
         因此先整体作废让已删除源的条目立即失效，再按当前仍配置的源重新抓取。
+        rebuild 抛错或全部源抓取失败时置待重建标记，成功后清除；标记只在本进程内有效。
         """
         async with self._refresh_lock:
             async with self.uow_factory() as uow:
@@ -102,7 +112,25 @@ class TrackerService:
                         last_refresh_at_ms=cache.last_refresh_at_ms,
                     )
                 )
-            return await self._refresh_locked()
+            try:
+                cache = await self._refresh_locked()
+            except BaseException:
+                self._pending_rebuild = True
+                raise
+            self._pending_rebuild = cache.refresh_status == "failed"
+            return cache
+
+    async def run_startup_compensation(self) -> None:
+        """启动补偿：配置了远程源时后台重建一次，让缓存跨重启对齐当前设置。
+
+        失败只记录日志并保留待重建标记，由后续相同设置保存或周期刷新重试，不阻断启动。
+        """
+        if not self.settings().tracker_remote_urls:
+            return
+        try:
+            await self.rebuild()
+        except Exception:
+            logger.exception("Tracker 启动补偿重建失败，保留待重建状态待后续重试")
 
     async def _refresh_locked(self) -> TrackerCache:
         settings = self.settings()

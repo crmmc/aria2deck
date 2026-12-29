@@ -36,7 +36,7 @@ class WorkerSupervisor:
         sleep: Sleep = asyncio.sleep,
         stop_timeout_seconds: float = 30.0,
     ) -> None:
-        self._definitions: dict[str, tuple[Runner, bool]] = {}
+        self._definitions: dict[str, tuple[Runner, bool, bool]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._restart_tasks: dict[str, asyncio.Task[None]] = {}
         self._states: dict[str, str] = {}
@@ -48,10 +48,16 @@ class WorkerSupervisor:
         self.clock = clock
         self.sleep = sleep
 
-    def register(self, name: str, runner: Runner, *, required: bool = True) -> None:
+    def register(
+        self, name: str, runner: Runner, *, required: bool = True, once: bool = False
+    ) -> None:
+        """注册后台任务；once=True 的任务执行一次后标记 done，异常退出也不重启。
+
+        一次性任务用于启动补偿这类只做一次的场景，不参与就绪检查时应传 required=False。
+        """
         if not name or name in self._definitions or self._tasks:
             raise DomainError(ErrorCode.INVALID_STATE, "后台任务注册无效")
-        self._definitions[name] = (runner, required)
+        self._definitions[name] = (runner, required, once)
         self._states[name] = "pending"
         self._errors[name] = None
 
@@ -63,7 +69,7 @@ class WorkerSupervisor:
             self._launch(name)
 
     def _launch(self, name: str) -> None:
-        runner, _required = self._definitions[name]
+        runner, _required, _once = self._definitions[name]
         self._states[name] = "running"
         self._errors[name] = None
         self._stable_since[name] = self.clock()
@@ -74,6 +80,11 @@ class WorkerSupervisor:
     def _finished(self, name: str, task: asyncio.Task[None]) -> None:
         if self._stopping or task.cancelled():
             self._states[name] = "stopped"
+            return
+        if self._definitions[name][2]:
+            # 一次性任务：完成即终态，异常也不重启，待重建类状态由任务自己维护。
+            self._states[name] = "done"
+            self._errors[name] = None
             return
         error = task.exception()
         error_type = type(error).__name__ if error is not None else "WorkerExited"
@@ -149,12 +160,12 @@ class WorkerSupervisor:
     def snapshot(self) -> list[WorkerStatus]:
         return [
             WorkerStatus(name, self._states[name], required, self._errors[name])
-            for name, (_runner, required) in self._definitions.items()
+            for name, (_runner, required, _once) in self._definitions.items()
         ]
 
     def readiness_errors(self) -> list[str]:
         errors: list[str] = []
-        for name, (_runner, required) in self._definitions.items():
+        for name, (_runner, required, _once) in self._definitions.items():
             if required and self._states[name] != "running":
                 errors.append(f"后台任务 {name} 未正常运行")
         return errors

@@ -321,7 +321,10 @@ async def test_settings_service_requires_initialization_then_updates_atomically(
     assert updated.site_title == "V2"
     assert service.current() == updated
     response = await update_settings(
-        SettingsUpdateRequest(site_title="Adapter"), principal=admin, service=service
+        SettingsUpdateRequest(site_title="Adapter"),
+        principal=admin,
+        service=service,
+        trackers=app.state.tracker_service,
     )
     assert response.site_title == "Adapter"
     public = await public_site_info(
