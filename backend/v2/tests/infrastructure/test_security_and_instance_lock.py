@@ -43,12 +43,12 @@ def test_username_normalization_matches_frontend_explicit_code_point_set() -> No
     assert normalized("\u001eAdmin\u001f") == "admin"
     assert normalized("\ufeffAdmin\ufeff") == "\ufeffadmin\ufeff"
 
-    plain = manager.derive_password_hash(username="admin", password="vector-password")
+    plain = manager.derive_password_hash(username="admin", password="vector-password")  # noqa: S106  # 测试伪值，不是真实密码
     for wrapped in ("\u0085Admin\u0085", "\u001cAdmin\u001d", "\u001eAdmin\u001f", "  Admin  "):
-        assert manager.derive_password_hash(username=wrapped, password="vector-password") == plain
+        assert manager.derive_password_hash(username=wrapped, password="vector-password") == plain  # noqa: S106  # 测试伪值，不是真实密码
     # U+FEFF 不是 Python 空白字符：包裹后与裸名不同，前端同规则保留。
     assert manager.derive_password_hash(
-        username="\ufeffAdmin\ufeff", password="vector-password"
+        username="\ufeffAdmin\ufeff", password="vector-password"  # noqa: S106  # 测试伪值，不是真实密码
     ) != plain
 
 
