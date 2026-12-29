@@ -23,6 +23,8 @@ type PackRecordsPopoverProps = {
   error: string | null;
   nowMs: number;
   operation: PackOperation;
+  /** G5.5：正在签发下载链接的任务 id，独立于 operation。 */
+  downloadingTaskId: number | null;
   trigger: HTMLElement | null;
   closing: boolean;
   onRequestClose: () => void;
@@ -113,12 +115,14 @@ type PackRecordRowProps = {
   task: PackViewResponse;
   nowMs: number;
   operation: PackOperation;
+  /** G5.5：正在签发下载链接的任务 id；只禁用该行下载按钮，不影响删除按钮。 */
+  downloadingTaskId: number | null;
   onCancel: (task: PackViewResponse) => void;
   onDelete: (task: PackViewResponse) => void;
   onDownload: (task: PackViewResponse, output: NonNullable<PackViewResponse["output"]>) => void;
 };
 
-function PackRecordRow({ task, nowMs, operation, onCancel, onDelete, onDownload }: PackRecordRowProps) {
+function PackRecordRow({ task, nowMs, operation, downloadingTaskId, onCancel, onDelete, onDownload }: PackRecordRowProps) {
   const active = task.status === "pending" || task.status === "packing";
   const busy = operation !== null;
   const detail = getRecordDetail(task, nowMs);
@@ -177,7 +181,8 @@ function PackRecordRow({ task, nowMs, operation, onCancel, onDelete, onDownload 
                 aria-label={`下载 ${task.output_name}`}
                 title="下载"
                 onClick={() => onDownload(task, downloadableOutput)}
-                disabled={busy}
+                disabled={busy || downloadingTaskId === task.id}
+                aria-busy={downloadingTaskId === task.id}
               >
                 <Icon name="download" className="icon-sm" />
               </button>
@@ -213,6 +218,7 @@ function PackRecordsPopoverPortal({
   error,
   nowMs,
   operation,
+  downloadingTaskId,
   trigger,
   closing,
   onRequestClose,
@@ -312,7 +318,7 @@ function PackRecordsPopoverPortal({
 
   const active = tasks.filter((task) => task.status === "pending" || task.status === "packing");
   const finished = tasks.filter((task) => task.status === "done" || task.status === "failed" || task.status === "cancelled");
-  const rowProps = { nowMs, operation, onCancel, onDelete, onDownload };
+  const rowProps = { nowMs, operation, downloadingTaskId, onCancel, onDelete, onDownload };
 
   return createPortal(
     <div

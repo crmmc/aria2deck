@@ -505,6 +505,7 @@ describe("PackRecordsPopover 关闭与焦点", () => {
         error={null}
         nowMs={0}
         operation={null}
+        downloadingTaskId={null}
         trigger={null}
         closing={false}
         onRequestClose={jest.fn()}
@@ -1345,5 +1346,79 @@ describe("PackEntryButton createdTask 驱动的完成刷新", () => {
     await act(async () => { await Promise.resolve(); });
     expect(packCalls()).toBe(reads);
     expect(onTaskComplete).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PackEntryButton G5.5 下载防重入", () => {
+  const doneTask = pack({
+    output_name: "record.zip",
+    output: { user_file_id: 42, display_name: "actual.zip", size: 2048 },
+  });
+
+  const issueCalls = () =>
+    mockFetch.mock.calls.filter(([url, init]) => url === "/api/v2/files/download-links" && init?.method === "POST");
+
+  it("G5.5 下载签发期间连点 5 次只签发 1 次、下载 1 次，删除按钮不显示忙碌", async () => {
+    let releaseIssue: (value: unknown) => void = () => undefined;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/files/download-links" && init?.method === "POST") {
+        return new Promise((resolve) => {
+          releaseIssue = resolve;
+        });
+      }
+      return json(200, listEnvelope([doneTask]));
+    });
+    const clicked: HTMLAnchorElement[] = [];
+    const clickSpy = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function click(this: HTMLAnchorElement) {
+      clicked.push(this);
+    });
+    try {
+      renderEntry();
+      await openPopover();
+      const download = screen.getByRole("button", { name: "下载 record.zip" });
+      const deleteButton = screen.getByRole("button", { name: "删除 record.zip 记录" });
+      for (let index = 0; index < 5; index += 1) fireEvent.click(download);
+      // 签发在途：下载按钮自身禁用，但删除按钮不被下载状态占用。
+      expect(download).toBeDisabled();
+      expect(deleteButton).toBeEnabled();
+      expect(issueCalls()).toHaveLength(1);
+      releaseIssue(
+        json(200, {
+          links: [{ index: 0, url: "/api/v2/dl/tok42/actual.zip", filename: "actual.zip", error: null }],
+        }),
+      );
+      await waitFor(() => expect(clicked).toHaveLength(1));
+      expect(issueCalls()).toHaveLength(1);
+      await waitFor(() => expect(screen.getByRole("button", { name: "下载 record.zip" })).toBeEnabled());
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("G5.5 下载失败后复位，可再次发起签发", async () => {
+    let issueAttempts = 0;
+    mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url === "/api/v2/files/download-links" && init?.method === "POST") {
+        issueAttempts += 1;
+        if (issueAttempts === 1) return json(404, { error: { code: "not_found", message: "用户文件不存在" } });
+        return json(200, {
+          links: [{ index: 0, url: "/api/v2/dl/tok42/actual.zip", filename: "actual.zip", error: null }],
+        });
+      }
+      return json(200, listEnvelope([doneTask]));
+    });
+    const clickSpy = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      renderEntry();
+      await openPopover();
+      fireEvent.click(screen.getByRole("button", { name: "下载 record.zip" }));
+      expect(await screen.findByText("下载失败: 用户文件不存在")).toBeInTheDocument();
+      // 失败后复位：再次点击重新签发并成功触发下载。
+      fireEvent.click(screen.getByRole("button", { name: "下载 record.zip" }));
+      expect(await screen.findByText("已触发打包文件下载: record.zip")).toBeInTheDocument();
+      expect(issueCalls()).toHaveLength(2);
+    } finally {
+      clickSpy.mockRestore();
+    }
   });
 });

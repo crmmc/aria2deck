@@ -250,6 +250,41 @@ describe("FilesPage（V1 文件页）", () => {
     expect(document.querySelector(".bulk-bar")).toBeNull();
   });
 
+  it("G5.7 打包预检部分拒绝时逐项列出文件名与中文原因，确认不可用且不发创建请求", async () => {
+    setup((url) => {
+      if (url === "/api/v2/packs/precompute") {
+        return {
+          items: [
+            { user_file_id: 1, accepted: true, display_name: "a.txt", size: 100, error: null },
+            { user_file_id: 2, accepted: false, display_name: "b.txt", size: 200, error: { code: "content_pending_delete", message: "来源正在删除，不能打包" } },
+            { user_file_id: 3, accepted: true, display_name: "c.txt", size: 300, error: null },
+            { user_file_id: 4, accepted: false, display_name: null, size: 0, error: { code: "not_found", message: "来源文件不存在" } },
+            { user_file_id: 5, accepted: true, display_name: "e.txt", size: 500, error: null },
+          ],
+          total_size: 900, available_bytes: 1000,
+        };
+      }
+      return filesEnvelope([
+        fileItem(1, "a.txt"), fileItem(2, "b.txt"), fileItem(3, "c.txt"),
+        fileItem(4, "d.txt"), fileItem(5, "e.txt"),
+      ]);
+    });
+    renderPage();
+    await screen.findByText("a.txt");
+    screen.getAllByLabelText("选择文件").forEach((box) => fireEvent.click(box));
+    const bulkBar = document.querySelector(".bulk-bar") as HTMLElement;
+    fireEvent.click(within(bulkBar).getByRole("button", { name: "打包" }));
+    const dialog = await screen.findByRole("dialog", { name: "创建打包任务" });
+    // 两项拒绝逐项可见：文件名与中文原因（等待预检返回）。
+    expect(await within(dialog).findByText("b.txt")).toBeInTheDocument();
+    expect(within(dialog).getByText("来源正在删除，不能打包")).toBeInTheDocument();
+    expect(within(dialog).getByText("文件 4")).toBeInTheDocument();
+    expect(within(dialog).getByText("来源文件不存在")).toBeInTheDocument();
+    // 存在拒绝项：确认禁用，且不静默缩减来源发出创建请求。
+    expect(within(dialog).getByRole("button", { name: "确认打包" })).toBeDisabled();
+    expect(mockFetch.mock.calls.some(([u]) => String(u) === "/api/v2/packs")).toBe(false);
+  });
+
   it("分享弹窗创建后展示链接", async () => {
     setup((url, init) => {
       if (url === "/api/v2/shares" && init?.method === "POST") {

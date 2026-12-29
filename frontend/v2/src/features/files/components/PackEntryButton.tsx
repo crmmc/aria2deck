@@ -24,6 +24,8 @@ export function PackEntryButton({ createdTask = null, onTaskComplete }: PackEntr
   const [closing, setClosing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [operation, setOperation] = useState<PackOperation>(null);
+  // G5.5：打包产物下载使用独立的进行中状态，不复用 operation（避免同行删除按钮误显示删除中）。
+  const [downloadingTaskId, setDownloadingTaskId] = useState<number | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const taskStatusRef = useRef<Map<number, PackStatus>>(new Map());
   const onTaskCompleteRef = useRef(onTaskComplete);
@@ -173,6 +175,9 @@ export function PackEntryButton({ createdTask = null, onTaskComplete }: PackEntr
   };
 
   const handleDownload = async (task: PackViewResponse, output: NonNullable<PackViewResponse["output"]>) => {
+    // G5.5：签发与触发下载期间防重入，连续点击只执行一次；失败复位后可重试。
+    if (downloadingTaskId !== null) return;
+    setDownloadingTaskId(task.id);
     try {
       const issued = collectIssuedLinks((await issueDownloadLinks([{ file_id: output.user_file_id }])).links);
       if (issued.urls.length === 0) {
@@ -183,6 +188,8 @@ export function PackEntryButton({ createdTask = null, onTaskComplete }: PackEntr
       showToast(`已触发打包文件下载: ${task.output_name}`, "success");
     } catch (err) {
       showToast(`下载失败: ${(err as Error).message}`, "error");
+    } finally {
+      setDownloadingTaskId(null);
     }
   };
 
@@ -218,6 +225,7 @@ export function PackEntryButton({ createdTask = null, onTaskComplete }: PackEntr
           error={error}
           nowMs={nowMs}
           operation={operation}
+          downloadingTaskId={downloadingTaskId}
           trigger={buttonRef.current}
           closing={closing}
           onRequestClose={requestClose}

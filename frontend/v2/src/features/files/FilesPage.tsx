@@ -47,6 +47,12 @@ const INITIAL_ROOT_QUERY: RootFileQuery = {
   page: 1, pageSize: ROOT_PAGE_SIZE, sort: "created_at", order: "desc", filters: "",
 };
 
+/** G5.7：打包预检被拒绝的来源展示项。 */
+export interface PackRejection {
+  name: string;
+  reason: string;
+}
+
 // 目录排序独立于根列表：时间选项下推到目录接口的 modified_at_ms，目录视图只出现这三个字段。
 type BrowseSortField = Exclude<SortField, "type">;
 const BROWSE_SORT_PARAM: Record<BrowseSortField, "name" | "size" | "modified_at_ms"> = {
@@ -178,6 +184,8 @@ export function FilesPage() {
   const [packFileIds, setPackFileIds] = useState<number[]>([]);
   const [packSize, setPackSize] = useState<number | null>(null);
   const [availableSpace, setAvailableSpace] = useState<number | null>(null);
+  // G5.7：预检中被拒绝的来源（文件名 + 中文原因），存在拒绝项时禁用确认，不静默缩减来源。
+  const [packRejections, setPackRejections] = useState<PackRejection[]>([]);
   const [packOutputName, setPackOutputName] = useState("");
   const [packDeleteSource, setPackDeleteSource] = useState(false);
   const [packing, setPacking] = useState(false);
@@ -654,6 +662,7 @@ export function FilesPage() {
     }
     const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
     setPackFileIds(fileIds);
+    setPackRejections([]);
     setPackDialogOpen(true);
     setPackLoading(true);
     setPackSize(null);
@@ -663,6 +672,14 @@ export function FilesPage() {
       const result = await precomputePack(fileIds);
       setPackSize(result.total_size);
       setAvailableSpace(result.available_bytes);
+      setPackRejections(
+        result.items
+          .filter((item) => !item.accepted)
+          .map((item) => ({
+            name: item.display_name ?? `文件 ${item.user_file_id}`,
+            reason: item.error?.message ?? "未知错误",
+          })),
+      );
     } catch (err) {
       showToast(`获取信息失败: ${(err as Error).message}`, "error");
       requestModalClose(document.querySelector('dialog[aria-label="创建打包任务"]'));
@@ -672,6 +689,8 @@ export function FilesPage() {
   };
 
   const handlePackConfirm = async (trigger: Element) => {
+    // G5.7：存在预检拒绝项时禁止确认，不静默缩减来源。
+    if (packRejections.length > 0) return;
     const requestId = ++packCreateRequestIdRef.current;
     setPacking(true);
     try {
@@ -1083,6 +1102,7 @@ export function FilesPage() {
           selectedCount={packFileIds.length}
           packSize={packSize}
           availableSpace={availableSpace}
+          rejections={packRejections}
           packOutputName={packOutputName}
           packDeleteSource={packDeleteSource}
           packLoading={packLoading}

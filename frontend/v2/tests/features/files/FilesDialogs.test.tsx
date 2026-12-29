@@ -146,6 +146,7 @@ describe("PackDialog", () => {
         selectedCount={selectedCount}
         packSize={500}
         availableSpace={availableSpace}
+        rejections={[]}
         packOutputName=""
         packDeleteSource={false}
         packLoading={false}
@@ -169,6 +170,7 @@ describe("PackDialog", () => {
       selectedCount: 2,
       packSize: 100,
       availableSpace: 1000,
+      rejections: [],
       packOutputName: "",
       packDeleteSource: false,
       packLoading: false,
@@ -205,6 +207,7 @@ describe("PackDialog", () => {
         selectedCount={1}
         packSize={100}
         availableSpace={1000}
+        rejections={[]}
         packOutputName="x.zip"
         packDeleteSource
         packLoading={false}
@@ -231,6 +234,7 @@ describe("PackDialog", () => {
         selectedCount={2}
         packSize={null}
         availableSpace={null}
+        rejections={[]}
         packOutputName=""
         packDeleteSource={false}
         packLoading
