@@ -17,6 +17,22 @@ from aria2deck.infrastructure.sqlite.unit_of_work import SQLiteUnitOfWork
 
 RPC_SECRET = "rpc-" + "test-" * 5
 INITIAL_PASSWORD = "test-ldtcbe-" + "p" * 20  # noqa: S105  # 测试伪值
+NGINX_LIMIT_ENVIRONMENT = {
+    "ARIA2DECK_NGINX_TOTAL_CONNECTIONS": "101",
+    "ARIA2DECK_NGINX_PER_LINK_CONNECTIONS": "7",
+    "ARIA2DECK_NGINX_PER_IP_CONNECTIONS": "15",
+    "ARIA2DECK_NGINX_ANONYMOUS_TOTAL_CONNECTIONS": "0",
+    "ARIA2DECK_NGINX_ANONYMOUS_PER_IP_CONNECTIONS": "3",
+    "ARIA2DECK_NGINX_ANONYMOUS_PER_FILE_CONNECTIONS": "1",
+}
+NGINX_LIMIT_VALUES = {
+    "total_connections": 101,
+    "per_link_connections": 7,
+    "per_ip_connections": 15,
+    "anonymous_total_connections": 0,
+    "anonymous_per_ip_connections": 3,
+    "anonymous_per_file_connections": 1,
+}
 
 
 def environment(tmp_path: Path) -> dict[str, str]:
@@ -109,6 +125,40 @@ def test_existing_database_restart_ignores_deleted_password_delivery_file(
     }
     with TestClient(create_app(settings=Settings.from_env(restart_env))) as client:
         assert client.get("/api/health/live").status_code == 200
+
+
+def test_nginx_connection_limits_read_all_six_environment_values(tmp_path: Path) -> None:
+    settings = Settings.from_env(environment(tmp_path) | NGINX_LIMIT_ENVIRONMENT)
+
+    assert settings.download_connection_limits == NGINX_LIMIT_VALUES
+
+
+def test_nginx_connection_limits_preserve_zero_for_every_key(tmp_path: Path) -> None:
+    settings = Settings.from_env(
+        environment(tmp_path) | {name: "0" for name in NGINX_LIMIT_ENVIRONMENT}
+    )
+
+    assert settings.download_connection_limits == {
+        key: 0 for key in NGINX_LIMIT_VALUES
+    }
+
+
+def test_nginx_connection_limits_keep_the_existing_empty_default(tmp_path: Path) -> None:
+    settings = Settings.from_env(environment(tmp_path))
+
+    assert settings.download_connection_limits == {}
+
+
+@pytest.mark.parametrize("name", NGINX_LIMIT_ENVIRONMENT)
+@pytest.mark.parametrize("value", ["", " ", "-1", "1001", "1.5", "1_0"])
+def test_nginx_connection_limits_reject_invalid_environment_values(
+    tmp_path: Path, name: str, value: str
+) -> None:
+    with pytest.raises(DomainError) as caught:
+        Settings.from_env(environment(tmp_path) | {name: value})
+
+    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    assert name in str(caught.value)
 
 
 def test_nginx_locations_file_is_an_internal_deployment_setting(tmp_path: Path) -> None:
@@ -274,6 +324,7 @@ def test_compose_aria2_configuration_seeds_and_is_read_from_a_new_database(
             "ARIA2DECK_ARIA2_RPC_URL": "http://aria2:6800/jsonrpc",
             "ARIA2DECK_ARIA2_RPC_SECRET": RPC_SECRET,
         }
+        | NGINX_LIMIT_ENVIRONMENT
     )
 
     with TestClient(create_app(settings=settings)):
@@ -296,6 +347,7 @@ def test_compose_aria2_configuration_seeds_and_is_read_from_a_new_database(
     persisted = asyncio.run(read_persisted_settings())
     assert persisted.aria2_rpc_url == "http://aria2:6800/jsonrpc"
     assert persisted.aria2_rpc_secret == RPC_SECRET
+    assert persisted.download_connection_limits == NGINX_LIMIT_VALUES
 
 
 def test_leftover_internal_base_url_env_is_ignored() -> None:

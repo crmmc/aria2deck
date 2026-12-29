@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..domain.errors import DomainError, ErrorCode
-from ..domain.settings import SystemSettings
+from ..domain.settings import DOWNLOAD_CONNECTION_LIMIT_KEYS, SystemSettings
 
 
 def _initial_password(env: Mapping[str, str]) -> tuple[str | None, str | None]:
@@ -43,6 +43,30 @@ def _initial_password(env: Mapping[str, str]) -> tuple[str | None, str | None]:
     return value, None
 
 
+def _nginx_connection_limits(env: Mapping[str, str]) -> dict[str, int]:
+    limits: dict[str, int] = {}
+    for key in DOWNLOAD_CONNECTION_LIMIT_KEYS:
+        variable = f"ARIA2DECK_NGINX_{key.removesuffix('_connections').upper()}_CONNECTIONS"
+        raw = env.get(variable)
+        if raw is None:
+            continue
+        if not raw.isascii() or not raw.isdigit():
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID,
+                f"{variable} 必须是 0 到 1000 的整数",
+            )
+        candidate = {key: int(raw)}
+        try:
+            SystemSettings(download_connection_limits=candidate)
+        except DomainError:
+            raise DomainError(
+                ErrorCode.CONFIGURATION_INVALID,
+                f"{variable} 必须是 0 到 1000 的整数",
+            ) from None
+        limits.update(candidate)
+    return limits
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     database_path: Path
@@ -51,6 +75,7 @@ class Settings:
     debug: bool
     aria2_rpc_url: str = "http://127.0.0.1:6800/jsonrpc"
     nginx_locations_file: Path | None = None
+    download_connection_limits: dict[str, int] = field(default_factory=dict)
     aria2_rpc_secret: str | None = field(default=None, repr=False)
     credential_pepper: str | None = field(default=None, repr=False)
     initial_admin_password: str | None = field(default=None, repr=False)
@@ -129,6 +154,7 @@ class Settings:
             debug=debug,
             aria2_rpc_url=aria2_rpc_url,
             nginx_locations_file=Path(nginx_locations).expanduser() if nginx_locations else None,
+            download_connection_limits=_nginx_connection_limits(env),
             aria2_rpc_secret=aria2_rpc_secret,
             credential_pepper=pepper,
             initial_admin_password=initial_password,

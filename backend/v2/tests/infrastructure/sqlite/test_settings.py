@@ -147,7 +147,12 @@ async def test_new_database_initial_settings_require_an_encryptor(tmp_path: Path
 async def test_new_database_initial_settings_are_seeded_atomically(tmp_path: Path) -> None:
     database = SQLiteDatabase(tmp_path / "seeded.db")
     expected = SystemSettings(
-        aria2_rpc_url="http://aria2:6800/jsonrpc", aria2_rpc_secret=RPC_VALUE
+        aria2_rpc_url="http://aria2:6800/jsonrpc",
+        aria2_rpc_secret=RPC_VALUE,
+        download_connection_limits={
+            "per_link_connections": 7,
+            "anonymous_total_connections": 0,
+        },
     )
     credentials = CredentialManager(pepper=None, debug=True)
     try:
@@ -157,5 +162,51 @@ async def test_new_database_initial_settings_are_seeded_atomically(tmp_path: Pat
         async with SQLiteUnitOfWork(database) as uow:
             actual = await SettingsRepository(uow.connection, credentials).get_settings()
         assert actual == expected
+    finally:
+        await database.close()
+
+
+async def test_existing_database_initial_settings_do_not_override_saved_limits(
+    tmp_path: Path,
+) -> None:
+    database = SQLiteDatabase(tmp_path / "existing.db")
+    credentials = CredentialManager(pepper=None, debug=True)
+    try:
+        await initialize_database(
+            database,
+            initial_settings=SystemSettings(
+                download_connection_limits={"anonymous_total_connections": 0}
+            ),
+            credentials=credentials,
+        )
+        async with SQLiteUnitOfWork(database) as uow:
+            settings_repository = SettingsRepository(uow.connection, credentials)
+            saved = replace(
+                await settings_repository.get_settings(),
+                download_connection_limits={
+                    "total_connections": 91,
+                    "per_link_connections": 6,
+                    "per_ip_connections": 14,
+                    "anonymous_total_connections": 31,
+                    "anonymous_per_ip_connections": 2,
+                    "anonymous_per_file_connections": 1,
+                },
+                updated_at_ms=123,
+            )
+            await settings_repository.save_settings(saved)
+
+        await initialize_database(
+            database,
+            initial_settings=SystemSettings(
+                download_connection_limits={
+                    key: 1000 for key in saved.download_connection_limits
+                }
+            ),
+            credentials=credentials,
+        )
+        async with SQLiteUnitOfWork(database) as uow:
+            actual = await SettingsRepository(uow.connection, credentials).get_settings()
+
+        assert actual == saved
     finally:
         await database.close()

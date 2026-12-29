@@ -505,6 +505,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
                 initial_settings=SystemSettings(
                     aria2_rpc_url=config.aria2_rpc_url,
                     aria2_rpc_secret=config.aria2_rpc_secret,
+                    download_connection_limits=config.download_connection_limits,
                 ),
                 credentials=credentials,
             )

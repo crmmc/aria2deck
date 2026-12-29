@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
@@ -359,6 +360,11 @@ async def initialize_database(
                             aria2_rpc_url=initial_settings.aria2_rpc_url,
                             aria2_rpc_secret_ciphertext=(
                                 credentials.encrypt(secret) if secret is not None else None
+                            ),
+                            download_connection_limits_json=json.dumps(
+                                initial_settings.download_connection_limits,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
                             ),
                         )
                     )
