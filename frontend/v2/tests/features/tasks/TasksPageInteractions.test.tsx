@@ -2418,3 +2418,107 @@ describe("A1 selection dialog", () => {
     });
   });
 });
+
+describe("TasksPage G4.10/G4.11 种子向导错误与文件重选", () => {
+  const PREVIEW = {
+    info_hash: "abc123",
+    name: "demo",
+    total_size: 3072,
+    files: [
+      { index: 1, path: "demo/a.bin", size: 2048 },
+      { index: 2, path: "demo/b.txt", size: 1024 },
+    ],
+    default_selection: [1, 2],
+  };
+
+  function upload(name = "demo.torrent") {
+    const input = screen.getByLabelText("上传种子文件") as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(["d4:infod4:name4:demoe"], name, { type: "application/x-bittorrent" })] },
+    });
+    return input;
+  }
+
+  it("G4.10 创建失败后取消关闭向导，任务页表单错误区不残留本次失败", async () => {
+    await renderWithTasks(undefined, (url) => {
+      if (url === "/api/v2/tasks/torrent/preview") return PREVIEW;
+      if (url === "/api/v2/tasks/torrent") {
+        return json(400, { error: { code: "invalid_torrent", message: "种子任务创建失败" } });
+      }
+      return undefined;
+    });
+    upload();
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    fireEvent.click(within(wizard).getByRole("button", { name: "确认" }));
+    // 失败显示在向导内。
+    expect(await within(wizard).findByText("种子任务创建失败")).toBeInTheDocument();
+    fireEvent.click(within(wizard).getAllByRole("button", { name: "取消" })[0]);
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "添加 BT 下载任务" })).not.toBeInTheDocument(),
+    );
+    // 页面表单错误区不得残留本次向导失败。
+    expect(document.querySelector(".form-error")).toBeNull();
+  });
+
+  it("G4.10 创建失败后重试成功关闭向导，任务页表单错误区不残留", async () => {
+    let createCalls = 0;
+    await renderWithTasks(undefined, (url) => {
+      if (url === "/api/v2/tasks/torrent/preview") return PREVIEW;
+      if (url === "/api/v2/tasks/torrent") {
+        createCalls += 1;
+        if (createCalls === 1) {
+          return json(400, { error: { code: "invalid_torrent", message: "种子任务创建失败" } });
+        }
+        return { accepted: true, task: task(31, "queued"), outcome: "created", error: null, stop_confirmed: null };
+      }
+      return undefined;
+    });
+    upload();
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    fireEvent.click(within(wizard).getByRole("button", { name: "确认" }));
+    expect(await within(wizard).findByText("种子任务创建失败")).toBeInTheDocument();
+    fireEvent.click(within(wizard).getByRole("button", { name: "确认" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "添加 BT 下载任务" })).not.toBeInTheDocument(),
+    );
+    expect(document.querySelector(".form-error")).toBeNull();
+    expect(await screen.findByText("task-31.bin")).toBeInTheDocument();
+  });
+
+  it("G4.11 大写 .TORRENT 扩展名可进入预览", async () => {
+    await renderWithTasks(undefined, (url) => {
+      if (url === "/api/v2/tasks/torrent/preview") return PREVIEW;
+      return undefined;
+    });
+    upload("demo.TORRENT");
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    expect(wizard).toHaveTextContent("a.bin");
+    expect(screen.queryByText("请选择 .torrent 文件")).not.toBeInTheDocument();
+    expect(
+      mockFetch.mock.calls.some(([url]) => url === "/api/v2/tasks/torrent/preview"),
+    ).toBe(true);
+  });
+
+  it("G4.11 无效文件选择后立即清空输入，可重选同一文件", async () => {
+    await renderWithTasks();
+    const input = screen.getByLabelText("上传种子文件") as HTMLInputElement;
+    // jsdom 不会为文件输入同步 fakepath 值：模拟浏览器赋值，验证处理器主动清空。
+    let currentValue = "C:\\fakepath\\x.txt";
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      get: () => currentValue,
+      set: (next: string) => {
+        currentValue = next;
+      },
+    });
+    const invalid = new File(["x"], "x.txt");
+    fireEvent.change(input, { target: { files: [invalid] } });
+    expect(await screen.findByText("请选择 .torrent 文件")).toBeInTheDocument();
+    // 任何早退路径都清空输入：浏览器层面允许再次选择同一文件。
+    expect(input.value).toBe("");
+    // 同一文件再次选择仍会触发处理。
+    fireEvent.change(input, { target: { files: [invalid] } });
+    expect(screen.getAllByText("请选择 .torrent 文件").length).toBeGreaterThan(0);
+    expect(input.value).toBe("");
+  });
+});

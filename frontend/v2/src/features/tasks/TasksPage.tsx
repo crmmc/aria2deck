@@ -343,15 +343,20 @@ export function TasksPage() {
       const file = event.target.files?.[0];
       if (!file) return;
 
+      // G4.11：拿到 File 立即清空输入，任何早退路径（无效扩展名、过大、读取失败）
+      // 都允许用户在浏览器里再次选择同一文件。
+      if (torrentInputRef.current) {
+        torrentInputRef.current.value = "";
+      }
+
       setError(null);
 
-      if (!file.name.endsWith(".torrent")) {
+      if (!file.name.toLowerCase().endsWith(".torrent")) {
         setError("请选择 .torrent 文件");
         return;
       }
       if (file.size > MAX_TORRENT_FILE_SIZE) {
         setError("种子文件过大，最大支持 10 MB");
-        event.target.value = "";
         return;
       }
 
@@ -712,7 +717,6 @@ export function TasksPage() {
               preview={torrentWizard.preview}
               onCancel={handleTorrentWizardCancel}
               onCreated={handleTorrentCreated}
-              onError={setError}
             />,
             document.body,
           )
