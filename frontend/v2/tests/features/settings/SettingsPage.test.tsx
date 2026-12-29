@@ -1014,6 +1014,43 @@ describe("SettingsPage 连接测试请求序号 (F6)", () => {
     expect(screen.getByLabelText("aria2 RPC URL")).toHaveValue("http://127.0.0.1:6900/rpc");
   });
 
+  it.each([
+    ["成功", "success"],
+    ["失败", "failure"],
+  ])("放弃更改还原表单后，旧测试的迟到%s不再写回页面", async (_label, kind) => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn().mockResolvedValue(true),
+    });
+    try {
+      const { pending } = setupQueuedTests();
+      await screen.findByLabelText("aria2 RPC URL");
+      fireEvent.change(screen.getByLabelText("aria2 RPC URL"), {
+        target: { value: "http://127.0.0.1:6900/rpc" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+      await screen.findByText("测试中...");
+      // 放弃更改还原表单即 URL 变化：旧测试应立即作废并结束加载态。
+      fireEvent.click(screen.getByRole("button", { name: "放弃更改" }));
+      expect(screen.getByLabelText("aria2 RPC URL")).toHaveValue("http://127.0.0.1:6800/rpc");
+      expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+      if (kind === "success") {
+        pending[0].resolve(json(200, { connected: true, version: "1.37.0", features: [] }));
+      } else {
+        pending[0].resolve(json(500, { error: { code: "upstream_timeout", message: "旧地址超时" } }));
+      }
+      await flushLateResponse();
+      expect(screen.queryByText("测试结果：连接成功")).not.toBeInTheDocument();
+      expect(screen.queryByText("aria2 版本: 1.37.0")).not.toBeInTheDocument();
+      expect(screen.queryByText("连接测试请求失败")).not.toBeInTheDocument();
+      expect(screen.queryByText("旧地址超时")).not.toBeInTheDocument();
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
   it("读取重试重新加载设置后展示重载配置且不残留测试状态", async () => {
     let reads = 0;
     const secondRead = deferred<unknown>();

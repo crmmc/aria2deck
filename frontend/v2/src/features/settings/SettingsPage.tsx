@@ -215,6 +215,7 @@ export function SettingsPage() {
   }
 
   function discardChanges() {
+    invalidateConnectionTest();
     dispatch({ type: "replace", state: savedForm });
     setSaveError(null);
   }
