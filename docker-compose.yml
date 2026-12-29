@@ -22,7 +22,6 @@ services:
 
   aria2:
     image: p3terx/aria2-pro@sha256:086d1a37c586edb07ec0fb956bf9edd89d1d38d138ad5309ff96d510c8c9a011
-    container_name: aria2
     restart: unless-stopped
     depends_on:
       aria2-init:
@@ -52,7 +51,6 @@ services:
     build:
       context: .
       dockerfile: deploy/nginx/Dockerfile
-    container_name: aria2deck-gateway
     restart: unless-stopped
     depends_on:
       aria2-init:
@@ -120,7 +118,6 @@ services:
 
   app:
     build: .
-    container_name: aria2-controler
     restart: unless-stopped
     stop_grace_period: ${ARIA2DECK_STOP_GRACE_PERIOD:-45s}
     depends_on:

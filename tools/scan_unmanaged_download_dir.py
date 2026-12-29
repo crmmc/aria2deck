@@ -50,13 +50,15 @@ def human_size(num: int) -> str:
 def resolve_download_dir(cli_value: str | None) -> Path:
     raw = (
         cli_value
+        or os.environ.get("ARIA2DECK_DOWNLOAD_DIR")
         or os.environ.get("ARIA2C_DOWNLOAD_DIR")
         or os.environ.get("DOWNLOAD_DIR")
         or ""
     ).strip()
     if not raw:
         raise SystemExit(
-            "未指定下载目录。请传 --download-dir，或设置 ARIA2C_DOWNLOAD_DIR。"
+            "未指定下载目录。请传 --download-dir，或设置 ARIA2DECK_DOWNLOAD_DIR；"
+            "兼容变量为 ARIA2C_DOWNLOAD_DIR、DOWNLOAD_DIR。"
         )
     path = Path(raw).expanduser().resolve()
     if not path.exists():
@@ -180,7 +182,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--download-dir",
-        help="下载目录路径；默认读取环境变量 ARIA2C_DOWNLOAD_DIR",
+        help=(
+            "下载目录路径；默认依次读取 ARIA2DECK_DOWNLOAD_DIR、"
+            "ARIA2C_DOWNLOAD_DIR、DOWNLOAD_DIR"
+        ),
     )
     parser.add_argument(
         "--show-paths",

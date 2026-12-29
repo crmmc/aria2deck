@@ -61,18 +61,20 @@ tar -C "${SOURCE_ROOT}" \
     --exclude='frontend/v2/dist' \
     -cf - backend/v2 frontend/v2 | tar -C "${WORK_DIR}" -xf -
 
-for root_file in Makefile Dockerfile docker-compose.yml .dockerignore pytest.ini; do
+for root_file in Makefile Dockerfile docker-compose.yml .dockerignore pytest.ini README.md; do
     cp "${SOURCE_ROOT}/${root_file}" "${WORK_DIR}/${root_file}"
 done
 
 mkdir -p "${WORK_DIR}/scripts"
 cp "${SOURCE_ROOT}/scripts/verify-v2-standalone.sh" "${WORK_DIR}/scripts/"
+cp "${SOURCE_ROOT}/scripts/watch_task_dirs.sh" "${WORK_DIR}/scripts/"
 cp -R "${SOURCE_ROOT}/deploy" "${WORK_DIR}/deploy"
 # backend/v2/tests/tools/ 按仓库根相对路径加载 deploy/ 与 tools/ 下的脚本，两者都是 V2 自带的辅助工具
 cp -R "${SOURCE_ROOT}/tools" "${WORK_DIR}/tools"
-# 架构门禁读取发布工作流，验证发布包是 Compose 构建套件
+# 架构门禁读取发布工作流，验证发布包是 Compose 构建套件，并核对两个工作流的 checkout 凭据
 mkdir -p "${WORK_DIR}/.github/workflows"
 cp "${SOURCE_ROOT}/.github/workflows/release.yml" "${WORK_DIR}/.github/workflows/"
+cp "${SOURCE_ROOT}/.github/workflows/manual-image-build.yml" "${WORK_DIR}/.github/workflows/"
 
 [[ ! -e "${WORK_DIR}/backend/v1" ]]
 [[ ! -e "${WORK_DIR}/frontend/v1" ]]

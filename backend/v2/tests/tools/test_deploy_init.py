@@ -6,6 +6,7 @@ import runpy
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -295,6 +296,31 @@ def test_cli_hides_private_process_errors(
     assert "private" not in str(caught.value)
 
 
+def test_startup_probe_retries_offline_until_rpc_is_ready(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    compose.DATABASE.parent.mkdir(parents=True)
+    compose.DATABASE.touch()
+    configured = {key: key * 2 for key in compose.KEYS}
+    monkeypatch.setattr(compose, "configured_values", lambda args: configured)
+    monkeypatch.setattr(time, "sleep", Mock())
+    responses = iter(["existing offline", "existing offline", "existing ok"])
+
+    def run(command: list[str], **kwargs: object) -> Mock:
+        if "up" in command:
+            return Mock()
+        if command[-1] == "aria2deck.infrastructure.deployment_check":
+            return Mock(stdout=next(responses))
+        assert command[-1] == compose.CONTAINER_PENDING
+        return Mock(stdout="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    compose.main("up", [])
+
+    assert "aria2 版本查询成功" in capsys.readouterr().out
+    assert next(responses, None) is None
+
+
 @pytest.mark.parametrize("status, message", [("rejected", "拒绝认证"), ("offline", "暂时不可用")])
 def test_failed_probe_reports_only_the_category(
     status: str, message: str, monkeypatch: pytest.MonkeyPatch
@@ -303,11 +329,24 @@ def test_failed_probe_reports_only_the_category(
     compose.DATABASE.touch()
     configured = {key: key * 2 for key in compose.KEYS}
     monkeypatch.setattr(compose, "configured_values", lambda args: configured)
-    run = Mock(side_effect=[None, Mock(stdout=f"existing {status}"), Mock(stdout="")])
+    monkeypatch.setattr(time, "sleep", Mock())
+    probe_calls = 0
+
+    def run(command: list[str], **kwargs: object) -> Mock:
+        nonlocal probe_calls
+        if "up" in command:
+            return Mock()
+        if command[-1] == "aria2deck.infrastructure.deployment_check":
+            probe_calls += 1
+            return Mock(stdout=f"existing {status}")
+        assert command[-1] == compose.CONTAINER_PENDING
+        return Mock(stdout="")
+
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(SystemExit, match=message) as error:
         compose.main("up", [])
     assert all(value not in str(error.value) for value in configured.values())
+    assert probe_calls == (40 if status == "offline" else 1)
 
 
 @pytest.mark.parametrize("delivery, delivered", [("verified", True), ("existing", False)])

@@ -9,12 +9,15 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 RPC = "ARIA2DECK_ARIA2_RPC_SECRET"
 PEPPER = "ARIA2DECK_CREDENTIAL_PEPPER"
 PASSWORD = "ARIA2DECK_INITIAL_ADMIN_PASSWORD"
 KEYS = (RPC, PEPPER)
+STARTUP_RPC_ATTEMPTS = 40
+STARTUP_RPC_RETRY_DELAY_SECONDS = 0.25
 LEGACY_IGNORED = ("ARIA2DECK_SHARE_JWT_SECRET",)
 SAVED = Path("data/.deploy/credentials.env")
 PENDING = Path("data/app/.initial-admin-password")
@@ -149,17 +152,21 @@ def deploy(operation: str, args: list[str]) -> None:
         subprocess.run([*command, "exec", "-T", "gateway", "nginx", "-t"], env=environment, check=True)
         return
     subprocess.run([*command, "up", "--build", "-d", "--wait"], env=environment, check=True)
-    result = subprocess.run(
-        [
-            *command, "exec", "-T", "app", ".venv/bin/python", "-m",
-            "aria2deck.infrastructure.deployment_check",
-        ],
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    delivery, status = result.stdout.split()
+    for attempt in range(STARTUP_RPC_ATTEMPTS):
+        result = subprocess.run(
+            [
+                *command, "exec", "-T", "app", ".venv/bin/python", "-m",
+                "aria2deck.infrastructure.deployment_check",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        delivery, status = result.stdout.split()
+        if status != "offline" or attempt + 1 == STARTUP_RPC_ATTEMPTS:
+            break
+        time.sleep(STARTUP_RPC_RETRY_DELAY_SECONDS)
     password = pending_password(command, environment)
     if password:
         if delivery != "verified":
