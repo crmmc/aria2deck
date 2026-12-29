@@ -100,9 +100,10 @@ it("保留可用指标，展示服务故障详情和无时间的日志", async (
 
 it("指标失败独立重试，外部来源缺失和空日志分别显示", async () => {
   const user = userEvent.setup();
-  mockFetch.mockRejectedValueOnce(new Error());
+  // G5.14：网络错误改为自动退避重试；这里用不可恢复的 401 验证手动重试路径。
+  mockFetch.mockResolvedValueOnce(response({ error: { code: "unauthenticated", message: "会话已过期，请重新登录" } }, 401));
   setup();
-  expect(await screen.findByText(/指标不可用，网络异常/)).toBeInTheDocument();
+  expect(await screen.findByText(/指标不可用，会话已过期/)).toBeInTheDocument();
   expect(screen.getByText(/下载失败 gid/)).toBeInTheDocument();
   mockFetch.mockResolvedValueOnce(response({ ...metrics, uptime_seconds: 30, workers: [] }));
   await user.click(button("重试"));
@@ -247,6 +248,243 @@ it("增量预览固定上限，保留上一页入口，空增量保持记录不�
   expect(full.before).toBe("older");
   expect(appendLogPage(full, { ...page, records: [] }).records).toBe(full.records);
   const latest = { ...page, before: "last" };
-  expect(appendLogPage(full, latest)).toEqual(latest);
+  // G5.12：再超限时截断保留最近 400 条，before 维护为截断后的位置（下一页起点）。
+  const truncated = appendLogPage(full, latest);
+  expect(truncated.records).toHaveLength(400);
+  expect(truncated.before).toBe("last");
   expect(appendLogPage(page, { ...page, available: false, records: [] }).records).toHaveLength(0);
+});
+
+describe("G5.12 实时日志截断保留", () => {
+  const makeRecords = (start: number, count: number): LogPageResponse["records"] =>
+    Array.from({ length: count }, (_, index) => ({
+      timestamp: 1700000000000 + start + index,
+      level: "INFO",
+      message: `line-${start + index}`,
+    }));
+
+  it("G5.12 合并超过 400 条只保留最近 400 条，且维护截断后的 before 位置", () => {
+    const previous: LogPageResponse = {
+      available: true, cursor: "c400", before: "b0", snapshot: "s", dropped: 0,
+      records: makeRecords(0, 400),
+    };
+    const next: LogPageResponse = {
+      available: true, cursor: "c600", before: "b400", snapshot: "s2", dropped: 0,
+      records: makeRecords(400, 200),
+    };
+    const merged = appendLogPage(previous, next);
+    expect(merged.records).toHaveLength(400);
+    expect(merged.records[0].message).toBe("line-200");
+    expect(merged.records[399].message).toBe("line-599");
+    expect(merged.cursor).toBe("c600");
+    // before 指向下一页起点：更早日志从截断点之前续读，被裁掉的记录仍可加载。
+    expect(merged.before).toBe("b400");
+  });
+
+  it("G5.12 未超限时沿用上一页 before 且顺序连续", () => {
+    const previous: LogPageResponse = {
+      available: true, cursor: "c200", before: "b0", snapshot: "s", dropped: 0,
+      records: makeRecords(0, 200),
+    };
+    const next: LogPageResponse = {
+      available: true, cursor: "c300", before: "b200", snapshot: "s2", dropped: 0,
+      records: makeRecords(200, 100),
+    };
+    const merged = appendLogPage(previous, next);
+    expect(merged.records).toHaveLength(300);
+    expect(merged.records[0].message).toBe("line-0");
+    expect(merged.records[299].message).toBe("line-299");
+    expect(merged.before).toBe("b0");
+  });
+
+  it("G5.12 多次截断保持最近 400 条窗口连续", () => {
+    const first: LogPageResponse = {
+      available: true, cursor: "c400", before: "b0", snapshot: "s", dropped: 0,
+      records: makeRecords(0, 400),
+    };
+    const second: LogPageResponse = {
+      available: true, cursor: "c600", before: "b400", snapshot: "s2", dropped: 0,
+      records: makeRecords(400, 200),
+    };
+    const third: LogPageResponse = {
+      available: true, cursor: "c800", before: "b600", snapshot: "s3", dropped: 0,
+      records: makeRecords(600, 200),
+    };
+    const mergedOnce = appendLogPage(first, second);
+    const mergedTwice = appendLogPage(mergedOnce, third);
+    expect(mergedTwice.records).toHaveLength(400);
+    expect(mergedTwice.records[0].message).toBe("line-400");
+    expect(mergedTwice.records[399].message).toBe("line-799");
+    expect(mergedTwice.before).toBe("b600");
+  });
+
+  it("G5.12 实时视图保留最新 400 条，更早日志按截断后 before 续读不跳项", async () => {
+    jest.useFakeTimers();
+    try {
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const first: LogPageResponse = {
+        available: true, cursor: "c400", before: "b0", snapshot: "s", dropped: 0,
+        records: makeRecords(0, 400),
+      };
+      const second: LogPageResponse = {
+        available: true, cursor: "c600", before: "b400", snapshot: "s2", dropped: 0,
+        records: makeRecords(400, 200),
+      };
+      const earlier: LogPageResponse = {
+        available: true, cursor: "cprev", before: "b-400", snapshot: "s3", dropped: 0,
+        records: makeRecords(-200, 400),
+      };
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === metricPath) return response(metrics);
+        if (url === `${logs}?source=app`) return response(first);
+        if (url === `${logs}?source=app&cursor=c400`) return response(second);
+        if (url === `${logs}?source=app&before=b400`) return response(earlier);
+        return response(page);
+      });
+      setup();
+      // 首次读取 400 条，5 秒增量轮询再到 200 条：合并后截断为最近 400 条。
+      expect(await screen.findByText("line-0")).toBeInTheDocument();
+      await act(() => jest.advanceTimersByTimeAsync(5000));
+      expect(screen.queryByText("line-0")).not.toBeInTheDocument();
+      expect(screen.getByText("line-200")).toBeInTheDocument();
+      expect(screen.getByText("line-599")).toBeInTheDocument();
+      // 更早日志：以截断后维护的 before（b400）续读，紧邻截断点的 line-199 可找回。
+      await user.click(button("更早日志"));
+      expect(await screen.findByText("line-199")).toBeInTheDocument();
+      expect(logRequests()).toContain(`${logs}?source=app&before=b400`);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe("G5.14 监控轮询故障退避", () => {
+  it("G5.14 网络错误按指数退避自动重试，成功后恢复 5 秒周期", async () => {
+    jest.useFakeTimers();
+    const randomSpy = jest.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      let metricsCalls = 0;
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === metricPath) {
+          metricsCalls += 1;
+          if (metricsCalls <= 3) throw new TypeError("down");
+          return response(metrics);
+        }
+        return response(page);
+      });
+      setup();
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      expect(metricsCalls).toBe(1);
+      // 第一次失败后基准 5 秒重试。
+      await act(() => jest.advanceTimersByTimeAsync(4999));
+      expect(metricsCalls).toBe(1);
+      await act(() => jest.advanceTimersByTimeAsync(1));
+      expect(metricsCalls).toBe(2);
+      // 第二次失败后 10 秒。
+      await act(() => jest.advanceTimersByTimeAsync(10000));
+      expect(metricsCalls).toBe(3);
+      // 第三次失败后 20 秒，之后成功并恢复 5 秒周期。
+      await act(() => jest.advanceTimersByTimeAsync(20000));
+      expect(metricsCalls).toBe(4);
+      expect(await screen.findByText("14.0%")).toBeInTheDocument();
+      await act(() => jest.advanceTimersByTimeAsync(5000));
+      expect(metricsCalls).toBe(5);
+      // 自动恢复期间不出现「指标不可用」错误横幅。
+      expect(screen.queryByText(/指标不可用/)).not.toBeInTheDocument();
+    } finally {
+      randomSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it("G5.14 退避间隔不超过 60 秒", async () => {
+    jest.useFakeTimers();
+    const randomSpy = jest.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      let metricsCalls = 0;
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === metricPath) {
+          metricsCalls += 1;
+          throw new TypeError("down");
+        }
+        return response(page);
+      });
+      setup();
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      // 5 + 10 + 20 + 40 = 75 秒后共 5 次调用；第 5 次失败后封顶 60 秒。
+      await act(() => jest.advanceTimersByTimeAsync(75000));
+      expect(metricsCalls).toBe(5);
+      await act(() => jest.advanceTimersByTimeAsync(59999));
+      expect(metricsCalls).toBe(5);
+      await act(() => jest.advanceTimersByTimeAsync(1));
+      expect(metricsCalls).toBe(6);
+    } finally {
+      randomSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it("G5.14 抖动落在 [0, 1 秒) 区间，不影响上限", async () => {
+    jest.useFakeTimers();
+    const randomSpy = jest.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      let metricsCalls = 0;
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url === metricPath) {
+          metricsCalls += 1;
+          if (metricsCalls === 1) throw new TypeError("down");
+          return response(metrics);
+        }
+        return response(page);
+      });
+      setup();
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      // 第一次重试 = 5000 + 500（jitter=Math.floor(0.5*1000)）。
+      await act(() => jest.advanceTimersByTimeAsync(5499));
+      expect(metricsCalls).toBe(1);
+      await act(() => jest.advanceTimersByTimeAsync(1));
+      expect(metricsCalls).toBe(2);
+    } finally {
+      randomSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it("G5.14 401 与参数错误不自动重试，手动重试入口可用", async () => {
+    const user = userEvent.setup();
+    let metricsCalls = 0;
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === metricPath) {
+        metricsCalls += 1;
+        return metricsCalls === 1
+          ? response({ error: { code: "unauthenticated", message: "会话已过期，请重新登录" } }, 401)
+          : response(metrics);
+      }
+      return response(page);
+    });
+    setup();
+    // 不可恢复错误：显示横幅与手动重试，不进入自动退避循环。
+    expect(await screen.findByText(/指标不可用，会话已过期/)).toBeInTheDocument();
+    expect(metricsCalls).toBe(1);
+    await user.click(button("重试"));
+    expect(await screen.findByText("14.0%")).toBeInTheDocument();
+    expect(metricsCalls).toBe(2);
+  });
+
+  it("G5.14 参数错误（400）不自动重试", async () => {
+    let metricsCalls = 0;
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url === metricPath) {
+        metricsCalls += 1;
+        return response({ error: { code: "invalid_input", message: "日志位置无效，请重新查询" } }, 400);
+      }
+      return response(page);
+    });
+    setup();
+    expect(await screen.findByText(/指标不可用，日志位置无效/)).toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(metricsCalls).toBe(1);
+  });
 });
