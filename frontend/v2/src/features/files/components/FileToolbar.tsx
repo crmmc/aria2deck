@@ -1,6 +1,5 @@
 import type { RefObject } from "react";
 import { Icon } from "@/shared/components/Icon";
-import type { BrowseItemView } from "../model";
 
 export type SortField = "name" | "size" | "created_at" | "type";
 export type SortOrder = "asc" | "desc";
@@ -14,7 +13,6 @@ export type BrowseContext = {
 type FileToolbarProps = {
   isInsideFolder: boolean;
   browseContext: BrowseContext | null;
-  browseContents: BrowseItemView[];
   /** G5.2：目录总条数，与分页区共用同一总数；面包屑不再用当前页条数。 */
   browseTotal: number;
   sortField: SortField;
@@ -39,7 +37,6 @@ type FileToolbarProps = {
 export function FileToolbar({
   isInsideFolder,
   browseContext,
-  browseContents,
   browseTotal,
   sortField,
   sortOrder,

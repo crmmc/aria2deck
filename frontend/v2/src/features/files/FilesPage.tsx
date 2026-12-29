@@ -894,7 +894,6 @@ export function FilesPage() {
         <FileToolbar
           isInsideFolder={isInsideFolder}
           browseContext={browseContext}
-          browseContents={browseContents}
           browseTotal={browseTotal}
           sortField={isInsideFolder ? browseSort.field : sortField}
           sortOrder={isInsideFolder ? browseSort.order : sortOrder}

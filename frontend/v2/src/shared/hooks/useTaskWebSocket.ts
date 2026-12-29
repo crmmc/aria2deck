@@ -117,6 +117,8 @@ export function useTaskWebSocket(
       setConnected(false);
       return;
     }
+    // 去重表实例随 hook 生命周期稳定，cleanup 里用同一引用（避免依赖可变 ref 值）。
+    const seenUpdated = seenUpdatedRef.current;
     let closed = false;
     let socket: WebSocket | null = null;
     let retryTimer: number | undefined;
@@ -271,7 +273,7 @@ export function useTaskWebSocket(
 
     return () => {
       closed = true;
-      seenUpdatedRef.current.clear(); // G4.4：连接生命周期结束即回收去重记录。
+      seenUpdated.clear(); // G4.4：连接生命周期结束即回收去重记录。
       if (visibilityBound) document.removeEventListener("visibilitychange", onVisibility);
       window.clearTimeout(retryTimer);
       stopPolling();

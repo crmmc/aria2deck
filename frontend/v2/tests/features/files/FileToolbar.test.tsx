@@ -1,19 +1,13 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 
 import { FileToolbar, type BrowseContext } from "@/features/files/components/FileToolbar";
-import type { BrowseItemView } from "@/features/files/model";
 
 const BROWSE: BrowseContext = { fileId: 7, fileName: "素材", path: ["2026", "11月"] };
-const ITEMS: BrowseItemView[] = [
-  { name: "a.png", size: 100, isDirectory: false },
-  { name: "子目录", size: 0, isDirectory: true },
-];
 
 function baseProps() {
   return {
     isInsideFolder: false,
     browseContext: null as BrowseContext | null,
-    browseContents: [] as BrowseItemView[],
     browseTotal: 0,
     sortField: "created_at" as const,
     sortOrder: "desc" as const,
@@ -112,7 +106,6 @@ describe("FileToolbar 面包屑", () => {
         {...props}
         isInsideFolder
         browseContext={BROWSE}
-        browseContents={ITEMS}
         browseTotal={350}
       />,
     );
@@ -128,7 +121,6 @@ describe("FileToolbar 面包屑", () => {
         {...props}
         isInsideFolder
         browseContext={BROWSE}
-        browseContents={ITEMS}
         browseTotal={2}
       />,
     );
