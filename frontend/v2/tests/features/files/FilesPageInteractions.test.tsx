@@ -3027,3 +3027,180 @@ describe("FilesPage 目录排序（F4）", () => {
     expect(screen.getByRole("button", { name: "3" })).toHaveClass("primary");
   });
 });
+
+describe("FilesPage G5.2 面包屑目录总数", () => {
+  it("G5.2 含 350 项的目录第一页显示 200 条时，面包屑与分页都显示 350", async () => {
+    const items = Array.from({ length: 200 }, (_unused, index) => ({
+      name: `素材第${index + 1}页.txt`,
+      path: `素材第${index + 1}页.txt`,
+      kind: "file",
+      size: 1,
+    }));
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([fileItem(1, "素材", { kind: "directory" })]);
+      }
+      if (url.includes("/entries")) {
+        return entriesEnvelope(items, 350);
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+    // 面包屑与分页区使用同一总数。
+    const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;
+    expect(crumb.textContent).toContain("(350 项)");
+    expect(document.querySelector(".pagination-total")?.textContent).toContain("共 350 项");
+  });
+});
+
+describe("FilesPage G5.4/G5.6 目录异步提交", () => {
+  it("G5.4 目录定位请求途中关闭搜索弹窗后，不再写入视图、选择或错误状态", async () => {
+    const pendingEntries: { resolve: (value: unknown) => void }[] = [];
+    setup((url) => {
+      if (url.includes("search=")) {
+        return {
+          hits: [{ user_file_id: 7, display_name: "素材", path: "素材/a.txt", kind: "file", size: 10 }],
+          truncated: false,
+        };
+      }
+      if (url.startsWith("/api/v2/files?")) return filesEnvelope([fileItem(8, "占位.txt")]);
+      if (url.includes("/entries")) {
+        return new Promise((resolve) => {
+          pendingEntries.push({ resolve });
+        });
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("占位.txt");
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "素材" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    await screen.findByText("搜索 “素材”");
+    fireEvent.click(await screen.findByRole("button", { name: "定位" }));
+    await waitFor(() => expect(pendingEntries).toHaveLength(1));
+
+    // 定位请求仍在途时按 Esc 关闭搜索弹窗：触发器失效，迟到的响应不得提交任何状态。
+    fireEvent(screen.getByRole("dialog", { name: "搜索结果" }), new Event("cancel", { cancelable: true }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument(),
+    );
+    pendingEntries[0].resolve(entriesEnvelope([{ name: "a.txt", path: "a.txt", kind: "file", size: 10 }]));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 视图未跳转：面包屑仍只有根目录，没有定位高亮、没有定位失败提示。
+    const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;
+    expect(crumb.textContent).toContain("根目录");
+    expect(crumb.textContent).not.toContain("素材");
+    expect(document.querySelector(".file-locate-highlight")).toBeNull();
+    expect(screen.queryByText(/定位失败/)).not.toBeInTheDocument();
+    expect(document.querySelector(".bulk-bar")).toBeNull();
+  });
+
+  it("G5.4 目录定位请求失败且搜索弹窗已关闭时，不再弹定位失败提示", async () => {
+    const pendingEntries: { reject: (reason: Error) => void }[] = [];
+    setup((url) => {
+      if (url.includes("search=")) {
+        return {
+          hits: [{ user_file_id: 7, display_name: "素材", path: "素材/a.txt", kind: "file", size: 10 }],
+          truncated: false,
+        };
+      }
+      if (url.startsWith("/api/v2/files?")) return filesEnvelope([fileItem(8, "占位.txt")]);
+      if (url.includes("/entries")) {
+        return new Promise((_resolve, reject) => {
+          pendingEntries.push({ reject });
+        });
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("占位.txt");
+    fireEvent.change(screen.getByLabelText("搜索文件"), { target: { value: "素材" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    await screen.findByText("搜索 “素材”");
+    fireEvent.click(await screen.findByRole("button", { name: "定位" }));
+    await waitFor(() => expect(pendingEntries).toHaveLength(1));
+
+    fireEvent(screen.getByRole("dialog", { name: "搜索结果" }), new Event("cancel", { cancelable: true }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "搜索结果" })).not.toBeInTheDocument(),
+    );
+    // 触发器已失效：请求失败也不得再弹「定位失败」提示。
+    pendingEntries[0].reject(new Error("读取目录失败"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/定位失败/)).not.toBeInTheDocument();
+    const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;
+    expect(crumb.textContent).toContain("根目录");
+    expect(crumb.textContent).not.toContain("素材");
+  });
+
+  it("G5.6 目录翻页失败时保留当前页内容与全部选择", async () => {
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([fileItem(1, "素材", { kind: "directory" })]);
+      }
+      if (url.includes("/entries")) {
+        const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
+        if (page === 2) {
+          return json(500, { error: { code: "internal", message: "无法读取目录" } });
+        }
+        return entriesEnvelope(
+          [
+            { name: "素材第1页.txt", path: "素材第1页.txt", kind: "file", size: 1 },
+            { name: "素材第1页b.txt", path: "素材第1页b.txt", kind: "file", size: 1 },
+          ],
+          400,
+        );
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+    fireEvent.click(screen.getByLabelText("全选"));
+    expect(bulkBar()).toHaveTextContent("已选 2 项");
+
+    fireEvent.click(screen.getByRole("button", { name: "2" }));
+    expect(await screen.findByText("翻页失败: 无法读取目录")).toBeInTheDocument();
+    // 旧页行与选择全部保留。
+    expect(screen.getByText("素材第1页.txt")).toBeInTheDocument();
+    expect(screen.getByText("素材第1页b.txt")).toBeInTheDocument();
+    expect(bulkBar()).toHaveTextContent("已选 2 项");
+    expect(screen.getByRole("button", { name: "1" })).toHaveClass("primary");
+  });
+
+  it("G5.6 目录翻页成功且非空结果后才清空选择", async () => {
+    setup((url) => {
+      if (url.startsWith("/api/v2/files?")) {
+        return filesEnvelope([fileItem(1, "素材", { kind: "directory" })]);
+      }
+      if (url.includes("/entries")) {
+        const page = Number(new URL(String(url), "http://localhost").searchParams.get("page") ?? "1");
+        return entriesEnvelope(
+          [{ name: `素材第${page}页.txt`, path: `素材第${page}页.txt`, kind: "file", size: 1 }],
+          400,
+        );
+      }
+      return {};
+    });
+    renderPage();
+    await screen.findByText("素材");
+    fireEvent.click(screen.getByRole("button", { name: "浏览" }));
+    await screen.findByText("素材第1页.txt");
+    fireEvent.click(screen.getByLabelText("全选"));
+    expect(bulkBar()).toHaveTextContent("已选 1 项");
+
+    fireEvent.click(screen.getByRole("button", { name: "2" }));
+    await screen.findByText("素材第2页.txt");
+    // 成功且非空：旧选择清空，批量条消失。
+    expect(document.querySelector(".bulk-bar")).toBeNull();
+  });
+});

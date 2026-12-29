@@ -38,6 +38,11 @@ export function DownloadLinksDialog({ state, onClose }: DownloadLinksDialogProps
       <p className="muted text-sm mb-3">
         {issuing ? `正在生成 ${state.count} 个链接…` : "每行一个链接，可直接粘贴到 IDM、FDM 或 aria2"}
       </p>
+      {state.status === "ready" && (
+        <p className="muted text-sm mb-3" role="note">
+          链接连续 30 分钟未使用会失效，且最迟在签发 12 小时后失效
+        </p>
+      )}
       <textarea
         className="batch-textarea"
         readOnly

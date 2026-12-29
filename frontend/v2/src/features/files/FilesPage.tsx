@@ -400,13 +400,15 @@ export function FilesPage() {
     const segments = item.entryPath?.split("/").filter(Boolean) ?? [];
     const name = segments[segments.length - 1];
     const parentSegments = segments.slice(0, -1);
+    // G5.4：搜索弹窗关闭或定位被替代后触发器失效，迟到的成功/失败响应都不再写任何状态。
+    const isCurrent = () => trigger === searchCloseTargetRef.current;
     try {
       const result = await loadBrowsePage(
         item.userFileId,
         parentSegments.length > 0 ? parentSegments.join("/") : undefined,
         1,
       );
-      if (!result) return;
+      if (!result || !isCurrent()) return;
       // 条目命中的 display_name 就是文件夹名。
       setBrowseContext({ fileId: item.userFileId, fileName: item.name, path: parentSegments });
       clearRootSelection();
@@ -419,6 +421,7 @@ export function FilesPage() {
       window.setTimeout(() => setHighlightName(null), LOCATE_HIGHLIGHT_MS);
       requestModalClose(trigger);
     } catch (err) {
+      if (!isCurrent()) return;
       showToast(`定位失败: ${(err as Error).message}`, "error");
     }
   }, [showToast, loadBrowsePage, clearRootSelection, clearBrowseSelection]);
@@ -446,7 +449,13 @@ export function FilesPage() {
       });
       if (!isCurrent()) return;
       if (!response.items.some((file) => file.id === fileId)) {
-        throw new Error("未在当前列表找到该文件");
+        // 受控域文案直接提示：不经过 errorMessage 回退，也不触发 404 重试分支。
+        if (historyId !== undefined) {
+          setError("加载文件失败");
+        } else {
+          showToast("定位失败：未在当前列表找到该文件", "error");
+        }
+        return;
       }
       clearBrowseState();
       if (query.filters !== rootQueryRef.current.filters) setConditions([]);
@@ -795,15 +804,18 @@ export function FilesPage() {
     }
   };
 
-  // 目录内翻页：换页后旧页选中项不可见，清空避免批量操作命中隐藏项
+  // 目录内翻页：成功且取得非空结果后才清空旧选择；失败保留当前页与全部选择。
   const handleBrowsePageChange = useCallback(
     (page: number) => {
       if (!browseContext) return;
       const path = browseContext.path.length > 0 ? browseContext.path.join("/") : undefined;
-      clearBrowseSelection();
-      loadBrowsePage(browseContext.fileId, path, page).catch((err) => {
-        showToast(`翻页失败: ${(err as Error).message}`, "error");
-      });
+      loadBrowsePage(browseContext.fileId, path, page)
+        .then((result) => {
+          if (result && result.items.length > 0) clearBrowseSelection();
+        })
+        .catch((err) => {
+          showToast(`翻页失败: ${(err as Error).message}`, "error");
+        });
     },
     [browseContext, loadBrowsePage, showToast, clearBrowseSelection],
   );
@@ -864,6 +876,7 @@ export function FilesPage() {
           isInsideFolder={isInsideFolder}
           browseContext={browseContext}
           browseContents={browseContents}
+          browseTotal={browseTotal}
           sortField={isInsideFolder ? browseSort.field : sortField}
           sortOrder={isInsideFolder ? browseSort.order : sortOrder}
           toolbarSearchKeyword={toolbarSearchKeyword}

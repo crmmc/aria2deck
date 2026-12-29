@@ -14,6 +14,7 @@ function baseProps() {
     isInsideFolder: false,
     browseContext: null as BrowseContext | null,
     browseContents: [] as BrowseItemView[],
+    browseTotal: 0,
     sortField: "created_at" as const,
     sortOrder: "desc" as const,
     toolbarSearchKeyword: "",
@@ -104,6 +105,22 @@ describe("FileToolbar 面包屑", () => {
     expect(screen.queryByRole("button", { name: /根目录/ })).not.toBeInTheDocument();
   });
 
+  it("G5.2 目录态面包屑显示目录总数 browseTotal，而非当前页条数", () => {
+    const props = baseProps();
+    render(
+      <FileToolbar
+        {...props}
+        isInsideFolder
+        browseContext={BROWSE}
+        browseContents={ITEMS}
+        browseTotal={350}
+      />,
+    );
+    const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;
+    expect(crumb.textContent).toContain("(350 项)");
+    expect(crumb.textContent).not.toContain("(2 项)");
+  });
+
   it("目录态显示层级、项目数与返回回调", () => {
     const props = baseProps();
     render(
@@ -112,6 +129,7 @@ describe("FileToolbar 面包屑", () => {
         isInsideFolder
         browseContext={BROWSE}
         browseContents={ITEMS}
+        browseTotal={2}
       />,
     );
     const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;

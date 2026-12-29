@@ -15,6 +15,8 @@ type FileToolbarProps = {
   isInsideFolder: boolean;
   browseContext: BrowseContext | null;
   browseContents: BrowseItemView[];
+  /** G5.2：目录总条数，与分页区共用同一总数；面包屑不再用当前页条数。 */
+  browseTotal: number;
   sortField: SortField;
   sortOrder: SortOrder;
   toolbarSearchKeyword: string;
@@ -38,6 +40,7 @@ export function FileToolbar({
   isInsideFolder,
   browseContext,
   browseContents,
+  browseTotal,
   sortField,
   sortOrder,
   toolbarSearchKeyword,
@@ -89,7 +92,7 @@ export function FileToolbar({
                 </button>
               </span>
             ))}
-            <span className="muted text-sm">({browseContents.length} 项)</span>
+            <span className="muted text-sm">({browseTotal} 项)</span>
           </>
         ) : (
           <>
