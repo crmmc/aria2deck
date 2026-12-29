@@ -1222,7 +1222,7 @@ describe("DiskOrphanPage 删除", () => {
     expect(within(failures).getByText("已在别处登记")).toBeInTheDocument();
   });
 
-  it("处理中的条目删除被拒绝并提示先停止", async () => {
+  it("确认后条目进入处理中时被后端拒绝并提示先停止（竞态兜底）", async () => {
     setup((url, init) => {
       if (init?.method === "DELETE" && url === "/api/v2/storage/disk-orphans/queue") {
         return [
@@ -1230,7 +1230,8 @@ describe("DiskOrphanPage 删除", () => {
         ];
       }
       if (url === "/api/v2/storage/disk-orphans/queue") {
-        return snapshot({ running: true, items: [queueItem({ state: "running", processed_bytes: 1024 })] });
+        // G5.10：打开确认框时仍是排队中；确认与请求之间条目进入处理中，后端 CONTENT_BUSY 兜底竞态。
+        return snapshot({ running: true, items: [queueItem({ state: "queued", processed_bytes: 1024 })] });
       }
       return scanBody([orphan()]);
     });
@@ -1560,5 +1561,106 @@ describe("DiskOrphanPage 卸载保护", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(showToast).not.toHaveBeenCalled();
     useToastSpy.mockRestore();
+  });
+});
+
+describe("DiskOrphanPage G5.10/G5.11 删除确认与搜索分页", () => {
+  const PATH_B = "objects/file-" + "b".repeat(64);
+  const PATH_C = "objects/file-" + "c".repeat(64);
+  const PATH_R1 = "objects/file-" + "r".repeat(64);
+  const PATH_R2 = "objects/file-" + "s".repeat(64);
+
+  it("G5.10 批量删除排除 running 队列项并提示先停止，释放字节只累计可立即删除项", async () => {
+    const itemA = orphan({ storage_path: PATH_A, size: 100 });
+    const itemB = orphan({ storage_path: PATH_B, size: 200 });
+    const itemC = orphan({ storage_path: PATH_C, size: 400 });
+    const running1 = orphan({ storage_path: PATH_R1, size: 1000 });
+    const running2 = orphan({ storage_path: PATH_R2, size: 2000 });
+    setup((url) => {
+      if (url === "/api/v2/storage/disk-orphans/queue") {
+        return snapshot({
+          items: [
+            queueItem({ storage_path: PATH_R1, state: "running" }),
+            queueItem({ storage_path: PATH_R2, state: "running" }),
+          ],
+        });
+      }
+      if (url.startsWith("/api/v2/storage/disk-orphans?")) {
+        return scanBody([itemA, itemB, itemC, running1, running2]);
+      }
+      return {};
+    });
+    await screen.findByRole("heading", { name: "未登记文件" });
+    fireEvent.click(screen.getByRole("button", { name: /^扫描$/ }));
+    await screen.findByTestId(`orphan-row-${PATH_R2}`);
+    fireEvent.click(screen.getByLabelText("选择当前页未登记文件"));
+    fireEvent.click(screen.getByRole("button", { name: "删除选中(5)" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "删除未登记文件" });
+    // 只确认 3 个可立即删除项；running 项不计入数量与释放字节。
+    expect(dialog).toHaveTextContent("确定删除选中的 3 项吗？");
+    expect(dialog).toHaveTextContent("将立即释放 700 B");
+    expect(dialog).toHaveTextContent("请先停止处理");
+    expect(within(dialog).queryByText(PATH_R1)).toBeNull();
+    expect(within(dialog).queryByText(PATH_R2)).toBeNull();
+  });
+
+  it("G5.10 选中项全部在处理中时只提示先停止，不打开删除确认", async () => {
+    const runningOnly = orphan({ storage_path: PATH_R1, size: 1000 });
+    setup((url) => {
+      if (url === "/api/v2/storage/disk-orphans/queue") {
+        return snapshot({ items: [queueItem({ storage_path: PATH_R1, state: "running" })] });
+      }
+      if (url.startsWith("/api/v2/storage/disk-orphans?")) return scanBody([runningOnly]);
+      return {};
+    });
+    await screen.findByRole("heading", { name: "未登记文件" });
+    fireEvent.click(screen.getByRole("button", { name: /^扫描$/ }));
+    await screen.findByTestId(`orphan-row-${PATH_R1}`);
+    fireEvent.click(screen.getByLabelText(`选择 ${PATH_R1}`));
+    fireEvent.click(screen.getByRole("button", { name: "删除选中(1)" }));
+
+    expect(await screen.findByText(/请先停止处理/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "删除未登记文件" })).toBeNull();
+    // running 项保持选中，便于停止处理后继续操作。
+    expect(screen.getByLabelText(`选择 ${PATH_R1}`)).toBeChecked();
+  });
+
+  it("G5.11 新关键词扫描开始时同步重置总数，旧分页立即失效", async () => {
+    jest.useFakeTimers();
+    try {
+      let keywordScan: { resolve: (value: unknown) => void } | null = null;
+      setup((url) => {
+        if (url === "/api/v2/storage/disk-orphans/queue") return snapshot();
+        if (url.startsWith("/api/v2/storage/disk-orphans?")) {
+          const keyword = new URL(String(url), "http://localhost").searchParams.get("search");
+          if (keyword === "b") {
+            return new Promise((resolve) => {
+              keywordScan = { resolve };
+            });
+          }
+          return scanBody([orphan()], { total: 150 });
+        }
+        return {};
+      });
+      await screen.findByRole("heading", { name: "未登记文件" });
+      fireEvent.click(screen.getByRole("button", { name: /^扫描$/ }));
+      await screen.findByText("共 150 个未登记文件");
+      expect(document.querySelector(".pagination-total")?.textContent).toContain("共 150 项");
+
+      // 输入新关键词，防抖触发重扫：结果返回前分页不再指向旧结果。
+      fireEvent.change(screen.getByLabelText("按存储路径过滤"), { target: { value: "b" } });
+      await act(() => jest.advanceTimersByTimeAsync(300));
+      expect(keywordScan).not.toBeNull();
+      expect(screen.getByText("正在扫描...")).toBeInTheDocument();
+      expect(document.querySelector(".pagination-total")?.textContent).toContain("共 0 项");
+
+      keywordScan!.resolve(scanBody([orphan({ storage_path: PATH_B })], { total: 40 }));
+      await act(async () => { await Promise.resolve(); });
+      expect(await screen.findByText("共 40 个未登记文件")).toBeInTheDocument();
+      expect(document.querySelector(".pagination-total")?.textContent).toContain("共 40 项");
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
