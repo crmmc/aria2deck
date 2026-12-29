@@ -94,13 +94,12 @@ describe("tasks api input normalization", () => {
     ]);
   });
 
-  it("createTorrent sends null selection when no files selected", async () => {
+  it("createTorrent omits the selection field from the request body", async () => {
     mockFetch.mockResolvedValueOnce(json(200, { accepted: true, task: { id: 1 } }));
-    await createTorrent("dGVzdA==", []);
+    await createTorrent("dGVzdA==");
     const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
     expect(body).toEqual({
       torrent: "dGVzdA==",
-      selected_file_indexes: null,
       allow_rename: true,
     });
   });
@@ -251,7 +250,7 @@ describe("torrent single-item response contract", () => {
     mockFetch.mockResolvedValueOnce(
       json(200, { accepted: true, task: TASK, outcome: "created", error: null, stop_confirmed: null }),
     );
-    const result = (await createTorrent("dGVzdA==", [1])) as unknown as { name?: string };
+    const result = (await createTorrent("dGVzdA==")) as unknown as { name?: string };
     expect(result?.name).toBe("ubuntu.iso");
   });
 
@@ -259,7 +258,7 @@ describe("torrent single-item response contract", () => {
     mockFetch.mockResolvedValueOnce(
       json(200, { accepted: false, task: null, outcome: null, error: null, stop_confirmed: null }),
     );
-    await expect(createTorrent("dGVzdA==", [1])).rejects.toThrow("创建种子任务失败");
+    await expect(createTorrent("dGVzdA==")).rejects.toThrow("创建种子任务失败");
   });
 
   it("surfaces a business rejection with the backend message so it stays in the wizard", async () => {
@@ -272,7 +271,7 @@ describe("torrent single-item response contract", () => {
         stop_confirmed: null,
       }),
     );
-    await expect(createTorrent("dGVzdA==", [1])).rejects.toThrow("同名文件或活动任务已存在");
+    await expect(createTorrent("dGVzdA==")).rejects.toThrow("同名文件或活动任务已存在");
   });
 });
 

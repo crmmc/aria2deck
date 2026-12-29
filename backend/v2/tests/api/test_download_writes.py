@@ -52,6 +52,24 @@ def install_backend(client: TestClient) -> FakeSubmissionBackend:
     return backend
 
 
+async def _reserved_bytes(settings: Settings, user_id: int) -> int:
+    database = SQLiteDatabase(settings.database_path)
+    try:
+        async with SQLiteUnitOfWork(database) as uow:
+            return (await QuotaRepository(uow.connection).get(user_id)).reserved_bytes
+    finally:
+        await database.close()
+
+
+async def _table_count(settings: Settings, table: object) -> int:
+    database = SQLiteDatabase(settings.database_path)
+    try:
+        async with SQLiteUnitOfWork(database) as uow:
+            return len((await uow.connection.execute(select(table))).all())
+    finally:
+        await database.close()
+
+
 def record_terminal_broadcasts(client: TestClient) -> list[int]:
     """包装命令服务的广播端口，记录取消结算后扇出终态的 attempt_id（仍转发给真实入口）。"""
     commands = client.app.state.download_commands
@@ -203,10 +221,10 @@ def test_uncertain_submission_returns_502_and_keeps_recovery_state(
     asyncio.run(check())
 
 
-def test_torrent_preview_create_ignores_selection_and_rejection_releases_quota(
+def test_torrent_preview_create_rejects_selection_and_rejection_releases_quota(
     client: TestClient, settings: Settings
 ) -> None:
-    """选文件改由待选择流程完成：向导不传选择集，端点按偏好建全部文件，请求里的 selected_file_indexes 被忽略。"""
+    """选文件改由待选择流程完成：创建接口拒绝携带选择集的请求，不产生提交、记录或配额预留。"""
     admin = create_admin(client)
     login(client)
     backend = install_backend(client)
@@ -217,10 +235,23 @@ def test_torrent_preview_create_ignores_selection_and_rejection_releases_quota(
     assert preview.json()["total_size"] == 8
     assert preview.json()["default_selection"] == [1, 2]
 
-    created = client.post(
+    rejected = client.post(
         "/api/v2/tasks/torrent",
         json={"torrent": payload, "selected_file_indexes": [2]},
     )
+    assert rejected.status_code == 422
+    assert rejected.json() == {
+        "error": {
+            "code": "invalid_input",
+            "message": "selected_file_indexes 取值或类型无效，当前为数组",
+        }
+    }
+    assert backend.submit_calls == []
+    assert asyncio.run(_table_count(settings, download_attempts)) == 0
+    assert asyncio.run(_table_count(settings, torrent_follows)) == 0
+    assert asyncio.run(_reserved_bytes(settings, int(admin["id"]))) == 0
+
+    created = client.post("/api/v2/tasks/torrent", json={"torrent": payload})
     assert created.status_code == 200
     result = created.json()
     assert result["accepted"] is True
@@ -231,21 +262,45 @@ def test_torrent_preview_create_ignores_selection_and_rejection_releases_quota(
     failed_backend = FakeSubmissionBackend()
     failed_backend.replies = [BackendSubmissionResult(False, error_code="aria2_2")]
     client.app.state.download_commands.backend = failed_backend
-    rejected = client.post(
+    failed = client.post(
         "/api/v2/tasks/torrent",
         json={"torrent": make_torrent([("other.bin", 4)], name="other")},
     )
-    assert rejected.json()["accepted"] is False
+    assert failed.json()["accepted"] is False
 
-    async def quota() -> int:
-        database = SQLiteDatabase(settings.database_path)
-        try:
-            async with SQLiteUnitOfWork(database) as uow:
-                return (await QuotaRepository(uow.connection).get(int(admin["id"]))).reserved_bytes
-        finally:
-            await database.close()
+    assert asyncio.run(_reserved_bytes(settings, int(admin["id"]))) == 8
 
-    assert asyncio.run(quota()) == 8
+
+def test_torrent_create_rejects_selection_field_with_pending_selection_preference(
+    client: TestClient, settings: Settings
+) -> None:
+    """开启「跟随前选择文件」也不改变拒绝语义：请求中的选择集不会替代待选择流程。"""
+    admin = create_admin(client)
+    login(client)
+    backend = install_backend(client)
+    assert client.put(
+        "/api/v2/tasks/preferences",
+        json={
+            "auto_follow_bt": True,
+            "select_files_before_follow": True,
+            "keep_follow_source_torrent": False,
+        },
+    ).status_code == 200
+
+    response = client.post(
+        "/api/v2/tasks/torrent",
+        json={
+            "torrent": make_torrent([("a.bin", 3), ("folder/b.bin", 5)]),
+            "selected_file_indexes": [2],
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_input"
+    assert backend.submit_calls == []
+    assert asyncio.run(_table_count(settings, download_attempts)) == 0
+    assert asyncio.run(_table_count(settings, torrent_follows)) == 0
+    assert asyncio.run(_reserved_bytes(settings, int(admin["id"]))) == 0
 
 
 def test_multi_user_join_and_cancel_only_stops_after_last_subscription(
