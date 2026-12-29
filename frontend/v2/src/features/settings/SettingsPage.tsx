@@ -74,6 +74,9 @@ export function SettingsPage() {
   const activeSection = isSettingsSection(sectionParam) ? sectionParam : "basic";
   const mountedRef = useRef(true);
   const savingRef = useRef(false);
+  // F6：连接测试请求序号。编辑 RPC 字段、保存成功、重新加载都会递增作废旧请求，
+  // 迟到的成功、失败与 finally 只在序号仍最新且组件挂载时写状态。
+  const connectionTestSeqRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [machineStats, setMachineStats] = useState<MachineStatsResponse | null>(null);
@@ -107,6 +110,13 @@ export function SettingsPage() {
     setFocusSection(null);
   }, [activeSection, error, focusSection, loading]);
 
+  const invalidateConnectionTest = useCallback(() => {
+    connectionTestSeqRef.current += 1;
+    setTestResult(null);
+    setTestError(null);
+    setTestingConnection(false);
+  }, []);
+
   const reloadTrackerStatus = useCallback(async () => {
     try {
       const status = await fetchTrackerStatus();
@@ -127,6 +137,7 @@ export function SettingsPage() {
 
   /** 配置读取失败进入页面级错误并可重试；独立状态失败不阻塞设置编辑。 */
   const loadConfig = useCallback(async (): Promise<void> => {
+    invalidateConnectionTest();
     setLoading(true);
     try {
       const cfg = await fetchSettings();
@@ -135,8 +146,6 @@ export function SettingsPage() {
       dispatch({ type: "replace", state: nextForm });
       setSavedForm(nextForm);
       setError(null);
-      setTestResult(null);
-      setTestError(null);
     } catch {
       if (!mountedRef.current) return;
       setError("加载配置失败");
@@ -153,7 +162,7 @@ export function SettingsPage() {
       if (mountedRef.current) setMachineStats(null);
     }
     await reloadAria2Status();
-  }, [reloadAria2Status, reloadTrackerStatus]);
+  }, [invalidateConnectionTest, reloadAria2Status, reloadTrackerStatus]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -187,8 +196,7 @@ export function SettingsPage() {
       const nextForm = formFromSettings(saved);
       dispatch({ type: "replace", state: nextForm });
       setSavedForm(nextForm);
-      setTestResult(null);
-      setTestError(null);
+      invalidateConnectionTest();
       showToast("配置已保存", "success");
       // 保存直接采用 PATCH 快照；只按载荷重读受影响的两份独立状态，失败只置空不报错。
       if ("tracker_remote_urls" in changes.payload || "tracker_fixed_list" in changes.payload) {
@@ -212,6 +220,8 @@ export function SettingsPage() {
   }
 
   async function testConnection() {
+    const requestSeq = ++connectionTestSeqRef.current;
+    const isStale = () => requestSeq !== connectionTestSeqRef.current;
     setTestError(null);
     if (!form.aria2RpcUrl) {
       setTestResult({ connected: false, version: null, features: [], reason: "unreachable" });
@@ -226,14 +236,15 @@ export function SettingsPage() {
         aria2_rpc_url: form.aria2RpcUrl,
         ...(secret === undefined || secret === "" ? {} : { aria2_rpc_secret: secret }),
       });
+      if (isStale()) return;
       if (mountedRef.current) setTestResult(result);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || isStale()) return;
       setTestResult(null);
       setTestError(errorMessage(err, "连接测试失败"));
       showToast(errorMessage(err, "连接测试失败"), "error");
     } finally {
-      if (mountedRef.current) setTestingConnection(false);
+      if (mountedRef.current && !isStale()) setTestingConnection(false);
     }
   }
 
@@ -283,6 +294,9 @@ export function SettingsPage() {
   }
 
   const setField = <K extends keyof typeof form>(field: K, value: (typeof form)[K]) => {
+    if (field === "aria2RpcUrl" || field === "aria2RpcSecret") {
+      invalidateConnectionTest();
+    }
     dispatch({ type: "field", field, value });
   };
 
