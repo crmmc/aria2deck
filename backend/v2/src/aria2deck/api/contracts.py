@@ -442,7 +442,6 @@ class TorrentPreviewRequest(BaseModel):
 
 
 class TorrentCreateRequest(TorrentPreviewRequest):
-    selected_file_indexes: list[int] | None = Field(default=None, min_length=1)
     allow_rename: bool = Field(default=True, description="同名时自动追加后缀；false 表示严格拒绝")
     model_config = ConfigDict(extra="forbid")
 

@@ -2457,7 +2457,6 @@
     "TorrentCreateRequest": {
       "fields": [
         "allow_rename",
-        "selected_file_indexes",
         "torrent"
       ],
       "required": [
