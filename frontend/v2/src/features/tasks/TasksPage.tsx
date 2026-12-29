@@ -87,6 +87,8 @@ export function TasksPage() {
     return sortTasks(filtered, sortBy);
   }, [tasks, searchKeyword, filterStatus, sortBy]);
   const visibleIds = useMemo(() => filteredTasks.map((t) => t.id), [filteredTasks]);
+  // G4.4：WS 去重记录按全量任务 id（非筛选结果）回收，隐藏任务的帧不被误剪。
+  const allTaskIds = useMemo(() => new Set(tasks.map((t) => t.id)), [tasks]);
   const {
     selected: selectedTasks,
     setSelected: setSelectedTasks,
@@ -270,7 +272,7 @@ export function TasksPage() {
       },
       [handleTaskUpdate],
     ),
-    { pollFallback },
+    { pollFallback, taskIds: allTaskIds },
   );
 
   const refreshAfterSubmit = useCallback(async () => {
