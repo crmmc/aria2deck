@@ -840,3 +840,109 @@ it("离开分享页后忽略迟到的成员列表错误", async () => {
   });
   expect(screen.queryByText("请重新输入提取码")).not.toBeInTheDocument();
 });
+
+describe("公开分享页 · 提取码提交中守卫（F9）", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function verifyCalls(): Array<unknown[]> {
+    return mockFetch.mock.calls.filter(
+      ([url, init]) => (init as Init | undefined)?.method === "POST" && String(url).includes("/verify"),
+    );
+  }
+
+  it("首次验证未返回时重复提交只发一次请求，输入与按钮禁用并显示验证中", async () => {
+    const pending = deferred<unknown>();
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) return pending.promise;
+      return info({ has_password: true });
+    });
+    const input = await screen.findByLabelText("提取码");
+    fireEvent.change(input, { target: { value: "pw" } });
+    const form = input.closest("form") as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    const busyButton = await screen.findByRole("button", { name: "验证中..." });
+    expect(busyButton).toBeDisabled();
+    expect(screen.getByLabelText("提取码")).toBeDisabled();
+    expect(verifyCalls()).toHaveLength(1);
+
+    pending.resolve({ access_token: "tok-x", expires_in: 600 });
+    await screen.findByRole("button", { name: "下载文件" });
+    expect(verifyCalls()).toHaveLength(1);
+  });
+
+  it("密码错误只内联显示一次错误，恢复后可再次验证", async () => {
+    let verifyCount = 0;
+    setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) {
+        verifyCount += 1;
+        if (verifyCount === 1) {
+          return json(403, { error: { code: "password_invalid", message: "分享密码错误" } });
+        }
+        return { access_token: "tok-ok", expires_in: 600 };
+      }
+      return info({ has_password: true });
+    });
+    const input = await screen.findByLabelText("提取码");
+    fireEvent.change(input, { target: { value: "bad" } });
+    fireEvent.submit(input.closest("form") as HTMLFormElement);
+    expect(await screen.findByText("分享密码错误")).toBeInTheDocument();
+    expect(document.querySelectorAll(".alert.alert-danger")).toHaveLength(1);
+    expect(screen.getByLabelText("提取码")).toBeEnabled();
+    expect(screen.getByRole("button", { name: "提取文件" })).toBeEnabled();
+
+    fireEvent.change(screen.getByLabelText("提取码"), { target: { value: "good" } });
+    fireEvent.click(screen.getByRole("button", { name: "提取文件" }));
+    await screen.findByRole("button", { name: "下载文件" });
+    expect(verifyCalls()).toHaveLength(2);
+  });
+
+  it.each([
+    {
+      title: "迟到成功",
+      settle: (pending: {
+        resolve: (value: unknown) => void;
+        reject: (reason?: unknown) => void;
+      }) => pending.resolve({ access_token: "tok-late", expires_in: 600 }),
+    },
+    {
+      title: "迟到失败",
+      settle: (pending: {
+        resolve: (value: unknown) => void;
+        reject: (reason?: unknown) => void;
+      }) => pending.reject(new Error("late failure")),
+    },
+  ])("验证请求在途时卸载：$title不再写状态也不发起目录浏览", async ({ settle }) => {
+    const pending = deferred<unknown>();
+    const view = setup((url, init) => {
+      if (init?.method === "POST" && url.includes("/verify")) return pending.promise;
+      if (url.includes("/entries")) {
+        return json(200, entries([{ name: "a.pdf", path: "a.pdf", kind: "file", size: 1 }], 1));
+      }
+      return info({ file_kind: "directory", file_name: "资料", has_password: true });
+    });
+    const input = await screen.findByLabelText("提取码");
+    fireEvent.change(input, { target: { value: "pw" } });
+    fireEvent.submit(input.closest("form") as HTMLFormElement);
+    await waitFor(() => expect(verifyCalls()).toHaveLength(1));
+    view.unmount();
+    await act(async () => {
+      settle(pending);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // 目录分享验密成功会拉取目录；卸载后迟到响应不得再发起请求或写状态。
+    expect(
+      mockFetch.mock.calls.filter(([url]) => String(url).includes("/entries")),
+    ).toHaveLength(0);
+    expect(verifyCalls()).toHaveLength(1);
+  });
+});
