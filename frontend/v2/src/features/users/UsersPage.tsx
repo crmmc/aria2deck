@@ -81,15 +81,25 @@ export function UsersPage() {
   const authReady = currentUser !== null;
   const isAdminUser = currentUser?.is_admin === true;
 
+  // G4.7：加载替代或卸载时中止剩余分页；被中止的旧请求静默返回。
+  const usersAbortRef = useRef<AbortController | null>(null);
   const loadUsers = useCallback(async () => {
+    usersAbortRef.current?.abort();
+    const controller = new AbortController();
+    usersAbortRef.current = controller;
     try {
       // C21：归档参考 无分页界面，数据层顺序聚合全部 V2 页。
-      setUsers(await fetchUsersAll());
+      setUsers(await fetchUsersAll(controller.signal));
     } catch (caught) {
+      if (controller.signal.aborted) return;
       setLoadError(errorMessage(caught, "加载用户列表失败"));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
+  }, []);
+
+  useEffect(() => () => {
+    usersAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {

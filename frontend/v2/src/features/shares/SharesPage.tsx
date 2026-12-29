@@ -22,14 +22,19 @@ export function SharesPage() {
   const [state, dispatch] = useReducer(sharesReducer, initialSharesState);
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const sharesAbortRef = useRef<AbortController | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
   const loadShares = useCallback(async () => {
+    // G4.7：新一轮加载替代在途加载，卸载时统一中止，剩余分页不再发出。
+    sharesAbortRef.current?.abort();
+    const controller = new AbortController();
+    sharesAbortRef.current = controller;
     const requestId = ++requestIdRef.current;
     dispatch({ type: "load_start" });
     try {
       // C21：顺序聚合全部 V2 页后再交给 reducer，保持 归档参考 无分页界面。
-      const items = await fetchSharesAll();
+      const items = await fetchSharesAll(controller.signal);
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
       dispatch({
         type: "load_success",
@@ -50,6 +55,7 @@ export function SharesPage() {
     loadShares();
     return () => {
       mountedRef.current = false;
+      sharesAbortRef.current?.abort();
     };
   }, [loadShares]);
 

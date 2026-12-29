@@ -15,9 +15,11 @@ import { CURRENT_LOAD_STATUSES } from "./model";
  * 只请求下载管线状态（与归档参考 `status_filter=current` 同口径，不含 failed 等终态）。
  * 任务页单段式：终态任务不在任务页显示，只在历史页查看。
  */
-export async function fetchTasksAll(): Promise<TaskResponse[]> {
-  return fetchAllPages((page, cursor) =>
-    fetchTasksList([...CURRENT_LOAD_STATUSES], page, 100, cursor),
+export async function fetchTasksAll(signal?: AbortSignal): Promise<TaskResponse[]> {
+  return fetchAllPages(
+    (page, cursor, pageSignal) =>
+      fetchTasksList([...CURRENT_LOAD_STATUSES], page, 100, cursor, pageSignal),
+    { signal },
   );
 }
 
@@ -25,7 +27,8 @@ async function fetchTasksList(
   statuses: string[],
   page: number,
   pageSize: number,
-  cursor?: string,
+  cursor: string | undefined,
+  signal: AbortSignal | undefined,
 ): Promise<TaskListResponse> {
   const params = new URLSearchParams({
     page: String(page),
@@ -33,7 +36,7 @@ async function fetchTasksList(
   });
   if (cursor !== undefined) params.set("cursor", cursor);
   for (const status of statuses) params.append("status", status);
-  return api.get<TaskListResponse>(`/api/v2/tasks?${params.toString()}`);
+  return api.get<TaskListResponse>(`/api/v2/tasks?${params.toString()}`, { signal });
 }
 
 export interface CreateOutcome {

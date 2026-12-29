@@ -262,6 +262,31 @@ describe("UsersPage 列表（Demo 表格）", () => {
     expect(urls.some((url) => url.includes("page=2"))).toBe(true);
   });
 
+  it("G4.7 离开页面后不再请求剩余分页", async () => {
+    const pending: { resolve: (value: unknown) => void }[] = [];
+    const view = setup((url) => {
+      if (url.includes("page=2")) {
+        return new Promise((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      if (url.includes("page=3")) return list([], 103);
+      return list(
+        Array.from({ length: 100 }, (_unused, index) => user(index + 1)),
+        103,
+      );
+    });
+    // 全量聚合完成前列表不渲染：以第 2 页请求已发出为准。
+    await waitFor(() => expect(pending).toHaveLength(1));
+    view.unmount();
+    pending[0].resolve(list([user(101)], 103));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const urls = mockFetch.mock.calls.map(([url]) => String(url));
+    expect(urls.filter((url) => url.startsWith("/api/v2/users"))).toHaveLength(2);
+  });
+
   it("shows the V1 load error card", async () => {
     setup(() => json(500, { error: { code: "internal", message: "后端炸了" } }));
     expect(await screen.findByText("后端炸了")).toBeInTheDocument();

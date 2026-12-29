@@ -8,13 +8,19 @@ import type {
 } from "@/shared/api/types";
 
 /** C21：归档参考 无分页界面，数据层顺序聚合全部 V2 页，由页面本地筛选/选择。 */
-export async function fetchSharesAll(): Promise<ShareItemResponse[]> {
-  return fetchAllPages((page) => fetchSharesList(page, 100));
+export async function fetchSharesAll(signal?: AbortSignal): Promise<ShareItemResponse[]> {
+  return fetchAllPages((page, _cursor, pageSignal) => fetchSharesList(page, 100, pageSignal), {
+    signal,
+  });
 }
 
-async function fetchSharesList(page: number, pageSize: number): Promise<ShareListResponse> {
+async function fetchSharesList(
+  page: number,
+  pageSize: number,
+  signal: AbortSignal | undefined,
+): Promise<ShareListResponse> {
   const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
-  return api.get<ShareListResponse>(`/api/v2/shares?${params.toString()}`);
+  return api.get<ShareListResponse>(`/api/v2/shares?${params.toString()}`, { signal });
 }
 
 export async function revokeShares(shareIds: number[]): Promise<ShareBatchResponse> {

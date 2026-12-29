@@ -179,14 +179,19 @@ export function TasksPage() {
 
   // 初始加载、提交后刷新与连接后的权威重读统一走这里：只有最新一次请求可以写状态，
   // 被更新请求超过或已卸载的响应返回 false，不写状态也不报错。
+  // G4.7：每次刷新持有独立 AbortController，刷新替代或页面卸载时中止剩余分页。
+  const tasksAbortRef = useRef<AbortController | null>(null);
   const refreshTasks = useCallback(async () => {
+    tasksAbortRef.current?.abort();
+    const controller = new AbortController();
+    tasksAbortRef.current = controller;
     const requestId = ++tasksRequestIdRef.current;
     const isStale = () => requestId !== tasksRequestIdRef.current;
     let currentTasks: TaskResponse[];
     try {
-      currentTasks = await fetchTasksAll();
+      currentTasks = await fetchTasksAll(controller.signal);
     } catch (err) {
-      if (isStale()) return false;
+      if (isStale() || controller.signal.aborted) return false;
       throw err;
     }
     if (isStale()) return false;
@@ -194,6 +199,10 @@ export function TasksPage() {
     setHasLoadedTasks(true);
     return true;
   }, [deletedTaskIds, wsVersions]);
+
+  useEffect(() => () => {
+    tasksAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     refreshTasks().catch((err: unknown) => {

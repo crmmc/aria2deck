@@ -1017,4 +1017,25 @@ describe("分享页选择集只作用于可见记录", () => {
     expect(checkedRows()).toHaveLength(0);
     expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
   });
+
+  it("G4.7 离开页面后不再请求剩余分页", async () => {
+    const pending: { resolve: (value: unknown) => void }[] = [];
+    const view = setup((url) => {
+      if (url.includes("page=2")) {
+        return new Promise((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      if (url.includes("page=3")) return list([], 4);
+      return list([share(1), share(2)], 4);
+    });
+    // 全量聚合完成前列表不渲染：以第 2 页请求已发出为准。
+    await waitFor(() => expect(pending).toHaveLength(1));
+    view.unmount();
+    pending[0].resolve(list([share(3)], 4));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(listCalls()).toHaveLength(2);
+  });
 });

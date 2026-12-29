@@ -1306,3 +1306,43 @@ describe("A1 下载偏好", () => {
     expect(ruleOf(".toggle-switch")).toMatch(/border-radius:\s*999px;/);
   });
 });
+
+describe("ProfilePage G4.8 修改密码的会话分支", () => {
+  it("G4.8 旧密码错误留在页面内提示，不触发全局登出", async () => {
+    setup((url, init) => {
+      if (url === "/api/v2/auth/password" && init?.method === "POST") {
+        return json(401, { error: { code: "credential_invalid", message: "当前密码不正确" } });
+      }
+      return {};
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "wrong-old" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+
+    // 页面内提示保留，登录态不变。
+    expect(await screen.findByText("当前密码不正确")).toBeInTheDocument();
+    expect(screen.getByTestId("auth-state")).toHaveTextContent("alice");
+    expect(screen.getByRole("heading", { name: "用户设置" })).toBeInTheDocument();
+  });
+
+  it("G4.8 会话过期在同一次请求后立即回到登录态", async () => {
+    setup((url, init) => {
+      if (url === "/api/v2/auth/password" && init?.method === "POST") {
+        return json(401, { error: { code: "unauthenticated", message: "会话已过期，请重新登录" } });
+      }
+      return {};
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "oldpw" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+
+    // 不再等待后台轮询：同一次改密响应结束即触发全局未认证处理。
+    await waitFor(() => expect(screen.getByTestId("auth-state")).toHaveTextContent("anonymous"));
+  });
+});

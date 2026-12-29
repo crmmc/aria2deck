@@ -15,16 +15,23 @@ export const KIB = 1024;
 export const MIB = 1024 ** 2;
 export const GIB = 1024 ** 3;
 
-export async function fetchUsersAll(): Promise<UserResponse[]> {
-  const users = await fetchAllPages((page) => fetchUsersPage(page, USERS_PAGE_SIZE));
+export async function fetchUsersAll(signal?: AbortSignal): Promise<UserResponse[]> {
+  const users = await fetchAllPages(
+    (page, _cursor, pageSignal) => fetchUsersPage(page, USERS_PAGE_SIZE, pageSignal),
+    { signal },
+  );
   // 归档参考 后端列表本身就过滤 pending_delete 用户（repositories/auth.py:239-248），V2 不过滤：
   // 在数据层对齐 归档参考，避免把正在后台清理的账号当成可管理用户展示。
   return users.filter((user) => !user.pending_delete);
 }
 
-async function fetchUsersPage(page: number, pageSize: number): Promise<UserListResponse> {
+async function fetchUsersPage(
+  page: number,
+  pageSize: number,
+  signal: AbortSignal | undefined,
+): Promise<UserListResponse> {
   const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
-  return api.get<UserListResponse>(`/api/v2/users?${params.toString()}`);
+  return api.get<UserListResponse>(`/api/v2/users?${params.toString()}`, { signal });
 }
 
 export async function createUser(input: {

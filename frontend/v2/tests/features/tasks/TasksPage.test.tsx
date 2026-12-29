@@ -420,3 +420,47 @@ describe("A1 task query", () => {
     expect(screen.queryByText("BT 任务已结束")).not.toBeInTheDocument();
   });
 });
+
+describe("TasksPage G4.7 分页取消", () => {
+  beforeEach(() => {
+    pageSockets = [];
+    (global as unknown as { WebSocket: unknown }).WebSocket = ControlledWebSocket;
+  });
+
+  afterEach(() => {
+    delete (global as unknown as { WebSocket?: unknown }).WebSocket;
+  });
+
+  it("G4.7 第 2 页在途时离开页面，第 3 页起请求数为 0", async () => {
+    const pending: { resolve: (value: unknown) => void }[] = [];
+    let page = 0;
+    setup(
+      [task(1), task(2), task(3)],
+      (_url, selected) => {
+        page += 1;
+        if (page === 2) {
+          return new Promise((resolve) => {
+            pending.push({ resolve });
+          });
+        }
+        return {
+          items: [selected[page - 1]],
+          total: 3,
+          page,
+          page_size: 100,
+          next_cursor: page < 3 ? `${page}:${page}` : null,
+        };
+      },
+    );
+    const view = renderPage();
+    await waitFor(() => expect(page).toBe(2));
+    view.unmount();
+    // 页面已卸载：释放第 2 页响应后，剩余分页不得再发出。
+    pending[0].resolve({ items: [task(2)], total: 3, page: 2, page_size: 100, next_cursor: "2:2" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const urls = mockFetch.mock.calls.map(([url]) => String(url));
+    expect(urls.filter((url) => url.startsWith("/api/v2/tasks?"))).toHaveLength(2);
+  });
+});
