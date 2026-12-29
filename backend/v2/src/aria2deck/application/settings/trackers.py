@@ -99,20 +99,20 @@ class TrackerService:
         rebuild 抛错或全部源抓取失败时置待重建标记，成功后清除；标记只在本进程内有效。
         """
         async with self._refresh_lock:
-            async with self.uow_factory() as uow:
-                repository = self.repository_factory(uow)
-                cache = await repository.get()
-                await repository.save(
-                    TrackerCache(
-                        merged=merge_trackers(self.settings().tracker_fixed_list),
-                        remote=(),
-                        refresh_status="never",
-                        failed_urls=(),
-                        updated_at_ms=self.clock_ms(),
-                        last_refresh_at_ms=cache.last_refresh_at_ms,
-                    )
-                )
             try:
+                async with self.uow_factory() as uow:
+                    repository = self.repository_factory(uow)
+                    cache = await repository.get()
+                    await repository.save(
+                        TrackerCache(
+                            merged=merge_trackers(self.settings().tracker_fixed_list),
+                            remote=(),
+                            refresh_status="never",
+                            failed_urls=(),
+                            updated_at_ms=self.clock_ms(),
+                            last_refresh_at_ms=cache.last_refresh_at_ms,
+                        )
+                    )
                 cache = await self._refresh_locked()
             except BaseException:
                 self._pending_rebuild = True

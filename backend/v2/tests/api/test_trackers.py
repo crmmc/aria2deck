@@ -688,3 +688,42 @@ async def test_tracker_startup_compensation_swallows_unexpected_rebuild_error(
 
         monkeypatch.setattr(service, "rebuild", boom)
         await service.run_startup_compensation()
+
+
+async def test_tracker_rebuild_recovery_invalidate_failure_marks_pending(settings: Settings) -> None:
+    """作废旧缓存事务失败同样置待重建标记，相同设置的保存会真实重试重建。"""
+    app = create_app(settings=settings)
+    fetcher = FakeFetcher()
+    fetcher.results = {FIRST: "udp://one.example:80", SECOND: "udp://two.example:80"}
+    app.state.tracker_service.fetcher = fetcher
+    async with app.router.lifespan_context(app):
+        async with logged_in_admin(app) as http:
+            assert (
+                await http.patch("/api/v2/settings", json={"tracker_remote_urls": [FIRST]})
+            ).status_code == 200
+            assert fetcher.calls == [FIRST]
+            service = app.state.tracker_service
+            assert service.has_pending_rebuild() is False
+
+            real_factory = service.repository_factory
+
+            class FailingSaveRepository:
+                def __init__(self, uow: object) -> None:
+                    self.inner = real_factory(uow)
+
+                async def get(self) -> TrackerCache:
+                    return await self.inner.get()
+
+                async def save(self, cache: TrackerCache) -> None:
+                    raise DomainError(ErrorCode.UPSTREAM_FAILURE, "模拟作废旧缓存时的数据库故障")
+
+            service.repository_factory = FailingSaveRepository
+            changed = await http.patch("/api/v2/settings", json={"tracker_remote_urls": [SECOND]})
+            assert changed.status_code == 502
+            assert service.has_pending_rebuild() is True
+            service.repository_factory = real_factory
+
+            retried = await http.patch("/api/v2/settings", json={"tracker_remote_urls": [SECOND]})
+            assert retried.status_code == 200
+            assert fetcher.calls == [FIRST, SECOND]
+            assert service.has_pending_rebuild() is False
