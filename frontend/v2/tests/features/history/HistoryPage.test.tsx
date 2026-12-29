@@ -1260,3 +1260,159 @@ describe("HistoryCard 交互分支", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://example.com/a.zip"));
   });
 });
+
+describe("HistoryPage 重试在途守卫（F9）", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function retryCalls(id: number): Array<unknown[]> {
+    return mockFetch.mock.calls.filter(
+      ([url, init]) => url === `/api/v2/tasks/${id}/retry` && init?.method === "POST",
+    );
+  }
+
+  it("同一记录的重试在途时重复点击只发一次请求，按钮禁用且结束后恢复", async () => {
+    const pending = deferred<unknown>();
+    setup((url, init) => {
+      if (url === "/api/v2/tasks/1/retry" && init?.method === "POST") return pending.promise;
+      return listEnvelope([historyItem(1, "failed", { retryable: true })]);
+    });
+    renderPage();
+    await screen.findByText("item-1.zip");
+    const retryButton = screen.getByRole("button", { name: "重试" });
+    fireEvent.click(retryButton);
+    fireEvent.click(retryButton);
+
+    expect(retryButton).toBeDisabled();
+    expect(retryCalls(1)).toHaveLength(1);
+
+    pending.resolve({
+      accepted: true,
+      task: historyItem(1, "queued"),
+      outcome: "created",
+      error: null,
+      stop_confirmed: null,
+    });
+    expect(await screen.findByText("已重新添加下载任务")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "重试" })).toBeEnabled());
+  });
+
+  it("不同记录可并行重试：A 在途时 B 各发一次且不被误禁用", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const pendingA = deferred<unknown>();
+      setup((url, init) => {
+        if (url === "/api/v2/tasks/1/retry" && init?.method === "POST") return pendingA.promise;
+        if (url === "/api/v2/tasks/2/retry" && init?.method === "POST") {
+          return {
+            accepted: true,
+            task: historyItem(2, "queued"),
+            outcome: "created",
+            error: null,
+            stop_confirmed: null,
+          };
+        }
+        return listEnvelope([
+          historyItem(1, "failed", { retryable: true }),
+          historyItem(2, "failed", { retryable: true }),
+        ]);
+      });
+      renderPage();
+      await screen.findByText("item-1.zip");
+      const [retryA, retryB] = screen.getAllByRole("button", { name: "重试" });
+      fireEvent.click(retryA);
+      expect(retryA).toBeDisabled();
+      expect(retryB).toBeEnabled();
+
+      fireEvent.click(retryB);
+      expect(retryB).toBeDisabled();
+      await waitFor(() => expect(showToast).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(retryB).toBeEnabled());
+      // A 仍在途：迟到响应前不恢复、不重复请求。
+      expect(retryA).toBeDisabled();
+      expect(retryCalls(1)).toHaveLength(1);
+      expect(retryCalls(2)).toHaveLength(1);
+
+      pendingA.resolve({
+        accepted: true,
+        task: historyItem(1, "queued"),
+        outcome: "created",
+        error: null,
+        stop_confirmed: null,
+      });
+      await waitFor(() => expect(showToast).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(retryA).toBeEnabled());
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("重试失败后只提示一次错误，恢复该记录的守卫后可再次重试", async () => {
+    let attempts = 0;
+    setup((url, init) => {
+      if (url === "/api/v2/tasks/1/retry" && init?.method === "POST") {
+        attempts += 1;
+        if (attempts === 1) {
+          return json(500, { error: { code: "internal", message: "服务器错误" } });
+        }
+        return {
+          accepted: true,
+          task: historyItem(1, "queued"),
+          outcome: "created",
+          error: null,
+          stop_confirmed: null,
+        };
+      }
+      return listEnvelope([historyItem(1, "failed", { retryable: true })]);
+    });
+    renderPage();
+    await screen.findByText("item-1.zip");
+    const retryButton = screen.getByRole("button", { name: "重试" });
+    fireEvent.click(retryButton);
+    expect(await screen.findByText("重试失败：服务器错误")).toBeInTheDocument();
+    await waitFor(() => expect(retryButton).toBeEnabled());
+
+    fireEvent.click(retryButton);
+    expect(await screen.findByText("已重新添加下载任务")).toBeInTheDocument();
+    expect(attempts).toBe(2);
+    expect(retryCalls(1)).toHaveLength(2);
+  });
+
+  it("重试请求在途时卸载：迟到失败不写状态也不提示", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const pending = deferred<unknown>();
+      setup((url, init) => {
+        if (url === "/api/v2/tasks/1/retry" && init?.method === "POST") return pending.promise;
+        return listEnvelope([historyItem(1, "failed", { retryable: true })]);
+      });
+      const { unmount } = renderPage();
+      await screen.findByText("item-1.zip");
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      expect(retryCalls(1)).toHaveLength(1);
+      unmount();
+      await act(async () => {
+        pending.reject(new Error("late failure"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+});

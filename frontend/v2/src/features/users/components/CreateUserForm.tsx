@@ -9,6 +9,7 @@ type CreateUserFormProps = {
   quotaValue: string;
   quotaUnit: string;
   error: string | null;
+  creating: boolean;
   onUsernameChange: (value: string) => void;
   onPasswordChange: (value: string) => void;
   onAdminChange: (value: boolean) => void;
@@ -24,6 +25,7 @@ export function CreateUserForm({
   quotaValue,
   quotaUnit,
   error,
+  creating,
   onUsernameChange,
   onPasswordChange,
   onAdminChange,
@@ -101,8 +103,8 @@ export function CreateUserForm({
             />
             管理员
           </label>
-          <button className="button admin-create-submit" type="submit">
-            <Icon name="plus" />创建用户
+          <button className="button admin-create-submit" type="submit" disabled={creating}>
+            <Icon name="plus" />{creating ? "创建中..." : "创建用户"}
           </button>
           {error && (
             <p className="field-error admin-create-error" id="admin-user-create-error" role="alert">

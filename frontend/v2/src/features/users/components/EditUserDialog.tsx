@@ -22,6 +22,7 @@ type EditUserDialogProps = {
   editingUser: EditingUser;
   currentUserId: number | undefined;
   editError: string | null;
+  busy: boolean;
   onFieldChange: (updates: Partial<EditingUser>) => void;
   onSubmit: (event: FormEvent) => void;
   onClose: () => void;
@@ -31,6 +32,7 @@ export function EditUserDialog({
   editingUser,
   currentUserId,
   editError,
+  busy,
   onFieldChange,
   onSubmit,
   onClose,
@@ -47,6 +49,7 @@ export function EditUserDialog({
       onClose={onClose}
       ariaLabel={`编辑用户 ${editingUser.originalUsername}`}
       contentClassName="modal-content admin-dialog-content"
+      closeDisabled={busy}
     >
       <div className="dialog-shell">
         <div className="dialog-head">
@@ -56,6 +59,7 @@ export function EditUserDialog({
             type="button"
             aria-label="关闭对话框"
             onClick={(event) => requestModalClose(event.currentTarget)}
+            disabled={busy}
           >
             <Icon name="x" />
           </button>
@@ -140,11 +144,12 @@ export function EditUserDialog({
             type="button"
             className="button secondary"
             onClick={(event) => requestModalClose(event.currentTarget)}
+            disabled={busy}
           >
             取消
           </button>
-          <button type="submit" form="admin-user-edit-form" className="button">
-            保存修改
+          <button type="submit" form="admin-user-edit-form" className="button" disabled={busy}>
+            {busy ? "保存中..." : "保存修改"}
           </button>
         </div>
       </div>

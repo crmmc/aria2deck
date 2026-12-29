@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { useAuth } from "@/shared/auth/hooks";
@@ -44,9 +44,13 @@ export function UsersPage() {
   const [quotaValue, setQuotaValue] = useState(DEFAULT_QUOTA_VALUE);
   const [quotaUnit, setQuotaUnit] = useState(DEFAULT_QUOTA_UNIT);
   const [error, setError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const createBusyRef = useRef(false);
 
   const [editingUser, setEditingUser] = useState<EditingUser | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const editBusyRef = useRef(false);
 
   const [deletingUser, setDeletingUser] = useState<UserView | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -62,6 +66,14 @@ export function UsersPage() {
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
   const [temporaryPassword, setTemporaryPassword] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // 全站占比的分母是全部用户 used 之和，任何增删改后都按全量重算（C17，归档参考 list_users 同口径）。
   const userViews = useMemo(() => toUserViews(users), [users]);
@@ -93,20 +105,24 @@ export function UsersPage() {
 
   async function handleCreateUser(e: FormEvent) {
     e.preventDefault();
+    // 在途守卫：首个请求未返回前，双击与连续 submit 都在入口同步拦住（F9）。
+    if (createBusyRef.current) return;
+    createBusyRef.current = true;
+    setCreating(true);
     setError(null);
-    if (username.trim() === "" || password === "") {
-      setError("请填写用户名和密码");
-      return;
-    }
-    const quotaBytes = parseQuotaBytes(quotaValue, quotaUnit);
-    if (quotaBytes === null) {
-      setError("配额必须为正数");
-      return;
-    }
-
     try {
+      if (username.trim() === "" || password === "") {
+        setError("请填写用户名和密码");
+        return;
+      }
+      const quotaBytes = parseQuotaBytes(quotaValue, quotaUnit);
+      if (quotaBytes === null) {
+        setError("配额必须为正数");
+        return;
+      }
       // 归档参考 后端创建用户一律标记初始密码，V2 默认 false，必须显式传 true（见 api.createUser）。
       const created = await createUser({ username, password, isAdmin, quotaBytes });
+      if (!mountedRef.current) return;
       setUsers((prev) => [...prev, created]);
       setUsername("");
       setPassword("");
@@ -115,7 +131,11 @@ export function UsersPage() {
       setQuotaUnit(DEFAULT_QUOTA_UNIT);
       showToast("用户已创建", "success");
     } catch (caught) {
+      if (!mountedRef.current) return;
       setError(errorMessage(caught, "创建用户失败"));
+    } finally {
+      createBusyRef.current = false;
+      if (mountedRef.current) setCreating(false);
     }
   }
 
@@ -138,48 +158,52 @@ export function UsersPage() {
 
   async function handleUpdateUser(e: FormEvent, target: EditingUser) {
     e.preventDefault();
+    // 在途守卫：保存请求未返回前，重复 submit 在入口同步拦住（F9）。
+    if (editBusyRef.current) return;
+    editBusyRef.current = true;
+    setEditBusy(true);
     const form = e.currentTarget;
     setEditError(null);
 
-    const originalUser = users.find((u) => u.id === target.id);
-    if (!originalUser) {
-      setEditError("用户不存在或已被删除");
-      return;
-    }
-
-    if (target.username.trim() === "") {
-      setEditError("请输入用户名");
-      return;
-    }
-
-    const quotaEdited = target.quotaValue !== target.originalQuotaValue;
-    const newQuotaBytes = quotaEdited ? parseQuotaBytes(target.quotaValue, "GB") : null;
-    if (quotaEdited && newQuotaBytes === null) {
-      setEditError("配额必须为正数");
-      return;
-    }
-
-    const usernameChanged = target.username !== originalUser.username;
-    const passwordChanged = target.password !== "";
-    // C07：V2 要求「改用户名必须同时提供新密码」。按 V2 原文就地提示，不发注定被拒的请求。
-    if (usernameChanged && !passwordChanged) {
-      setEditError("修改用户名时必须同时提供新密码");
-      return;
-    }
-
-    const changes: { username?: string; is_admin?: boolean; quota_bytes?: number } = {};
-    if (usernameChanged) changes.username = target.username;
-    if (target.is_admin !== originalUser.is_admin) changes.is_admin = target.is_admin;
-    if (newQuotaBytes !== null && newQuotaBytes !== originalUser.quota_bytes) {
-      changes.quota_bytes = newQuotaBytes;
-    }
-
-    if (Object.keys(changes).length === 0 && !passwordChanged) {
-      requestModalClose(form);
-      return;
-    }
-
     try {
+      const originalUser = users.find((u) => u.id === target.id);
+      if (!originalUser) {
+        setEditError("用户不存在或已被删除");
+        return;
+      }
+
+      if (target.username.trim() === "") {
+        setEditError("请输入用户名");
+        return;
+      }
+
+      const quotaEdited = target.quotaValue !== target.originalQuotaValue;
+      const newQuotaBytes = quotaEdited ? parseQuotaBytes(target.quotaValue, "GB") : null;
+      if (quotaEdited && newQuotaBytes === null) {
+        setEditError("配额必须为正数");
+        return;
+      }
+
+      const usernameChanged = target.username !== originalUser.username;
+      const passwordChanged = target.password !== "";
+      // C07：V2 要求「改用户名必须同时提供新密码」。按 V2 原文就地提示，不发注定被拒的请求。
+      if (usernameChanged && !passwordChanged) {
+        setEditError("修改用户名时必须同时提供新密码");
+        return;
+      }
+
+      const changes: { username?: string; is_admin?: boolean; quota_bytes?: number } = {};
+      if (usernameChanged) changes.username = target.username;
+      if (target.is_admin !== originalUser.is_admin) changes.is_admin = target.is_admin;
+      if (newQuotaBytes !== null && newQuotaBytes !== originalUser.quota_bytes) {
+        changes.quota_bytes = newQuotaBytes;
+      }
+
+      if (Object.keys(changes).length === 0 && !passwordChanged) {
+        requestModalClose(form);
+        return;
+      }
+
       const updated = await updateUser(target.id, {
         username: target.username,
         changes,
@@ -187,6 +211,7 @@ export function UsersPage() {
         // 归档参考规则（user_service.py:317）：改他人密码标记初始密码，改自己密码不标记。
         markInitialPassword: target.id !== currentUser?.id,
       });
+      if (!mountedRef.current) return;
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       requestModalClose(form);
       if (passwordChanged && updated.id === currentUser?.id) {
@@ -197,7 +222,11 @@ export function UsersPage() {
       }
       showToast("用户信息已更新", "success");
     } catch (caught) {
+      if (!mountedRef.current) return;
       setEditError(errorMessage(caught, "更新用户失败"));
+    } finally {
+      editBusyRef.current = false;
+      if (mountedRef.current) setEditBusy(false);
     }
   }
 
@@ -290,6 +319,7 @@ export function UsersPage() {
           quotaValue={quotaValue}
           quotaUnit={quotaUnit}
           error={error}
+          creating={creating}
           onUsernameChange={setUsername}
           onPasswordChange={setPassword}
           onAdminChange={setIsAdmin}
@@ -314,6 +344,7 @@ export function UsersPage() {
           editingUser={editingUser}
           currentUserId={currentUser.id}
           editError={editError}
+          busy={editBusy}
           onFieldChange={(updates) => setEditingUser({ ...editingUser, ...updates })}
           onSubmit={(event) => void handleUpdateUser(event, editingUser)}
           onClose={() => setEditingUser(null)}
