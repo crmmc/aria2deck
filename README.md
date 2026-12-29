@@ -118,7 +118,9 @@ bash deploy/nginx/up.sh \
   -f deploy/nginx/host-network.compose.yaml
 ```
 
-该覆盖文件会同时调整 gateway、应用和 aria2 的网络及回源地址。gateway 重启后需要联动重启应用，让数据库中的连接限制重新下发：
+该覆盖文件会同时调整 gateway、应用和 aria2 的网络及回源地址。host 网络下，覆盖文件会为 aria2 注入 `RPC_LISTEN_ALL=false`，启动脚本据此追加 `--rpc-listen-all=false`，使 RPC 6800 仅监听宿主机回环地址。应用继续通过 `http://127.0.0.1:6800/jsonrpc` 提交、查询和控制下载。仍建议使用宿主机防火墙或云安全组限制 6800，作为第二道防线。
+
+gateway 重启后需要联动重启应用，让数据库中的连接限制重新下发：
 
 ```bash
 bash deploy/nginx/restart.sh
@@ -293,7 +295,7 @@ Docker 部署时需要挂载两个目录：
   3. 启动服务后，管理员在「系统设置 → 安全与限流」点击作废全部 API Token / RPC Secret
   4. 通知用户重新启用外部访问以获取新的 RPC Secret
 - API Token 的认证链路和全局作废已可用，但没有任何创建入口：不要把 Bearer 认证可用理解为已经能自助创建 Token，完整的自助管理（创建、分页列出、按 ID 吊销）另行立项。
-- Compose 默认通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。
+- 默认桥接 Compose 通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。「不发布 6800」仅适用于默认桥接网络。host 网络下 aria2 RPC 6800 仅监听宿主机回环地址，仍建议用防火墙限制该端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。
 - 远程访问必须使用提供 TLS 的反向代理；客户端 PBKDF2 结果仍是可重放的密码等价物，不能替代传输加密。
 - 定期备份 `data/` 目录。
 

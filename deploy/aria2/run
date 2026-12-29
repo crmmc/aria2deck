@@ -1,6 +1,13 @@
 #!/usr/bin/with-contenv sh
 set -eu
 umask "${UMASK_SET:-022}"
-exec s6-setuidgid p3terx aria2c --conf-path=/config/aria2.conf \
-    --console-log-level=warn --enable-color=false --summary-interval=0 \
-    --download-result=hide 2>&1
+set -- \
+    --conf-path=/config/aria2.conf \
+    --console-log-level=warn \
+    --enable-color=false \
+    --summary-interval=0 \
+    --download-result=hide
+if [ "${RPC_LISTEN_ALL:-}" = "false" ]; then
+    set -- "$@" --rpc-listen-all=false
+fi
+exec s6-setuidgid p3terx aria2c "$@" 2>&1

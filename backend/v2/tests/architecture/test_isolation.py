@@ -287,6 +287,82 @@ def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     assert "      - ./data/downloads:/downloads" in compose
 
 
+@pytest.mark.parametrize(
+    ("rpc_listen_all", "extra_arguments"),
+    [
+        pytest.param(None, [], id="unset"),
+        pytest.param("", [], id="empty"),
+        pytest.param("true", [], id="true"),
+        pytest.param("FALSE", [], id="custom-non-false"),
+        pytest.param("false", ["--rpc-listen-all=false"], id="exact-false"),
+    ],
+)
+def test_deploy_aria2_rpc_listen_all_switch(
+    tmp_path: Path, rpc_listen_all: str | None, extra_arguments: list[str]
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_s6 = fake_bin / "s6-setuidgid"
+    fake_s6.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = \"p3terx\" ] || exit 64\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_s6.chmod(0o700)
+    arguments_file = tmp_path / "aria2-arguments.txt"
+    fake_aria2 = fake_bin / "aria2c"
+    fake_aria2.write_text(
+        "#!/bin/sh\n" "printf '%s\\n' \"$@\" > \"${ARIA2_ARGS_FILE}\"\n",
+        encoding="utf-8",
+    )
+    fake_aria2.chmod(0o700)
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "ARIA2_ARGS_FILE": str(arguments_file),
+            "PATH": f"{fake_bin}:{environment['PATH']}",
+        }
+    )
+    environment.pop("RPC_LISTEN_ALL", None)
+    if rpc_listen_all is not None:
+        environment["RPC_LISTEN_ALL"] = rpc_listen_all
+
+    result = subprocess.run(  # noqa: S603  # 固定部署脚本，fake aria2c 只记录位置参数
+        ["/bin/sh", str(REPO_ROOT / "deploy" / "aria2" / "run")],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr or result.stdout
+    arguments = arguments_file.read_text(encoding="utf-8").splitlines()
+    assert arguments == [
+        "--conf-path=/config/aria2.conf",
+        "--console-log-level=warn",
+        "--enable-color=false",
+        "--summary-interval=0",
+        "--download-result=hide",
+        *extra_arguments,
+    ]
+
+
+def test_host_network_aria2_rpc_listen_all_environment() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    host_compose = (
+        REPO_ROOT / "deploy" / "nginx" / "host-network.compose.yaml"
+    ).read_text(encoding="utf-8")
+    app_override = host_compose.split("\n  app:\n", 1)[1].split("\n  aria2:\n", 1)[0]
+    aria2_override = host_compose.split("\n  aria2:\n", 1)[1]
+
+    assert '      RPC_LISTEN_ALL: "false"\n' in aria2_override
+    assert "RPC_LISTEN_ALL" not in compose
+    assert '      ARIA2DECK_ARIA2_RPC_URL: "http://127.0.0.1:6800/jsonrpc"\n' in app_override
+    assert "      - ARIA2DECK_ARIA2_RPC_URL=http://aria2:6800/jsonrpc\n" in compose
+
+
 def test_application_and_gateway_share_non_root_uid_without_kill() -> None:
     """应用与网关同 UID/GID 1000：同 UID 的 SIGHUP 保持热重载，不授予 CAP_KILL，root 只出现在一次性初始化。"""
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
