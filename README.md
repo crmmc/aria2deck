@@ -249,8 +249,10 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节 | - |
 | `ARIA2DECK_INITIAL_ADMIN_PASSWORD` | 首次创建管理员时使用，至少 16 个字符 | - |
 | `ARIA2DECK_DEBUG` | 调试模式：允许不配凭证密钥与 Nginx 配置、Cookie 关闭 Secure、首次启动不强制初始管理员密码；生产必须保持 `false` | `false` |
-| `ARIA2C_RPC_ALLOW_ALL_ORIGINS` | 允许任意来源跨域访问 `/aria2/jsonrpc`（AriaNg、Motrix 等前端部署在其他域名时需要）；RPC 密钥认证仍必需，响应不带 Cookie 凭据 | `false` |
-| `ARIA2C_RPC_ALLOWED_ORIGINS` | 额外允许的 RPC 跨域来源，逗号分隔精确匹配 | - |
+| `ARIA2DECK_RPC_ALLOW_ALL_ORIGINS` | 允许任意来源跨域访问 `/aria2/jsonrpc`（AriaNg、Motrix 等前端部署在其他域名时需要）；RPC 密钥认证仍必需，响应不带 Cookie 凭据 | `false` |
+| `ARIA2DECK_CORS_ORIGINS` | 额外允许的 RPC 跨域来源，逗号分隔精确匹配；留空则不附加 CORS 头 | - |
+
+使用 Compose 时，`ARIA2DECK_RPC_ALLOW_ALL_ORIGINS` 与 `ARIA2DECK_CORS_ORIGINS` 是宿主机配置入口，分别映射为容器内的 `ARIA2C_RPC_ALLOW_ALL_ORIGINS` 与 `ARIA2C_RPC_ALLOWED_ORIGINS`。直接运行（不经 Compose）时，在应用环境中设置后两个 `ARIA2C_*` 变量。
 
 容器内还接受 `ARIA2DECK_HOST` 与 `ARIA2DECK_PORT`，分别控制监听地址与端口，默认 `0.0.0.0:8001`。
 
