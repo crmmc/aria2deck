@@ -109,7 +109,13 @@ export function TasksPage() {
   const [cancelFailures, setCancelFailures] = useState<BatchFailure[]>([]);
   const [batchUris, setBatchUris] = useState("");
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback | null>(null);
-  const [selectionTask, setSelectionTask] = useState<TaskResponse | null>(null);
+  const [selectionTaskId, setSelectionTaskId] = useState<number | null>(null);
+  const selectionTask = selectionTaskId === null
+    ? undefined
+    : tasks.find((task) => task.id === selectionTaskId);
+  const selectionTaskMissingId = selectionTaskId !== null && selectionTask === undefined
+    ? selectionTaskId
+    : null;
   const [torrentWizard, setTorrentWizard] = useState<{
     torrentBase64: string;
     preview: TorrentPreviewResponse;
@@ -240,6 +246,11 @@ export function TasksPage() {
     }
   }, [refreshTasks]);
 
+  useEffect(() => {
+    if (selectionTaskMissingId === null) return;
+    void pollFallback();
+  }, [selectionTaskMissingId, pollFallback]);
+
   useTaskWebSocket(
     useCallback(
       (frame) => {
@@ -259,12 +270,12 @@ export function TasksPage() {
   }, [refreshTasks, showToast]);
 
   const handleConfirmSelection = useCallback(async (indexes: number[], trigger: Element) => {
-    if (selectionTask === null) return;
-    await confirmTaskSelection(selectionTask.id, indexes);
+    if (selectionTaskId === null) return;
+    await confirmTaskSelection(selectionTaskId, indexes);
     // 提交成功与取消、Escape 同一条反向退出：动画完成后 onClose 才卸载弹窗。
     requestModalClose(trigger);
     await refreshAfterSubmit();
-  }, [selectionTask, refreshAfterSubmit]);
+  }, [selectionTaskId, refreshAfterSubmit]);
 
   const rawTargetTask = searchParams.get("task");
   const targetTaskId = rawTargetTask !== null && /^[1-9]\d*$/.test(rawTargetTask)
@@ -379,7 +390,7 @@ export function TasksPage() {
       torrentInputRef.current.value = "";
     }
     // 偏好「跟随前选择文件」开启时后端创建的是待选择任务，立即打开选择弹窗。
-    if (isSelectionPending(task)) setSelectionTask(task);
+    if (isSelectionPending(task)) setSelectionTaskId(task.id);
   }, []);
 
   const handleTorrentWizardCancel = useCallback(() => {
@@ -650,7 +661,7 @@ export function TasksPage() {
             onCancel={cancelTask}
             onCopyUri={copyUri}
             onRetry={handleRetryTask}
-            onOpenSelection={setSelectionTask}
+            onOpenSelection={(task) => setSelectionTaskId(task.id)}
             focusedTaskId={targetTaskId}
           />
         </section>
@@ -683,7 +694,7 @@ export function TasksPage() {
         <TaskSelectionDialog
           key={selectionTask.id}
           task={selectionTask}
-          onClose={() => setSelectionTask(null)}
+          onClose={() => setSelectionTaskId(null)}
           onConfirmed={handleConfirmSelection}
         />
       )}

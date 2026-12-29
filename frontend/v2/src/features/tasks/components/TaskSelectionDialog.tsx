@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { TaskResponse, TorrentFilePreviewResponse } from "@/shared/api/types";
 import { DialogShell } from "@/shared/components/DialogShell";
@@ -32,9 +32,19 @@ export function TaskSelectionDialog({
       })),
     [task, readonly],
   );
+  const loading = !readonly && files.length === 0;
+  const hasFiles = files.length > 0;
   const [selectedIndexes, setSelectedIndexes] = useState<Set<number>>(
     () => new Set(files.map((file) => file.index)),
   );
+  const selectionInitializedRef = useRef(hasFiles);
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  useEffect(() => {
+    if (selectionInitializedRef.current || !hasFiles) return;
+    selectionInitializedRef.current = true;
+    setSelectedIndexes(new Set(filesRef.current.map((file) => file.index)));
+  }, [hasFiles]);
   const [searchQuery, setSearchQuery] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -119,9 +129,11 @@ export function TaskSelectionDialog({
           <h2>{readonly ? "已选文件" : "选择下载文件"}</h2>
           <p>{task.name}</p>
           {task.follow?.source_uri && <p className="muted text-sm">来源 {task.follow.source_uri}</p>}
-          <p className="muted text-sm">
-            {files.length} 个文件，共 {formatBytes(files.reduce((sum, file) => sum + file.size, 0))}
-          </p>
+          {!loading && (
+            <p className="muted text-sm">
+              {files.length} 个文件，共 {formatBytes(files.reduce((sum, file) => sum + file.size, 0))}
+            </p>
+          )}
         </div>
         <button
           type="button"
@@ -158,14 +170,20 @@ export function TaskSelectionDialog({
             </div>
           </div>
         )}
-        <TorrentFileTree
-          nodes={tree}
-          selectedIndexes={selectedIndexes}
-          searchQuery={searchQuery}
-          readonly={readonly}
-          onToggleFile={toggleFile}
-          onToggleDirectory={toggleDirectory}
-        />
+        {loading ? (
+          <div className="torrent-tree-frame">
+            <div className="torrent-tree-empty" role="status">正在读取文件清单</div>
+          </div>
+        ) : (
+          <TorrentFileTree
+            nodes={tree}
+            selectedIndexes={selectedIndexes}
+            searchQuery={searchQuery}
+            readonly={readonly}
+            onToggleFile={toggleFile}
+            onToggleDirectory={toggleDirectory}
+          />
+        )}
         {error && <div className="form-error" role="alert">{error}</div>}
         {!readonly && (
           <footer className="torrent-wizard-actions">

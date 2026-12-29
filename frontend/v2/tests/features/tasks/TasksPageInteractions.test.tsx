@@ -1695,6 +1695,170 @@ describe("A1 selection dialog", () => {
     };
   }
 
+  function liveSelectionTask(
+    files: TaskResponse["files"],
+    overrides: Partial<TaskResponse> = {},
+  ): TaskResponse {
+    return {
+      ...selectionTask(),
+      id: 22,
+      name: "live.torrent",
+      status: "queued",
+      files,
+      ...overrides,
+    };
+  }
+
+  async function createPendingSelection(
+    created: TaskResponse,
+    handler: Handler = () => undefined,
+  ) {
+    setup((url, init) => {
+      if (url === "/api/v2/tasks/torrent/preview") {
+        return {
+          info_hash: "abc123",
+          name: "live",
+          total_size: 30,
+          files: [
+            { index: 1, path: "a.bin", size: 10 },
+            { index: 2, path: "b.bin", size: 20 },
+          ],
+          default_selection: [1, 2],
+        };
+      }
+      if (url === "/api/v2/tasks/torrent") {
+        return { accepted: true, task: created, outcome: "created", error: null, stop_confirmed: null };
+      }
+      return handler(url, init);
+    }, []);
+    renderPage();
+    await screen.findByText("管理您的下载");
+    fireEvent.change(screen.getByLabelText("上传种子文件"), {
+      target: { files: [new File(["d4:infod"], "live.torrent", { type: "application/x-bittorrent" })] },
+    });
+    const wizard = await screen.findByRole("dialog", { name: "添加 BT 下载任务" });
+    fireEvent.click(within(wizard).getByRole("button", { name: "确认" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加 BT 下载任务" })).not.toBeInTheDocument());
+    return screen.findByRole("dialog", { name: "选择种子文件" });
+  }
+
+  function pushTask(taskFrame: TaskResponse) {
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => {
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "task_update", task: taskFrame }),
+      });
+    });
+  }
+
+  it("selection dialog 创建响应空清单后在原弹窗接收首份清单并默认全选", async () => {
+    const dialog = await createPendingSelection(liveSelectionTask([]));
+    expect(within(dialog).getByText("正在读取文件清单")).toBeInTheDocument();
+    expect(within(dialog).queryByText(/0 个文件/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("没有匹配文件")).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "确认下载" })).toBeDisabled();
+
+    pushTask(liveSelectionTask(selectionTask().files, { updated_at_ms: 100 }));
+
+    expect(await within(dialog).findByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByText("2 / 2")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "确认下载" })).toBeEnabled();
+    expect(screen.getByRole("dialog", { name: "选择种子文件" })).toBe(dialog);
+  });
+
+  it("selection dialog 用户调整后连续推送不覆盖选择且提交调整后的索引", async () => {
+    const dialog = await createPendingSelection(liveSelectionTask([]), (url) => {
+      if (url === "/api/v2/tasks/22/selection") return selectionResponse();
+      return undefined;
+    });
+    pushTask(liveSelectionTask(selectionTask().files, { updated_at_ms: 100 }));
+    expect(await within(dialog).findByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "b.bin" }));
+    expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "false");
+    expect(within(dialog).getByText("1 / 2")).toBeInTheDocument();
+
+    const frames = [
+      { name: "live-update-1.torrent", updated_at_ms: 200 },
+      { name: "live-update-2.torrent", updated_at_ms: 300 },
+    ];
+    for (const frame of frames) {
+      pushTask(liveSelectionTask(selectionTask().files, frame));
+      expect(await within(dialog).findByText(frame.name)).toBeInTheDocument();
+      expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
+      expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "false");
+      expect(within(dialog).getByText("1 / 2")).toBeInTheDocument();
+    }
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认下载" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument());
+    const calls = mockFetch.mock.calls.filter(([url]) => url === "/api/v2/tasks/22/selection");
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ selected_file_indexes: [1] });
+  });
+
+  it("selection dialog 关闭后从卡片重开展示最新清单", async () => {
+    await renderWithTasks([selectionTask()]);
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "关闭选择弹窗" }));
+    expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument();
+
+    pushTask({
+      ...selectionTask(),
+      name: "latest.torrent",
+      files: [{ name: "c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true }],
+      updated_at_ms: 500,
+    });
+    expect(await screen.findByText("latest.torrent")).toBeInTheDocument();
+    const dialog = await openSelection();
+    expect(within(dialog).getByText("c.bin")).toBeInTheDocument();
+    expect(within(dialog).queryByText("a.bin")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("1 / 1")).toBeInTheDocument();
+  });
+
+  it("selection dialog 列表暂时缺失任务时经权威重读恢复", async () => {
+    const initial = selectionTask();
+    const latest = {
+      ...initial,
+      name: "reread.torrent",
+      files: [{ name: "c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true }],
+      updated_at_ms: 500,
+    };
+    const snapshots = [[initial], [], [latest]];
+    let listCalls = 0;
+    let resolveRecovery: ((value: unknown) => void) | undefined;
+    await renderWithTasks(undefined, (url) => {
+      if (!url.startsWith("/api/v2/tasks?")) return undefined;
+      const items = snapshots[Math.min(listCalls, snapshots.length - 1)];
+      listCalls += 1;
+      if (listCalls === 3) {
+        return {
+          status: 200,
+          ok: true,
+          json: () => new Promise((resolve) => { resolveRecovery = resolve; }),
+        };
+      }
+      return tasksEnvelope(items);
+    });
+    await openSelection();
+
+    const socket = pageSockets[pageSockets.length - 1];
+    act(() => socket.onopen?.());
+
+    await waitFor(() => expect(resolveRecovery).toBeDefined());
+    expect(screen.queryByRole("dialog", { name: "选择种子文件" })).not.toBeInTheDocument();
+    expect(document.querySelector(".glass-frame")).not.toHaveAttribute("aria-hidden", "true");
+    await act(async () => {
+      resolveRecovery?.(tasksEnvelope([latest]));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "选择种子文件" });
+    expect(within(dialog).getByText("reread.torrent")).toBeInTheDocument();
+    expect(within(dialog).getByText("c.bin")).toBeInTheDocument();
+    expect(within(dialog).queryByText("a.bin")).not.toBeInTheDocument();
+  });
+
   it("selection dialog 空选时禁用确认", async () => {
     await renderWithTasks([selectionTask()]);
     await openSelection();
