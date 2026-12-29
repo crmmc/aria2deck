@@ -41,6 +41,8 @@ function ShareContent({ code }: { code: string }) {
     () => new URLSearchParams(window.location.search).get("password") ?? "",
   );
   const [passwordError, setPasswordError] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const verifyingRef = useRef(false);
   const [downloading, setDownloading] = useState(false);
   const [isGroup, setIsGroup] = useState(false);
   const [currentPath, setCurrentPath] = useState("");
@@ -156,7 +158,11 @@ function ShareContent({ code }: { code: string }) {
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    // 在途守卫：首个验证请求未返回前，重复提交在入口同步拦住（F9）。
+    if (verifyingRef.current) return;
     if (!password) return;
+    verifyingRef.current = true;
+    setVerifying(true);
     setPasswordError("");
     try {
       const res = await verifyShare(codeRef.current, password);
@@ -175,6 +181,9 @@ function ShareContent({ code }: { code: string }) {
         return;
       }
       setPasswordError(errorMessage(err, "密码错误"));
+    } finally {
+      verifyingRef.current = false;
+      if (mountedRef.current) setVerifying(false);
     }
   };
 
@@ -252,6 +261,7 @@ function ShareContent({ code }: { code: string }) {
         shareInfo={shareInfo}
         password={password}
         passwordError={passwordError}
+        verifying={verifying}
         onPasswordChange={setPassword}
         onSubmit={handlePasswordSubmit}
       />

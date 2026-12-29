@@ -93,6 +93,8 @@ export function DiskOrphanPage() {
 
   const { selected, setItemSelected, selectAll, clear } = useSelection<string>(EMPTY_PATHS);
   const [deleteTargets, setDeleteTargets] = useState<DeleteTarget[] | null>(null);
+  // G5.10：打开删除框时被排除的 running 队列项数量，对话框内提示先停止处理。
+  const [deleteExcludedRunning, setDeleteExcludedRunning] = useState(0);
   const [deleting, setDeleting] = useState(false);
   const [enqueueing, setEnqueueing] = useState(false);
   const [batchFailures, setBatchFailures] = useState<BatchFailure[]>([]);
@@ -210,7 +212,9 @@ export function DiskOrphanPage() {
       keywordRef.current = next;
       pageRef.current = 1;
       setPage(1);
+      // G5.11：同一状态转换里重置列表与总数，旧结果的分页立即失效。
       setOrphans([]);
+      setOrphanTotal(0);
       void runScan(1, next);
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
@@ -266,18 +270,27 @@ export function DiskOrphanPage() {
   };
 
   const openDeleteForSelection = () => {
-    setDeleteTargets(
-      orphans
-        .filter((entry) => selected.has(entry.storage_path))
-        .map((entry) => ({
-          storagePath: entry.storage_path,
-          size: entry.size,
-          state: queueStateByPath.get(entry.storage_path) ?? null,
-        })),
-    );
+    const selectedTargets = orphans
+      .filter((entry) => selected.has(entry.storage_path))
+      .map((entry) => ({
+        storagePath: entry.storage_path,
+        size: entry.size,
+        state: queueStateByPath.get(entry.storage_path) ?? null,
+      }));
+    // G5.10：处理中的队列项不能随确认立即删除：排除出确认框并提示先停止，
+    // 立即可释放字节也只累计可立即删除项；后端冲突检查继续兜底竞态。
+    const runningTargets = selectedTargets.filter((target) => target.state === "running");
+    const deletableTargets = selectedTargets.filter((target) => target.state !== "running");
+    if (runningTargets.length > 0) {
+      showToast(`${runningTargets.length} 项正在处理，请先停止处理后再删除`, "warning");
+    }
+    if (deletableTargets.length === 0) return;
+    setDeleteExcludedRunning(runningTargets.length);
+    setDeleteTargets(deletableTargets);
   };
 
   const openDeleteForQueueItem = (item: QueueItemResponse) => {
+    setDeleteExcludedRunning(0);
     setDeleteTargets([{ storagePath: item.storage_path, size: item.size, state: item.state }]);
   };
 
@@ -706,6 +719,11 @@ export function DiskOrphanPage() {
               {deleteDeferredCount > 0 && (
                 <p className="dialog-message">
                   其中 {deleteDeferredCount} 项已入库，删除只受理，稍后由后台任务完成。
+                </p>
+              )}
+              {deleteExcludedRunning > 0 && (
+                <p className="dialog-message">
+                  另有 {deleteExcludedRunning} 项正在处理，未计入本次删除，请先停止处理。
                 </p>
               )}
             </div>

@@ -1,4 +1,4 @@
-import { passwordClientHash, sha256Hex } from "@/shared/lib/crypto";
+import { normalizeUsername, passwordClientHash, sha256Hex } from "@/shared/lib/crypto";
 
 const ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -78,4 +78,32 @@ describe("passwordClientHash", () => {
     await expect(passwordClientHash(username, password)).resolves.toBe(expected);
   });
 
+});
+
+describe("G4.6 normalizeUsername 与后端 Python strip().lower() 同一规则", () => {
+  // 跨端向量（后端 tests/infrastructure/test_security_and_instance_lock.py 同步锁定）：
+  // JS trim 不去除 U+0085/U+001C–U+001F 而 Python strip 去除；U+FEFF 两端都保留。
+  const CASES: ReadonlyArray<readonly [string, string]> = [
+    ["Admin", "admin"],
+    ["  Admin  ", "admin"],
+    ["\u0085Admin\u0085", "admin"],
+    ["\u001cAdmin\u001d", "admin"],
+    ["\u001eAdmin\u001f", "admin"],
+    ["\uFEFFAdmin\uFEFF", "\uFEFFadmin\uFEFF"],
+    ["user@example.COM", "user@example.com"],
+    ["   ", ""],
+    ["", ""],
+  ];
+
+  it.each(CASES)("normalizes %j to %j", (input, expected) => {
+    expect(normalizeUsername(input)).toBe(expected);
+  });
+
+  it("盐派生与提交共用同一规范化结果（U+0085 包裹的用户名）", async () => {
+    defineCrypto({});
+    const wrapped = "\u0085Admin\u0085";
+    await expect(passwordClientHash(wrapped, "vector-password")).resolves.toBe(
+      "50c3e6341f6f53d54582ea8c9fc20cad7d3bc7b8aaeccfff5692d903143d5d62", // = hash("admin", ...)
+    );
+  });
 });

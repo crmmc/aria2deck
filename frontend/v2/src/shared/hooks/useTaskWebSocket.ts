@@ -75,9 +75,11 @@ export function useTaskWebSocket(
     pollFallback?: () => boolean | void | Promise<boolean | void>;
     /** 每条解析成功的帧（含 task_update）先原样交给它，用于同通道的其它帧类型。 */
     onFrame?: (frame: unknown) => void;
+    /** G4.4：权威任务 id 集合；变化时剔除去重记录中已不存在的 id，长开页面去重表不持续增长。 */
+    taskIds?: ReadonlySet<number>;
   } = {},
 ): WebSocketState {
-  const { enabled = true, onUnauthorized = triggerUnauthorized, pollFallback, onFrame } = options;
+  const { enabled = true, onUnauthorized = triggerUnauthorized, pollFallback, onFrame, taskIds } = options;
   const [connected, setConnected] = useState(false);
   const attemptRef = useRef(0);
   const seenUpdatedRef = useRef(new Map<number, number>());
@@ -100,11 +102,23 @@ export function useTaskWebSocket(
     messageRef.current(frame);
   }, []);
 
+  // G4.4：权威任务列表刷新或删除任务后，回收去重记录里已不存在的 id。
+  useEffect(() => {
+    if (taskIds === undefined) return;
+    const seen = seenUpdatedRef.current;
+    for (const id of seen.keys()) {
+      if (!taskIds.has(id)) seen.delete(id);
+    }
+  }, [taskIds]);
+
   useEffect(() => {
     if (!enabled) {
+      seenUpdatedRef.current.clear();
       setConnected(false);
       return;
     }
+    // 去重表实例随 hook 生命周期稳定，cleanup 里用同一引用（避免依赖可变 ref 值）。
+    const seenUpdated = seenUpdatedRef.current;
     let closed = false;
     let socket: WebSocket | null = null;
     let retryTimer: number | undefined;
@@ -218,10 +232,12 @@ export function useTaskWebSocket(
         }
       };
       current.onclose = (event) => {
+        // G4.3：已作废（closed）或已被新连接替代的迟到关闭事件直接忽略，
+        // 不覆盖新连接的在线状态、不停掉新连接的心跳与重连节奏。
+        if (closed || socket !== current) return;
         stopHeartbeat();
-        setConnected(false);
         socket = null;
-        if (closed) return;
+        setConnected(false);
         if (event.code === 4401) {
           closed = true;
           window.clearTimeout(retryTimer);
@@ -257,6 +273,7 @@ export function useTaskWebSocket(
 
     return () => {
       closed = true;
+      seenUpdated.clear(); // G4.4：连接生命周期结束即回收去重记录。
       if (visibilityBound) document.removeEventListener("visibilitychange", onVisibility);
       window.clearTimeout(retryTimer);
       stopPolling();

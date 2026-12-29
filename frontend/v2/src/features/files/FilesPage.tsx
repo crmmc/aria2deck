@@ -21,7 +21,6 @@ import {
   collectIssuedLinks,
   formatFileDate,
   rootFileFilters,
-  sortBrowseItems,
   toBrowseItemView,
   toFileView,
   toSearchHitView,
@@ -47,6 +46,21 @@ const BATCH_DOWNLOAD_INTERVAL_MS = 1200;
 const INITIAL_ROOT_QUERY: RootFileQuery = {
   page: 1, pageSize: ROOT_PAGE_SIZE, sort: "created_at", order: "desc", filters: "",
 };
+
+/** G5.7：打包预检被拒绝的来源展示项。 */
+export interface PackRejection {
+  name: string;
+  reason: string;
+}
+
+// 目录排序独立于根列表：时间选项下推到目录接口的 modified_at_ms，目录视图只出现这三个字段。
+type BrowseSortField = Exclude<SortField, "type">;
+const BROWSE_SORT_PARAM: Record<BrowseSortField, "name" | "size" | "modified_at_ms"> = {
+  name: "name",
+  size: "size",
+  created_at: "modified_at_ms",
+};
+const DEFAULT_BROWSE_SORT: { field: BrowseSortField; order: SortOrder } = { field: "name", order: "asc" };
 
 interface HistoryFileLocation {
   fileId: number;
@@ -111,6 +125,8 @@ export function FilesPage() {
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browsePage, setBrowsePage] = useState(1);
   const [browseTotal, setBrowseTotal] = useState(0);
+  const [browseSort, setBrowseSort] = useState(DEFAULT_BROWSE_SORT);
+  const browseSortRef = useRef(DEFAULT_BROWSE_SORT);
   const browseRequestIdRef = useRef(0);
   const isInsideFolder = browseContext !== null;
 
@@ -126,15 +142,10 @@ export function FilesPage() {
 
   const activeFilterCount = conditions.filter((condition) => condition.value !== "").length;
 
-  const sortedBrowseContents = useMemo(
-    () => sortBrowseItems(browseContents, sortField, sortOrder),
-    [browseContents, sortField, sortOrder],
-  );
-
   const rootSelectionIds = useMemo(() => files.map((file) => file.id), [files]);
   const browseSelectionIds = useMemo(
-    () => sortedBrowseContents.map((item) => browseItemKey(browseContext?.path ?? [], item.name)),
-    [browseContext, sortedBrowseContents],
+    () => browseContents.map((item) => browseItemKey(browseContext?.path ?? [], item.name)),
+    [browseContext, browseContents],
   );
   const rootSelection = useListSelection(rootSelectionIds);
   const browseSelection = useListSelection(browseSelectionIds);
@@ -169,8 +180,12 @@ export function FilesPage() {
   const [shareSelection, setShareSelection] = useState<ShareSelection | null>(null);
   // Pack dialog state
   const [packDialogOpen, setPackDialogOpen] = useState(false);
+  // 打开弹窗时捕获的选择快照：数量、预估与确认都读它，后台刷新文件列表不影响本次弹窗。
+  const [packFileIds, setPackFileIds] = useState<number[]>([]);
   const [packSize, setPackSize] = useState<number | null>(null);
   const [availableSpace, setAvailableSpace] = useState<number | null>(null);
+  // G5.7：预检中被拒绝的来源（文件名 + 中文原因），存在拒绝项时禁用确认，不静默缩减来源。
+  const [packRejections, setPackRejections] = useState<PackRejection[]>([]);
   const [packOutputName, setPackOutputName] = useState("");
   const [packDeleteSource, setPackDeleteSource] = useState(false);
   const [packing, setPacking] = useState(false);
@@ -272,6 +287,12 @@ export function FilesPage() {
   }, []);
 
   const changeSort = (sort: SortField, order: SortOrder) => {
+    if (isInsideFolder) {
+      // 目录排序独立维护：只重发目录第 1 页请求，根列表页码、排序与筛选不被改写。
+      if (sort === "type") return;
+      changeBrowseSort(sort, order);
+      return;
+    }
     const query = rootQueryRef.current;
     if (query.sort !== sort || query.order !== order) {
       void loadFiles({ ...query, page: 1, sort, order });
@@ -320,13 +341,16 @@ export function FilesPage() {
   }, [toolbarSearchKeyword, searchGlobal, browseContext, showToast]);
 
   // 目录浏览分页加载：requestId 守卫丢弃过期响应；contents、total 和 page 只在成功后一起提交，
-  // 导航失败时保留旧页的行与页码。
+  // 导航失败时保留旧页的行与页码。排序下推到后端：全局排序后再分页，页面直接用返回顺序。
   const loadBrowsePage = useCallback(
     async (fileId: number, path: string | undefined, page: number) => {
       const requestId = ++browseRequestIdRef.current;
       setBrowseLoading(true);
       try {
-        const result = await fetchEntries(fileId, path ?? "", page, BROWSE_PAGE_SIZE);
+        const { field, order } = browseSortRef.current;
+        const result = await fetchEntries(
+          fileId, path ?? "", page, BROWSE_PAGE_SIZE, BROWSE_SORT_PARAM[field], order,
+        );
         if (requestId !== browseRequestIdRef.current) return null;
         setBrowseContents(result.items.map(toBrowseItemView));
         setBrowseTotal(result.total);
@@ -342,9 +366,11 @@ export function FilesPage() {
     [],
   );
 
-  // 退出目录视图：作废在途目录请求并清空分页状态
+  // 退出目录视图：作废在途目录请求、清空分页状态并复位目录排序（下次进入从默认名称升序开始）
   const clearBrowseState = useCallback(() => {
     browseRequestIdRef.current += 1;
+    browseSortRef.current = DEFAULT_BROWSE_SORT;
+    setBrowseSort(DEFAULT_BROWSE_SORT);
     setBrowseContext(null);
     setBrowseContents([]);
     clearBrowseSelection();
@@ -352,17 +378,45 @@ export function FilesPage() {
     setBrowsePage(1);
   }, [clearBrowseSelection]);
 
+  // 目录内改变排序：回到目录第 1 页并携带新排序请求；根列表的查询状态（页码、排序、筛选）不被改写。
+  const changeBrowseSort = (field: BrowseSortField, order: SortOrder) => {
+    const current = browseSortRef.current;
+    if (current.field === field && current.order === order) return;
+    browseSortRef.current = { field, order };
+    setBrowseSort(browseSortRef.current);
+    if (!browseContext) return;
+    const path = browseContext.path.length > 0 ? browseContext.path.join("/") : undefined;
+    clearBrowseSelection();
+    loadBrowsePage(browseContext.fileId, path, 1).catch((err) => {
+      showToast(`排序失败: ${(err as Error).message}`, "error");
+    });
+  };
+
+  const handleBrowseSort = (field: SortField) => changeSort(
+    field,
+    browseSort.field === field
+      ? (browseSort.order === "asc" ? "desc" : "asc")
+      : (field === "name" ? "asc" : "desc"),
+  );
+
+  const getBrowseSortIcon = (field: SortField): SortDirection => {
+    if (browseSort.field !== field) return "none";
+    return browseSort.order;
+  };
+
   const locateInsideFolder = useCallback(async (item: SearchHitView, trigger: Element) => {
     const segments = item.entryPath?.split("/").filter(Boolean) ?? [];
     const name = segments[segments.length - 1];
     const parentSegments = segments.slice(0, -1);
+    // G5.4：搜索弹窗关闭或定位被替代后触发器失效，迟到的成功/失败响应都不再写任何状态。
+    const isCurrent = () => trigger === searchCloseTargetRef.current;
     try {
       const result = await loadBrowsePage(
         item.userFileId,
         parentSegments.length > 0 ? parentSegments.join("/") : undefined,
         1,
       );
-      if (!result) return;
+      if (!result || !isCurrent()) return;
       // 条目命中的 display_name 就是文件夹名。
       setBrowseContext({ fileId: item.userFileId, fileName: item.name, path: parentSegments });
       clearRootSelection();
@@ -375,6 +429,7 @@ export function FilesPage() {
       window.setTimeout(() => setHighlightName(null), LOCATE_HIGHLIGHT_MS);
       requestModalClose(trigger);
     } catch (err) {
+      if (!isCurrent()) return;
       showToast(`定位失败: ${(err as Error).message}`, "error");
     }
   }, [showToast, loadBrowsePage, clearRootSelection, clearBrowseSelection]);
@@ -402,7 +457,13 @@ export function FilesPage() {
       });
       if (!isCurrent()) return;
       if (!response.items.some((file) => file.id === fileId)) {
-        throw new Error("未在当前列表找到该文件");
+        // 受控域文案直接提示：不经过 errorMessage 回退，也不触发 404 重试分支。
+        if (historyId !== undefined) {
+          setError("加载文件失败");
+        } else {
+          showToast("定位失败：未在当前列表找到该文件", "error");
+        }
+        return;
       }
       clearBrowseState();
       if (query.filters !== rootQueryRef.current.filters) setConditions([]);
@@ -599,16 +660,26 @@ export function FilesPage() {
       showToast("请先选择要打包的文件", "warning");
       return;
     }
+    const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
+    setPackFileIds(fileIds);
+    setPackRejections([]);
     setPackDialogOpen(true);
     setPackLoading(true);
     setPackSize(null);
     setAvailableSpace(null);
     setPackOutputName("");
     try {
-      const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       const result = await precomputePack(fileIds);
       setPackSize(result.total_size);
       setAvailableSpace(result.available_bytes);
+      setPackRejections(
+        result.items
+          .filter((item) => !item.accepted)
+          .map((item) => ({
+            name: item.display_name ?? `文件 ${item.user_file_id}`,
+            reason: item.error?.message ?? "未知错误",
+          })),
+      );
     } catch (err) {
       showToast(`获取信息失败: ${(err as Error).message}`, "error");
       requestModalClose(document.querySelector('dialog[aria-label="创建打包任务"]'));
@@ -618,12 +689,13 @@ export function FilesPage() {
   };
 
   const handlePackConfirm = async (trigger: Element) => {
+    // G5.7：存在预检拒绝项时禁止确认，不静默缩减来源。
+    if (packRejections.length > 0) return;
     const requestId = ++packCreateRequestIdRef.current;
     setPacking(true);
     try {
-      const fileIds = files.filter((f) => selectedFiles.has(f.id)).map((f) => f.id);
       // 输出名留空由后端按当前打包格式生成 archive.<format>。
-      const created = await createPack(fileIds, packOutputName, packDeleteSource);
+      const created = await createPack(packFileIds, packOutputName, packDeleteSource);
       // 同签名活跃任务存在时后端直接返回它，删除选项以首次提交为准；响应没有复用标识，只能比对不一致。
       const reused = created.delete_source !== packDeleteSource;
       showToast(
@@ -751,15 +823,18 @@ export function FilesPage() {
     }
   };
 
-  // 目录内翻页：换页后旧页选中项不可见，清空避免批量操作命中隐藏项
+  // 目录内翻页：成功且取得非空结果后才清空旧选择；失败保留当前页与全部选择。
   const handleBrowsePageChange = useCallback(
     (page: number) => {
       if (!browseContext) return;
       const path = browseContext.path.length > 0 ? browseContext.path.join("/") : undefined;
-      clearBrowseSelection();
-      loadBrowsePage(browseContext.fileId, path, page).catch((err) => {
-        showToast(`翻页失败: ${(err as Error).message}`, "error");
-      });
+      loadBrowsePage(browseContext.fileId, path, page)
+        .then((result) => {
+          if (result && result.items.length > 0) clearBrowseSelection();
+        })
+        .catch((err) => {
+          showToast(`翻页失败: ${(err as Error).message}`, "error");
+        });
     },
     [browseContext, loadBrowsePage, showToast, clearBrowseSelection],
   );
@@ -767,6 +842,8 @@ export function FilesPage() {
   const returnToRoot = () => {
     searchCloseTargetRef.current = null;
     clearBrowseState();
+    // 目录浏览期间根列表查询未被改写：按进入前保存的原页码、排序与筛选重读一次，表头与数据一致。
+    void loadFiles();
   };
 
   // Browse file selection helpers
@@ -817,9 +894,9 @@ export function FilesPage() {
         <FileToolbar
           isInsideFolder={isInsideFolder}
           browseContext={browseContext}
-          browseContents={browseContents}
-          sortField={sortField}
-          sortOrder={sortOrder}
+          browseTotal={browseTotal}
+          sortField={isInsideFolder ? browseSort.field : sortField}
+          sortOrder={isInsideFolder ? browseSort.order : sortOrder}
           toolbarSearchKeyword={toolbarSearchKeyword}
           searchGlobal={searchGlobal}
           searchLoading={searchLoading}
@@ -848,11 +925,10 @@ export function FilesPage() {
             browseLoading={browseLoading}
             browseContext={browseContext}
             browseContents={browseContents}
-            sortedBrowseContents={sortedBrowseContents}
             selectedBrowseFiles={selectedBrowseFiles}
             highlightName={highlightName}
-            onSort={handleSort}
-            getSortIcon={getSortIcon}
+            onSort={handleBrowseSort}
+            getSortIcon={getBrowseSortIcon}
             onToggleAllBrowseFiles={toggleAllBrowseFiles}
             onToggleBrowseFileSelection={toggleBrowseItemSelection}
             onSelectionKeyDown={handleBrowseSelectionKeyDown}
@@ -1022,9 +1098,10 @@ export function FilesPage() {
       {/* Pack Dialog */}
       {packDialogOpen && mounted && createPortal(
         <PackDialog
-          selectedCount={selectedFiles.size}
+          selectedCount={packFileIds.length}
           packSize={packSize}
           availableSpace={availableSpace}
+          rejections={packRejections}
           packOutputName={packOutputName}
           packDeleteSource={packDeleteSource}
           packLoading={packLoading}

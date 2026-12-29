@@ -16,6 +16,7 @@ import {
 interface HistoryCardProps {
   record: HistoryRecordView;
   isSelected: boolean;
+  retrying: boolean;
   onToggleSelection: (id: number) => void;
   onCopyUri: (uri: string) => void;
   onRetry: (record: HistoryRecordView) => void;
@@ -25,6 +26,7 @@ interface HistoryCardProps {
 export const HistoryCard = memo(function HistoryCard({
   record,
   isSelected,
+  retrying,
   onToggleSelection,
   onCopyUri,
   onRetry,
@@ -123,10 +125,10 @@ export const HistoryCard = memo(function HistoryCard({
         {canShowRetry(record) && (
           <button
             type="button"
-            className={`icon-btn${retryBlocked ? " opacity-60" : ""}`}
+            className={`icon-btn${retryBlocked || retrying ? " opacity-60" : ""}`}
             onClick={handleRetryClick}
-            disabled={retryBlocked}
-            title="重新下载"
+            disabled={retryBlocked || retrying}
+            title={retrying ? "重试中..." : "重新下载"}
             aria-label="重试"
           >
             <Icon name="retry" className="icon-sm" />

@@ -315,6 +315,13 @@ describe("login redirect keeps the query string", () => {
     expect(screen.getByTestId("from").textContent).toBe(LOCATE);
   });
 
+  it("falls back to /tasks when the protected URL is protocol-relative", async () => {
+    renderWithMe("//evil.example/files?locate_id=12", () => json(401, UNAUTHENTICATED));
+    expect(await screen.findByLabelText("用户名")).toBeInTheDocument();
+    expect(screen.getByTestId("pathname").textContent).toBe("/login");
+    expect(screen.getByTestId("from").textContent).toBe("/tasks");
+  });
+
   it("returns to the original locate URL after login and the files page consumes it", async () => {
     renderWithAuth(LOCATE, () => json(401, UNAUTHENTICATED), () => json(200, ME));
     expect(await screen.findByLabelText("用户名")).toBeInTheDocument();

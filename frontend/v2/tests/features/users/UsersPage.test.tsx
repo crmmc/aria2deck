@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { AppRouter } from "@/app/router";
 import { UsersPage } from "@/features/users/UsersPage";
+import * as toastContext from "@/shared/components/toast-context";
 import {
   formatQuotaForForm,
   gibToBytes,
@@ -261,6 +262,31 @@ describe("UsersPage 列表（Demo 表格）", () => {
     expect(urls.some((url) => url.includes("page=2"))).toBe(true);
   });
 
+  it("G4.7 离开页面后不再请求剩余分页", async () => {
+    const pending: { resolve: (value: unknown) => void }[] = [];
+    const view = setup((url) => {
+      if (url.includes("page=2")) {
+        return new Promise((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      if (url.includes("page=3")) return list([], 103);
+      return list(
+        Array.from({ length: 100 }, (_unused, index) => user(index + 1)),
+        103,
+      );
+    });
+    // 全量聚合完成前列表不渲染：以第 2 页请求已发出为准。
+    await waitFor(() => expect(pending).toHaveLength(1));
+    view.unmount();
+    pending[0].resolve(list([user(101)], 103));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const urls = mockFetch.mock.calls.map(([url]) => String(url));
+    expect(urls.filter((url) => url.startsWith("/api/v2/users"))).toHaveLength(2);
+  });
+
   it("shows the V1 load error card", async () => {
     setup(() => json(500, { error: { code: "internal", message: "后端炸了" } }));
     expect(await screen.findByText("后端炸了")).toBeInTheDocument();
@@ -333,6 +359,66 @@ describe("UsersPage 创建用户（Demo 表单）", () => {
     expect(within(form).getByLabelText("管理员")).not.toBeChecked();
     expect(await screen.findByText("bob")).toBeInTheDocument();
     expect(await screen.findByText("用户已创建")).toBeInTheDocument();
+  });
+
+  it("G4.6 创建用户名与盐派生共用与后端一致的规范化结果", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST" && url === "/api/v2/users") {
+        return user(9, { username: "bob" });
+      }
+      return list([ME]);
+    });
+    await screen.findByText("admin");
+
+    const form = document.querySelector("#admin-user-create-form") as HTMLFormElement;
+    // U+0085/U+001C–U+001F 只出现在首尾：JS trim 不去除、Python strip 去除；前后端必须一致。
+    fireEvent.change(within(form).getByLabelText("用户名"), { target: { value: " \u0085\u001cbob\u001f\u0085 " } });
+    fireEvent.change(within(form).getByLabelText("密码"), { target: { value: "secret123" } });
+    fireEvent.submit(form);
+
+    await waitFor(() => {
+      const post = mockFetch.mock.calls.find(
+        ([url, init]) => init?.method === "POST" && url === "/api/v2/users",
+      );
+      expect(post).toBeDefined();
+      expect(JSON.parse(post![1].body as string)).toEqual({
+        username: "bob",
+        // 独立基准：pbkdf2_hmac('sha256', b'secret123', sha256(b'bob').hexdigest().encode(), 10000)
+        password: "ca95e432502136463589237a06357aa4c30db1f8be3e3a4a9cf6ac57df638337",
+        is_admin: false,
+        is_initial_password: true,
+        quota_bytes: 10 * GIB,
+      });
+    }, SLOW);
+  });
+
+  it("G4.6 编辑改名提交的用户名与盐派生共用规范化结果", async () => {
+    setup((url, init) => {
+      if (init?.method === "PATCH" && String(url).startsWith("/api/v2/users/")) {
+        return user(2, { username: "carol" });
+      }
+      return list([ME, user(2, { username: "bob" })]);
+    });
+    await screen.findByText("bob");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑用户 bob" })[0]);
+    const dialog = screen.getByRole("dialog", { name: "编辑用户 bob" });
+    fireEvent.change(within(dialog).getByLabelText("用户名"), { target: { value: " \u0085\u001cCarOL\u001f\u0085 " } });
+    fireEvent.change(within(dialog).getByLabelText("新密码"), { target: { value: "secret123" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() => {
+      const patch = mockFetch.mock.calls.find(
+        ([url, init]) => init?.method === "PATCH" && String(url).startsWith("/api/v2/users/"),
+      );
+      expect(patch).toBeDefined();
+      expect(JSON.parse(patch![1].body as string)).toEqual({
+        username: "carol",
+        // 独立基准：pbkdf2_hmac('sha256', b'secret123', sha256(b'carol').hexdigest().encode(), 10000)
+        password: "e2f2ea05870964b3d173c833c859fc51caf82d62c55fbe0a021beef037910af9",
+        is_initial_password: true,
+      });
+    }, SLOW);
   });
 
   it("rejects missing credentials before sending anything", async () => {
@@ -1224,5 +1310,261 @@ describe("UsersPage 账号状态与随机重置", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(mockFetch.mock.calls.find(([, init]) => init?.method === "PATCH")).toBeUndefined();
+  });
+});
+
+describe("UsersPage 提交中守卫（F9）", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function openEditDialog(username: string) {
+    fireEvent.click(
+      within(rowOf(username)).getByRole("button", { name: `编辑用户 ${username}` }),
+    );
+    return screen.getByRole("dialog", { name: `编辑用户 ${username}` });
+  }
+
+  it("创建用户：首个请求未返回时双击与连续 submit 只发一次 POST，按钮禁用，成功一次提示", async () => {
+    const pending = deferred<unknown>();
+    setup((url, init) => {
+      if (init?.method === "POST" && url === "/api/v2/users") return pending.promise;
+      return list([ME]);
+    });
+    await screen.findByText("admin");
+    const form = document.querySelector("#admin-user-create-form") as HTMLFormElement;
+    fireEvent.change(within(form).getByLabelText("用户名"), { target: { value: "bob" } });
+    fireEvent.change(within(form).getByLabelText("密码"), { target: { value: "secret123" } });
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    const busyButton = await within(form).findByRole("button", { name: "创建中..." });
+    expect(busyButton).toBeDisabled();
+    await waitFor(() => {
+      expect(userListCalls().filter((init) => init.method === "POST")).toHaveLength(1);
+    }, SLOW);
+    fireEvent.click(busyButton);
+    fireEvent.submit(form);
+    expect(userListCalls().filter((init) => init.method === "POST")).toHaveLength(1);
+
+    pending.resolve(user(9, { username: "bob" }));
+    expect(await screen.findByText("用户已创建")).toBeInTheDocument();
+    expect(await within(form).findByRole("button", { name: "创建用户" })).toBeEnabled();
+    // 只有一个请求：成功提示不伴随第二个「用户名已存在」错误。
+    expect(within(form).queryByRole("alert")).toBeNull();
+  });
+
+  it("创建用户：失败只显示一个错误，恢复入口后可再次提交", async () => {
+    let attempts = 0;
+    setup((url, init) => {
+      if (init?.method === "POST" && url === "/api/v2/users") {
+        attempts += 1;
+        if (attempts === 1) {
+          return json(409, { error: { code: "duplicate_resource", message: "用户名已存在" } });
+        }
+        return user(9, { username: "bob" });
+      }
+      return list([ME]);
+    });
+    await screen.findByText("admin");
+    const form = document.querySelector("#admin-user-create-form") as HTMLFormElement;
+    fireEvent.change(within(form).getByLabelText("用户名"), { target: { value: "bob" } });
+    fireEvent.change(within(form).getByLabelText("密码"), { target: { value: "secret123" } });
+    fireEvent.submit(form);
+    expect(
+      await within(form).findByText("用户名已存在", undefined, SLOW),
+    ).toBeInTheDocument();
+    expect(await within(form).findByRole("button", { name: "创建用户" })).toBeEnabled();
+
+    fireEvent.submit(form);
+    await waitFor(() => {
+      expect(userListCalls().filter((init) => init.method === "POST")).toHaveLength(2);
+    }, SLOW);
+    expect(await screen.findByText("用户已创建", undefined, SLOW)).toBeInTheDocument();
+    expect(attempts).toBe(2);
+  });
+
+  it("创建用户：请求在途时卸载，迟到响应不写状态也不提示", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const pending = deferred<unknown>();
+      const { unmount } = setup((url, init) => {
+        if (init?.method === "POST" && url === "/api/v2/users") return pending.promise;
+        return list([ME]);
+      });
+      await screen.findByText("admin");
+      const form = document.querySelector("#admin-user-create-form") as HTMLFormElement;
+      fireEvent.change(within(form).getByLabelText("用户名"), { target: { value: "bob" } });
+      fireEvent.change(within(form).getByLabelText("密码"), { target: { value: "secret123" } });
+      fireEvent.submit(form);
+      await waitFor(() => {
+        expect(userListCalls().filter((init) => init.method === "POST")).toHaveLength(1);
+      }, SLOW);
+      unmount();
+      await act(async () => {
+        pending.resolve(user(9, { username: "bob" }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("编辑用户：保存请求在途时重复提交只发一次 PATCH，保存、取消与关闭入口禁用", async () => {
+    const pending = deferred<unknown>();
+    setup((url, init) => {
+      if (init?.method === "PATCH") return pending.promise;
+      return list([ME, user(2, { username: "alice" })]);
+    });
+    await screen.findByText("alice");
+    const dialog = openEditDialog("alice");
+    fireEvent.change(within(dialog).getByLabelText("存储配额"), { target: { value: "3" } });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+    const busyButton = await within(dialog).findByRole("button", { name: "保存中..." });
+    expect(busyButton).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "取消" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "关闭对话框" })).toBeDisabled();
+    fireEvent.submit(dialog.querySelector("form") as HTMLFormElement);
+    fireEvent.click(busyButton);
+    dialog.dispatchEvent(new Event("cancel"));
+    await waitFor(() => {
+      expect(mockFetch.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+    });
+    expect(screen.getByRole("dialog", { name: "编辑用户 alice" })).toBeInTheDocument();
+
+    pending.resolve(user(2, { username: "alice", quota_bytes: 3 * GIB }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByText("用户信息已更新")).toBeInTheDocument();
+    expect(mockFetch.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+  });
+
+  it("编辑用户：失败后保留弹窗与单个错误，恢复后可再次保存", async () => {
+    let attempts = 0;
+    setup((url, init) => {
+      if (init?.method === "PATCH") {
+        attempts += 1;
+        if (attempts === 1) {
+          return json(409, { error: { code: "duplicate_resource", message: "用户名已被占用" } });
+        }
+        return user(2, { username: "alice", quota_bytes: 3 * GIB });
+      }
+      return list([ME, user(2, { username: "alice", quota_bytes: GIB })]);
+    });
+    await screen.findByText("alice");
+    const dialog = openEditDialog("alice");
+    fireEvent.change(within(dialog).getByLabelText("存储配额"), { target: { value: "3" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+
+    expect(await screen.findByText("用户名已被占用")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "编辑用户 alice" })).toBeInTheDocument();
+    expect(await within(dialog).findByRole("button", { name: "保存修改" })).toBeEnabled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByText("用户信息已更新")).toBeInTheDocument();
+    expect(attempts).toBe(2);
+  });
+
+  it("编辑用户：请求在途时卸载，迟到响应不写状态也不提示", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const pending = deferred<unknown>();
+      const { unmount } = setup((url, init) => {
+        if (init?.method === "PATCH") return pending.promise;
+        return list([ME, user(2, { username: "alice" })]);
+      });
+      await screen.findByText("alice");
+      const dialog = openEditDialog("alice");
+      fireEvent.change(within(dialog).getByLabelText("存储配额"), { target: { value: "3" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+      await waitFor(() => {
+        expect(mockFetch.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+      });
+      unmount();
+      await act(async () => {
+        pending.resolve(user(2, { username: "alice", quota_bytes: 3 * GIB }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("创建用户：请求在途时卸载，迟到失败也不提示", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const pending = deferred<unknown>();
+      const { unmount } = setup((url, init) => {
+        if (init?.method === "POST" && url === "/api/v2/users") return pending.promise;
+        return list([ME]);
+      });
+      await screen.findByText("admin");
+      const form = document.querySelector("#admin-user-create-form") as HTMLFormElement;
+      fireEvent.change(within(form).getByLabelText("用户名"), { target: { value: "bob" } });
+      fireEvent.change(within(form).getByLabelText("密码"), { target: { value: "secret123" } });
+      fireEvent.submit(form);
+      await waitFor(() => {
+        expect(userListCalls().filter((init) => init.method === "POST")).toHaveLength(1);
+      }, SLOW);
+      unmount();
+      await act(async () => {
+        pending.reject(new Error("late failure"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("编辑用户：请求在途时卸载，迟到失败也不提示", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn(),
+    });
+    try {
+      const pending = deferred<unknown>();
+      const { unmount } = setup((url, init) => {
+        if (init?.method === "PATCH") return pending.promise;
+        return list([ME, user(2, { username: "alice" })]);
+      });
+      await screen.findByText("alice");
+      const dialog = openEditDialog("alice");
+      fireEvent.change(within(dialog).getByLabelText("存储配额"), { target: { value: "3" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+      await waitFor(() => {
+        expect(mockFetch.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+      });
+      unmount();
+      await act(async () => {
+        pending.reject(new Error("late failure"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
   });
 });

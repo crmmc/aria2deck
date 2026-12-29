@@ -47,6 +47,8 @@ export function HistoryPage() {
   const [debouncedKeyword, setDebouncedKeyword] = useState("");
   const [isBatchOperating, setIsBatchOperating] = useState(false);
   const [batchFailures, setBatchFailures] = useState<BatchFailure[]>([]);
+  const [retryingIds, setRetryingIds] = useState<ReadonlySet<number>>(new Set());
+  const retryingIdsRef = useRef<Set<number>>(new Set());
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
   const countRequestIdRef = useRef(0);
@@ -183,12 +185,20 @@ export function HistoryPage() {
         showToast("不可重试", "warning");
         return;
       }
-
+      // 在途守卫按记录 id 同步占位：同一条历史在首个响应返回前重复点击只发一次请求（F9）。
+      if (retryingIdsRef.current.has(record.id)) return;
+      retryingIdsRef.current.add(record.id);
+      setRetryingIds(new Set(retryingIdsRef.current));
       try {
         await retryFromHistory(record.id);
+        if (!mountedRef.current) return;
         showToast("已重新添加下载任务", "success");
       } catch (err) {
+        if (!mountedRef.current) return;
         showToast("重试失败：" + (err as Error).message, "error");
+      } finally {
+        retryingIdsRef.current.delete(record.id);
+        if (mountedRef.current) setRetryingIds(new Set(retryingIdsRef.current));
       }
     },
     [showToast],
@@ -339,6 +349,7 @@ export function HistoryPage() {
                 key={record.id}
                 record={record}
                 isSelected={selectedRecords.has(record.id)}
+                retrying={retryingIds.has(record.id)}
                 onToggleSelection={toggleRecordSelection}
                 onCopyUri={copyUri}
                 onRetry={retryRecord}

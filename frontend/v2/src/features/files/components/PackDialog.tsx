@@ -2,10 +2,17 @@ import { ModalOverlay } from "@/shared/components/ModalOverlay";
 import { formatBytes } from "@/shared/lib/format";
 import { requestModalClose } from "@/shared/ui/modalClose";
 
+export interface PackRejectionView {
+  name: string;
+  reason: string;
+}
+
 type PackDialogProps = {
   selectedCount: number;
   packSize: number | null;
   availableSpace: number | null;
+  /** G5.7：预检被拒绝的来源；存在拒绝项时禁用确认，不静默缩减来源。 */
+  rejections: PackRejectionView[];
   packOutputName: string;
   packDeleteSource: boolean;
   packLoading: boolean;
@@ -20,6 +27,7 @@ export function PackDialog({
   selectedCount,
   packSize,
   availableSpace,
+  rejections,
   packOutputName,
   packDeleteSource,
   packLoading,
@@ -31,6 +39,7 @@ export function PackDialog({
 }: PackDialogProps) {
   const hasInsufficientSpace =
     packSize !== null && availableSpace !== null && packSize > availableSpace;
+  const hasRejections = rejections.length > 0;
 
   return (
     <ModalOverlay
@@ -80,6 +89,23 @@ export function PackDialog({
             )}
           </div>
 
+          {hasRejections && (
+            <div className="mb-4" role="alert">
+              <p className="text-danger text-sm mb-2">
+                以下 {rejections.length} 个来源无法打包，请取消后重新选择：
+              </p>
+              <ul className="pack-rejection-list">
+                {rejections.map((rejection) => (
+                  <li key={`${rejection.name}-${rejection.reason}`} className="text-sm">
+                    <strong>{rejection.name}</strong>
+                    {"："}
+                    <span>{rejection.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="mb-4">
             <label className="text-sm muted mb-1 block" htmlFor="pack-output-name">
               输出文件名 (可选)
@@ -121,7 +147,7 @@ export function PackDialog({
               type="button"
               className="button primary"
               onClick={(event) => onConfirm(event.currentTarget)}
-              disabled={packing || hasInsufficientSpace || selectedCount === 0}
+              disabled={packing || hasInsufficientSpace || hasRejections || selectedCount === 0}
             >
               {packing ? "创建中..." : "确认打包"}
             </button>

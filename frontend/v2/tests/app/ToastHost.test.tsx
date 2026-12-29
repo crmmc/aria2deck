@@ -469,7 +469,7 @@ describe("providers 初始化错误分支", () => {
     expect(auth!.user?.username).toBe("admin");
   });
 
-  it("响应体解析失败（非 ApiRequestError）时错误落到「未知错误」", async () => {
+  it("响应体解析失败转为受控 ApiRequestError，初始化落到中文服务器错误", async () => {
     mockFetch.mockImplementation(async (url: string) => {
       if (url === "/api/v2/public/site-info") return json(200, { site_title: "Aria2Deck" });
       return {
@@ -487,8 +487,11 @@ describe("providers 初始化错误分支", () => {
         <Probe />
       </AppProviders>,
     );
+    // G4.1：解析异常不再以英文原文落入「未知错误」，而是带中文文案的受控错误。
     await waitFor(() => {
-      expect(screen.getByTestId("state").textContent).toBe("false:未知错误");
+      expect(screen.getByTestId("state").textContent).toBe(
+        "false:服务器错误: 服务器返回了无效数据，请稍后重试",
+      );
     });
   });
 

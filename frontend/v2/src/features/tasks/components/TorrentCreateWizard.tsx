@@ -13,7 +13,6 @@ type TorrentCreateWizardProps = {
   preview: TorrentPreviewResponse;
   onCancel: () => void;
   onCreated: (task: TaskResponse) => void;
-  onError: (message: string) => void;
 };
 
 export function TorrentCreateWizard({
@@ -21,7 +20,6 @@ export function TorrentCreateWizard({
   preview,
   onCancel,
   onCreated,
-  onError,
 }: TorrentCreateWizardProps) {
   const [isCreating, setIsCreating] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -46,10 +44,10 @@ export function TorrentCreateWizard({
       onCreated(task);
       requestModalClose(trigger);
     } catch (err) {
-      // 向导是全屏遮罩：错误必须显示在向导内，页面级 error 会被挡住。
+      // G4.10：创建失败只保留在向导内；页面表单错误区不残留本次失败，
+      // 成功或取消关闭向导后任务页回到干净状态。
       const message = err instanceof Error ? err.message : "创建失败";
       setSubmitError(message);
-      onError(message);
       setIsCreating(false);
     }
   };

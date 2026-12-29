@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 import { AppProviders } from "@/app/providers";
 import { LoginPage } from "@/features/auth/LoginPage";
@@ -261,6 +261,93 @@ describe("LoginPage", () => {
     expect(await screen.findByText("免登回文件页")).toBeInTheDocument();
   });
 
+  const LOGIN_REDIRECT_CASES = [
+    {
+      title: "same-origin URL with query and hash",
+      from: "/files?locate_id=12&locate_history_id=9#entry-3",
+      expected: "/files?locate_id=12&locate_history_id=9#entry-3",
+      page: "安全文件页",
+    },
+    {
+      title: "protocol-relative cross-origin URL",
+      from: "//evil.example/files?locate_id=12",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "backslash cross-origin URL",
+      from: String.raw`\\evil.example\files?locate_id=12`,
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "absolute cross-origin URL",
+      from: "https://evil.example/files?locate_id=12#entry-3",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "unparseable URL",
+      from: "http://[",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+    {
+      title: "login page URL",
+      from: "/login?next=/files",
+      expected: "/tasks",
+      page: "安全任务页",
+    },
+  ];
+
+  function LoginRedirectProbe() {
+    const location = useLocation();
+    return (
+      <span data-testid="login-redirect-target">
+        {location.pathname}{location.search}{location.hash}
+      </span>
+    );
+  }
+
+  function renderLoginFrom(from: string, alreadyAuthenticated: boolean) {
+    routeMocks({
+      [alreadyAuthenticated ? "/api/v2/auth/me" : "/api/v2/auth/login"]: json(200, ME),
+    });
+    const origin = window.location.origin;
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/login", state: { from } }]}>
+        <AppProviders>
+          <LoginRedirectProbe />
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/tasks" element={<div>安全任务页</div>} />
+            <Route path="/files" element={<div>安全文件页</div>} />
+          </Routes>
+        </AppProviders>
+      </MemoryRouter>,
+    );
+    if (!alreadyAuthenticated) fillAndSubmit("admin", "pw");
+    return origin;
+  }
+
+  async function expectLoginRedirect(expected: string, page: string, origin: string) {
+    await waitFor(() => {
+      expect(screen.getByTestId("login-redirect-target").textContent).toBe(expected);
+    });
+    expect(screen.getByText(page)).toBeInTheDocument();
+    expect(window.location.origin).toBe(origin);
+  }
+
+  it.each(LOGIN_REDIRECT_CASES)("resolves $title after successful login", async ({ from, expected, page }) => {
+    const origin = renderLoginFrom(from, false);
+    await expectLoginRedirect(expected, page, origin);
+  });
+
+  it.each(LOGIN_REDIRECT_CASES)("resolves $title for an already-authenticated user", async ({ from, expected, page }) => {
+    const origin = renderLoginFrom(from, true);
+    await expectLoginRedirect(expected, page, origin);
+  });
+
   // ============ G6 初始密码登录引导 ============
 
   it("login with an initial password redirects to /profile", async () => {
@@ -381,6 +468,37 @@ describe("LoginPage", () => {
         expect(JSON.parse(call![1].body as string).password).toBe(
           "da5b623564816f0bbdf7a25143f9a91d7d302c88dd976e3d33c2f64b9a0c7a4c",
         );
+      });
+    } finally {
+      if (descriptor !== undefined) {
+        Object.defineProperty(globalThis, "crypto", descriptor);
+      } else {
+        delete (globalThis as { crypto?: unknown }).crypto;
+      }
+    }
+  });
+
+  it("G4.6 登录提交与盐派生共用与后端 strip().lower() 一致的规范化结果", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    Object.defineProperty(globalThis, "crypto", {
+      value: {}, // 非安全上下文：无 subtle，走纯 JS PBKDF2。
+      configurable: true,
+      writable: true,
+    });
+    try {
+      mockFetch.mockResolvedValueOnce(json(401, err()));
+      mockFetch.mockResolvedValueOnce(json(200, ME));
+      renderLogin();
+      // U+0085/U+001C–U+001F 只出现在首尾：JS trim 不去除、Python strip 去除；前后端必须一致。
+      fillAndSubmit("  \u0085\u001cAdmin\u001f\u0085 ", "right-password");
+      await waitFor(() => {
+        const call = mockFetch.mock.calls.find(([url]) => url === "/api/v2/auth/login");
+        expect(call).toBeDefined();
+        // 独立基准：pbkdf2_hmac('sha256', b'right-password', sha256(b'admin').hexdigest().encode(), 10000)
+        expect(JSON.parse(call![1].body as string)).toEqual({
+          username: "admin",
+          password: "da5b623564816f0bbdf7a25143f9a91d7d302c88dd976e3d33c2f64b9a0c7a4c",
+        });
       });
     } finally {
       if (descriptor !== undefined) {

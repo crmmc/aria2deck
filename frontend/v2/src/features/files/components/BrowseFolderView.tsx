@@ -10,7 +10,6 @@ type BrowseFolderViewProps = {
   browseLoading: boolean;
   browseContext: BrowseContext;
   browseContents: BrowseItemView[];
-  sortedBrowseContents: BrowseItemView[];
   selectedBrowseFiles: Set<string>;
   highlightName?: string | null;
   onSort: (field: SortField) => void;
@@ -28,7 +27,6 @@ export function BrowseFolderView({
   browseLoading,
   browseContext,
   browseContents,
-  sortedBrowseContents,
   selectedBrowseFiles,
   highlightName,
   onSort,
@@ -48,10 +46,10 @@ export function BrowseFolderView({
       containerRef.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "center" });
     });
     return () => cancelAnimationFrame(frame);
-  }, [highlightName, sortedBrowseContents]);
+  }, [highlightName, browseContents]);
 
   if (browseLoading) return <div className="card text-center py-8"><p className="muted">加载中...</p></div>;
-  if (sortedBrowseContents.length === 0) {
+  if (browseContents.length === 0) {
     return (
       <div className="empty-state">
         <div className="empty-state-icon"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg></div>
@@ -88,7 +86,7 @@ export function BrowseFolderView({
 
       {isMobile ? (
         <div className="mobile-file-list">
-          {sortedBrowseContents.map((item, index) => {
+          {browseContents.map((item, index) => {
             const itemKey = browseItemKey(browseContext.path, item.name);
             const isHighlighted = highlightName != null && item.name === highlightName;
             return (
@@ -117,7 +115,7 @@ export function BrowseFolderView({
         </div>
       ) : (
         <div className="file-rows">
-          {sortedBrowseContents.map((item, index) => {
+          {browseContents.map((item, index) => {
             const itemKey = browseItemKey(browseContext.path, item.name);
             const isHighlighted = highlightName != null && item.name === highlightName;
             const selected = selectedBrowseFiles.has(itemKey);

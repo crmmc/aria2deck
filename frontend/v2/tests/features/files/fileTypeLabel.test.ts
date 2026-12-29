@@ -1,4 +1,4 @@
-import { fileTypeLabel, sortBrowseItems, type BrowseItemView } from "@/features/files/model";
+import { fileTypeLabel } from "@/features/files/model";
 
 describe("fileTypeLabel", () => {
   it.each([
@@ -21,28 +21,5 @@ describe("fileTypeLabel", () => {
     ["folder.zip", true, "文件夹"],
   ])("fileTypeLabel(%s, %s) = %s", (name, isDirectory, expected) => {
     expect(fileTypeLabel(name, isDirectory)).toBe(expected);
-  });
-});
-
-describe("sortBrowseItems 类型排序", () => {
-  it("目录项按类型排序且文件夹在前，同类型回退名称", () => {
-    const items: BrowseItemView[] = [
-      { name: "b.zip", size: 1, isDirectory: false },
-      { name: "a.zip", size: 2, isDirectory: false },
-      { name: "c.mp4", size: 3, isDirectory: false },
-      { name: "子目录", size: 0, isDirectory: true },
-    ];
-    expect(sortBrowseItems(items, "type", "asc").map((item) => item.name)).toEqual([
-      "子目录",
-      "c.mp4",
-      "a.zip",
-      "b.zip",
-    ]);
-    expect(sortBrowseItems(items, "type", "desc").map((item) => item.name)).toEqual([
-      "子目录",
-      "b.zip",
-      "a.zip",
-      "c.mp4",
-    ]);
   });
 });

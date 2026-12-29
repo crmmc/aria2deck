@@ -238,6 +238,19 @@ function gibToBytes(raw: string, label: string): { value: number; error: string 
   return { value: Math.round(gib * GIB), error: null };
 }
 
+/** 字节 → GiB 显示：递增小数位直到显示值换算回字节等于原值（F7），
+ *  保证非零限制不回显为 0，且显示值与服务端持久化的字节值可逆。 */
+function bytesToGibDisplay(bytes: number): string {
+  if (bytes === 0) return "0";
+  const gib = bytes / GIB;
+  for (let decimals = 0; decimals <= 10; decimals += 1) {
+    const text = gib.toFixed(decimals);
+    if (Math.round(Number(text) * GIB) === bytes) return text;
+  }
+  // 10 位小数的舍入误差上界约 0.05 字节，常规值必然命中循环内返回；仅防御极端浮点异常。
+  return gib.toFixed(10);
+}
+
 function parseIntInRange(
   raw: string,
   label: string,
@@ -265,8 +278,8 @@ export function formFromSettings(settings: SettingsResponse): SettingsForm {
   const storedLimits = settings.download_connection_limits;
   return {
     siteTitle: settings.site_title,
-    maxTaskSizeGib: String(Math.round((settings.max_task_size / GIB) * 100) / 100),
-    minFreeDiskGib: String(Math.round((settings.min_free_disk / GIB) * 100) / 100),
+    maxTaskSizeGib: bytesToGibDisplay(settings.max_task_size),
+    minFreeDiskGib: bytesToGibDisplay(settings.min_free_disk),
     aria2RpcUrl: settings.aria2_rpc_url,
     aria2RpcSecret: settings.aria2_rpc_secret ?? "",
     aria2BtStopTimeoutSeconds: String(settings.aria2_bt_stop_timeout_seconds),

@@ -109,3 +109,50 @@ describe("fetchAllPages", () => {
     await expect(fetchAllPages(fetchPage)).rejects.toThrow("network down");
   });
 });
+
+describe("G4.7 fetchAllPages AbortSignal 透传", () => {
+  it("signal 作为第三回调参数逐页透传", async () => {
+    const controller = new AbortController();
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    const fetchPage = jest.fn(
+      (page: number, _cursor: string | undefined, signal: AbortSignal | undefined) => {
+        seenSignals.push(signal);
+        return Promise.resolve({ items: [page], total: 5 });
+      },
+    );
+    const result = await fetchAllPages(fetchPage, { signal: controller.signal });
+    expect(result).toEqual([1, 2, 3, 4, 5]);
+    expect(seenSignals).toHaveLength(5);
+    seenSignals.forEach((signal) => expect(signal).toBe(controller.signal));
+  });
+
+  it("第 2 页后取消：后续页请求数为 0，整体以 AbortError 拒绝", async () => {
+    const controller = new AbortController();
+    const fetchPage = jest.fn((page: number) => {
+      if (page === 2) controller.abort();
+      return Promise.resolve({ items: [page], total: 5 });
+    });
+    const caught = await fetchAllPages(fetchPage, { signal: controller.signal }).catch(
+      (error: unknown) => error,
+    );
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(caught).toMatchObject({ name: "AbortError" });
+  });
+
+  it("开始时已取消：一页都不请求", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchPage = jest.fn();
+    await expect(
+      fetchAllPages(fetchPage, { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("未传 signal 时行为与旧版一致", async () => {
+    const fetchPage = jest.fn(paged(250, 100));
+    const result = await fetchAllPages(fetchPage);
+    expect(result).toHaveLength(250);
+    expect(fetchPage).toHaveBeenCalledTimes(3);
+  });
+});

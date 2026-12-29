@@ -732,3 +732,95 @@ describe("useTaskWebSocket 边界分支", () => {
     expect(socket.close).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("useTaskWebSocket G4.3/G4.4 连接作废与去重回收", () => {
+  beforeEach(() => {
+    sockets = [];
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    jest.useFakeTimers();
+    (global as Record<string, unknown>).WebSocket = FakeWebSocket;
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    delete (global as Record<string, unknown>).WebSocket;
+  });
+
+  async function settle() {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+
+  function connect() {
+    const socket = sockets[sockets.length - 1];
+    socket.readyState = FakeWebSocket.OPEN;
+    act(() => socket.onopen?.());
+    return socket;
+  }
+
+  it("G4.3 旧连接迟到的重复 onclose 不覆盖新连接的在线状态", async () => {
+    const { result } = renderHook(() => useTaskWebSocket(() => undefined));
+    await settle();
+    const stale = connect();
+    expect(result.current.connected).toBe(true);
+
+    act(() => stale.onclose?.({ code: 1006 })); // 第一次关闭：正常进入重连路径。
+    expect(result.current.connected).toBe(false);
+    act(() => jest.advanceTimersByTime(3000));
+    const fresh = connect();
+    expect(result.current.connected).toBe(true);
+
+    // 旧连接迟到/重复的关闭事件：不得把新连接标成离线，也不得排入新的重连。
+    act(() => stale.onclose?.({ code: 1006 }));
+    expect(result.current.connected).toBe(true);
+    act(() => jest.advanceTimersByTime(3000));
+    expect(sockets).toHaveLength(2);
+    expect(fresh.send).not.toHaveBeenCalled();
+  });
+
+  it("G4.4 权威任务列表收缩后剔除无效去重记录", async () => {
+    const received: TaskUpdateFrame[] = [];
+    const { rerender } = renderHook(
+      ({ taskIds }: { taskIds: ReadonlySet<number> }) =>
+        useTaskWebSocket((frame: TaskUpdateFrame) => received.push(frame), { taskIds }),
+      { initialProps: { taskIds: new Set<number>([1, 2]) } },
+    );
+    await settle();
+    const socket = connect();
+
+    act(() => socket.onmessage?.({ data: frame(7, 300) })); // 不在当前列表里的 id
+    expect(received).toHaveLength(1);
+
+    // 权威列表收缩到不含 7：其去重记录被剔除，迟到旧帧重新投递。
+    rerender({ taskIds: new Set<number>([1]) });
+    act(() => socket.onmessage?.({ data: frame(7, 50) }));
+    expect(received).toHaveLength(2);
+    expect(received[1].task.updated_at_ms).toBe(50);
+
+    // 仍在列表里的 id 去重语义不变。
+    act(() => socket.onmessage?.({ data: frame(1, 100) }));
+    act(() => socket.onmessage?.({ data: frame(1, 50) }));
+    expect(received).toHaveLength(3);
+  });
+
+  it("G4.4 禁用连接时清空去重记录，重新启用后同版本帧重新投递", async () => {
+    const received: TaskUpdateFrame[] = [];
+    const { rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        useTaskWebSocket((frame: TaskUpdateFrame) => received.push(frame), { enabled }),
+      { initialProps: { enabled: true } },
+    );
+    await settle();
+    const socket = connect();
+    act(() => socket.onmessage?.({ data: frame(1, 100) }));
+    expect(received).toHaveLength(1);
+
+    rerender({ enabled: false });
+    rerender({ enabled: true });
+    await settle();
+    connect();
+    act(() => socket.onmessage?.({ data: frame(1, 100) }));
+    expect(received).toHaveLength(2); // 记录已清空：同版本帧不再是重复帧。
+  });
+});

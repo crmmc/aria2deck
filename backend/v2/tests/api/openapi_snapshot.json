@@ -332,9 +332,11 @@
       "get": {
         "parameters": [
           "file_id",
+          "order",
           "page",
           "page_size",
-          "path"
+          "path",
+          "sort"
         ],
         "responses": {
           "200": "FileEntryListResponse",
@@ -2455,7 +2457,6 @@
     "TorrentCreateRequest": {
       "fields": [
         "allow_rename",
-        "selected_file_indexes",
         "torrent"
       ],
       "required": [

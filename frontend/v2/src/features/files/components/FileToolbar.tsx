@@ -1,6 +1,5 @@
 import type { RefObject } from "react";
 import { Icon } from "@/shared/components/Icon";
-import type { BrowseItemView } from "../model";
 
 export type SortField = "name" | "size" | "created_at" | "type";
 export type SortOrder = "asc" | "desc";
@@ -14,7 +13,8 @@ export type BrowseContext = {
 type FileToolbarProps = {
   isInsideFolder: boolean;
   browseContext: BrowseContext | null;
-  browseContents: BrowseItemView[];
+  /** G5.2：目录总条数，与分页区共用同一总数；面包屑不再用当前页条数。 */
+  browseTotal: number;
   sortField: SortField;
   sortOrder: SortOrder;
   toolbarSearchKeyword: string;
@@ -37,7 +37,7 @@ type FileToolbarProps = {
 export function FileToolbar({
   isInsideFolder,
   browseContext,
-  browseContents,
+  browseTotal,
   sortField,
   sortOrder,
   toolbarSearchKeyword,
@@ -89,7 +89,7 @@ export function FileToolbar({
                 </button>
               </span>
             ))}
-            <span className="muted text-sm">({browseContents.length} 项)</span>
+            <span className="muted text-sm">({browseTotal} 项)</span>
           </>
         ) : (
           <>
@@ -114,8 +114,12 @@ export function FileToolbar({
             <option value="created_at-asc">时间 (最早)</option>
             <option value="name-asc">名称 (A-Z)</option>
             <option value="name-desc">名称 (Z-A)</option>
-            <option value="type-asc">类型 (A-Z)</option>
-            <option value="type-desc">类型 (Z-A)</option>
+            {!isInsideFolder && (
+              <>
+                <option value="type-asc">类型 (A-Z)</option>
+                <option value="type-desc">类型 (Z-A)</option>
+              </>
+            )}
             <option value="size-desc">大小 (最大)</option>
             <option value="size-asc">大小 (最小)</option>
           </select>

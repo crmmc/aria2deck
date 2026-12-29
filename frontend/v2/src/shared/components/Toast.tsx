@@ -65,6 +65,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const showConfirm = useCallback((options: ConfirmOptions): Promise<boolean> => {
     return new Promise((resolve) => {
+      // G5.8：新确认出现前先以 false 结算并移除旧确认，避免旧 resolver 一直悬挂。
+      const previous = confirmRef.current;
+      if (previous !== null) {
+        confirmResolvers.delete(previous.resolve);
+        previous.resolve(false);
+      }
       const state = { ...options, resolve };
       confirmRef.current = state;
       confirmResultRef.current = false;

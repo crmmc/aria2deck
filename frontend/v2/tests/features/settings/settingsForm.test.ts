@@ -63,9 +63,13 @@ describe("formFromSettings（V1 换算行为保留）", () => {
     expect(result.aria2RpcSecret).toBe("********");
   });
 
-  it("rounds fractional GiB to two decimals like V1 bytesToGB", () => {
-    const result = formFromSettings(settings({ max_task_size: 1.5 * GIB + 100 }));
-    expect(result.maxTaskSizeGib).toBe("1.5");
+  it("keeps a fractional byte count reversible instead of rounding to two decimals", () => {
+    // F7：1.5 GiB 加 100 字节不再被舍入成 1.5（那对应 1610612736 字节，与真实保存值不符），
+    // 显示值必须能换算回服务端返回的精确字节。
+    const bytes = 1.5 * GIB + 100;
+    const result = formFromSettings(settings({ max_task_size: bytes }));
+    expect(result.maxTaskSizeGib).not.toBe("1.5");
+    expect(Math.round(Number(result.maxTaskSizeGib) * GIB)).toBe(bytes);
   });
 
   it("fills the six real connection keys and leaves unset ones empty", () => {
@@ -107,6 +111,41 @@ describe("formFromSettings（V1 换算行为保留）", () => {
 
   it("defaults the BT stop timeout to two days", () => {
     expect(initialSettingsFormState.aria2BtStopTimeoutSeconds).toBe("172800");
+  });
+});
+
+describe("formFromSettings 大小字段精确回显 (F7)", () => {
+  // 独立验收公式：显示值按 GiB 字面量换算回字节必须等于服务端返回的精确字节，
+  // 期望字节值全部来自字面常量，不用实现内部的换算函数生成。
+  const sizeCases: { name: string; bytes: number; display: string }[] = [
+    { name: "1 字节", bytes: 1, display: "0.000000001" },
+    { name: "1073742 字节（0.001 GiB 取整）", bytes: 1073742, display: "0.001" },
+    { name: "10 GiB", bytes: 10737418240, display: "10" },
+    { name: "0（不限制）", bytes: 0, display: "0" },
+  ];
+
+  it.each(sizeCases)("最大任务大小回读 $name", ({ bytes, display }) => {
+    const result = formFromSettings(settings({ max_task_size: bytes }));
+    expect(result.maxTaskSizeGib).toBe(display);
+    expect(Math.round(Number(result.maxTaskSizeGib) * GIB)).toBe(bytes);
+    if (bytes > 0) expect(Number(result.maxTaskSizeGib)).not.toBe(0);
+  });
+
+  it.each(sizeCases)("最小剩余磁盘空间回读 $name", ({ bytes, display }) => {
+    const result = formFromSettings(settings({ min_free_disk: bytes }));
+    expect(result.minFreeDiskGib).toBe(display);
+    expect(Math.round(Number(result.minFreeDiskGib) * GIB)).toBe(bytes);
+    if (bytes > 0) expect(Number(result.minFreeDiskGib)).not.toBe(0);
+  });
+
+  it("小于 0.005 GiB 的多种非零字节值都不回显为 0 且各自可逆", () => {
+    // 0.004 GiB、0.002 GiB、0.005 GiB 取整后的字节值，覆盖两位小数舍入会归零的整个区间。
+    const samples = [4294967, 2147484, 5368709];
+    for (const bytes of samples) {
+      const result = formFromSettings(settings({ max_task_size: bytes }));
+      expect(Number(result.maxTaskSizeGib)).not.toBe(0);
+      expect(Math.round(Number(result.maxTaskSizeGib) * GIB)).toBe(bytes);
+    }
   });
 });
 

@@ -59,8 +59,8 @@ export function toShareRecordView(item: ShareItemResponse): ShareRecordView {
 }
 
 /** 列表徽标文案：仅验密失败达上限的永久撤销显示「领取次数耗尽」，其余撤销保持「已失效」。 */
-export function getShareStatusLabel(record: ShareRecordView): string {
-  const status = getEffectiveStatus(record);
+export function getShareStatusLabel(record: ShareRecordView, now: number = Date.now()): string {
+  const status = getEffectiveStatus(record, now);
   if (status === "active") return "活跃";
   if (status === "expired") return "已过期";
   if (record.revokeReason === SHARE_REVOKE_REASON_PASSWORD_ATTEMPTS) return "领取次数耗尽";
@@ -68,8 +68,8 @@ export function getShareStatusLabel(record: ShareRecordView): string {
 }
 
 /** 归档参考 getEffectiveStatus：active 叠加本地过期（到期时间或下载次数达标）后视为 expired。 */
-export function getEffectiveStatus(record: ShareRecordView): ShareEffectiveStatus {
-  const isExpiredByTime = record.expiresAtMs !== null && record.expiresAtMs <= Date.now();
+export function getEffectiveStatus(record: ShareRecordView, now: number = Date.now()): ShareEffectiveStatus {
+  const isExpiredByTime = record.expiresAtMs !== null && record.expiresAtMs <= now;
   const isExpiredByCount =
     record.maxDownloads !== null &&
     record.maxDownloads > 0 &&
@@ -147,11 +147,13 @@ export function filterRecords(
   records: ShareRecordView[],
   searchKeyword: string,
   filterStatus: ShareFilterStatus,
+  now: number = Date.now(),
 ): ShareRecordView[] {
   let filtered = records;
 
-  if (searchKeyword.trim()) {
-    const keyword = searchKeyword.toLowerCase();
+  // G5.16：同一个 trim 并转小写后的关键词同时驱动过滤开关与匹配，纯空格不过滤。
+  const keyword = searchKeyword.trim().toLowerCase();
+  if (keyword) {
     filtered = filtered.filter(
       (r) =>
         r.fileName.toLowerCase().includes(keyword) ||
@@ -160,7 +162,7 @@ export function filterRecords(
   }
 
   if (filterStatus !== "all") {
-    filtered = filtered.filter((r) => getEffectiveStatus(r) === filterStatus);
+    filtered = filtered.filter((r) => getEffectiveStatus(r, now) === filterStatus);
   }
 
   return filtered;

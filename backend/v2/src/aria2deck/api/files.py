@@ -268,11 +268,19 @@ async def list_file_entries(
     path: str = Query(default=""),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
+    sort: Literal["name", "size", "modified_at_ms"] | None = Query(default=None),
+    order: Literal["asc", "desc"] = Query(default="asc"),
     principal: Principal = Depends(required_principal),
     service: LibraryQueryService = Depends(library_queries),
 ) -> FileEntryListResponse:
     entries, breadcrumbs, total = await service.browse_directory(
-        user_id=principal.user.id, file_id=file_id, path=path, page=page, page_size=page_size
+        user_id=principal.user.id,
+        file_id=file_id,
+        path=path,
+        page=page,
+        page_size=page_size,
+        sort=sort,
+        order=order,
     )
     return FileEntryListResponse(
         items=[

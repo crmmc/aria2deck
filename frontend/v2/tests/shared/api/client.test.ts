@@ -185,6 +185,57 @@ describe("api client", () => {
     });
   });
 
+  it("G4.1 成功但非 JSON 的响应转成中文业务错误，不泄漏英文解析异常", async () => {
+    mockFetch.mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      json: () =>
+        Promise.reject(new SyntaxError("Unexpected token '<', \"<html>\" is not valid JSON")),
+    } as unknown as Response);
+    const caught = await api.get("/api/v2/html").catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(ApiRequestError);
+    expect((caught as ApiRequestError).status).toBe(200);
+    expect((caught as ApiRequestError).message).toBe("服务器返回了无效数据，请稍后重试");
+    expect((caught as ApiRequestError).message).not.toContain("Unexpected token");
+    expect(errorMessage(caught, "备用")).toBe("服务器返回了无效数据，请稍后重试");
+  });
+
+  it("G4.1 errorMessage 只对受控 ApiRequestError 采用自身文案，其余异常用调用方回退", async () => {
+    expect(errorMessage(new Error("internal detail"), "备用")).toBe("备用");
+    expect(errorMessage(new TypeError("boom"), "读取失败")).toBe("读取失败");
+    const controlled = new ApiRequestError(409, "conflict", "同名文件已存在");
+    expect(errorMessage(controlled, "备用")).toBe("同名文件已存在");
+  });
+
+  it("G4.2 主动取消原样传播 AbortError，不映射为网络故障", async () => {
+    const abortError = new DOMException("The operation was aborted.", "AbortError");
+    mockFetch.mockRejectedValueOnce(abortError);
+    const controller = new AbortController();
+    controller.abort();
+    const caught = await api
+      .get("/api/v2/cancel", { signal: controller.signal })
+      .catch((error: unknown) => error);
+    expect(caught).toBe(abortError);
+    expect(caught).not.toBeInstanceOf(ApiRequestError);
+  });
+
+  it("G4.2 未取消请求上的 AbortError 异常也原样传播", async () => {
+    const abortError = new DOMException("The operation was aborted.", "AbortError");
+    mockFetch.mockRejectedValueOnce(abortError);
+    const caught = await api.get("/api/v2/x").catch((error: unknown) => error);
+    expect(caught).toBe(abortError);
+    expect(caught).not.toBeInstanceOf(ApiRequestError);
+  });
+
+  it("G4.2 真实网络失败仍映射 network_error", async () => {
+    mockFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+    await expect(api.get("/api/v2/down")).rejects.toMatchObject({
+      status: 0,
+      code: "network_error",
+      message: "网络异常，请检查连接后重试",
+    });
+  });
+
 });
 
 interface MockResponseInit {

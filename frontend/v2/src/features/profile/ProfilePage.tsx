@@ -238,6 +238,9 @@ export function ProfilePage() {
     onComplete: notifyOnComplete.value,
     onError: notifyOnError.value,
   };
+  // G4.5：任一通知设置无法持久化时，在通知区域显示一次持久提示。
+  const notifyStoragePersistent =
+    notifyEnabled.persistent && notifyOnComplete.persistent && notifyOnError.persistent;
 
   return (
     <>
@@ -271,6 +274,7 @@ export function ProfilePage() {
           <NotificationSection
             supported={notificationSupported}
             settings={notificationSettings}
+            storagePersistent={notifyStoragePersistent}
             onEnabledChange={handleNotificationToggle}
             onOptionChange={handleNotificationOptionChange}
           />

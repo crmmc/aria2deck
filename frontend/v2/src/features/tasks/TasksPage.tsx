@@ -87,6 +87,8 @@ export function TasksPage() {
     return sortTasks(filtered, sortBy);
   }, [tasks, searchKeyword, filterStatus, sortBy]);
   const visibleIds = useMemo(() => filteredTasks.map((t) => t.id), [filteredTasks]);
+  // G4.4：WS 去重记录按全量任务 id（非筛选结果）回收，隐藏任务的帧不被误剪。
+  const allTaskIds = useMemo(() => new Set(tasks.map((t) => t.id)), [tasks]);
   const {
     selected: selectedTasks,
     setSelected: setSelectedTasks,
@@ -109,11 +111,20 @@ export function TasksPage() {
   const [cancelFailures, setCancelFailures] = useState<BatchFailure[]>([]);
   const [batchUris, setBatchUris] = useState("");
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback | null>(null);
-  const [selectionTask, setSelectionTask] = useState<TaskResponse | null>(null);
+  const [selectionTaskId, setSelectionTaskId] = useState<number | null>(null);
+  const selectionTask = selectionTaskId === null
+    ? undefined
+    : tasks.find((task) => task.id === selectionTaskId);
+  const selectionTaskMissingId = selectionTaskId !== null && selectionTask === undefined
+    ? selectionTaskId
+    : null;
   const [torrentWizard, setTorrentWizard] = useState<{
     torrentBase64: string;
     preview: TorrentPreviewResponse;
   } | null>(null);
+  // F5：每次选择递增序号，读取后、预览成功/失败与 finally 都核对序号，仅最新选择可写状态。
+  const torrentPreviewSeqRef = useRef(0);
+  const [isTorrentPreviewing, setIsTorrentPreviewing] = useState(false);
   const mounted = useMounted();
   const uriInputRef = useRef<HTMLInputElement>(null);
   const torrentInputRef = useRef<HTMLInputElement>(null);
@@ -170,14 +181,19 @@ export function TasksPage() {
 
   // 初始加载、提交后刷新与连接后的权威重读统一走这里：只有最新一次请求可以写状态，
   // 被更新请求超过或已卸载的响应返回 false，不写状态也不报错。
+  // G4.7：每次刷新持有独立 AbortController，刷新替代或页面卸载时中止剩余分页。
+  const tasksAbortRef = useRef<AbortController | null>(null);
   const refreshTasks = useCallback(async () => {
+    tasksAbortRef.current?.abort();
+    const controller = new AbortController();
+    tasksAbortRef.current = controller;
     const requestId = ++tasksRequestIdRef.current;
     const isStale = () => requestId !== tasksRequestIdRef.current;
     let currentTasks: TaskResponse[];
     try {
-      currentTasks = await fetchTasksAll();
+      currentTasks = await fetchTasksAll(controller.signal);
     } catch (err) {
-      if (isStale()) return false;
+      if (isStale() || controller.signal.aborted) return false;
       throw err;
     }
     if (isStale()) return false;
@@ -185,6 +201,10 @@ export function TasksPage() {
     setHasLoadedTasks(true);
     return true;
   }, [deletedTaskIds, wsVersions]);
+
+  useEffect(() => () => {
+    tasksAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     refreshTasks().catch((err: unknown) => {
@@ -240,6 +260,11 @@ export function TasksPage() {
     }
   }, [refreshTasks]);
 
+  useEffect(() => {
+    if (selectionTaskMissingId === null) return;
+    void pollFallback();
+  }, [selectionTaskMissingId, pollFallback]);
+
   useTaskWebSocket(
     useCallback(
       (frame) => {
@@ -247,7 +272,7 @@ export function TasksPage() {
       },
       [handleTaskUpdate],
     ),
-    { pollFallback },
+    { pollFallback, taskIds: allTaskIds },
   );
 
   const refreshAfterSubmit = useCallback(async () => {
@@ -259,12 +284,12 @@ export function TasksPage() {
   }, [refreshTasks, showToast]);
 
   const handleConfirmSelection = useCallback(async (indexes: number[], trigger: Element) => {
-    if (selectionTask === null) return;
-    await confirmTaskSelection(selectionTask.id, indexes);
+    if (selectionTaskId === null) return;
+    await confirmTaskSelection(selectionTaskId, indexes);
     // 提交成功与取消、Escape 同一条反向退出：动画完成后 onClose 才卸载弹窗。
     requestModalClose(trigger);
     await refreshAfterSubmit();
-  }, [selectionTask, refreshAfterSubmit]);
+  }, [selectionTaskId, refreshAfterSubmit]);
 
   const rawTargetTask = searchParams.get("task");
   const targetTaskId = rawTargetTask !== null && /^[1-9]\d*$/.test(rawTargetTask)
@@ -318,18 +343,26 @@ export function TasksPage() {
       const file = event.target.files?.[0];
       if (!file) return;
 
+      // G4.11：拿到 File 立即清空输入，任何早退路径（无效扩展名、过大、读取失败）
+      // 都允许用户在浏览器里再次选择同一文件。
+      if (torrentInputRef.current) {
+        torrentInputRef.current.value = "";
+      }
+
       setError(null);
 
-      if (!file.name.endsWith(".torrent")) {
+      if (!file.name.toLowerCase().endsWith(".torrent")) {
         setError("请选择 .torrent 文件");
         return;
       }
       if (file.size > MAX_TORRENT_FILE_SIZE) {
         setError("种子文件过大，最大支持 10 MB");
-        event.target.value = "";
         return;
       }
 
+      const requestSeq = ++torrentPreviewSeqRef.current;
+      const isStale = () => requestSeq !== torrentPreviewSeqRef.current;
+      setIsTorrentPreviewing(true);
       try {
         const base64Content = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -351,9 +384,14 @@ export function TasksPage() {
           reader.readAsDataURL(file);
         });
 
+        // 读取完成时已不再是最新选择：丢弃，不再发起预览。
+        if (isStale()) return;
+
         const previewResponse = await previewTorrent(base64Content);
+        if (isStale()) return;
         setTorrentWizard({ torrentBase64: base64Content, preview: previewResponse });
       } catch (err) {
+        if (isStale()) return;
         const message = (err as Error).message;
         // 归档参考：重复种子的提示走 warning Toast，不占表单错误区。
         if (message.includes("您已拥有此文件")) {
@@ -363,8 +401,12 @@ export function TasksPage() {
           setError(message);
         }
       } finally {
-        if (torrentInputRef.current) {
-          torrentInputRef.current.value = "";
+        // 旧请求的结束分支不能恢复入口或清输入：最新请求可能仍在处理。
+        if (!isStale()) {
+          setIsTorrentPreviewing(false);
+          if (torrentInputRef.current) {
+            torrentInputRef.current.value = "";
+          }
         }
       }
     },
@@ -379,7 +421,7 @@ export function TasksPage() {
       torrentInputRef.current.value = "";
     }
     // 偏好「跟随前选择文件」开启时后端创建的是待选择任务，立即打开选择弹窗。
-    if (isSelectionPending(task)) setSelectionTask(task);
+    if (isSelectionPending(task)) setSelectionTaskId(task.id);
   }, []);
 
   const handleTorrentWizardCancel = useCallback(() => {
@@ -615,6 +657,7 @@ export function TasksPage() {
           uri={uri}
           error={error}
           isSubmitting={isSubmitting}
+          isTorrentPreviewing={isTorrentPreviewing}
           uriInputRef={uriInputRef}
           torrentInputRef={torrentInputRef}
           onUriChange={setUri}
@@ -650,7 +693,7 @@ export function TasksPage() {
             onCancel={cancelTask}
             onCopyUri={copyUri}
             onRetry={handleRetryTask}
-            onOpenSelection={setSelectionTask}
+            onOpenSelection={(task) => setSelectionTaskId(task.id)}
             focusedTaskId={targetTaskId}
           />
         </section>
@@ -674,7 +717,6 @@ export function TasksPage() {
               preview={torrentWizard.preview}
               onCancel={handleTorrentWizardCancel}
               onCreated={handleTorrentCreated}
-              onError={setError}
             />,
             document.body,
           )
@@ -683,7 +725,7 @@ export function TasksPage() {
         <TaskSelectionDialog
           key={selectionTask.id}
           task={selectionTask}
-          onClose={() => setSelectionTask(null)}
+          onClose={() => setSelectionTaskId(null)}
           onConfirmed={handleConfirmSelection}
         />
       )}

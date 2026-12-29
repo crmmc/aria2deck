@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, act, waitFor, within } from "@testing-library/react";
 import { ModalOverlay } from "@/shared/components/ModalOverlay";
 import { ToastProvider } from "@/shared/components/Toast";
 import { useToast } from "@/shared/components/toast-context";
@@ -404,5 +404,50 @@ describe("ToastProvider 确认框关闭途径", () => {
     );
     fireEvent.click(screen.getByText("Show Confirm"));
     expect(screen.getByRole("dialog", { name: "确认操作" })).toBeInTheDocument();
+  });
+
+  it("G5.8 新确认框出现前旧确认以 false 结算并移除", async () => {
+    function TwoConfirms() {
+      const { showConfirm } = useToast();
+      return (
+        <>
+          <button
+            onClick={async () => {
+              const result = await showConfirm({ message: "First?" });
+              document.body.setAttribute("data-first-result", String(result));
+            }}
+          >
+            First Confirm
+          </button>
+          <button
+            onClick={async () => {
+              const result = await showConfirm({ message: "Second?" });
+              document.body.setAttribute("data-second-result", String(result));
+            }}
+          >
+            Second Confirm
+          </button>
+        </>
+      );
+    }
+    render(
+      <ToastProvider>
+        <TwoConfirms />
+      </ToastProvider>
+    );
+    fireEvent.click(screen.getByText("First Confirm"));
+    expect(await screen.findByText("First?")).toBeInTheDocument();
+
+    // 新确认接管：旧确认立即以 false 结算，不悬挂 resolver。
+    fireEvent.click(screen.getByText("Second Confirm"));
+    await waitFor(() => expect(document.body.getAttribute("data-first-result")).toBe("false"));
+    expect(screen.queryByText("First?")).not.toBeInTheDocument();
+    const secondDialog = screen.getByRole("dialog", { name: "确认操作" });
+    expect(within(secondDialog).getByText("Second?")).toBeInTheDocument();
+
+    fireEvent.click(within(secondDialog).getAllByRole("button", { name: "确定" })[0]);
+    await waitFor(() => expect(document.body.getAttribute("data-second-result")).toBe("true"));
+    document.body.removeAttribute("data-first-result");
+    document.body.removeAttribute("data-second-result");
   });
 });

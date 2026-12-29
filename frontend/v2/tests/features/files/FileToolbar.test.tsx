@@ -1,19 +1,14 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 
 import { FileToolbar, type BrowseContext } from "@/features/files/components/FileToolbar";
-import type { BrowseItemView } from "@/features/files/model";
 
 const BROWSE: BrowseContext = { fileId: 7, fileName: "素材", path: ["2026", "11月"] };
-const ITEMS: BrowseItemView[] = [
-  { name: "a.png", size: 100, isDirectory: false },
-  { name: "子目录", size: 0, isDirectory: true },
-];
 
 function baseProps() {
   return {
     isInsideFolder: false,
     browseContext: null as BrowseContext | null,
-    browseContents: [] as BrowseItemView[],
+    browseTotal: 0,
     sortField: "created_at" as const,
     sortOrder: "desc" as const,
     toolbarSearchKeyword: "",
@@ -53,6 +48,46 @@ describe("FileToolbar 筛选入口与排序选项", () => {
     fireEvent.change(select, { target: { value: "type-asc" } });
     expect(props.onSortChange).toHaveBeenCalledWith("type", "asc");
   });
+
+  it("根列表提供 8 个排序组合（含类型）", () => {
+    render(<FileToolbar {...baseProps()} />);
+    const select = screen.getByLabelText("排序方式") as HTMLSelectElement;
+    expect([...select.options].map((option) => option.value)).toEqual([
+      "created_at-desc",
+      "created_at-asc",
+      "name-asc",
+      "name-desc",
+      "type-asc",
+      "type-desc",
+      "size-desc",
+      "size-asc",
+    ]);
+  });
+
+  it("目录内只提供名称、大小、时间共 6 个排序组合，取值来自目录排序", () => {
+    const props = baseProps();
+    render(
+      <FileToolbar
+        {...props}
+        isInsideFolder
+        browseContext={BROWSE}
+        sortField="size"
+        sortOrder="desc"
+      />,
+    );
+    const select = screen.getByLabelText("排序方式") as HTMLSelectElement;
+    expect([...select.options].map((option) => option.value)).toEqual([
+      "created_at-desc",
+      "created_at-asc",
+      "name-asc",
+      "name-desc",
+      "size-desc",
+      "size-asc",
+    ]);
+    expect(select.value).toBe("size-desc");
+    fireEvent.change(select, { target: { value: "created_at-asc" } });
+    expect(props.onSortChange).toHaveBeenCalledWith("created_at", "asc");
+  });
 });
 
 describe("FileToolbar 面包屑", () => {
@@ -64,6 +99,21 @@ describe("FileToolbar 面包屑", () => {
     expect(screen.queryByRole("button", { name: /根目录/ })).not.toBeInTheDocument();
   });
 
+  it("G5.2 目录态面包屑显示目录总数 browseTotal，而非当前页条数", () => {
+    const props = baseProps();
+    render(
+      <FileToolbar
+        {...props}
+        isInsideFolder
+        browseContext={BROWSE}
+        browseTotal={350}
+      />,
+    );
+    const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;
+    expect(crumb.textContent).toContain("(350 项)");
+    expect(crumb.textContent).not.toContain("(2 项)");
+  });
+
   it("目录态显示层级、项目数与返回回调", () => {
     const props = baseProps();
     render(
@@ -71,7 +121,7 @@ describe("FileToolbar 面包屑", () => {
         {...props}
         isInsideFolder
         browseContext={BROWSE}
-        browseContents={ITEMS}
+        browseTotal={2}
       />,
     );
     const crumb = document.querySelector(".path-breadcrumb") as HTMLElement;

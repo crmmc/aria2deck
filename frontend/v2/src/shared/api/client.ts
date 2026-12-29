@@ -29,6 +29,16 @@ export function triggerUnauthorized(): void {
 
 const NETWORK_MESSAGE = "网络异常，请检查连接后重试";
 
+/** 成功响应体无法按 JSON 解析时的统一中文文案（G4.1：不把解析异常的英文原文带给用户）。 */
+const INVALID_BODY_MESSAGE = "服务器返回了无效数据，请稍后重试";
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException || error instanceof Error) &&
+    error.name === "AbortError"
+  );
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
   /** 附加请求头（公开分享页的 Bearer 访问令牌）。 */
@@ -55,7 +65,9 @@ async function request<T>(
       credentials: "same-origin",
       signal: options?.signal,
     });
-  } catch {
+  } catch (error) {
+    // G4.2：主动取消与 AbortError 原样传播，只有真实网络失败映射为 network_error。
+    if (options?.signal?.aborted === true || isAbortError(error)) throw error;
     throw new ApiRequestError(0, "network_error", NETWORK_MESSAGE);
   }
   if (response.status === 401) {
@@ -82,7 +94,12 @@ async function request<T>(
   if (response.status === 204) {
     return undefined as T;
   }
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch {
+    // G4.1：成功但非 JSON 的响应转成中文业务错误，不泄漏解析异常原文。
+    throw new ApiRequestError(response.status, "invalid_response", INVALID_BODY_MESSAGE);
+  }
 }
 
 async function parseError(response: Response): Promise<ApiError | null> {
@@ -118,7 +135,7 @@ export const api = {
     request<T>("DELETE", path, body, options),
 };
 
-/** 统一错误文案：API 失败必为 ApiRequestError（Error 子类，中文 message），其余异常回退固定文案。 */
+/** 统一错误文案：只有受控的 ApiRequestError 使用自身中文文案，其余异常回退调用方文案。 */
 export function errorMessage(caught: unknown, fallback: string): string {
-  return caught instanceof Error ? caught.message : fallback;
+  return caught instanceof ApiRequestError ? caught.message : fallback;
 }

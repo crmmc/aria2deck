@@ -7,6 +7,10 @@ import { getEffectiveStatus, getShareStatusLabel, type ShareRecordView } from ".
 interface ShareCardProps {
   record: ShareRecordView;
   isSelected: boolean;
+  /** G5.8：单条失效/删除在途时禁用对应操作。 */
+  isPending: boolean;
+  /** G5.9：当前时间，驱动卡片过期状态。 */
+  nowMs: number;
   onToggleSelection: (id: number) => void;
   onCopyLink: (record: ShareRecordView) => void;
   onRevoke: (id: number) => void;
@@ -16,6 +20,8 @@ interface ShareCardProps {
 export const ShareCard = memo(function ShareCard({
   record,
   isSelected,
+  isPending,
+  nowMs,
   onToggleSelection,
   onCopyLink,
   onRevoke,
@@ -27,8 +33,8 @@ export const ShareCard = memo(function ShareCard({
   const handleRevokeClick = useCallback(() => onRevoke(record.id), [record.id, onRevoke]);
   const handleDeleteClick = useCallback(() => onDelete(record.id), [record.id, onDelete]);
 
-  const currentStatus = getEffectiveStatus(record);
-  const statusText = getShareStatusLabel(record);
+  const currentStatus = getEffectiveStatus(record, nowMs);
+  const statusText = getShareStatusLabel(record, nowMs);
   const statusClass = currentStatus === "active" ? "task-status-complete" : currentStatus === "expired" ? "task-status-cancelled" : "task-status-error";
 
   return (
@@ -44,7 +50,7 @@ export const ShareCard = memo(function ShareCard({
         type="button"
         className="share-card-copy-area task-main"
         onClick={handleCardClick}
-        aria-label={`打开分享 ${record.fileName}`}
+        aria-label={`复制分享链接 ${record.fileName}`}
       >
         <span className="file-mark"><Icon name="file" /></span>
         <span className="task-name">
@@ -76,11 +82,27 @@ export const ShareCard = memo(function ShareCard({
           <Icon name="copy" className="icon-sm" />
         </button>
         {currentStatus === "active" && (
-          <button type="button" className="icon-btn" onClick={handleRevokeClick} title="失效" aria-label="失效">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleRevokeClick}
+            title="失效"
+            aria-label="失效"
+            disabled={isPending}
+            aria-busy={isPending}
+          >
             <Icon name="x" className="icon-sm" />
           </button>
         )}
-        <button type="button" className="icon-btn danger" onClick={handleDeleteClick} title="删除" aria-label="删除">
+        <button
+          type="button"
+          className="icon-btn danger"
+          onClick={handleDeleteClick}
+          title={isPending ? "处理中..." : "删除"}
+          aria-label="删除"
+          disabled={isPending}
+          aria-busy={isPending}
+        >
           <Icon name="trash" className="icon-sm" />
         </button>
       </div>

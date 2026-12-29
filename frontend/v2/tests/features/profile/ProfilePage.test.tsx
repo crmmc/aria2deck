@@ -1306,3 +1306,96 @@ describe("A1 下载偏好", () => {
     expect(ruleOf(".toggle-switch")).toMatch(/border-radius:\s*999px;/);
   });
 });
+
+describe("ProfilePage G4.8 修改密码的会话分支", () => {
+  it("G4.8 旧密码错误留在页面内提示，不触发全局登出", async () => {
+    setup((url, init) => {
+      if (url === "/api/v2/auth/password" && init?.method === "POST") {
+        return json(401, { error: { code: "credential_invalid", message: "当前密码不正确" } });
+      }
+      return {};
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "wrong-old" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+
+    // 页面内提示保留，登录态不变。
+    expect(await screen.findByText("当前密码不正确")).toBeInTheDocument();
+    expect(screen.getByTestId("auth-state")).toHaveTextContent("alice");
+    expect(screen.getByRole("heading", { name: "用户设置" })).toBeInTheDocument();
+  });
+
+  it("G4.8 会话过期在同一次请求后立即回到登录态", async () => {
+    setup((url, init) => {
+      if (url === "/api/v2/auth/password" && init?.method === "POST") {
+        return json(401, { error: { code: "unauthenticated", message: "会话已过期，请重新登录" } });
+      }
+      return {};
+    });
+    renderPageWithAuthState();
+    await screen.findByRole("heading", { name: "用户设置" });
+    fireEvent.change(passwordInput("当前密码"), { target: { value: "oldpw" } });
+    fireEvent.change(passwordInput("新密码"), { target: { value: "newpw123" } });
+    fireEvent.change(passwordInput("确认新密码"), { target: { value: "newpw123" } });
+    fireEvent.click(screen.getByRole("button", { name: "修改密码" }));
+
+    // 不再等待后台轮询：同一次改密响应结束即触发全局未认证处理。
+    await waitFor(() => expect(screen.getByTestId("auth-state")).toHaveTextContent("anonymous"));
+  });
+});
+
+describe("ProfilePage G4.5 通知设置不可持久化提示", () => {
+  const NOTICE = "浏览器本地存储不可用，通知设置仅在当前页面有效，刷新后不会保留";
+
+  function denyLocalStorage() {
+    return jest.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new Error("denied");
+    });
+  }
+
+  it("G4.5 localStorage 不可用时通知区域显示一次持久提示，设置仍可在当前页操作", async () => {
+    (globalThis as { Notification?: unknown }).Notification = {
+      permission: "granted",
+      requestPermission: jest.fn().mockResolvedValue("granted"),
+    };
+    const spy = denyLocalStorage();
+    try {
+      setup(() => RPC_ON);
+      renderPage();
+      const section = (await screen.findByRole("heading", { name: "浏览器通知" })).closest("section") as HTMLElement;
+      // 持久提示只出现一次，且落在通知区域内。
+      expect(within(section).getAllByText(NOTICE)).toHaveLength(1);
+      // 当前页仍可操作：总开关与子开关都切换内存态。
+      fireEvent.click(within(section).getByRole("button", { name: "启用通知" }));
+      await waitFor(() =>
+        expect(within(section).getByRole("button", { name: "启用通知" }).className).toContain("toggle-switch-on"),
+      );
+      fireEvent.click(within(section).getByRole("button", { name: "下载完成时通知" }));
+      await waitFor(() =>
+        expect(within(section).getByRole("button", { name: "下载完成时通知" }).className).toContain("toggle-switch-off"),
+      );
+      // 页面不谎称已永久保存。
+      expect(within(section).getByText(NOTICE)).toBeInTheDocument();
+      expect(screen.queryByText(/已永久保存|已保存/)).not.toBeInTheDocument();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("G4.5 localStorage 可用时不显示持久提示", async () => {
+    (globalThis as { Notification?: unknown }).Notification = {
+      permission: "granted",
+      requestPermission: jest.fn().mockResolvedValue("granted"),
+    };
+    setup(() => RPC_ON);
+    renderPage();
+    const section = (await screen.findByRole("heading", { name: "浏览器通知" })).closest("section") as HTMLElement;
+    expect(within(section).queryByText(NOTICE)).toBeNull();
+    // 正常持久化路径不受影响。
+    fireEvent.click(within(section).getByRole("button", { name: "启用通知" }));
+    await waitFor(() => expect(window.localStorage.getItem("notifications.enabled")).toBe("true"));
+  });
+});

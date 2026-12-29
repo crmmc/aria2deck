@@ -4,6 +4,7 @@ type SharePasswordFormProps = {
   shareInfo: ShareInfoView;
   password: string;
   passwordError: string;
+  verifying: boolean;
   onPasswordChange: (value: string) => void;
   onSubmit: (e: React.FormEvent) => void;
 };
@@ -12,6 +13,7 @@ export function SharePasswordForm({
   shareInfo,
   password,
   passwordError,
+  verifying,
   onPasswordChange,
   onSubmit,
 }: SharePasswordFormProps) {
@@ -34,12 +36,15 @@ export function SharePasswordForm({
               required
               ref={(el) => el?.focus()}
               aria-label="提取码"
+              disabled={verifying}
             />
           </div>
           {passwordError && (
             <div className="alert alert-danger text-center mb-4">{passwordError}</div>
           )}
-          <button type="submit" className="button w-full">提取文件</button>
+          <button type="submit" className="button w-full" disabled={verifying}>
+            {verifying ? "验证中..." : "提取文件"}
+          </button>
         </form>
       </div>
     </div>

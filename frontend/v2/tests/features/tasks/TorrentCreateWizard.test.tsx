@@ -69,7 +69,6 @@ function renderWizard() {
       preview={preview}
       onCancel={jest.fn()}
       onCreated={jest.fn()}
-      onError={jest.fn()}
     />,
   );
 }
@@ -108,14 +107,12 @@ describe("TorrentCreateWizard", () => {
 
   it("提交失败时向导内显示错误横幅且不关闭", async () => {
     createTorrentMock.mockRejectedValue(new Error("任务已存在"));
-    const onError = jest.fn();
     render(
       <TorrentCreateWizard
         torrentBase64="base64=="
         preview={preview}
         onCancel={jest.fn()}
         onCreated={jest.fn()}
-        onError={onError}
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "确认" }));
@@ -129,7 +126,6 @@ describe("TorrentCreateWizard", () => {
     expect(tasksCss).toMatch(
       /\.torrent-submit-error\s*\{[^}]*flex:\s*1 1 100%;[^}]*margin-bottom:\s*0\.5rem;/s,
     );
-    expect(onError).toHaveBeenCalledWith("任务已存在");
     await waitFor(() => expect(screen.getByRole("button", { name: "确认" })).not.toBeDisabled());
   });
 
@@ -143,7 +139,6 @@ describe("TorrentCreateWizard", () => {
         preview={preview}
         onCancel={onCancel}
         onCreated={onCreated}
-        onError={jest.fn()}
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "确认" }));
@@ -162,7 +157,6 @@ describe("TorrentCreateWizard", () => {
         preview={preview}
         onCancel={onCancel}
         onCreated={jest.fn()}
-        onError={jest.fn()}
       />,
     );
     const requestClose = jest.fn();
@@ -182,7 +176,6 @@ describe("TorrentCreateWizard", () => {
         preview={preview}
         onCancel={onCancel}
         onCreated={jest.fn()}
-        onError={jest.fn()}
       />,
     );
     const close = screen.getByRole("button", { name: "关闭创建向导" });
@@ -203,7 +196,6 @@ describe("TorrentCreateWizard", () => {
         preview={preview}
         onCancel={onCancel}
         onCreated={jest.fn()}
-        onError={jest.fn()}
       />,
     );
     fireEvent(

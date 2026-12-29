@@ -654,8 +654,10 @@ describe("SharesPage（V1 分享管理页）", () => {
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/s/code-1`),
     );
-    // C01：点击卡片复制区同样走安全复制格式。
-    fireEvent.click(screen.getByRole("button", { name: "打开分享 share-file-2.zip" }));
+    // G5.13：卡片主体按钮的辅助技术名称与实际复制行为一致。
+    const mainButton = screen.getByRole("button", { name: "复制分享链接 share-file-2.zip" });
+    expect(screen.queryByRole("button", { name: "打开分享 share-file-2.zip" })).toBeNull();
+    fireEvent.click(mainButton);
     await waitFor(() =>
       expect(writeText).toHaveBeenLastCalledWith(
         `${window.location.origin}/s/pw9\n密码：（请向分享者索取）`,
@@ -1016,5 +1018,117 @@ describe("分享页选择集只作用于可见记录", () => {
     fireEvent.change(screen.getByLabelText("搜索分享"), { target: { value: "share-file-1" } });
     expect(checkedRows()).toHaveLength(0);
     expect(document.querySelector(".toolbar-bulk")).toHaveAttribute("hidden");
+  });
+
+  it("G4.7 离开页面后不再请求剩余分页", async () => {
+    const pending: { resolve: (value: unknown) => void }[] = [];
+    const view = setup((url) => {
+      if (url.includes("page=2")) {
+        return new Promise((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      if (url.includes("page=3")) return list([], 4);
+      return list([share(1), share(2)], 4);
+    });
+    // 全量聚合完成前列表不渲染：以第 2 页请求已发出为准。
+    await waitFor(() => expect(pending).toHaveLength(1));
+    view.unmount();
+    pending[0].resolve(list([share(3)], 4));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(listCalls()).toHaveLength(2);
+  });
+
+  it("G5.8 单条失效在途时该行操作禁用且只发一次请求", async () => {
+    let releaseRevoke: (value: unknown) => void = () => undefined;
+    setup((url, init) => {
+      if (url === "/api/v2/shares/revoke" && init?.method === "POST") {
+        return new Promise((resolve) => {
+          releaseRevoke = resolve;
+        });
+      }
+      return list([share(1)]);
+    });
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    await confirmRevoke();
+    // 在途：该行的失效与删除按钮都禁用，重复点击不会再发请求。
+    await waitFor(() => expect(screen.getByRole("button", { name: "失效" })).toBeDisabled());
+    expect(screen.getByRole("button", { name: "删除" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "失效" }));
+    expect(
+      mockFetch.mock.calls.filter(([u, i]) => u === "/api/v2/shares/revoke" && i?.method === "POST"),
+    ).toHaveLength(1);
+    // setup 会把 handler 返回值包进响应信封：释放时直接给业务体。
+    releaseRevoke(batchResponse([[1, true, null]]));
+    await screen.findByText("分享已失效");
+    await waitFor(() => expect(screen.getByRole("button", { name: "失效" })).toBeEnabled());
+  });
+
+  it("G5.8 单条删除在途时该行操作禁用且只发一次请求", async () => {
+    let releaseDelete: (value: unknown) => void = () => undefined;
+    setup((url, init) => {
+      if (url === "/api/v2/shares" && init?.method === "DELETE") {
+        return new Promise((resolve) => {
+          releaseDelete = resolve;
+        });
+      }
+      return list([share(1)]);
+    });
+    await screen.findByText("share-file-1.zip");
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    const dialog = await screen.findByRole("dialog", { name: "删除分享" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
+    // 在途：删除按钮禁用。
+    await waitFor(() => expect(screen.getByRole("button", { name: "删除" })).toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(
+      mockFetch.mock.calls.filter(([u, i]) => u === "/api/v2/shares" && i?.method === "DELETE"),
+    ).toHaveLength(1);
+    releaseDelete(batchResponse([[1, true, null]]));
+    await screen.findByText("分享已删除");
+  });
+
+  it("G5.9 分享到期后卡片状态、活跃计数与活跃筛选在同一轮更新", async () => {
+    jest.useFakeTimers();
+    try {
+      const expiresAt = Date.now() + 5000;
+      setup(() => list([share(1, { expires_at_ms: expiresAt })]));
+      await screen.findByText("share-file-1.zip");
+      const card = () =>
+        screen.getByText("share-file-1.zip").closest(".share-card-item") as HTMLElement;
+      // 卡片状态徽标与 tab 同名，断言限定在卡片内。
+      expect(within(card()).getByText("活跃")).toBeInTheDocument();
+      const activeTab = () => screen.getByRole("tab", { name: /^活跃/ });
+      expect(activeTab().textContent).toContain("1");
+
+      // 越过最近到期时间：同一个 now 驱动计数、筛选与卡片状态同步翻转。
+      await act(() => jest.advanceTimersByTimeAsync(5100));
+      expect(within(card()).getByText("已过期")).toBeInTheDocument();
+      expect(activeTab().textContent).toContain("0");
+      fireEvent.click(activeTab());
+      expect(await screen.findByText("暂无分享记录")).toBeInTheDocument();
+      expect(screen.queryByText("share-file-1.zip")).not.toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("G5.16 搜索关键词统一 trim 并转小写，纯空格不过滤", async () => {
+    setup(() =>
+      list([
+        share(1, { file_name: "Annual Report.zip" }),
+        share(2, { file_name: "notes.txt" }),
+      ]),
+    );
+    await screen.findByText("Annual Report.zip");
+    fireEvent.change(screen.getByLabelText("搜索分享"), { target: { value: "  ANNUAL report  " } });
+    expect(await screen.findByText("Annual Report.zip")).toBeInTheDocument();
+    expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
+    // 纯空格表示不过滤。
+    fireEvent.change(screen.getByLabelText("搜索分享"), { target: { value: "   " } });
+    expect(await screen.findByText("notes.txt")).toBeInTheDocument();
   });
 });

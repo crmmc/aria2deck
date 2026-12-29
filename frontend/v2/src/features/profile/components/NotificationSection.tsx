@@ -7,6 +7,8 @@ export interface NotificationSettings {
 type NotificationSectionProps = {
   supported: boolean;
   settings: NotificationSettings;
+  /** G4.5：false 表示通知设置无法写入本地存储，需要展示一次持久提示。 */
+  storagePersistent?: boolean;
   onEnabledChange: (enabled: boolean) => void;
   onOptionChange: (key: "onComplete" | "onError", value: boolean) => void;
 };
@@ -43,11 +45,22 @@ function SwitchRow({ id, label, description, checked, ariaLabel, onChange }: Swi
   );
 }
 
-export function NotificationSection({ supported, settings, onEnabledChange, onOptionChange }: NotificationSectionProps) {
+export function NotificationSection({
+  supported,
+  settings,
+  storagePersistent = true,
+  onEnabledChange,
+  onOptionChange,
+}: NotificationSectionProps) {
   return (
     <section className="panel profile-panel">
       <div className="panel-head"><h2>浏览器通知</h2></div>
       <div className="panel-body">
+        {!storagePersistent && (
+          <div className="alert alert-warning" role="status">
+            <p>浏览器本地存储不可用，通知设置仅在当前页面有效，刷新后不会保留</p>
+          </div>
+        )}
         {!supported ? (
           <div className="alert alert-warning"><p>您的浏览器不支持通知功能</p></div>
         ) : (

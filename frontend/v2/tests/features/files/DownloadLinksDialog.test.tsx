@@ -72,7 +72,19 @@ describe("DownloadLinksDialog", () => {
     expect(listBox()).toHaveAttribute("readonly");
     expect(within(dialog).getByText("每行一个链接，可直接粘贴到 IDM、FDM 或 aria2")).toBeInTheDocument();
     expect(within(dialog).queryByText(/未能生成链接/)).not.toBeInTheDocument();
-    expect(within(dialog).queryByText(/有效|失效/)).not.toBeInTheDocument();
+  });
+
+  it("G5.3 就绪文案说明连续 30 分钟未使用失效与 12 小时最长有效期", () => {
+    renderDialog({ status: "ready", links: [LINK_A], failedCount: 0 });
+    const dialog = screen.getByRole("dialog", { name: "下载链接" });
+    expect(within(dialog).getByText(/连续 30 分钟未使用会失效/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/最迟在签发 12 小时后失效/)).toBeInTheDocument();
+  });
+
+  it("G5.3 签发进行中不显示有效期说明", () => {
+    renderDialog({ status: "issuing", count: 2 });
+    const dialog = screen.getByRole("dialog", { name: "下载链接" });
+    expect(within(dialog).queryByText(/失效/)).not.toBeInTheDocument();
   });
 
   it("复制全部链接写入与文本框逐行一致的内容", async () => {

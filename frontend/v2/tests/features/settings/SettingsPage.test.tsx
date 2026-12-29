@@ -781,6 +781,97 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
   });
 });
 
+describe("SettingsPage 大小字段精确保存基线 (F7)", () => {
+  it("输入 0.001 GiB 保存后回显精确非零值、全部已保存，PATCH 上送 1073742 字节", async () => {
+    const bodies: unknown[] = [];
+    setup((url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        return json(200, settings({ max_task_size: 1073742 }));
+      }
+      return null;
+    });
+    fireEvent.change(await screen.findByLabelText("最大任务大小"), { target: { value: "0.001" } });
+    expect(saveBar()).not.toHaveClass("clean");
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    // 独立期望字节值：0.001 GiB = 0.001 × 1073741824 = 1073741.824，取整后 1073742。
+    expect(bodies).toEqual([{ max_task_size: 1073742 }]);
+    const shown = screen.getByLabelText("最大任务大小");
+    expect(shown).toHaveValue(0.001);
+    expect(Math.round(Number((shown as HTMLInputElement).value) * 1073741824)).toBe(1073742);
+    expect(saveBar()).toHaveClass("clean");
+    expect(screen.getByText("所有配置已保存")).toBeInTheDocument();
+  });
+
+  it("精确非零值未编辑时保存其它字段不带大小字段，也不会产生新的 PATCH", async () => {
+    const bodies: unknown[] = [];
+    let current = settings({ max_task_size: 1073742, min_free_disk: 1073742 });
+    setup((url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        current = { ...current, site_title: "标题已改" };
+        return json(200, current);
+      }
+      if (url === "/api/v2/settings") return json(200, current);
+      return null;
+    });
+    // 服务端持久化的 1073742 字节回显为可逆的非零 GiB 值。
+    expect(await screen.findByLabelText("最大任务大小")).toHaveValue(0.001);
+    expect(screen.getByLabelText("最小剩余磁盘空间")).toHaveValue(0.001);
+    expect(saveBar()).toHaveClass("clean");
+
+    fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "标题已改" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    // 大小字段未被编辑：PATCH 只含网站标题，不回写大小字段。
+    expect(bodies).toEqual([{ site_title: "标题已改" }]);
+    expect(saveBar()).toHaveClass("clean");
+
+    fireEvent.submit(screen.getByRole("form", { name: "系统设置表单" }));
+    await waitFor(() =>
+      expect(screen.getByRole("form", { name: "系统设置表单" })).toHaveAttribute("aria-busy", "false"),
+    );
+    expect(patchCalls()).toHaveLength(1);
+  });
+
+  it("从精确非零限制改为 0 时保存前有未保存修改，保存后显示 0 且基线同步为 0", async () => {
+    const bodies: unknown[] = [];
+    let current = settings({ max_task_size: 1073742 });
+    setup((url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        current = settings({ max_task_size: 0 });
+        return json(200, current);
+      }
+      if (url === "/api/v2/settings") return json(200, current);
+      return null;
+    });
+    fireEvent.change(await screen.findByLabelText("最大任务大小"), { target: { value: "0" } });
+    expect(saveBar()).not.toHaveClass("clean");
+    expect(within(saveBar()).getByText("有未保存的配置更改")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    expect(bodies).toEqual([{ max_task_size: 0 }]);
+    expect(screen.getByLabelText("最大任务大小")).toHaveValue(0);
+    expect(saveBar()).toHaveClass("clean");
+  });
+
+  it("放弃后续编辑时输入框恢复精确的非零回显值且不发出 PATCH", async () => {
+    setup((url) =>
+      url === "/api/v2/settings" ? json(200, settings({ max_task_size: 1073742 })) : null,
+    );
+    fireEvent.change(await screen.findByLabelText("最大任务大小"), { target: { value: "0.5" } });
+    expect(saveBar()).not.toHaveClass("clean");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改" }));
+    const restored = screen.getByLabelText("最大任务大小");
+    expect(restored).toHaveValue(0.001);
+    expect(Math.round(Number((restored as HTMLInputElement).value) * 1073741824)).toBe(1073742);
+    expect(saveBar()).toHaveClass("clean");
+    expect(patchCalls()).toHaveLength(0);
+  });
+});
+
 describe("SettingsPage aria2 连接测试", () => {
   it("tests the unsaved URL without a masked secret and preserves dirty state", async () => {
     const bodies: unknown[] = [];
@@ -907,6 +998,243 @@ describe("SettingsPage aria2 连接测试", () => {
     expect(await screen.findByText("测试结果：连接失败")).toBeInTheDocument();
     expect(screen.getByText(/连接失败/)).toBeInTheDocument();
     expect(screen.queryByText(/RPC Secret 被拒绝/)).not.toBeInTheDocument();
+  });
+});
+
+describe("SettingsPage 连接测试请求序号 (F6)", () => {
+  function setupQueuedTests() {
+    const bodies: unknown[] = [];
+    const pending: Array<ReturnType<typeof deferred<unknown>>> = [];
+    setupAt("/settings/aria2", (url, init) => {
+      if (url === "/api/v2/settings/aria2/test" && init?.method === "POST") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        const d = deferred<unknown>();
+        pending.push(d);
+        return d.promise;
+      }
+      return null;
+    });
+    return { bodies, pending };
+  }
+
+  async function flushLateResponse() {
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 0));
+    });
+  }
+
+  it("编辑 RPC URL 后，旧测试的迟到成功不再写回结果", async () => {
+    const { pending } = setupQueuedTests();
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("测试中...");
+    fireEvent.change(screen.getByLabelText("aria2 RPC URL"), {
+      target: { value: "http://127.0.0.1:6900/rpc" },
+    });
+    // 编辑立即作废旧测试：加载态结束、结果清空，字段保持可编辑。
+    expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "测试连接" })).toBeEnabled();
+    pending[0].resolve(json(200, { connected: true, version: "1.37.0", features: [] }));
+    await flushLateResponse();
+    expect(screen.queryByText("测试结果：连接成功")).not.toBeInTheDocument();
+    expect(screen.queryByText("aria2 版本: 1.37.0")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("aria2 RPC URL")).toHaveValue("http://127.0.0.1:6900/rpc");
+  });
+
+  it("编辑 RPC Secret 后，旧测试的迟到失败不再写回错误与提示", async () => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn().mockResolvedValue(true),
+    });
+    try {
+      const { pending } = setupQueuedTests();
+      await screen.findByLabelText("aria2 RPC Secret");
+      fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+      await screen.findByText("测试中...");
+      fireEvent.change(screen.getByLabelText("aria2 RPC Secret"), { target: { value: "new-secret" } });
+      expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+      pending[0].resolve(json(500, { error: { code: "upstream_timeout", message: "旧地址超时" } }));
+      await flushLateResponse();
+      expect(screen.queryByText("连接测试请求失败")).not.toBeInTheDocument();
+      expect(screen.queryByText("旧地址超时")).not.toBeInTheDocument();
+      expect(showToast).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("aria2 RPC Secret")).toHaveValue("new-secret");
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["成功", "success"],
+    ["失败", "failure"],
+  ])("保存配置后，旧测试的迟到%s不再写回页面", async (_label, kind) => {
+    const pending: Array<ReturnType<typeof deferred<unknown>>> = [];
+    const patch = deferred<unknown>();
+    setupAt("/settings/aria2", (url, init) => {
+      if (url === "/api/v2/settings/aria2/test" && init?.method === "POST") {
+        const d = deferred<unknown>();
+        pending.push(d);
+        return d.promise;
+      }
+      if (url === "/api/v2/settings" && init?.method === "PATCH") return patch.promise;
+      return null;
+    });
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("测试中...");
+    fireEvent.change(screen.getByLabelText("aria2 RPC URL"), {
+      target: { value: "http://127.0.0.1:6900/rpc" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(patchCalls()).toHaveLength(1));
+    patch.resolve(json(200, settings({ aria2_rpc_url: "http://127.0.0.1:6900/rpc" })));
+    await flushLateResponse();
+    await waitFor(() => expect(saveBar()).toHaveClass("clean"));
+    // 保存成功即作废旧测试并结束其加载态，旧结果不随保存清空后再次被写回。
+    expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+    if (kind === "success") {
+      pending[0].resolve(json(200, { connected: true, version: "1.37.0", features: [] }));
+    } else {
+      pending[0].resolve(json(500, { error: { code: "upstream_timeout", message: "旧地址超时" } }));
+    }
+    await flushLateResponse();
+    expect(screen.queryByText("测试结果：连接成功")).not.toBeInTheDocument();
+    expect(screen.queryByText("连接测试请求失败")).not.toBeInTheDocument();
+    expect(screen.queryByText("旧地址超时")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("aria2 RPC URL")).toHaveValue("http://127.0.0.1:6900/rpc");
+  });
+
+  it.each([
+    ["成功", "success"],
+    ["失败", "failure"],
+  ])("放弃更改还原表单后，旧测试的迟到%s不再写回页面", async (_label, kind) => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn().mockResolvedValue(true),
+    });
+    try {
+      const { pending } = setupQueuedTests();
+      await screen.findByLabelText("aria2 RPC URL");
+      fireEvent.change(screen.getByLabelText("aria2 RPC URL"), {
+        target: { value: "http://127.0.0.1:6900/rpc" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+      await screen.findByText("测试中...");
+      // 放弃更改还原表单即 URL 变化：旧测试应立即作废并结束加载态。
+      fireEvent.click(screen.getByRole("button", { name: "放弃更改" }));
+      expect(screen.getByLabelText("aria2 RPC URL")).toHaveValue("http://127.0.0.1:6800/rpc");
+      expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+      if (kind === "success") {
+        pending[0].resolve(json(200, { connected: true, version: "1.37.0", features: [] }));
+      } else {
+        pending[0].resolve(json(500, { error: { code: "upstream_timeout", message: "旧地址超时" } }));
+      }
+      await flushLateResponse();
+      expect(screen.queryByText("测试结果：连接成功")).not.toBeInTheDocument();
+      expect(screen.queryByText("aria2 版本: 1.37.0")).not.toBeInTheDocument();
+      expect(screen.queryByText("连接测试请求失败")).not.toBeInTheDocument();
+      expect(screen.queryByText("旧地址超时")).not.toBeInTheDocument();
+      expect(showToast).not.toHaveBeenCalled();
+    } finally {
+      useToastSpy.mockRestore();
+    }
+  });
+
+  it("读取重试重新加载设置后展示重载配置且不残留测试状态", async () => {
+    let reads = 0;
+    const secondRead = deferred<unknown>();
+    setupAt("/settings/aria2", (url) => {
+      if (url !== "/api/v2/settings") return null;
+      reads += 1;
+      if (reads === 1) return json(500, { error: { code: "internal", message: "后端错误" } });
+      if (reads === 2) return secondRead.promise;
+      return json(200, settings({ aria2_rpc_url: "http://127.0.0.1:6900/rpc" }));
+    });
+    expect(await screen.findByText("加载配置失败")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(reads).toBe(2));
+    secondRead.resolve(json(200, settings({ aria2_rpc_url: "http://127.0.0.1:6900/rpc" })));
+    expect(await screen.findByLabelText("aria2 RPC URL")).toHaveValue("http://127.0.0.1:6900/rpc");
+    expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+    expect(screen.queryByText(/测试结果/)).not.toBeInTheDocument();
+    expect(screen.queryByText("连接测试请求失败")).not.toBeInTheDocument();
+  });
+
+  it("连续两次测试只展示最新一次的结果", async () => {
+    const { pending } = setupQueuedTests();
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("测试中...");
+    // 编辑使旧测试作废并恢复测试按钮，随后发起第二次测试。
+    fireEvent.change(screen.getByLabelText("aria2 RPC URL"), {
+      target: { value: "http://127.0.0.1:6900/rpc" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("测试中...");
+    expect(pending).toHaveLength(2);
+    // B 先返回、A 后返回：页面只保留 B。
+    pending[1].resolve(json(200, { connected: true, version: "1.38.0", features: [] }));
+    await screen.findByText("aria2 版本: 1.38.0");
+    pending[0].resolve(json(200, { connected: true, version: "1.37.0", features: [] }));
+    await flushLateResponse();
+    expect(screen.getByText("aria2 版本: 1.38.0")).toBeInTheDocument();
+    expect(screen.queryByText("aria2 版本: 1.37.0")).not.toBeInTheDocument();
+    expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+  });
+
+  it("旧测试的结束分支不结束新测试的加载状态", async () => {
+    const { pending } = setupQueuedTests();
+    await screen.findByLabelText("aria2 RPC URL");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("测试中...");
+    fireEvent.change(screen.getByLabelText("aria2 RPC URL"), {
+      target: { value: "http://127.0.0.1:6900/rpc" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("测试中...");
+    expect(pending).toHaveLength(2);
+    // 旧请求 A 先结束：不得写回 A 的结果，也不得提前结束 B 的加载态。
+    pending[0].resolve(json(200, { connected: true, version: "1.37.0", features: [] }));
+    await flushLateResponse();
+    expect(screen.queryByText("测试结果：连接成功")).not.toBeInTheDocument();
+    expect(screen.getByText("测试中...")).toBeInTheDocument();
+    // B 自己结束后正常展示。
+    pending[1].resolve(json(200, { connected: true, version: "1.38.0", features: [] }));
+    await screen.findByText("aria2 版本: 1.38.0");
+    expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["成功", "resolve", "测试结果：连接成功"],
+    ["失败", "reject", "连接测试请求失败"],
+  ])("未作废时最新测试的%s仍正常展示且只写一次", async (_label, kind, expectedText) => {
+    const showToast = jest.fn();
+    const useToastSpy = jest.spyOn(toastContext, "useToast").mockReturnValue({
+      showToast,
+      showConfirm: jest.fn().mockResolvedValue(true),
+    });
+    try {
+      const { pending } = setupQueuedTests();
+      await screen.findByLabelText("aria2 RPC URL");
+      fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+      await screen.findByText("测试中...");
+      if (kind === "resolve") {
+        pending[0].resolve(json(200, { connected: true, version: "1.38.0", features: [] }));
+      } else {
+        pending[0].resolve(json(500, { error: { code: "internal", message: "后端无响应" } }));
+      }
+      expect(await screen.findByText(expectedText)).toBeInTheDocument();
+      expect(screen.getAllByText(expectedText)).toHaveLength(1);
+      expect(screen.queryByText("测试中...")).not.toBeInTheDocument();
+      if (kind === "reject") {
+        expect(showToast).toHaveBeenCalledTimes(1);
+        expect(showToast).toHaveBeenCalledWith("后端无响应", "error");
+      }
+    } finally {
+      useToastSpy.mockRestore();
+    }
   });
 });
 

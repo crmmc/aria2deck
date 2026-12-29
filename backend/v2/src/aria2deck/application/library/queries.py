@@ -12,6 +12,8 @@ from .models import (
     BreadcrumbItem,
     ContentEntryRecord,
     ContentRecord,
+    DirectoryEntryOrder,
+    DirectoryEntrySort,
     DirectoryEntryView,
     RootFilePage,
     RootFileQuery,
@@ -38,7 +40,14 @@ class LibraryQueryRepository(Protocol):
     async def get_user_file(self, *, user_id: int, file_id: int) -> UserFileRecord: ...
 
     async def list_entries(
-        self, *, content_id: int, parent_path: str, offset: int, limit: int
+        self,
+        *,
+        content_id: int,
+        parent_path: str,
+        offset: int,
+        limit: int,
+        sort: DirectoryEntrySort | None = None,
+        order: DirectoryEntryOrder = "asc",
     ) -> tuple[list[ContentEntryRecord], int]: ...
 
     async def get_entry(self, *, content_id: int, path: str) -> ContentEntryRecord: ...
@@ -89,7 +98,15 @@ class LibraryQueryService:
             return await self.repository_factory(uow).list_user_files(user_id=user_id, query=query)
 
     async def browse_directory(
-        self, *, user_id: int, file_id: int, path: str, page: int, page_size: int
+        self,
+        *,
+        user_id: int,
+        file_id: int,
+        path: str,
+        page: int,
+        page_size: int,
+        sort: DirectoryEntrySort | None = None,
+        order: DirectoryEntryOrder = "asc",
     ) -> tuple[list[DirectoryEntryView], list[BreadcrumbItem], int]:
         offset = (page - 1) * page_size
         async with self.read_factory() as uow:
@@ -102,7 +119,12 @@ class LibraryQueryService:
                 if entry.entry_kind is not ContentKind.DIRECTORY:
                     raise DomainError(ErrorCode.NOT_FOUND, "目录不存在")
             entries, total = await repository.list_entries(
-                content_id=record.content_id, parent_path=path, offset=offset, limit=page_size
+                content_id=record.content_id,
+                parent_path=path,
+                offset=offset,
+                limit=page_size,
+                sort=sort,
+                order=order,
             )
         breadcrumbs = [BreadcrumbItem(record.display_name, "")]
         cumulative = ""

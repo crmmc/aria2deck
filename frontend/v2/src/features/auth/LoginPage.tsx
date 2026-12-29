@@ -3,8 +3,9 @@ import { Navigate, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "@/shared/auth/hooks";
 import { ApiRequestError } from "@/shared/api/client";
-import { passwordClientHash } from "@/shared/lib/crypto";
+import { normalizeUsername, passwordClientHash } from "@/shared/lib/crypto";
 import { useSiteTitle } from "@/shared/lib/siteTitle";
+import { resolveLoginRedirect } from "@/features/auth/model";
 
 function EyeIcon() {
   return (
@@ -72,7 +73,7 @@ export function LoginPage() {
       return <Navigate to="/profile?initial_password=1" replace />;
     }
     const from = (location.state as { from?: string } | null)?.from;
-    return <Navigate to={from && from !== "/login" ? from : "/tasks"} replace />;
+    return <Navigate to={resolveLoginRedirect(from)} replace />;
   }
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -82,15 +83,16 @@ export function LoginPage() {
     setSubmitting(true);
     setError(null);
     try {
-      const trimmed = username.trim();
-      const hashed = await passwordClientHash(trimmed, password);
-      const me = await login(trimmed, hashed);
+      // G4.6：提交用户名与盐派生共用与后端 strip().lower() 一致的规范化结果。
+      const normalized = normalizeUsername(username);
+      const hashed = await passwordClientHash(normalized, password);
+      const me = await login(normalized, hashed);
       if (me.is_initial_password) {
         navigate("/profile?initial_password=1", { replace: true });
         return;
       }
       const from = (location.state as { from?: string } | null)?.from;
-      navigate(from && from !== "/login" ? from : "/tasks", { replace: true });
+      navigate(resolveLoginRedirect(from), { replace: true });
     } catch (caught) {
       if (caught instanceof ApiRequestError) {
         // 冻结/锁定用独立错误码，不能靠文案匹配；401 仍统一为通用密码错误。

@@ -1,4 +1,4 @@
-import { api } from "@/shared/api/client";
+import { api, ApiRequestError, triggerUnauthorized } from "@/shared/api/client";
 import { passwordClientHash } from "@/shared/lib/crypto";
 import type { OkResponse, RpcAccessResponse } from "@/shared/api/types";
 
@@ -8,14 +8,23 @@ export async function changePassword(
   oldPassword: string | null,
   newPassword: string,
 ): Promise<OkResponse> {
-  return api.post<OkResponse>(
-    "/api/v2/auth/password",
-    {
-      old_password: oldPassword === null ? null : await passwordClientHash(username, oldPassword),
-      new_password: await passwordClientHash(username, newPassword),
-    },
-    { skipUnauthorized: true },
-  );
+  try {
+    return await api.post<OkResponse>(
+      "/api/v2/auth/password",
+      {
+        old_password: oldPassword === null ? null : await passwordClientHash(username, oldPassword),
+        new_password: await passwordClientHash(username, newPassword),
+      },
+      { skipUnauthorized: true },
+    );
+  } catch (error) {
+    // G4.8：改密走 skipUnauthorized，会话失效要在这里显式触发全局未认证处理；
+    // credential_invalid（旧密码错误）仍作为页面内业务错误交给调用方展示。
+    if (error instanceof ApiRequestError && error.status === 401 && error.code === "unauthenticated") {
+      triggerUnauthorized();
+    }
+    throw error;
+  }
 }
 
 export function fetchRpcAccess(): Promise<RpcAccessResponse> {

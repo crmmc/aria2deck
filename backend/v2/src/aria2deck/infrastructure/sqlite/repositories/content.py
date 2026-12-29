@@ -23,6 +23,8 @@ from ....application.library.models import (
     ContentEntryRecord,
     ContentRecord,
     DeletionCandidate,
+    DirectoryEntryOrder,
+    DirectoryEntrySort,
     EntryDiff,
     RootFilePage,
     RootFileQuery,
@@ -538,7 +540,14 @@ class ContentRepository:
         )
 
     async def list_entries(
-        self, *, content_id: int, parent_path: str, offset: int, limit: int
+        self,
+        *,
+        content_id: int,
+        parent_path: str,
+        offset: int,
+        limit: int,
+        sort: DirectoryEntrySort | None = None,
+        order: DirectoryEntryOrder = "asc",
     ) -> tuple[list[ContentEntryRecord], int]:
         parent = normalize_relative_path(parent_path, allow_root=True)
         filters = and_(
@@ -553,11 +562,33 @@ class ContentRepository:
             ).scalar_one()
         )
         offset = min(offset, total)
+        # 全局排序后分页：entry_kind 恒为第一键保证目录在前；modified_at_ms 的 NULL 在两种
+        # 方向都固定排最后（IS NULL 升序在前），同值再按名称升序形成稳定分页次序。
+        kind = content_entries.c.entry_kind
+        name = content_entries.c.name
+        size = content_entries.c.size
+        modified = content_entries.c.modified_at_ms
+        if sort is None:
+            # 旧调用方：目录优先、名称升序，与改动前逐条一致。
+            ordering: list[ColumnElement[Any]] = [kind.asc(), name.asc()]
+        else:
+            descending = order == "desc"
+            if sort == "size":
+                ordering = [kind.asc(), size.desc() if descending else size.asc(), name.asc()]
+            elif sort == "modified_at_ms":
+                ordering = [
+                    kind.asc(),
+                    modified.is_(None).asc(),
+                    modified.desc() if descending else modified.asc(),
+                    name.asc(),
+                ]
+            else:
+                ordering = [kind.asc(), name.desc() if descending else name.asc()]
         rows = (
             await self.connection.execute(
                 select(content_entries)
                 .where(filters)
-                .order_by(content_entries.c.entry_kind, content_entries.c.name)
+                .order_by(*ordering)
                 .offset(offset)
                 .limit(limit)
             )
