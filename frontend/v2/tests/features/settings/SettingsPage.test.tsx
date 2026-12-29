@@ -781,6 +781,97 @@ describe("SettingsPage dirty、放弃与变化项保存", () => {
   });
 });
 
+describe("SettingsPage 大小字段精确保存基线 (F7)", () => {
+  it("输入 0.001 GiB 保存后回显精确非零值、全部已保存，PATCH 上送 1073742 字节", async () => {
+    const bodies: unknown[] = [];
+    setup((url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        return json(200, settings({ max_task_size: 1073742 }));
+      }
+      return null;
+    });
+    fireEvent.change(await screen.findByLabelText("最大任务大小"), { target: { value: "0.001" } });
+    expect(saveBar()).not.toHaveClass("clean");
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    // 独立期望字节值：0.001 GiB = 0.001 × 1073741824 = 1073741.824，取整后 1073742。
+    expect(bodies).toEqual([{ max_task_size: 1073742 }]);
+    const shown = screen.getByLabelText("最大任务大小");
+    expect(shown).toHaveValue(0.001);
+    expect(Math.round(Number((shown as HTMLInputElement).value) * 1073741824)).toBe(1073742);
+    expect(saveBar()).toHaveClass("clean");
+    expect(screen.getByText("所有配置已保存")).toBeInTheDocument();
+  });
+
+  it("精确非零值未编辑时保存其它字段不带大小字段，也不会产生新的 PATCH", async () => {
+    const bodies: unknown[] = [];
+    let current = settings({ max_task_size: 1073742, min_free_disk: 1073742 });
+    setup((url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        current = { ...current, site_title: "标题已改" };
+        return json(200, current);
+      }
+      if (url === "/api/v2/settings") return json(200, current);
+      return null;
+    });
+    // 服务端持久化的 1073742 字节回显为可逆的非零 GiB 值。
+    expect(await screen.findByLabelText("最大任务大小")).toHaveValue(0.001);
+    expect(screen.getByLabelText("最小剩余磁盘空间")).toHaveValue(0.001);
+    expect(saveBar()).toHaveClass("clean");
+
+    fireEvent.change(screen.getByLabelText("网站标题"), { target: { value: "标题已改" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    // 大小字段未被编辑：PATCH 只含网站标题，不回写大小字段。
+    expect(bodies).toEqual([{ site_title: "标题已改" }]);
+    expect(saveBar()).toHaveClass("clean");
+
+    fireEvent.submit(screen.getByRole("form", { name: "系统设置表单" }));
+    await waitFor(() =>
+      expect(screen.getByRole("form", { name: "系统设置表单" })).toHaveAttribute("aria-busy", "false"),
+    );
+    expect(patchCalls()).toHaveLength(1);
+  });
+
+  it("从精确非零限制改为 0 时保存前有未保存修改，保存后显示 0 且基线同步为 0", async () => {
+    const bodies: unknown[] = [];
+    let current = settings({ max_task_size: 1073742 });
+    setup((url, init) => {
+      if (url === "/api/v2/settings" && init?.method === "PATCH") {
+        bodies.push(JSON.parse(init.body ?? "{}"));
+        current = settings({ max_task_size: 0 });
+        return json(200, current);
+      }
+      if (url === "/api/v2/settings") return json(200, current);
+      return null;
+    });
+    fireEvent.change(await screen.findByLabelText("最大任务大小"), { target: { value: "0" } });
+    expect(saveBar()).not.toHaveClass("clean");
+    expect(within(saveBar()).getByText("有未保存的配置更改")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText("配置已保存");
+    expect(bodies).toEqual([{ max_task_size: 0 }]);
+    expect(screen.getByLabelText("最大任务大小")).toHaveValue(0);
+    expect(saveBar()).toHaveClass("clean");
+  });
+
+  it("放弃后续编辑时输入框恢复精确的非零回显值且不发出 PATCH", async () => {
+    setup((url) =>
+      url === "/api/v2/settings" ? json(200, settings({ max_task_size: 1073742 })) : null,
+    );
+    fireEvent.change(await screen.findByLabelText("最大任务大小"), { target: { value: "0.5" } });
+    expect(saveBar()).not.toHaveClass("clean");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改" }));
+    const restored = screen.getByLabelText("最大任务大小");
+    expect(restored).toHaveValue(0.001);
+    expect(Math.round(Number((restored as HTMLInputElement).value) * 1073741824)).toBe(1073742);
+    expect(saveBar()).toHaveClass("clean");
+    expect(patchCalls()).toHaveLength(0);
+  });
+});
+
 describe("SettingsPage aria2 连接测试", () => {
   it("tests the unsaved URL without a masked secret and preserves dirty state", async () => {
     const bodies: unknown[] = [];
