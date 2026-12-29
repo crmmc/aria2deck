@@ -45,8 +45,8 @@ Aria2Deck V2 只统一管理下载目录下的这部分布局：
 ### 用法
 
 ```bash
-# 使用环境变量（容器内常见）
-export ARIA2C_DOWNLOAD_DIR=/app/backend/downloads
+# 使用应用注入的环境变量（容器内常见）
+export ARIA2DECK_DOWNLOAD_DIR=/app/backend/downloads
 python3 tools/scan_unmanaged_download_dir.py
 
 # 或显式指定
@@ -62,16 +62,17 @@ python3 tools/scan_unmanaged_download_dir.py --download-dir /app/backend/downloa
 容器内示例：
 
 ```bash
-docker exec -it <container> \
-  python3 /tmp/scan_unmanaged_download_dir.py \
-  --download-dir /app/backend/downloads
+docker compose exec -it app \
+  python3 /tmp/scan_unmanaged_download_dir.py
 ```
 
 V2 镜像未包含本仓库 `tools/`，需先把脚本拷进容器再执行：
 
 ```bash
-docker cp tools/scan_unmanaged_download_dir.py <container>:/tmp/
+docker compose cp tools/scan_unmanaged_download_dir.py app:/tmp/
 ```
+
+环境变量按 `ARIA2DECK_DOWNLOAD_DIR`、`ARIA2C_DOWNLOAD_DIR`、`DOWNLOAD_DIR` 顺序回退，显式 `--download-dir` 参数优先于三者。
 
 ### 输出示例
 

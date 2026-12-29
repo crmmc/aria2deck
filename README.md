@@ -118,7 +118,9 @@ bash deploy/nginx/up.sh \
   -f deploy/nginx/host-network.compose.yaml
 ```
 
-该覆盖文件会同时调整 gateway、应用和 aria2 的网络及回源地址。gateway 重启后需要联动重启应用，让数据库中的连接限制重新下发：
+该覆盖文件会同时调整 gateway、应用和 aria2 的网络及回源地址。host 网络下，覆盖文件会为 aria2 注入 `RPC_LISTEN_ALL=false`，启动脚本据此追加 `--rpc-listen-all=false`，使 RPC 6800 仅监听宿主机回环地址。应用继续通过 `http://127.0.0.1:6800/jsonrpc` 提交、查询和控制下载。仍建议使用宿主机防火墙或云安全组限制 6800，作为第二道防线。
+
+gateway 重启后需要联动重启应用，让数据库中的连接限制重新下发：
 
 ```bash
 bash deploy/nginx/restart.sh
@@ -247,10 +249,16 @@ uv run python -m aria2deck.infrastructure.sqlite.upgrade
 | `ARIA2DECK_CREDENTIAL_PEPPER` | API Token 与用户 RPC Secret 摘要 pepper，非调试模式必填，至少 32 字节 | - |
 | `ARIA2DECK_INITIAL_ADMIN_PASSWORD` | 首次创建管理员时使用，至少 16 个字符 | - |
 | `ARIA2DECK_DEBUG` | 调试模式：允许不配凭证密钥与 Nginx 配置、Cookie 关闭 Secure、首次启动不强制初始管理员密码；生产必须保持 `false` | `false` |
-| `ARIA2C_RPC_ALLOW_ALL_ORIGINS` | 允许任意来源跨域访问 `/aria2/jsonrpc`（AriaNg、Motrix 等前端部署在其他域名时需要）；RPC 密钥认证仍必需，响应不带 Cookie 凭据 | `false` |
-| `ARIA2C_RPC_ALLOWED_ORIGINS` | 额外允许的 RPC 跨域来源，逗号分隔精确匹配 | - |
+| `ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS` | 应用等待后台 worker 与打包写入者停止的预算，只接受有限正数（秒） | `30` |
+| `ARIA2DECK_STOP_GRACE_PERIOD` | Compose 停止 app 容器的最终宽限期，由 Compose 插值，应用不读取 | `45s` |
+| `ARIA2DECK_RPC_ALLOW_ALL_ORIGINS` | 允许任意来源跨域访问 `/aria2/jsonrpc`（AriaNg、Motrix 等前端部署在其他域名时需要）；RPC 密钥认证仍必需，响应不带 Cookie 凭据 | `false` |
+| `ARIA2DECK_CORS_ORIGINS` | 额外允许的 RPC 跨域来源，逗号分隔精确匹配；留空则不附加 CORS 头 | - |
+
+使用 Compose 时，`ARIA2DECK_RPC_ALLOW_ALL_ORIGINS` 与 `ARIA2DECK_CORS_ORIGINS` 是宿主机配置入口，分别映射为容器内的 `ARIA2C_RPC_ALLOW_ALL_ORIGINS` 与 `ARIA2C_RPC_ALLOWED_ORIGINS`。直接运行（不经 Compose）时，在应用环境中设置后两个 `ARIA2C_*` 变量。
 
 容器内还接受 `ARIA2DECK_HOST` 与 `ARIA2DECK_PORT`，分别控制监听地址与端口，默认 `0.0.0.0:8001`。
+
+`ARIA2DECK_STOP_GRACE_PERIOD` 必须大于 `ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS`，为应用记录 pending worker、保留恢复现场留出时间。提高应用等待预算时必须同步提高 Compose 停止宽限期。应用等待超时只结束收尾等待，Docker 最终强杀仍按崩溃恢复处理。
 
 </details>
 
@@ -293,7 +301,7 @@ Docker 部署时需要挂载两个目录：
   3. 启动服务后，管理员在「系统设置 → 安全与限流」点击作废全部 API Token / RPC Secret
   4. 通知用户重新启用外部访问以获取新的 RPC Secret
 - API Token 的认证链路和全局作废已可用，但没有任何创建入口：不要把 Bearer 认证可用理解为已经能自助创建 Token，完整的自助管理（创建、分页列出、按 ID 吊销）另行立项。
-- Compose 默认通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。
+- 默认桥接 Compose 通过 Nginx 在 `0.0.0.0:80` 提供 Web 服务，且不向宿主机发布应用 8001 或 aria2 RPC 6800 端口。「不发布 6800」仅适用于默认桥接网络。host 网络下 aria2 RPC 6800 仅监听宿主机回环地址，仍建议用防火墙限制该端口。仅本机使用时设置 `ARIA2DECK_BIND_ADDRESS=127.0.0.1`。
 - 远程访问必须使用提供 TLS 的反向代理；客户端 PBKDF2 结果仍是可重放的密码等价物，不能替代传输加密。
 - 定期备份 `data/` 目录。
 
@@ -308,7 +316,7 @@ Docker 部署时需要挂载两个目录：
 make install          # 安装前后端依赖
 ```
 
-代码位于 `backend/v2`（后端）与 `frontend/v2`（前端），`v1` 目录是旧版实现，不参与构建。
+代码位于 `backend/v2`（后端）与 `frontend/v2`（前端），仓库仅保留 V2。
 
 三个终端分别启动：
 
@@ -327,7 +335,14 @@ make dev-back
 make dev-front
 ```
 
-后端在 `8001` 提供界面与 API（开发模式）。`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。开发模式不含文件下载：直连 8001 的下载链接只返回授权头，没有文件正文，响应中的 `X-Accel-Redirect` 会暴露内部相对存储路径；系统设置里的下载连接限制也不生效。文件下载验收必须走 Compose 的 Nginx 入口。
+后端在 `8001` 提供界面与 API（开发模式），`make run` 与 `make dev-back` 默认仅绑定 `127.0.0.1`。确需局域网调试时，显式指定监听地址：
+
+```bash
+make dev-back ARIA2DECK_DEV_HOST=0.0.0.0
+make run ARIA2DECK_DEV_HOST=0.0.0.0
+```
+
+`make dev-front` 起 Vite 开发服务器（`http://localhost:3000`），它会把 `/api` 与 `/ws` 代理到 `8001` 的后端，改前端代码即时热更新；要看构建后的完整界面请访问 `http://localhost:8001`。开发模式不含文件下载：直连 8001 的下载链接只返回授权头，没有文件正文，响应中的 `X-Accel-Redirect` 会暴露内部相对存储路径；系统设置里的下载连接限制也不生效。文件下载验收必须走 Compose 的 Nginx 入口。
 
 本地运行产生的数据默认落在 `~/.local/share/aria2deck`（`v2.db` 与 `downloads/`），需要放在项目内时用 `ARIA2DECK_DATA_DIR` 指定。
 

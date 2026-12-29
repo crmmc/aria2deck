@@ -20,7 +20,7 @@ export function SharePasswordForm({
       <div className="glass-frame animate-in max-w-400 w-full">
         <div className="text-center mb-7">
           <div className="text-4xl mb-4">🔒</div>
-          <h2 className="text-lg mb-1" style={{ wordBreak: "break-all" }}>{shareInfo.file_name}</h2>
+          <h2 className="text-lg mb-1 break-all">{shareInfo.file_name}</h2>
           <p className="muted">该分享需要提取码才能查看</p>
         </div>
         <form onSubmit={onSubmit}>

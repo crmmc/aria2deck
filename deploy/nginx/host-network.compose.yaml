@@ -11,3 +11,5 @@ services:
   aria2:
     network_mode: host
     ports: !reset []
+    environment:
+      RPC_LISTEN_ALL: "false"

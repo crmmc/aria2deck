@@ -1,4 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { StrictMode } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 
@@ -111,6 +113,24 @@ describe("公开分享页 · V1 单文件视图", () => {
       mockFetch.mock.calls.some(([url, init]) => init?.method === "POST" && String(url).includes("/verify")),
     ).toBe(false);
     await waitFor(() => expect(document.title).toBe("假期照片.zip - Aria2Deck"));
+  });
+
+  it("公开分享的静态布局由语义类和 utility 承担", async () => {
+    setup(() => info());
+    const title = await screen.findByText("假期照片.zip");
+    const card = title.closest(".glass-frame");
+    expect(card).toHaveClass("public-share-card");
+    expect(card).not.toHaveAttribute("style");
+    expect(title.closest(".share-header-copy")).not.toBeNull();
+    expect(title).toHaveClass("break-all", "m-0");
+    expect(title).not.toHaveAttribute("style");
+
+    const css = readFileSync(
+      resolve(__dirname, "../../../src/styles/legacy/06-components.css"),
+      "utf8",
+    );
+    expect(css).toMatch(/\.share-header-copy\s*\{[^}]*flex:\s*1;[^}]*min-width:\s*0;/s);
+    expect(css).toMatch(/\.public-share-card\s*\{[^}]*max-width:\s*520px;/s);
   });
 
   it("下载按钮走 POST 表单且带 2 秒 loading 文案", async () => {

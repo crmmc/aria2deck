@@ -1,5 +1,3 @@
-"use client";
-
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 
@@ -227,7 +225,7 @@ function ShareContent({ code }: { code: string }) {
       <div className="fixed inset-0 flex-center p-4">
         <div className="glass-frame animate-in max-w-400 w-full text-center py-12">
           <div className="text-4xl mb-4">😕</div>
-          <h2 className="text-lg mb-2" style={{ color: "var(--danger)" }}>访问出错</h2>
+          <h2 className="text-lg mb-2 text-danger">访问出错</h2>
           <p className="muted">{error}</p>
         </div>
       </div>
@@ -262,7 +260,7 @@ function ShareContent({ code }: { code: string }) {
 
   return (
     <div className="fixed inset-0 flex-center p-4">
-      <div className="glass-frame animate-in w-full" style={{ maxWidth: 520 }}>
+      <div className="glass-frame animate-in w-full public-share-card">
         <ShareHeader shareInfo={shareInfo} isGroup={isGroup} />
 
         {!shareInfo.is_directory && !isGroup && (

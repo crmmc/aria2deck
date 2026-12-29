@@ -1,5 +1,3 @@
-"use client";
-
 import { useMemo, useState } from "react";
 
 import { ModalOverlay } from "@/shared/components/ModalOverlay";
@@ -95,7 +93,6 @@ export function TorrentCreateWizard({
             <div
               className="form-error torrent-submit-error"
               role="alert"
-              style={{ flex: "1 1 100%", marginBottom: "0.5rem" }}
             >
               {submitError}
             </div>

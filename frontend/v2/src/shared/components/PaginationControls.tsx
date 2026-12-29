@@ -1,5 +1,3 @@
-"use client";
-
 import { useLayoutEffect, useRef, useState } from "react";
 import {
   buildPageItems,
@@ -72,15 +70,14 @@ export function PaginationControls({
           ))}
         </select>
       )}
-      <span className="text-sm muted" style={{ marginLeft: 4 }}>
+      <span className="text-sm muted pagination-total">
         共 {totalFiles} 项
       </span>
-      <div className="flex items-center gap-0" data-pagination-pages="true" style={{ marginLeft: 8 }}>
+      <div className="flex items-center gap-0 pagination-pages" data-pagination-pages="true">
         <button
           type="button"
           className="button secondary btn-sm"
           data-pagination-arrow="true"
-          style={{ borderRadius: "4px 0 0 4px" }}
           disabled={currentPage <= 1}
           aria-label="首页"
           onClick={() => onPageChange(1)}
@@ -91,7 +88,6 @@ export function PaginationControls({
           type="button"
           className="button secondary btn-sm"
           data-pagination-arrow="true"
-          style={{ borderRadius: 0 }}
           disabled={currentPage <= 1}
           aria-label="上一页"
           onClick={() => onPageChange(currentPage - 1)}
@@ -103,17 +99,7 @@ export function PaginationControls({
             <span
               key={`ellipsis-${index}`}
               aria-hidden="true"
-              className="muted"
-              style={{
-                background: "none",
-                border: "none",
-                minWidth: 24,
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                pointerEvents: "none",
-                userSelect: "none",
-              }}
+              className="muted pagination-ellipsis"
             >
               …
             </span>
@@ -121,8 +107,7 @@ export function PaginationControls({
             <button
               type="button"
               key={item}
-              className={`button btn-sm ${item === currentPage ? "primary" : "secondary"}`}
-              style={{ borderRadius: 0, minWidth: 32 }}
+              className={`button btn-sm pagination-page-number ${item === currentPage ? "primary" : "secondary"}`}
               onClick={() => {
                 if (item !== currentPage) onPageChange(item);
               }}
@@ -135,7 +120,6 @@ export function PaginationControls({
           type="button"
           className="button secondary btn-sm"
           data-pagination-arrow="true"
-          style={{ borderRadius: 0 }}
           disabled={currentPage >= totalPages}
           aria-label="下一页"
           onClick={() => onPageChange(currentPage + 1)}
@@ -146,7 +130,6 @@ export function PaginationControls({
           type="button"
           className="button secondary btn-sm"
           data-pagination-arrow="true"
-          style={{ borderRadius: "0 4px 4px 0" }}
           disabled={currentPage >= totalPages}
           aria-label="末页"
           onClick={() => onPageChange(totalPages)}

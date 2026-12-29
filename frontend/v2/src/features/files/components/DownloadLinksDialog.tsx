@@ -1,5 +1,3 @@
-"use client";
-
 import { DialogShell } from "@/shared/components/DialogShell";
 import { useClipboard } from "@/shared/hooks/useClipboard";
 import { requestModalClose } from "@/shared/ui/modalClose";

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess  # noqa: S404  # 固定当前 Python 可执行文件，仅用于隔离启动测试
 import sys
 import tomllib
@@ -287,6 +290,82 @@ def test_aria2_stays_unprivileged_and_keeps_legacy_download_mount() -> None:
     assert "      - ./data/downloads:/downloads" in compose
 
 
+@pytest.mark.parametrize(
+    ("rpc_listen_all", "extra_arguments"),
+    [
+        pytest.param(None, [], id="unset"),
+        pytest.param("", [], id="empty"),
+        pytest.param("true", [], id="true"),
+        pytest.param("FALSE", [], id="custom-non-false"),
+        pytest.param("false", ["--rpc-listen-all=false"], id="exact-false"),
+    ],
+)
+def test_deploy_aria2_rpc_listen_all_switch(
+    tmp_path: Path, rpc_listen_all: str | None, extra_arguments: list[str]
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_s6 = fake_bin / "s6-setuidgid"
+    fake_s6.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = \"p3terx\" ] || exit 64\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_s6.chmod(0o700)
+    arguments_file = tmp_path / "aria2-arguments.txt"
+    fake_aria2 = fake_bin / "aria2c"
+    fake_aria2.write_text(
+        "#!/bin/sh\n" "printf '%s\\n' \"$@\" > \"${ARIA2_ARGS_FILE}\"\n",
+        encoding="utf-8",
+    )
+    fake_aria2.chmod(0o700)
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "ARIA2_ARGS_FILE": str(arguments_file),
+            "PATH": f"{fake_bin}:{environment['PATH']}",
+        }
+    )
+    environment.pop("RPC_LISTEN_ALL", None)
+    if rpc_listen_all is not None:
+        environment["RPC_LISTEN_ALL"] = rpc_listen_all
+
+    result = subprocess.run(  # noqa: S603  # 固定部署脚本，fake aria2c 只记录位置参数
+        ["/bin/sh", str(REPO_ROOT / "deploy" / "aria2" / "run")],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr or result.stdout
+    arguments = arguments_file.read_text(encoding="utf-8").splitlines()
+    assert arguments == [
+        "--conf-path=/config/aria2.conf",
+        "--console-log-level=warn",
+        "--enable-color=false",
+        "--summary-interval=0",
+        "--download-result=hide",
+        *extra_arguments,
+    ]
+
+
+def test_host_network_aria2_rpc_listen_all_environment() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    host_compose = (
+        REPO_ROOT / "deploy" / "nginx" / "host-network.compose.yaml"
+    ).read_text(encoding="utf-8")
+    app_override = host_compose.split("\n  app:\n", 1)[1].split("\n  aria2:\n", 1)[0]
+    aria2_override = host_compose.split("\n  aria2:\n", 1)[1]
+
+    assert '      RPC_LISTEN_ALL: "false"\n' in aria2_override
+    assert "RPC_LISTEN_ALL" not in compose
+    assert '      ARIA2DECK_ARIA2_RPC_URL: "http://127.0.0.1:6800/jsonrpc"\n' in app_override
+    assert "      - ARIA2DECK_ARIA2_RPC_URL=http://aria2:6800/jsonrpc\n" in compose
+
+
 def test_application_and_gateway_share_non_root_uid_without_kill() -> None:
     """应用与网关同 UID/GID 1000：同 UID 的 SIGHUP 保持热重载，不授予 CAP_KILL，root 只出现在一次性初始化。"""
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
@@ -432,6 +511,17 @@ def _is_dockerignored(path: str) -> bool:
     return ignored
 
 
+def test_compose_uses_project_scoped_container_names_and_service_commands() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert re.search(r"^\s*container_name:", compose, re.MULTILINE) is None
+
+    tools_readme = (REPO_ROOT / "tools" / "README.md").read_text(encoding="utf-8")
+    assert "docker compose exec -it app" in tools_readme
+    assert "docker compose cp tools/scan_unmanaged_download_dir.py app:/tmp/" in tools_readme
+    assert "docker exec" not in tools_readme
+    assert "<container>" not in tools_readme
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -444,6 +534,12 @@ def _is_dockerignored(path: str) -> bool:
         "backend/v2/aria2/runtime/aria2.session",
         "data/app/v2.db",
         "data/downloads/file.bin",
+        "e2e_test_temp/output.bin",
+        ".worktrees/feature/output.bin",
+        "docs/screenshots/tasks.png",
+        "demo/output.bin",
+        "goods/output.bin",
+        "frontend/prototype/index.html",
     ],
 )
 def test_docker_context_excludes_concrete_runtime_paths(path: str) -> None:
@@ -466,6 +562,19 @@ def test_docker_context_keeps_concrete_v2_inputs(path: str) -> None:
     assert not _is_dockerignored(path)
 
 
+def test_docker_context_keeps_every_dockerfile_copy_source() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    copy_lines = re.findall(r"^COPY (?!--from)(.+?) \S+\s*$", dockerfile, re.MULTILINE)
+    copied = {
+        source.rstrip("/")
+        for line in copy_lines
+        for source in line.split()
+        if not source.startswith("--")
+    }
+    assert copied
+    assert all(not _is_dockerignored(source) for source in copied)
+
+
 def test_v2_aria2_script_runs_in_foreground_with_scoped_paths(tmp_path: Path) -> None:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -479,11 +588,13 @@ def test_v2_aria2_script_runs_in_foreground_with_scoped_paths(tmp_path: Path) ->
     fake_aria2.chmod(0o700)
     download_dir = tmp_path / "downloads"
     runtime_dir = tmp_path / "runtime"
+    rpc_secret = "-".join(("test", "y1", "mpzw9", "fkl", "olqfhk"))
     environment = os.environ.copy()
     environment.update(
         {
             "ARIA2DECK_ARIA2_RUNTIME_DIR": str(runtime_dir),
             "ARIA2DECK_ARIA2_RPC_PORT": "6899",
+            "ARIA2DECK_ARIA2_RPC_SECRET": rpc_secret,
             "ARIA2DECK_DOWNLOAD_DIR": str(download_dir),
             "ARIA2_ARGS_FILE": str(arguments_file),
             "PATH": f"{fake_bin}:{environment['PATH']}",
@@ -507,6 +618,49 @@ def test_v2_aria2_script_runs_in_foreground_with_scoped_paths(tmp_path: Path) ->
     assert f"--log={runtime_dir / 'aria2.log'}" in arguments
     assert f"--dht-file-path={runtime_dir / 'DHT.dat'}" in arguments
     assert (runtime_dir / "aria2.session").is_file()
+
+    runtime_config = runtime_dir / "aria2.conf"
+    conf_arguments = [argument for argument in arguments if argument.startswith("--conf-path=")]
+    assert conf_arguments == [f"--conf-path={runtime_config}"]
+    assert not any(rpc_secret in argument for argument in arguments)
+    assert not any(argument.startswith("--rpc-secret=") for argument in arguments)
+    assert stat.S_IMODE(runtime_config.stat().st_mode) == 0o600
+    assert hashlib.sha256(runtime_config.read_bytes()).digest() == hashlib.sha256(
+        f"rpc-secret={rpc_secret}\n".encode()
+    ).digest()
+
+
+def test_v2_aria2_script_requires_secret_before_creating_directories(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_aria2 = fake_bin / "aria2c"
+    fake_aria2.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_aria2.chmod(0o700)
+    download_dir = tmp_path / "downloads"
+    runtime_dir = tmp_path / "runtime"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "ARIA2DECK_ARIA2_RUNTIME_DIR": str(runtime_dir),
+            "ARIA2DECK_DOWNLOAD_DIR": str(download_dir),
+            "PATH": f"{fake_bin}:{environment['PATH']}",
+        }
+    )
+    environment.pop("ARIA2DECK_ARIA2_RPC_SECRET", None)
+
+    result = subprocess.run(  # noqa: S603  # 固定调用 V2 脚本，fake aria2c 不执行下载
+        ["/bin/bash", str(BACKEND_ROOT / "aria2" / "start.sh")],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "ARIA2DECK_ARIA2_RPC_SECRET" in result.stderr
+    assert "未设置" in result.stderr
+    assert not download_dir.exists()
+    assert not runtime_dir.exists()
 
 
 def test_v2_aria2_script_reports_missing_binary(tmp_path: Path) -> None:
@@ -567,6 +721,97 @@ def test_dev_backend_target_explicitly_enables_debug_configuration() -> None:
     assert "cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn" in target
 
 
+@pytest.mark.parametrize("target", ["run", "dev-back"])
+@pytest.mark.parametrize(
+    ("configured_host", "expected_host"),
+    [(None, "127.0.0.1"), ("0.0.0.0", "0.0.0.0")],  # noqa: S104  # 验证显式开放局域网调试
+    ids=["default-loopback", "explicit-lan"],
+)
+def test_dev_backend_targets_use_configurable_host(
+    target: str, configured_host: str | None, expected_host: str
+) -> None:
+    environment = os.environ.copy()
+    environment.pop("ARIA2DECK_DEV_HOST", None)
+    if configured_host is not None:
+        environment["ARIA2DECK_DEV_HOST"] = configured_host
+
+    make_executable = shutil.which("make")
+    assert make_executable is not None
+    result = subprocess.run(  # noqa: S603  # 固定 Make 目标，-n 只打印命令
+        [make_executable, "-n", target],
+        cwd=REPO_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"--host {expected_host} " in result.stdout
+
+
+def test_readme_documents_explicit_lan_development_host() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "make dev-back ARIA2DECK_DEV_HOST=0.0.0.0" in readme
+    assert "make run ARIA2DECK_DEV_HOST=0.0.0.0" in readme
+
+
+def test_readme_describes_only_v2_source_directories() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "代码位于 `backend/v2`（后端）与 `frontend/v2`（前端），仓库仅保留 V2。" in readme
+    assert "v1 目录是旧版实现" not in readme
+
+
+def test_ops_documentation_uses_application_download_dir() -> None:
+    tools_readme = (REPO_ROOT / "tools" / "README.md").read_text(encoding="utf-8")
+    assert "export ARIA2DECK_DOWNLOAD_DIR=/app/backend/downloads" in tools_readme
+    assert "export ARIA2C_DOWNLOAD_DIR=/app/backend/downloads" not in tools_readme
+    assert "docker compose exec -it app \\\n  python3 /tmp/scan_unmanaged_download_dir.py\n" in tools_readme
+
+
+def test_watch_task_dirs_observes_v2_layout_with_portable_timestamps(tmp_path: Path) -> None:
+    base_dir = tmp_path / "downloads"
+    for name in ("42", "objects", ".ingest", "packs"):
+        (base_dir / name).mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_sleep = fake_bin / "sleep"
+    fake_sleep.write_text(
+        "#!/bin/sh\n"
+        "kill -TERM \"$PPID\"\n",
+        encoding="utf-8",
+    )
+    fake_sleep.chmod(0o700)
+    output_file = tmp_path / "watch.log"
+    environment = os.environ.copy()
+    environment["PATH"] = f"{fake_bin}:{environment['PATH']}"
+
+    result = subprocess.run(  # noqa: S603  # 固定观察脚本，fake sleep 在首轮采样后终止父进程
+        [
+            "/bin/bash",
+            str(REPO_ROOT / "scripts" / "watch_task_dirs.sh"),
+            "42",
+            str(output_file),
+            str(base_dir),
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+    assert result.returncode != 0
+    output = output_file.read_text(encoding="utf-8")
+    assert f"[dir] {base_dir}" in output
+    assert f"[task-dir] {base_dir / '42'}" in output
+    for name in ("objects", ".ingest", "packs"):
+        assert f"[dir] {base_dir / name}" in output
+    assert "downloading/" not in output
+    assert "store/" not in output
+    assert "%3N" not in output
+
+
 def test_run_target_explicitly_enables_debug_configuration() -> None:
     """`make run` 必须显式进入开发模式：直连 8001 没有文件正文，不能伪装成非 DEBUG 的完整服务。"""
     makefile = (REPO_ROOT / "Makefile").read_text()
@@ -610,6 +855,37 @@ def test_application_refuses_to_start_without_gateway_in_production(
     assert "ARIA2DECK_NGINX_LOCATIONS_FILE" in result.stderr
     assert "文件下载依赖 Nginx 网关" in result.stderr
     assert not (tmp_path / "downloads").exists()
+
+
+def _checkout_blocks(workflow: str) -> list[str]:
+    return re.findall(
+        r"(?ms)^      - uses: actions/checkout@[^\n]+\n.*?(?=^      - |^  [a-zA-Z]|\Z)",
+        workflow,
+    )
+
+
+def test_release_workflow_has_minimal_default_and_job_write_permissions() -> None:
+    workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "permissions:\n  contents: read\n\njobs:" in workflow
+    build_docker = workflow.split("  build-docker:\n", 1)[1].split(
+        "\n  build-standalone:\n", 1
+    )[0]
+    assert "    permissions:\n      contents: read\n      packages: write\n" in build_docker
+    create_release = workflow.split("  create-release:\n", 1)[1]
+    assert "    permissions:\n      contents: write\n" in create_release
+
+
+def test_release_checkouts_do_not_persist_credentials() -> None:
+    workflows = [
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"),
+        (REPO_ROOT / ".github" / "workflows" / "manual-image-build.yml").read_text(
+            encoding="utf-8"
+        ),
+    ]
+    checkouts = [block for workflow in workflows for block in _checkout_blocks(workflow)]
+    assert len(checkouts) == 4
+    disabled = sum("persist-credentials: false" in block for block in checkouts)
+    assert disabled == 4
 
 
 def test_release_package_is_a_compose_build_kit() -> None:

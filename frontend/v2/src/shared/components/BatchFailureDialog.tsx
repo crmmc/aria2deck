@@ -1,5 +1,3 @@
-"use client";
-
 import { DialogShell } from "@/shared/components/DialogShell";
 import { Icon } from "@/shared/components/Icon";
 import { requestModalClose } from "@/shared/ui/modalClose";

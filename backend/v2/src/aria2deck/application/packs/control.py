@@ -127,7 +127,13 @@ class PackControlService:
     async def _settle_stopped(self, pack_id: int) -> bool:
         """停止写入者之后的结算步骤；False 表示任务已由对方结算，本次不动账目。"""
         async with self.uow_factory() as uow:
-            job = await self.repository_factory(uow).get_job(pack_id)
+            try:
+                job = await self.repository_factory(uow).get_job(pack_id)
+            except DomainError as error:
+                if error.code is not ErrorCode.NOT_FOUND:
+                    raise
+                self.clear_writer(pack_id)  # 记录已消失时也不得把旧取消意图留给复用 ID。
+                return False
         if job.status not in {PackStatus.PENDING, PackStatus.PACKING}:
             # 停止期间任务已结束：不释放 0 预留，也不删有效输出。
             self.clear_writer(pack_id)  # 终态任务不再需要控制状态。
@@ -180,24 +186,27 @@ class PackControlService:
 
     async def delete_pack(self, user_id: int, pack_id: int) -> None:
         """Delete the job record together with the output file reference."""
-        job = await self._owned_job(user_id, pack_id)
-        await self._ensure_deletable(job)
-        if job.output_content_id is not None:
-            await self._remove_reference(user_id, job.output_content_id)
-        async with self.uow_factory() as uow:
-            await self.repository_factory(uow).delete_job(pack_id)
+        async with self._lock:
+            job = await self._owned_job(user_id, pack_id)
+            await self._ensure_deletable(job)
+            if job.output_content_id is not None:
+                await self._remove_reference(user_id, job.output_content_id)
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).delete_job(pack_id)
 
     async def clear_record(self, user_id: int, pack_id: int) -> None:
         """Delete the job record but keep the output file reference."""
-        job = await self._owned_job(user_id, pack_id)
-        await self._ensure_deletable(job)
-        async with self.uow_factory() as uow:
-            await self.repository_factory(uow).delete_job(pack_id)
+        async with self._lock:
+            job = await self._owned_job(user_id, pack_id)
+            await self._ensure_deletable(job)
+            async with self.uow_factory() as uow:
+                await self.repository_factory(uow).delete_job(pack_id)
 
     async def clear_records(self, user_id: int) -> int:
         """清空本人全部终态打包记录，保留输出文件引用（A3，旧版 DELETE /api/files/pack 语义）。"""
-        async with self.uow_factory() as uow:
-            return await self.repository_factory(uow).clear_terminal_records(user_id=user_id)
+        async with self._lock:
+            async with self.uow_factory() as uow:
+                return await self.repository_factory(uow).clear_terminal_records(user_id=user_id)
 
     async def _owned_job(self, user_id: int, pack_id: int) -> PackJobRecord:
         async with self.uow_factory() as uow:

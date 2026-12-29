@@ -1,5 +1,3 @@
-"use client";
-
 import { useState } from "react";
 
 import { useToast } from "@/shared/components/toast-context";
@@ -108,8 +106,7 @@ export function CreateShareDialog({
               )}
               <button
                 type="button"
-                className="button secondary mt-3"
-                style={{ width: "100%" }}
+                className="button secondary mt-3 w-full"
                 onClick={(event) => requestModalClose(event.currentTarget)}
               >
                 关闭
@@ -121,8 +118,7 @@ export function CreateShareDialog({
                 <label className="label" htmlFor="share-expires">有效期</label>
                 <select
                   id="share-expires"
-                  className="select"
-                  style={{ width: "100%" }}
+                  className="select w-full"
                   value={expiresIn}
                   onChange={(e) => setExpiresIn(Number(e.target.value))}
                 >
@@ -139,8 +135,7 @@ export function CreateShareDialog({
                   id="share-password"
                   aria-label="密码"
                   type="text"
-                  className="input"
-                  style={{ width: "100%" }}
+                  className="input w-full"
                   placeholder="留空则无需密码"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -154,8 +149,7 @@ export function CreateShareDialog({
                     id="share-max-downloads"
                     aria-label="下载次数限制"
                     type="number"
-                    className="input"
-                    style={{ width: "100%" }}
+                    className="input w-full"
                     placeholder="留空则不限"
                     value={maxDownloads}
                     onChange={(e) => {
@@ -176,8 +170,7 @@ export function CreateShareDialog({
               )}
               <button
                 type="button"
-                className={`button primary${creating ? " opacity-60" : ""}`}
-                style={{ width: "100%" }}
+                className={`button primary w-full${creating ? " opacity-60" : ""}`}
                 onClick={handleCreate}
                 disabled={creating}
               >

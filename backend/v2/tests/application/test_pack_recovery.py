@@ -195,10 +195,12 @@ async def test_recovery_from_prepared_interruption_installs_without_recompress(
     assert (root / "packs" / f"prepared-{pack_id}.part").exists()
 
     control = RecordingControl()
-    dispatcher = make_dispatcher(database, clock, store, control=control)
+    writer = RecordingWriter()
+    dispatcher = make_dispatcher(database, clock, store, control=control, writer=writer)
     await dispatcher.step_once()  # 重启：重验直接安装，不重压缩。
     job = await get_job(database, pack_id)
     assert control.registered == [pack_id], "恢复任务只注册一次"
+    assert writer.calls == [], "预备产物恢复不得重复压缩"
     assert job.prepared == prepared
     canonical = root / "objects" / f"file-{prepared.digest}"
     assert canonical.stat().st_size == original_size

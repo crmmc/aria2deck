@@ -8,6 +8,7 @@ BUN = bun
 BACKEND_DIR = backend/v2
 FRONTEND_DIR = frontend/v2
 STATIC_DIR = $(BACKEND_DIR)/static
+ARIA2DECK_DEV_HOST ?= 127.0.0.1
 
 # Default target
 all: build
@@ -41,7 +42,7 @@ run:
 	@echo "Starting backend in development mode (standard logs)..."
 	@echo "开发模式（ARIA2DECK_DEBUG=true）：不含文件下载验收"
 	@echo "文件下载请通过 Compose 的 Nginx 入口：make docker-up"
-	cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn aria2deck.main:app --host 0.0.0.0 --port 8001 --reload --log-level info --ws-max-size 4096 --no-access-log
+	cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn aria2deck.main:app --host $(ARIA2DECK_DEV_HOST) --port 8001 --reload --log-level info --ws-max-size 4096 --no-access-log
 
 # Frontend development mode
 # Use this when developing UI pages/components
@@ -58,7 +59,7 @@ dev-front:
 
 dev-back:
 	@echo "Starting V2 backend dev mode with verbose logs..."
-	cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn aria2deck.main:app --host 0.0.0.0 --port 8001 --reload --log-level debug --ws-max-size 4096 --no-access-log
+	cd $(BACKEND_DIR) && ARIA2DECK_DEBUG=true uv run uvicorn aria2deck.main:app --host $(ARIA2DECK_DEV_HOST) --port 8001 --reload --log-level debug --ws-max-size 4096 --no-access-log
 
 # Local aria2 backend for testing (foreground)
 # Keep this running in another terminal while using dev-back/dev-front

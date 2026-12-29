@@ -20,6 +20,13 @@ if [[ "${ARIA2DECK_VERIFY_HOST_NETWORK:-0}" == "1" ]]; then
 fi
 COMPOSE_STARTED=""
 
+standalone_compose() {
+    (
+        cd "${WORK_DIR}"
+        docker compose -p "${COMPOSE_PROJECT}" ${COMPOSE_FILES[@]+"${COMPOSE_FILES[@]}"} "$@"
+    )
+}
+
 cleanup() {
     local status=$?
     trap - EXIT
@@ -54,18 +61,20 @@ tar -C "${SOURCE_ROOT}" \
     --exclude='frontend/v2/dist' \
     -cf - backend/v2 frontend/v2 | tar -C "${WORK_DIR}" -xf -
 
-for root_file in Makefile Dockerfile docker-compose.yml .dockerignore pytest.ini; do
+for root_file in Makefile Dockerfile docker-compose.yml .dockerignore pytest.ini README.md; do
     cp "${SOURCE_ROOT}/${root_file}" "${WORK_DIR}/${root_file}"
 done
 
 mkdir -p "${WORK_DIR}/scripts"
 cp "${SOURCE_ROOT}/scripts/verify-v2-standalone.sh" "${WORK_DIR}/scripts/"
+cp "${SOURCE_ROOT}/scripts/watch_task_dirs.sh" "${WORK_DIR}/scripts/"
 cp -R "${SOURCE_ROOT}/deploy" "${WORK_DIR}/deploy"
 # backend/v2/tests/tools/ 按仓库根相对路径加载 deploy/ 与 tools/ 下的脚本，两者都是 V2 自带的辅助工具
 cp -R "${SOURCE_ROOT}/tools" "${WORK_DIR}/tools"
-# 架构门禁读取发布工作流，验证发布包是 Compose 构建套件
+# 架构门禁读取发布工作流，验证发布包是 Compose 构建套件，并核对两个工作流的 checkout 凭据
 mkdir -p "${WORK_DIR}/.github/workflows"
 cp "${SOURCE_ROOT}/.github/workflows/release.yml" "${WORK_DIR}/.github/workflows/"
+cp "${SOURCE_ROOT}/.github/workflows/manual-image-build.yml" "${WORK_DIR}/.github/workflows/"
 
 [[ ! -e "${WORK_DIR}/backend/v1" ]]
 [[ ! -e "${WORK_DIR}/frontend/v1" ]]
@@ -112,6 +121,13 @@ export ARIA2DECK_HTTP_PORT="${GATEWAY_PORT}"
 export ARIA2DECK_CREDENTIAL_PEPPER="${TEST_CREDENTIAL_PEPPER}"
 export ARIA2DECK_INITIAL_ADMIN_PASSWORD="${TEST_INITIAL_PASSWORD}"
 export ARIA2DECK_ARIA2_RPC_SECRET="${TEST_ARIA2_SECRET}"
+export ARIA2DECK_GATEWAY_PORT="${GATEWAY_PORT}"
+export ARIA2DECK_NGINX_TOTAL_CONNECTIONS=101
+export ARIA2DECK_NGINX_PER_LINK_CONNECTIONS=7
+export ARIA2DECK_NGINX_PER_IP_CONNECTIONS=15
+export ARIA2DECK_NGINX_ANONYMOUS_TOTAL_CONNECTIONS=0
+export ARIA2DECK_NGINX_ANONYMOUS_PER_IP_CONNECTIONS=3
+export ARIA2DECK_NGINX_ANONYMOUS_PER_FILE_CONNECTIONS=1
 
 printf '以 Compose 启动完整部署（项目 %s，端口 %s）...\n' "${COMPOSE_PROJECT}" "${GATEWAY_PORT}"
 COMPOSE_STARTED=1
@@ -126,6 +142,7 @@ fi
 VERIFY_SOURCE_URL="${ARIA2DECK_VERIFY_SOURCE_URL:-https://mirrors.tuna.tsinghua.edu.cn/debian/README}"
 export VERIFY_SOURCE_URL
 export VERIFY_BASE_URL="http://127.0.0.1:${GATEWAY_PORT}"
+export VERIFY_WORK_DIR="${WORK_DIR}"
 
 printf '检查 health、首页、登录，并经 Nginx 下载非空文件核对内容...\n'
 python3 - <<'PY'
@@ -134,6 +151,7 @@ import json
 import os
 import time
 from http.cookies import SimpleCookie
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -239,6 +257,16 @@ assert int(headers["Content-Length"]) == len(expected), headers["Content-Length"
 assert hashlib.sha256(body).hexdigest() == expected_digest, "下载内容与源站不一致"
 assert f"attachment" in headers.get("Content-Disposition", ""), headers.get("Content-Disposition")
 
+status, _, payload = call(
+    "POST", "/api/v2/shares", body={"user_file_id": match["id"]}, headers=auth
+)
+assert status == 201, (status, payload)
+share = json.loads(payload)
+public_download_path = f"/api/s/{share['code']}/download"
+Path(os.environ["VERIFY_WORK_DIR"], "public-download-path").write_text(
+    public_download_path, encoding="utf-8"
+)
+
 status, headers, body = call("GET", download_url, headers={"Range": "bytes=0-15"}, timeout=60)
 assert status == 206, status
 assert body == expected[:16], body
@@ -252,4 +280,144 @@ assert int(headers["Content-Length"]) == len(expected), headers["Content-Length"
 print(f"下载核对通过：{len(expected)} 字节，SHA-256 {expected_digest[:12]}，Range 与 HEAD 契约一致")
 PY
 
-printf '独立验收通过：Compose 部署经 Nginx 下载非空文件并与源站内容一致。\n'
+wait_ready() {
+    python3 - <<'PY'
+import json
+import os
+import time
+from urllib.request import urlopen
+
+for _ in range(120):
+    try:
+        with urlopen(f"{os.environ['VERIFY_BASE_URL']}/api/health/ready", timeout=5) as response:
+            if response.status == 200 and json.loads(response.read()) == {"ok": True}:
+                break
+    except (OSError, ValueError):
+        pass
+    time.sleep(0.5)
+else:
+    raise SystemExit("完整部署未在 60 秒内恢复就绪")
+PY
+}
+
+check_connection_limits() {
+    local phase="$1"
+    wait_ready
+    standalone_compose exec -T app .venv/bin/python -c \
+        'import json,sqlite3;c=sqlite3.connect("file:/app/backend/data/v2.db?mode=ro",uri=True);r=c.execute("SELECT download_connection_limits_json, updated_at_ms FROM app_settings WHERE id=1").fetchone();print(json.dumps({"download_connection_limits":json.loads(r[0]),"updated_at_ms":r[1]},sort_keys=True,separators=(",",":")))' \
+        > "${WORK_DIR}/${phase}-settings.json"
+    standalone_compose exec -T gateway cat /etc/nginx/aria2deck/download-locations.conf \
+        > "${WORK_DIR}/${phase}-locations.conf"
+    VERIFY_PHASE="${phase}" VERIFY_PUBLIC_DOWNLOAD_PATH="${PUBLIC_DOWNLOAD_PATH}" python3 - <<'PY'
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+phase = os.environ["VERIFY_PHASE"]
+work_dir = Path(os.environ["VERIFY_WORK_DIR"])
+settings = json.loads((work_dir / f"{phase}-settings.json").read_text(encoding="utf-8"))
+locations = (work_dir / f"{phase}-locations.conf").read_text(encoding="utf-8")
+stored_limits = settings["download_connection_limits"]
+zones = {
+    "total_connections": ("download_total", 2),
+    "per_link_connections": ("download_user", 1),
+    "per_ip_connections": ("download_ip", 1),
+    "anonymous_per_ip_connections": ("anonymous_ip", 1),
+    "anonymous_per_file_connections": ("anonymous_file", 1),
+}
+assert set(stored_limits) == {*zones, "anonymous_total_connections"}, stored_limits
+actual = {}
+for key, (zone, expected_count) in zones.items():
+    values = re.findall(rf"limit_conn {zone} ([0-9]+);", locations)
+    assert len(values) in {0, expected_count}, (phase, key, values)
+    assert len(set(values)) <= 1, (phase, key, values)
+    actual[key] = int(values[0]) if values else 0
+if "return 429;" in locations:
+    assert locations.count("return 429;") == 1
+    assert "limit_conn anonymous_total " not in locations
+    actual["anonymous_total_connections"] = 0
+else:
+    values = re.findall(r"limit_conn anonymous_total ([0-9]+);", locations)
+    assert len(values) == 1, (phase, values)
+    actual["anonymous_total_connections"] = int(values[0])
+assert actual == stored_limits, (phase, actual, stored_limits)
+
+try:
+    with urlopen(
+        Request(f"{os.environ['VERIFY_BASE_URL']}{os.environ['VERIFY_PUBLIC_DOWNLOAD_PATH']}"),
+        timeout=30,
+    ) as response:
+        status = response.status
+        payload = response.read()
+except HTTPError as error:
+    status = error.code
+    payload = error.read()
+assert status == 429, (phase, status, payload)
+assert json.loads(payload) == {
+    "error": {"code": "rate_limited", "message": "下载连接数已达上限，请稍后再试"}
+}, payload
+print(
+    f"phase={phase} limits={json.dumps(actual, sort_keys=True, separators=(',', ':'))} "
+    f"updated_at_ms={settings['updated_at_ms']} "
+    f"config_sha256={hashlib.sha256(locations.encode()).hexdigest()}"
+)
+print(f"phase={phase} anonymous_download status={status}")
+PY
+}
+
+PUBLIC_DOWNLOAD_PATH="$(<"${WORK_DIR}/public-download-path")"
+check_connection_limits initial
+
+printf '按 app→gateway 顺序重跑共享配置生成并验证匿名 429...\n'
+standalone_compose exec -T gateway /bin/sh /docker-entrypoint.d/40-aria2deck-gateway.sh
+standalone_compose exec -T gateway nginx -s reload
+check_connection_limits app_gateway
+
+printf '按 gateway→app 顺序重启应用并验证匿名 429...\n'
+standalone_compose restart app
+check_connection_limits gateway_app
+
+python3 - <<'PY'
+import os
+from pathlib import Path
+
+work_dir = Path(os.environ["VERIFY_WORK_DIR"])
+assert (work_dir / "app_gateway-settings.json").read_bytes() == (
+    work_dir / "gateway_app-settings.json"
+).read_bytes()
+assert (work_dir / "app_gateway-locations.conf").read_bytes() == (
+    work_dir / "gateway_app-locations.conf"
+).read_bytes()
+print("startup_order=consistent")
+PY
+
+printf '用不同环境值重建 gateway 与 app，验证已有库设置优先...\n'
+export ARIA2DECK_NGINX_TOTAL_CONNECTIONS=202
+export ARIA2DECK_NGINX_PER_LINK_CONNECTIONS=9
+export ARIA2DECK_NGINX_PER_IP_CONNECTIONS=18
+export ARIA2DECK_NGINX_ANONYMOUS_TOTAL_CONNECTIONS=2
+export ARIA2DECK_NGINX_ANONYMOUS_PER_IP_CONNECTIONS=5
+export ARIA2DECK_NGINX_ANONYMOUS_PER_FILE_CONNECTIONS=2
+standalone_compose up -d --wait --no-build --force-recreate gateway app
+check_connection_limits existing_restart
+
+python3 - <<'PY'
+import os
+from pathlib import Path
+
+work_dir = Path(os.environ["VERIFY_WORK_DIR"])
+assert (work_dir / "initial-settings.json").read_bytes() == (
+    work_dir / "existing_restart-settings.json"
+).read_bytes()
+assert (work_dir / "initial-locations.conf").read_bytes() == (
+    work_dir / "existing_restart-locations.conf"
+).read_bytes()
+print("existing_settings=unchanged")
+print("environment_override_count=0")
+PY
+
+printf '独立验收通过：真实下载、匿名 429、配置生成顺序互换与已有库重启均符合预期。\n'

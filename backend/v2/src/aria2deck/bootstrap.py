@@ -208,7 +208,9 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         control=Aria2DownloadControl(settings=settings_service.current),
         clock_ms=_clock_ms,
     )
-    pack_writer_control = PackWriterControl()
+    pack_writer_control = PackWriterControl(
+        stop_timeout_seconds=config.shutdown_timeout_seconds
+    )
     pack_lifecycle_lock = asyncio.Lock()
     pack_cleanup = PackUserCleanup(
         uow_factory=uow_factory,
@@ -318,7 +320,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
             poll_override if poll_override is not None else download_recovery_poll_default
         ),
     )
-    supervisor = WorkerSupervisor()
+    supervisor = WorkerSupervisor(stop_timeout_seconds=config.shutdown_timeout_seconds)
     virtual_gids = VirtualGidSpace()
     aria2_rpc_service = Aria2RpcService(
         queries=download_queries,
@@ -505,6 +507,7 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
                 initial_settings=SystemSettings(
                     aria2_rpc_url=config.aria2_rpc_url,
                     aria2_rpc_secret=config.aria2_rpc_secret,
+                    download_connection_limits=config.download_connection_limits,
                 ),
                 credentials=credentials,
             )
@@ -522,13 +525,28 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
         finally:
             app.state.readiness_check = None
             app.state.readiness_details = None
-            await supervisor.stop()
-            await ws_service.shutdown()
-            # worker 停稳后再关 aria2 会话：它们的轮询会在会话关闭后调用 _call。
-            await submission_backend.close()
-            await database.close()
-            await monitoring_logs.stop()
-            instance_lock.release()
+            pending_workers = await supervisor.stop()
+            active_writers = pack_writer_control.active_writer_ids()
+            preserve_resources = bool(pending_workers or active_writers)
+            if preserve_resources:
+                logger.warning(
+                    "关停等待结束仍有工作未退出，保留恢复现场，资源由进程退出回收 "
+                    "workers=%s pack_ids=%s",
+                    ",".join(pending_workers) or "-",
+                    ",".join(str(pack_id) for pack_id in active_writers) or "-",
+                )
+            if not preserve_resources:
+                logger.info("应用资源释放 resource=websocket")
+                await ws_service.shutdown()
+                # worker 停稳后再关 aria2 会话：它们的轮询会在会话关闭后调用 _call。
+                logger.info("应用资源释放 resource=aria2")
+                await submission_backend.close()
+                logger.info("应用资源释放 resource=database")
+                await database.close()
+                logger.info("应用资源释放 resource=monitoring_logs")
+                await monitoring_logs.stop()
+                instance_lock.release()
+                logger.info("应用资源释放 resource=instance_lock")
 
     @dataclass(frozen=True)
     class RpcCorsSettings:

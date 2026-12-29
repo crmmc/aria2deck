@@ -32,6 +32,21 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
+def test_bootstrap_injects_one_shutdown_budget_into_both_controls(tmp_path: Path):
+    settings = Settings(
+        database_path=tmp_path / "data" / "v2.db",
+        download_directory=tmp_path / "downloads",
+        static_directory=tmp_path / "static",
+        debug=True,
+        shutdown_timeout_seconds=1.25,
+    )
+
+    app = create_app(settings=settings)
+
+    assert app.state.supervisor._stop_timeout_seconds == 1.25
+    assert app.state.pack_dispatcher.writer_control._stop_timeout_seconds == 1.25
+
+
 @pytest.mark.parametrize("path", ["/api/health", "/api/health/live", "/api/health/ready"])
 def test_health_endpoints(tmp_path: Path, path: str) -> None:
     with TestClient(create_app(settings=_settings(tmp_path))) as client:
@@ -106,6 +121,150 @@ def test_lifespan_closes_the_aria2_session_before_the_database(
     # 关停顺序的关键断言是应用数据库最后关闭、且紧跟在 aria2 会话之后。
     assert order[-2:] == ["aria2", "database"]
     assert order.count("aria2") == 1
+
+
+@pytest.mark.parametrize(
+    ("pending_workers", "active_writers"),
+    [(["stubborn-worker"], []), ([], [41])],
+)
+def test_shutdown_preserves_resources_for_pending_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pending_workers: list[str],
+    active_writers: list[int],
+):
+    from aria2deck.application.downloads.ws_service import WebSocketTaskService
+    from aria2deck.application.system.supervisor import WorkerSupervisor
+    from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+    from aria2deck.infrastructure.monitoring_logs import MonitoringLogs
+    from aria2deck.infrastructure.pack_writer import PackWriterControl
+
+    released: list[str] = []
+    locks: list[InstanceLock] = []
+    monitors: list[MonitoringLogs] = []
+    backends: list[Aria2SubmissionClient] = []
+    original_lock_acquire = InstanceLock.acquire
+    original_lock_release = InstanceLock.release
+    original_monitor_start = MonitoringLogs.start
+    original_monitor_stop = MonitoringLogs.stop
+    original_backend_init = Aria2SubmissionClient.__init__
+    original_backend_close = Aria2SubmissionClient.close
+
+    async def start_workers(self):
+        return None
+
+    async def stop_workers(self):
+        return pending_workers
+
+    def acquire_lock(lock):
+        original_lock_acquire(lock)
+        locks.append(lock)
+
+    def start_monitor(monitor):
+        original_monitor_start(monitor)
+        monitors.append(monitor)
+
+    def init_backend(client, *args, **kwargs):
+        original_backend_init(client, *args, **kwargs)
+        backends.append(client)
+
+    async def close_websocket(service):
+        released.append("websocket")
+
+    async def close_backend(client):
+        released.append("aria2")
+
+    async def close_database(database):
+        released.append("database")
+
+    async def stop_monitor(monitor):
+        released.append("monitoring_logs")
+
+    def release_lock(lock):
+        released.append("instance_lock")
+
+    monkeypatch.setattr(WorkerSupervisor, "start", start_workers)
+    monkeypatch.setattr(WorkerSupervisor, "stop", stop_workers)
+    monkeypatch.setattr(PackWriterControl, "active_writer_ids", lambda self: active_writers)
+    monkeypatch.setattr(InstanceLock, "acquire", acquire_lock)
+    monkeypatch.setattr(InstanceLock, "release", release_lock)
+    monkeypatch.setattr(MonitoringLogs, "start", start_monitor)
+    monkeypatch.setattr(MonitoringLogs, "stop", stop_monitor)
+    monkeypatch.setattr(WebSocketTaskService, "shutdown", close_websocket)
+    monkeypatch.setattr(Aria2SubmissionClient, "close", close_backend)
+    monkeypatch.setattr(Aria2SubmissionClient, "__init__", init_backend)
+    monkeypatch.setattr(SQLiteDatabase, "close", close_database)
+
+    try:
+        with TestClient(create_app(settings=_settings(tmp_path))):
+            released.clear()
+
+        assert released == []
+        assert "保留恢复现场" in caplog.text
+        for name in pending_workers:
+            assert name in caplog.text
+        for pack_id in active_writers:
+            assert str(pack_id) in caplog.text
+    finally:
+        for lock in locks:
+            original_lock_release(lock)
+        for monitor in monitors:
+            asyncio.run(original_monitor_stop(monitor))
+        for backend in backends:
+            asyncio.run(original_backend_close(backend))
+
+
+def test_shutdown_releases_all_resources_in_order_without_pending_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aria2deck.application.downloads.ws_service import WebSocketTaskService
+    from aria2deck.infrastructure.aria2_submission import Aria2SubmissionClient
+    from aria2deck.infrastructure.monitoring_logs import MonitoringLogs
+
+    order: list[str] = []
+    original_websocket_close = WebSocketTaskService.shutdown
+    original_backend_close = Aria2SubmissionClient.close
+    original_database_close = SQLiteDatabase.close
+    original_monitor_stop = MonitoringLogs.stop
+    original_lock_release = InstanceLock.release
+
+    async def close_websocket(service):
+        order.append("websocket")
+        await original_websocket_close(service)
+
+    async def close_backend(client):
+        order.append("aria2")
+        await original_backend_close(client)
+
+    async def close_database(database):
+        order.append("database")
+        await original_database_close(database)
+
+    async def stop_monitor(monitor):
+        order.append("monitoring_logs")
+        await original_monitor_stop(monitor)
+
+    def release_lock(lock):
+        order.append("instance_lock")
+        original_lock_release(lock)
+
+    monkeypatch.setattr(WebSocketTaskService, "shutdown", close_websocket)
+    monkeypatch.setattr(Aria2SubmissionClient, "close", close_backend)
+    monkeypatch.setattr(SQLiteDatabase, "close", close_database)
+    monkeypatch.setattr(MonitoringLogs, "stop", stop_monitor)
+    monkeypatch.setattr(InstanceLock, "release", release_lock)
+
+    with TestClient(create_app(settings=_settings(tmp_path))):
+        pass
+
+    assert order[-5:] == [
+        "websocket",
+        "aria2",
+        "database",
+        "monitoring_logs",
+        "instance_lock",
+    ]
 
 
 def test_structural_drift_blocks_application_startup(tmp_path: Path) -> None:

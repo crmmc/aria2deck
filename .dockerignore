@@ -27,6 +27,12 @@ frontend/v2/dist
 /data/
 /.tmp/
 /.trellis/
+/e2e_test_temp/
+/.worktrees/
+/docs/
+/demo/
+/goods/
+/frontend/prototype/
 backend/data
 backend/downloads
 backend/v2/aria2/runtime
