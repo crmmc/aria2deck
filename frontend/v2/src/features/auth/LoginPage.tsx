@@ -3,7 +3,7 @@ import { Navigate, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "@/shared/auth/hooks";
 import { ApiRequestError } from "@/shared/api/client";
-import { passwordClientHash } from "@/shared/lib/crypto";
+import { normalizeUsername, passwordClientHash } from "@/shared/lib/crypto";
 import { useSiteTitle } from "@/shared/lib/siteTitle";
 import { resolveLoginRedirect } from "@/features/auth/model";
 
@@ -83,9 +83,10 @@ export function LoginPage() {
     setSubmitting(true);
     setError(null);
     try {
-      const trimmed = username.trim();
-      const hashed = await passwordClientHash(trimmed, password);
-      const me = await login(trimmed, hashed);
+      // G4.6：提交用户名与盐派生共用与后端 strip().lower() 一致的规范化结果。
+      const normalized = normalizeUsername(username);
+      const hashed = await passwordClientHash(normalized, password);
+      const me = await login(normalized, hashed);
       if (me.is_initial_password) {
         navigate("/profile?initial_password=1", { replace: true });
         return;

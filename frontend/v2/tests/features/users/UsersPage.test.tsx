@@ -361,6 +361,66 @@ describe("UsersPage 创建用户（Demo 表单）", () => {
     expect(await screen.findByText("用户已创建")).toBeInTheDocument();
   });
 
+  it("G4.6 创建用户名与盐派生共用与后端一致的规范化结果", async () => {
+    setup((url, init) => {
+      if (init?.method === "POST" && url === "/api/v2/users") {
+        return user(9, { username: "bob" });
+      }
+      return list([ME]);
+    });
+    await screen.findByText("admin");
+
+    const form = document.querySelector("#admin-user-create-form") as HTMLFormElement;
+    // U+0085/U+001C–U+001F 只出现在首尾：JS trim 不去除、Python strip 去除；前后端必须一致。
+    fireEvent.change(within(form).getByLabelText("用户名"), { target: { value: " \u0085\u001cbob\u001f\u0085 " } });
+    fireEvent.change(within(form).getByLabelText("密码"), { target: { value: "secret123" } });
+    fireEvent.submit(form);
+
+    await waitFor(() => {
+      const post = mockFetch.mock.calls.find(
+        ([url, init]) => init?.method === "POST" && url === "/api/v2/users",
+      );
+      expect(post).toBeDefined();
+      expect(JSON.parse(post![1].body as string)).toEqual({
+        username: "bob",
+        // 独立基准：pbkdf2_hmac('sha256', b'secret123', sha256(b'bob').hexdigest().encode(), 10000)
+        password: "ca95e432502136463589237a06357aa4c30db1f8be3e3a4a9cf6ac57df638337",
+        is_admin: false,
+        is_initial_password: true,
+        quota_bytes: 10 * GIB,
+      });
+    }, SLOW);
+  });
+
+  it("G4.6 编辑改名提交的用户名与盐派生共用规范化结果", async () => {
+    setup((url, init) => {
+      if (init?.method === "PATCH" && String(url).startsWith("/api/v2/users/")) {
+        return user(2, { username: "carol" });
+      }
+      return list([ME, user(2, { username: "bob" })]);
+    });
+    await screen.findByText("bob");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑用户 bob" })[0]);
+    const dialog = screen.getByRole("dialog", { name: "编辑用户 bob" });
+    fireEvent.change(within(dialog).getByLabelText("用户名"), { target: { value: " \u0085\u001cCarOL\u001f\u0085 " } });
+    fireEvent.change(within(dialog).getByLabelText("新密码"), { target: { value: "secret123" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() => {
+      const patch = mockFetch.mock.calls.find(
+        ([url, init]) => init?.method === "PATCH" && String(url).startsWith("/api/v2/users/"),
+      );
+      expect(patch).toBeDefined();
+      expect(JSON.parse(patch![1].body as string)).toEqual({
+        username: "carol",
+        // 独立基准：pbkdf2_hmac('sha256', b'secret123', sha256(b'carol').hexdigest().encode(), 10000)
+        password: "e2f2ea05870964b3d173c833c859fc51caf82d62c55fbe0a021beef037910af9",
+        is_initial_password: true,
+      });
+    }, SLOW);
+  });
+
   it("rejects missing credentials before sending anything", async () => {
     setup(() => list([ME]));
     await screen.findByText("admin");

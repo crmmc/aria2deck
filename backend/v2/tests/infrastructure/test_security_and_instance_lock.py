@@ -27,6 +27,31 @@ def test_credentials_have_unique_raw_values_and_purpose_specific_digests() -> No
     assert token not in manager.digest_api_token(token)
 
 
+def test_username_normalization_matches_frontend_explicit_code_point_set() -> None:
+    """G4.6 跨端向量：后端 username.strip().lower() 与前端显式码点集合逐项一致。
+
+    前端 normalizeUsername 去除 U+0085/U+001C–U+001F（JS trim 不去除的集合），
+    且保留 U+FEFF；两侧用同一组用户名驱动 derive_password_hash，结果必须相同。
+    """
+    manager = CredentialManager(pepper=None, debug=True)
+
+    def normalized(value: str) -> str:
+        return value.strip().lower()
+
+    assert normalized("\u0085Admin\u0085") == "admin"
+    assert normalized("\u001cAdmin\u001d") == "admin"
+    assert normalized("\u001eAdmin\u001f") == "admin"
+    assert normalized("\ufeffAdmin\ufeff") == "\ufeffadmin\ufeff"
+
+    plain = manager.derive_password_hash(username="admin", password="vector-password")
+    for wrapped in ("\u0085Admin\u0085", "\u001cAdmin\u001d", "\u001eAdmin\u001f", "  Admin  "):
+        assert manager.derive_password_hash(username=wrapped, password="vector-password") == plain
+    # U+FEFF 不是 Python 空白字符：包裹后与裸名不同，前端同规则保留。
+    assert manager.derive_password_hash(
+        username="\ufeffAdmin\ufeff", password="vector-password"
+    ) != plain
+
+
 def test_download_link_digest_is_isolated_from_session_and_api_token_purposes() -> None:
     """同一原始串在三种用途下得到三个不同摘要：链接摘要不能与登录凭证互相冒充。"""
     manager = CredentialManager(pepper=None, debug=True)

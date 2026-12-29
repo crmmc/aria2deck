@@ -127,9 +127,32 @@ function pbkdf2HmacSha256(password: Uint8Array, salt: Uint8Array): Uint8Array {
   return output;
 }
 
+/**
+ * G4.6 用户名规范化：与后端 Python strip().lower() 完全同一套显式码点集合。
+ * JS 的 trim() 不去除 U+0085/U+001C–U+001F，Python strip 会去除；U+FEFF 两端都保留。
+ * 登录请求、盐派生、创建、改名与密码重置共用本函数，不额外限制字符集。
+ */
+const USERNAME_STRIP_CODE_POINTS = new Set([
+  0x09, 0x0a, 0x0b, 0x0c, 0x0d, // \t \n \v \f \r
+  0x1c, 0x1d, 0x1e, 0x1f, // FS GS RS US（Python strip 去除，JS trim 不去除）
+  0x20, // 空格
+  0x85, // NEL（Python strip 去除，JS trim 不去除）
+  0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+  0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
+  0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+]);
+
+export function normalizeUsername(username: string): string {
+  let start = 0;
+  let end = username.length;
+  while (start < end && USERNAME_STRIP_CODE_POINTS.has(username.charCodeAt(start))) start += 1;
+  while (end > start && USERNAME_STRIP_CODE_POINTS.has(username.charCodeAt(end - 1))) end -= 1;
+  return username.slice(start, end).toLowerCase();
+}
+
 export async function passwordClientHash(username: string, password: string): Promise<string> {
   const encoder = new TextEncoder();
-  const salt = encoder.encode(await sha256Hex(username.trim().toLowerCase()));
+  const salt = encoder.encode(await sha256Hex(normalizeUsername(username)));
   const passwordBytes = encoder.encode(password);
   const subtle = globalThis.crypto?.subtle;
   if (subtle !== undefined) {

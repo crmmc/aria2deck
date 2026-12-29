@@ -1346,3 +1346,56 @@ describe("ProfilePage G4.8 修改密码的会话分支", () => {
     await waitFor(() => expect(screen.getByTestId("auth-state")).toHaveTextContent("anonymous"));
   });
 });
+
+describe("ProfilePage G4.5 通知设置不可持久化提示", () => {
+  const NOTICE = "浏览器本地存储不可用，通知设置仅在当前页面有效，刷新后不会保留";
+
+  function denyLocalStorage() {
+    return jest.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new Error("denied");
+    });
+  }
+
+  it("G4.5 localStorage 不可用时通知区域显示一次持久提示，设置仍可在当前页操作", async () => {
+    (globalThis as { Notification?: unknown }).Notification = {
+      permission: "granted",
+      requestPermission: jest.fn().mockResolvedValue("granted"),
+    };
+    const spy = denyLocalStorage();
+    try {
+      setup(() => RPC_ON);
+      renderPage();
+      const section = (await screen.findByRole("heading", { name: "浏览器通知" })).closest("section") as HTMLElement;
+      // 持久提示只出现一次，且落在通知区域内。
+      expect(within(section).getAllByText(NOTICE)).toHaveLength(1);
+      // 当前页仍可操作：总开关与子开关都切换内存态。
+      fireEvent.click(within(section).getByRole("button", { name: "启用通知" }));
+      await waitFor(() =>
+        expect(within(section).getByRole("button", { name: "启用通知" }).className).toContain("toggle-switch-on"),
+      );
+      fireEvent.click(within(section).getByRole("button", { name: "下载完成时通知" }));
+      await waitFor(() =>
+        expect(within(section).getByRole("button", { name: "下载完成时通知" }).className).toContain("toggle-switch-off"),
+      );
+      // 页面不谎称已永久保存。
+      expect(within(section).getByText(NOTICE)).toBeInTheDocument();
+      expect(screen.queryByText(/已永久保存|已保存/)).not.toBeInTheDocument();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("G4.5 localStorage 可用时不显示持久提示", async () => {
+    (globalThis as { Notification?: unknown }).Notification = {
+      permission: "granted",
+      requestPermission: jest.fn().mockResolvedValue("granted"),
+    };
+    setup(() => RPC_ON);
+    renderPage();
+    const section = (await screen.findByRole("heading", { name: "浏览器通知" })).closest("section") as HTMLElement;
+    expect(within(section).queryByText(NOTICE)).toBeNull();
+    // 正常持久化路径不受影响。
+    fireEvent.click(within(section).getByRole("button", { name: "启用通知" }));
+    await waitFor(() => expect(window.localStorage.getItem("notifications.enabled")).toBe("true"));
+  });
+});

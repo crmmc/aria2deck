@@ -478,6 +478,37 @@ describe("LoginPage", () => {
     }
   });
 
+  it("G4.6 登录提交与盐派生共用与后端 strip().lower() 一致的规范化结果", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    Object.defineProperty(globalThis, "crypto", {
+      value: {}, // 非安全上下文：无 subtle，走纯 JS PBKDF2。
+      configurable: true,
+      writable: true,
+    });
+    try {
+      mockFetch.mockResolvedValueOnce(json(401, err()));
+      mockFetch.mockResolvedValueOnce(json(200, ME));
+      renderLogin();
+      // U+0085/U+001C–U+001F 只出现在首尾：JS trim 不去除、Python strip 去除；前后端必须一致。
+      fillAndSubmit("  \u0085\u001cAdmin\u001f\u0085 ", "right-password");
+      await waitFor(() => {
+        const call = mockFetch.mock.calls.find(([url]) => url === "/api/v2/auth/login");
+        expect(call).toBeDefined();
+        // 独立基准：pbkdf2_hmac('sha256', b'right-password', sha256(b'admin').hexdigest().encode(), 10000)
+        expect(JSON.parse(call![1].body as string)).toEqual({
+          username: "admin",
+          password: "da5b623564816f0bbdf7a25143f9a91d7d302c88dd976e3d33c2f64b9a0c7a4c",
+        });
+      });
+    } finally {
+      if (descriptor !== undefined) {
+        Object.defineProperty(globalThis, "crypto", descriptor);
+      } else {
+        delete (globalThis as { crypto?: unknown }).crypto;
+      }
+    }
+  });
+
   it("shows generic error when hashing itself fails", async () => {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
     Object.defineProperty(globalThis, "crypto", {
