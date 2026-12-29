@@ -34,6 +34,7 @@ class WorkerSupervisor:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Sleep = asyncio.sleep,
+        stop_timeout_seconds: float = 30.0,
     ) -> None:
         self._definitions: dict[str, tuple[Runner, bool]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -43,6 +44,7 @@ class WorkerSupervisor:
         self._failures: dict[str, int] = {}
         self._stable_since: dict[str, float] = {}
         self._stopping = False
+        self._stop_timeout_seconds = stop_timeout_seconds
         self.clock = clock
         self.sleep = sleep
 
@@ -101,20 +103,48 @@ class WorkerSupervisor:
         await self.sleep(delay)
         self._launch(name)
 
-    async def stop(self) -> None:
+    async def stop(self) -> list[str]:
+        first_stop = not self._stopping
         self._stopping = True
-        restarts = list(self._restart_tasks.values())
-        self._restart_tasks.clear()
-        tasks = list(self._tasks.values())
-        for task in (*restarts, *tasks):
-            if not task.done():
-                task.cancel()
-        if restarts or tasks:
-            await asyncio.gather(*restarts, *tasks, return_exceptions=True)
-        for name in self._tasks:
+        restarts = self._restart_tasks
+        self._restart_tasks = {}
+        if first_stop:
+            for task in (*restarts.values(), *self._tasks.values()):
+                if not task.done():
+                    task.cancel()
+        task_names = {task: name for name, task in self._tasks.items()}
+        task_names.update({task: name for name, task in restarts.items()})
+        if task_names:
+            done, pending = await asyncio.wait(
+                task_names, timeout=self._stop_timeout_seconds
+            )
+        else:
+            done, pending = set(), set()
+        for task in done:
+            if not task.cancelled():
+                task.exception()
+        self._restart_tasks = {
+            name: task for name, task in restarts.items() if task in pending
+        }
+        pending_names: list[str] = []
+        stopped: dict[str, asyncio.Task[None]] = {}
+        for name, task in self._tasks.items():
+            restart = restarts.get(name)
+            if task in pending or (restart is not None and restart in pending):
+                self._states[name] = "stopping"
+                pending_names.append(name)
+                logger.warning(
+                    "后台任务停止超时 worker=%s timeout_seconds=%s",
+                    name,
+                    self._stop_timeout_seconds,
+                )
+                if task in pending:
+                    stopped[name] = task
+                continue
             self._states[name] = "stopped"
             self._errors[name] = None
-        self._tasks.clear()
+        self._tasks = stopped
+        return pending_names
 
     def snapshot(self) -> list[WorkerStatus]:
         return [

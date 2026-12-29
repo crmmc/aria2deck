@@ -86,6 +86,13 @@ class PackWriterControl:
             raise DomainError(ErrorCode.INVALID_STATE, "打包写入者仍在运行")
         del self._records[pack_id]
 
+    def active_writer_ids(self) -> list[int]:
+        return [
+            pack_id
+            for pack_id, record in self._records.items()
+            if record.writer is not None and not record.writer.done()
+        ]
+
     def allows_resume(self, pack_id: int) -> bool:
         return pack_id not in self._records
 

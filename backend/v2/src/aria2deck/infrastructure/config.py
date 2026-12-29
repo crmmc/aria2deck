@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -67,6 +68,20 @@ def _nginx_connection_limits(env: Mapping[str, str]) -> dict[str, int]:
     return limits
 
 
+def _shutdown_timeout_seconds(env: Mapping[str, str]) -> float:
+    variable = "ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS"
+    try:
+        value = float(env.get(variable, "30"))
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise DomainError(
+            ErrorCode.CONFIGURATION_INVALID,
+            f"{variable} 必须是有限正数（秒）",
+        )
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     database_path: Path
@@ -81,6 +96,7 @@ class Settings:
     initial_admin_password: str | None = field(default=None, repr=False)
     initial_admin_password_diagnostic: str | None = field(default=None, repr=False)
     session_ttl_seconds: int = 43200
+    shutdown_timeout_seconds: float = 30.0
     # CORS 来源：无 settings 列可用（不改 schema），取环境变量。
     # ARIA2C_RPC_ALLOW_ALL_ORIGINS=true → 任意来源模式（*，无 credentials）；
     # ARIA2C_RPC_ALLOWED_ORIGINS=逗号分隔精确白名单；默认空 = 仅同源（不附 CORS 头）。
@@ -159,6 +175,7 @@ class Settings:
             credential_pepper=pepper,
             initial_admin_password=initial_password,
             initial_admin_password_diagnostic=initial_diagnostic,
+            shutdown_timeout_seconds=_shutdown_timeout_seconds(env),
             rpc_allow_all_origins=env.get("ARIA2C_RPC_ALLOW_ALL_ORIGINS", "").strip().lower()
             in {"1", "true", "yes"},
             rpc_allowed_origins=frozenset(

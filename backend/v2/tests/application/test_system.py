@@ -175,6 +175,46 @@ async def test_failures_reset_after_stable_run() -> None:
     await supervisor.stop()
 
 
+async def test_stop_times_out_and_reports_pending_workers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    supervisor = WorkerSupervisor(stop_timeout_seconds=0.05)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancellations = 0
+
+    async def stubborn_worker() -> None:
+        nonlocal cancellations
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancellations += 1
+
+    supervisor.register("stubborn-worker", stubborn_worker)
+    await supervisor.start()
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    stop = asyncio.create_task(supervisor.stop())
+    try:
+        for _ in range(20):
+            if stop.done():
+                break
+            await asyncio.sleep(0.01)
+        assert stop.done(), "旧实现会无限等待忽略取消的 worker"
+        assert stop.result() == ["stubborn-worker"]
+        assert cancellations == 1, "有界等待不得再次取消正在收尾的 worker"
+        assert "stubborn-worker" in caplog.text
+        assert "停止超时" in caplog.text
+    finally:
+        release.set()
+        await asyncio.wait_for(stop, timeout=1)
+        worker = supervisor._tasks["stubborn-worker"]
+        await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1)
+        await supervisor.stop()
+
+
 async def test_stop_cancels_pending_restart_without_relaunching() -> None:
     calls = 0
     gate = asyncio.Event()
@@ -199,6 +239,47 @@ async def test_stop_cancels_pending_restart_without_relaunching() -> None:
     for _ in range(10):
         await asyncio.sleep(0)
     assert calls == 1
+
+
+async def test_stop_reports_worker_with_pending_restart_only():
+    release = asyncio.Event()
+    cancellations = 0
+
+    async def fail():
+        raise RuntimeError("worker failure")
+
+    async def stubborn_sleep(_delay: float):
+        nonlocal cancellations
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancellations += 1
+        raise asyncio.CancelledError
+
+    supervisor = WorkerSupervisor(stop_timeout_seconds=0.05, sleep=stubborn_sleep)
+    supervisor.register("sync", fail)
+    await supervisor.start()
+    await wait_for_worker_state(supervisor, "sync", "restarting")
+    worker = supervisor._tasks["sync"]
+    assert worker.done()
+
+    stop = asyncio.create_task(supervisor.stop())
+    try:
+        for _ in range(20):
+            if stop.done():
+                break
+            await asyncio.sleep(0.01)
+        assert stop.done()
+        assert stop.result() == ["sync"]
+        assert cancellations == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(stop, timeout=1)
+        restart = supervisor._restart_tasks.get("sync")
+        if restart is not None:
+            await asyncio.gather(restart, return_exceptions=True)
+        await supervisor.stop()
 
 
 async def test_optional_worker_restarts_but_never_affects_readiness() -> None:

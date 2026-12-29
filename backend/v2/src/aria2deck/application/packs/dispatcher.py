@@ -34,6 +34,7 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 2.0
+PROGRESS_BRIDGE_TIMEOUT_SECONDS = 1.0
 # 空闲等待按小片睡眠：新任务创建后最多一个小片就开始下一轮，而不是等满整个轮询节拍。
 IDLE_SLICE_SECONDS = 0.05
 # 暂态失败的重试上限：超过后落 failed，避免编程/数据错误无限重排。
@@ -500,10 +501,15 @@ class PackDispatcher:
         )
 
         def save_progress(percent: int) -> None:
-            # 写入线程内同步回调：桥接回事件循环落库。
-            asyncio.run_coroutine_threadsafe(
+            # 写入线程内同步回调：桥接回事件循环落库，单次进度超时可丢弃。
+            future = asyncio.run_coroutine_threadsafe(
                 self._save_progress(job, percent), loop
-            ).result()
+            )
+            try:
+                future.result(timeout=PROGRESS_BRIDGE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                future.cancel()
+                logger.info("打包进度回报超时，丢弃本次进度 pack_id=%s", job.id)
 
         try:
             await self.writer.write_archive(

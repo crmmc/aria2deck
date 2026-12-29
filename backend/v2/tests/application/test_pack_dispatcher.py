@@ -225,6 +225,7 @@ class RecordingWriter:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
+        self.progress_seconds: list[float] = []
         self.inner = ArchiveWriter()
 
     async def write_archive(
@@ -248,6 +249,13 @@ class RecordingWriter:
                 "compression_threads": compression_threads,
             }
         )
+
+        def timed_progress(percent: int):
+            started = time.monotonic()
+            if on_progress is not None:
+                on_progress(percent)
+            self.progress_seconds.append(time.monotonic() - started)
+
         return await self.inner.write_archive(
             destination,
             sources=sources,
@@ -257,7 +265,7 @@ class RecordingWriter:
             max_output_bytes=max_output_bytes,
             min_free_bytes=min_free_bytes,
             cancel_event=cancel_event,
-            on_progress=on_progress,
+            on_progress=timed_progress if on_progress is not None else None,
         )
 
 
@@ -528,6 +536,47 @@ async def test_compression_progress_persists_monotonically(tmp_path: Path) -> No
     assert recorded[-1] == 100
     assert recorded == sorted(recorded)
     assert any(0 < value < 100 for value in recorded)
+
+
+async def test_progress_bridge_drops_when_loop_is_blocked(tmp_path: Path):
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    _, file_id = await seed_pack_file(database, root, user_id, 1)
+    store = DownloadContentStore(root)
+    pack_id = await create_pack(database, clock, store, user_id, [file_id])
+    writer = RecordingWriter()
+    writer.inner = ArchiveWriter(progress_min_interval_seconds=0)
+    dispatcher = make_dispatcher(database, clock, store, writer=writer)
+    save_entered = asyncio.Event()
+    release_save = asyncio.Event()
+    original_save = dispatcher._save_progress
+
+    async def blocked_save(pack_id_arg: int, percent: int):
+        if percent != 0:
+            await original_save(pack_id_arg, percent)
+            return
+        save_entered.set()
+        await release_save.wait()
+        await original_save(pack_id_arg, percent)
+
+    dispatcher._save_progress = blocked_save  # type: ignore[method-assign]
+    stepping = asyncio.create_task(dispatcher.step_once())
+    try:
+        await asyncio.wait_for(save_entered.wait(), timeout=5)
+        for _ in range(30):
+            if stepping.done():
+                break
+            await asyncio.sleep(0.05)
+        assert stepping.done(), "进度回调阻塞时，真实写入线程不能无限等待事件循环"
+        await stepping
+    finally:
+        release_save.set()
+        await asyncio.wait_for(stepping, timeout=5)
+
+    job = await get_job(database, pack_id)
+    assert job.status is PackStatus.DONE
+    assert writer.progress_seconds[0] == pytest.approx(1.0, abs=0.5)
+    print(f"progress_bridge_blocked_elapsed={writer.progress_seconds[0]:.3f}s")
 
 
 async def test_transient_failures_backoff_sequence_then_success(tmp_path: Path) -> None:
@@ -1167,6 +1216,27 @@ async def test_over_budget_canonical_output_fails_when_resuming_completion(
     async with SQLiteUnitOfWork(database) as uow:
         quota = await QuotaRepository(uow.connection).get(user_id)
     assert quota.reserved_bytes == 0
+
+
+async def test_active_writer_ids_only_include_live_registered_tasks():
+    control = PackWriterControl()
+    first = asyncio.create_task(asyncio.Event().wait())
+    second = asyncio.create_task(asyncio.Event().wait())
+    try:
+        assert control.active_writer_ids() == []
+        control.register(7, first, threading.Event())
+        control.register(9, second, threading.Event())
+        assert control.active_writer_ids() == [7, 9]
+
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+        assert control.active_writer_ids() == [7]
+    finally:
+        first.cancel()
+        second.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    assert control.active_writer_ids() == []
 
 
 async def test_cancel_unsettled_distinguishes_a_live_writer_from_a_finished_one() -> None:

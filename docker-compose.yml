@@ -122,6 +122,7 @@ services:
     build: .
     container_name: aria2-controler
     restart: unless-stopped
+    stop_grace_period: ${ARIA2DECK_STOP_GRACE_PERIOD:-45s}
     depends_on:
       - aria2
       - gateway
@@ -147,6 +148,7 @@ services:
       - ARIA2DECK_DOWNLOAD_DIR=/app/backend/downloads
       - ARIA2DECK_DATABASE_PATH=/app/backend/data/v2.db
       - ARIA2DECK_DEBUG=false
+      - "ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS=${ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS:-30}"
       - "ARIA2C_RPC_ALLOWED_ORIGINS=${ARIA2DECK_CORS_ORIGINS:-}"
       - "ARIA2C_RPC_ALLOW_ALL_ORIGINS=${ARIA2DECK_RPC_ALLOW_ALL_ORIGINS:-false}"
     volumes:

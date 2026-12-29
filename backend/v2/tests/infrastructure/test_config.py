@@ -53,6 +53,33 @@ def production_environment(tmp_path: Path) -> dict[str, str]:
     }
 
 
+def test_shutdown_timeout_defaults_to_thirty_seconds(tmp_path: Path) -> None:
+    settings = Settings.from_env(environment(tmp_path))
+
+    assert settings.shutdown_timeout_seconds == 30.0
+
+
+def test_shutdown_timeout_accepts_a_custom_positive_value(tmp_path: Path) -> None:
+    settings = Settings.from_env(
+        environment(tmp_path) | {"ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS": "1"}
+    )
+
+    assert settings.shutdown_timeout_seconds == 1.0
+
+
+@pytest.mark.parametrize("value", ["not-a-number", "inf", "-inf", "nan", "0", "-1", ""])
+def test_shutdown_timeout_rejects_non_finite_or_non_positive_values(
+    tmp_path: Path, value: str
+) -> None:
+    with pytest.raises(DomainError) as caught:
+        Settings.from_env(
+            environment(tmp_path) | {"ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS": value}
+        )
+
+    assert caught.value.code is ErrorCode.CONFIGURATION_INVALID
+    assert "ARIA2DECK_SHUTDOWN_TIMEOUT_SECONDS" in str(caught.value)
+
+
 def test_debug_configuration_is_independent_and_creates_only_v2_directories(tmp_path: Path) -> None:
     settings = Settings.from_env(environment(tmp_path))
     assert settings.database_path == tmp_path / "data" / "v2.db"
