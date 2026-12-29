@@ -334,6 +334,14 @@ def create_app(*, static_dir: Path | None = None, settings: Settings | None = No
     supervisor.register("account-deletion", account_service.run_deletion_worker)
     supervisor.register("history-retention", download_history.run_worker)
     supervisor.register("tracker-refresh", tracker_service.run_worker)
+    # 启动补偿独立于周期刷新的间隔等待：有远程源时后台重建一次对齐缓存，
+    # 失败保留待重建状态由后续保存或周期刷新重试，不参与就绪检查。
+    supervisor.register(
+        "tracker-compensation",
+        tracker_service.run_startup_compensation,
+        required=False,
+        once=True,
+    )
     library_queries = LibraryQueryService(
         uow_factory=uow_factory,
         read_factory=read_factory,
