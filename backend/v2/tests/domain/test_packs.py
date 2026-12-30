@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from aria2deck.domain import packs as pack_domain
+from aria2deck.domain.content import ContentKind
 from aria2deck.domain.errors import DomainError, ErrorCode
 from aria2deck.domain.packs import (
     GENERIC_PACK_FAILURE_MESSAGE,
@@ -16,6 +17,7 @@ from aria2deck.domain.packs import (
     begin_pack,
     can_delete_pack,
     complete_pack,
+    default_pack_output_name,
     failure_disposition,
     mark_output_deleted,
     plan_source_cleanup,
@@ -163,6 +165,25 @@ def test_pack_output_name_defaults_and_keeps_matching_suffixes(
     name: str, pack_format: str, expected: str
 ) -> None:
     assert resolve_pack_output_name(name, pack_format) == expected
+
+
+@pytest.mark.parametrize(
+    "display_name,kind,pack_format,expected",
+    [
+        ("报告.pdf", ContentKind.FILE, "zip", "报告.zip"),
+        ("backup.tar.gz", ContentKind.FILE, "zip", "backup.tar.zip"),
+        (".env", ContentKind.FILE, "zip", ".env.zip"),
+        (".env.local", ContentKind.FILE, "zip", ".env.zip"),
+        ("项目.2026", ContentKind.DIRECTORY, "tar.zst", "项目.2026.tar.zst"),
+        ("d" * 200, ContentKind.DIRECTORY, "zip", f"{'d' * 196}.zip"),
+    ],
+)
+def test_single_source_default_output_name(
+    display_name: str, kind: ContentKind, pack_format: str, expected: str
+) -> None:
+    assert default_pack_output_name(
+        display_name, kind=kind, pack_format=pack_format
+    ) == expected
 
 
 @pytest.mark.parametrize(

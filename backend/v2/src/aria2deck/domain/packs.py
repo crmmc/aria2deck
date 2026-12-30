@@ -6,9 +6,10 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import PurePosixPath
 from typing import overload
 
-from .content import normalize_relative_path, validate_display_name
+from .content import ContentKind, normalize_relative_path, validate_display_name
 from .errors import DomainError, ErrorCode
 
 
@@ -86,6 +87,18 @@ def resolve_pack_output_name(name: str, pack_format: str) -> str:
     if not name.endswith(f".{pack_format}"):
         raise DomainError(ErrorCode.INVALID_INPUT, f"输出文件名必须以 .{pack_format} 结尾")
     return name
+
+
+def default_pack_output_name(
+    display_name: str, *, kind: ContentKind, pack_format: str
+) -> str:
+    """单个来源的默认输出名：文件取主体名，文件夹保留完整名称，再追加打包格式。"""
+    validate_display_name(display_name)
+    base = display_name
+    if kind is ContentKind.FILE:
+        base = PurePosixPath(display_name).stem or display_name
+    suffix = f".{pack_format}"
+    return resolve_pack_output_name(f"{base[: 200 - len(suffix)]}{suffix}", pack_format)
 
 
 @dataclass(frozen=True, slots=True)

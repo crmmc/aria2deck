@@ -694,7 +694,7 @@ export function FilesPage() {
     const requestId = ++packCreateRequestIdRef.current;
     setPacking(true);
     try {
-      // 输出名留空由后端按当前打包格式生成 archive.<format>。
+      // 输出名留空由后端按来源数量与当前打包格式生成。
       const created = await createPack(packFileIds, packOutputName, packDeleteSource);
       // 同签名活跃任务存在时后端直接返回它，删除选项以首次提交为准；响应没有复用标识，只能比对不一致。
       const reused = created.delete_source !== packDeleteSource;

@@ -216,8 +216,8 @@ async def test_create_snapshots_non_default_pack_format(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "pack_format,output_name,expected",
     [
-        ("zip", "", "archive.zip"),
-        ("tar.zst", "", "archive.tar.zst"),
+        ("zip", "", "src-1.zip"),
+        ("tar.zst", "", "src-1.tar.zst"),
         ("tar.zst", "备份.tar.zst", "备份.tar.zst"),
         ("zip", "x.zip", "x.zip"),
     ],
@@ -241,6 +241,40 @@ async def test_create_resolves_the_output_name_from_the_pack_format(
         job = await PackRepository(uow.connection).get_job(pack_id)
     assert job.output_name == expected
     assert job.pack_format == pack_format
+
+
+@pytest.mark.parametrize(
+    "display_name,kind,expected",
+    [
+        ("报告.pdf", "file", "报告.zip"),
+        (".env", "file", ".env.zip"),
+        ("项目.2026", "directory", "项目.2026.zip"),
+    ],
+)
+async def test_create_uses_single_source_name_for_default_output(
+    tmp_path: Path, display_name: str, kind: str, expected: str
+) -> None:
+    database, clock, root = await setup_pack_world(tmp_path)
+    user_id = await create_pack_user(database)
+    if kind == "directory":
+        _, file_id = await seed_pack_directory(
+            database,
+            user_id,
+            index=1,
+            name=display_name,
+            entries=[("a.txt", "file", 1)],
+        )
+    else:
+        _, file_id = await seed_pack_file(database, root, user_id, 1, name=display_name)
+    service = make_admission(database, clock, DownloadContentStore(root))
+
+    pack_id = await service.create(
+        user_id, user_file_ids=[file_id], output_name="", delete_source=False
+    )
+
+    async with SQLiteUnitOfWork(database) as uow:
+        job = await PackRepository(uow.connection).get_job(pack_id)
+    assert job.output_name == expected
 
 
 @pytest.mark.parametrize(
@@ -1157,15 +1191,21 @@ async def _live_download(database: SQLiteDatabase, user_id: int, display_name: s
 
 
 async def test_name_allocation_default_archive_increments(tmp_path: Path) -> None:
-    """连续默认打包：第一次 archive.zip，第二次 archive (2).zip，两次都完成。"""
+    """连续多来源默认打包：第一次 archive.zip，第二次 archive (2).zip。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     _, source1 = await seed_pack_file(database, root, user_id, 1)
     _, source2 = await seed_pack_file(database, root, user_id, 2)
+    _, source3 = await seed_pack_file(database, root, user_id, 3)
+    _, source4 = await seed_pack_file(database, root, user_id, 4)
     service = make_admission(database, clock, DownloadContentStore(root))
 
-    first = await service.create(user_id, user_file_ids=[source1], output_name="", delete_source=False)
-    second = await service.create(user_id, user_file_ids=[source2], output_name="", delete_source=False)
+    first = await service.create(
+        user_id, user_file_ids=[source1, source2], output_name="", delete_source=False
+    )
+    second = await service.create(
+        user_id, user_file_ids=[source3, source4], output_name="", delete_source=False
+    )
 
     rows = await all_job_rows(database)
     assert [row.output_name for row in rows] == ["archive.zip", "archive (2).zip"]
@@ -1174,17 +1214,17 @@ async def test_name_allocation_default_archive_increments(tmp_path: Path) -> Non
 
 
 async def test_name_allocation_existing_user_file_triggers_suffix(tmp_path: Path) -> None:
-    """该用户已有 archive.zip（不同 content）：默认打包得到 archive (2).zip，既有文件不变。"""
+    """该用户已有派生名同名文件：默认打包得到 (2)，既有文件不变。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
-    await seed_pack_file(database, root, user_id, 1, name="archive.zip")
-    _, source = await seed_pack_file(database, root, user_id, 2)
+    await seed_pack_file(database, root, user_id, 1, name="报告.zip")
+    _, source = await seed_pack_file(database, root, user_id, 2, name="报告.pdf")
     service = make_admission(database, clock, DownloadContentStore(root))
 
     await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
 
     rows = await all_job_rows(database)
-    assert [row.output_name for row in rows] == ["archive (2).zip"]
+    assert [row.output_name for row in rows] == ["报告 (2).zip"]
 
 
 async def test_name_allocation_active_download_triggers_suffix(tmp_path: Path) -> None:
@@ -1202,7 +1242,7 @@ async def test_name_allocation_active_download_triggers_suffix(tmp_path: Path) -
 
 
 async def test_name_allocation_pending_and_packing_packs_trigger_suffix(tmp_path: Path) -> None:
-    """PENDING 打包 archive.zip 与 PACKING 打包 archive (2).zip 都在占用集：新默认打包得 archive (3).zip。"""
+    """PENDING 与 PACKING 打包同名输出都在占用集：新默认打包得 (3)。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
     async with SQLiteUnitOfWork(database) as uow:
@@ -1221,7 +1261,7 @@ async def test_name_allocation_pending_and_packing_packs_trigger_suffix(tmp_path
             text("UPDATE pack_jobs SET status = 'packing' WHERE id = :id"), {"id": packing_id}
         )
         assert pending_id != packing_id
-    _, source = await seed_pack_file(database, root, user_id, 1)
+    _, source = await seed_pack_file(database, root, user_id, 1, name="archive.txt")
     service = make_admission(database, clock, DownloadContentStore(root))
 
     await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
@@ -1233,10 +1273,10 @@ async def test_name_allocation_pending_and_packing_packs_trigger_suffix(tmp_path
 
 
 async def test_name_allocation_multiple_users_do_not_share_occupancy(tmp_path: Path) -> None:
-    """不同用户同名互不影响：另一用户默认打包仍得 archive.zip。"""
+    """不同用户同名互不影响：另一用户默认打包仍得相同输出名。"""
     database, clock, root = await setup_pack_world(tmp_path)
     user_id = await create_pack_user(database)
-    _, source = await seed_pack_file(database, root, user_id, 1)
+    _, source = await seed_pack_file(database, root, user_id, 1, name="same.txt")
     async with SQLiteUnitOfWork(database) as uow:
         other_id = await AccountRepository(uow.connection).create_user(
             username="other", password_hash="cd" * 32, is_admin=False,
@@ -1244,11 +1284,11 @@ async def test_name_allocation_multiple_users_do_not_share_occupancy(tmp_path: P
         )
     service = make_admission(database, clock, DownloadContentStore(root))
     await service.create(user_id, user_file_ids=[source], output_name="", delete_source=False)
-    _, other_source = await seed_pack_file(database, root, other_id, 2)
+    _, other_source = await seed_pack_file(database, root, other_id, 2, name="same.txt")
     await service.create(other_id, user_file_ids=[other_source], output_name="", delete_source=False)
 
     rows = await all_job_rows(database)
-    assert [row.output_name for row in rows] == ["archive.zip", "archive.zip"]
+    assert [row.output_name for row in rows] == ["same.zip", "same.zip"]
 
 
 async def test_attach_keeps_existing_name_when_already_owned(tmp_path: Path) -> None:
