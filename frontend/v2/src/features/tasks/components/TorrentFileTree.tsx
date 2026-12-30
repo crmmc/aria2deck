@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { formatBytes } from "@/shared/lib/format";
 import type { TorrentTreeNode } from "../model";
 
@@ -50,6 +52,8 @@ function TreeNode({
   selectedIndexes,
   query,
   readonly,
+  collapsedPaths,
+  onToggleCollapsed,
   onToggleFile,
   onToggleDirectory,
 }: {
@@ -58,6 +62,8 @@ function TreeNode({
   selectedIndexes: Set<number>;
   query: string;
   readonly: boolean;
+  collapsedPaths: Set<string>;
+  onToggleCollapsed: (path: string) => void;
   onToggleFile?: (index: number) => void;
   onToggleDirectory?: (indexes: number[]) => void;
 }) {
@@ -69,7 +75,7 @@ function TreeNode({
     if (readonly && !checked) return null;
     return (
       <div className="torrent-tree-row" style={{ paddingLeft: 12 + depth * 24 }}>
-        <span className="torrent-tree-toggle" />
+        <span className="torrent-tree-toggle torrent-tree-toggle-placeholder" aria-hidden="true" />
         {readonly ? (
           <span className="torrent-check torrent-check-checked" aria-hidden="true">
             ✓
@@ -94,13 +100,23 @@ function TreeNode({
 
   const indexes = collectIndexes(node);
   const state = directoryState(indexes, selectedIndexes);
+  const pathKey = node.path.join("/");
+  const expanded = !collapsedPaths.has(pathKey);
   return (
     <>
       <div
         className="torrent-tree-row torrent-tree-row-folder"
         style={{ paddingLeft: 12 + depth * 24 }}
       >
-        <span className="torrent-tree-toggle">▾</span>
+        <button
+          type="button"
+          className="torrent-tree-toggle"
+          aria-label={`${expanded ? "折叠" : "展开"} ${node.name}`}
+          aria-expanded={expanded}
+          onClick={() => onToggleCollapsed(pathKey)}
+        >
+          {expanded ? "−" : "+"}
+        </button>
         {readonly ? (
           <span className="torrent-check torrent-check-checked" aria-hidden="true">
             ✓
@@ -120,7 +136,7 @@ function TreeNode({
         <span className="torrent-tree-name" title={node.name}>{node.name}</span>
         <span className="torrent-tree-size">{formatBytes(node.size)}</span>
       </div>
-      {node.children.map((child) => (
+      {expanded && node.children.map((child) => (
         <TreeNode
           key={child.path.join("/")}
           node={child}
@@ -128,6 +144,8 @@ function TreeNode({
           selectedIndexes={selectedIndexes}
           query={query}
           readonly={readonly}
+          collapsedPaths={collapsedPaths}
+          onToggleCollapsed={onToggleCollapsed}
           onToggleFile={onToggleFile}
           onToggleDirectory={onToggleDirectory}
         />
@@ -145,9 +163,18 @@ export function TorrentFileTree({
   onToggleDirectory,
 }: TorrentFileTreeProps) {
   const query = searchQuery.trim().toLowerCase();
+  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(() => new Set());
   const hasVisibleNodes = nodes.some(
     (node) => nodeMatches(node, query) && (!readonly || nodeHasSelectedLeaf(node, selectedIndexes)),
   );
+  const toggleCollapsed = (path: string) => {
+    setCollapsedPaths((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
 
   return (
     <div className="torrent-tree-frame">
@@ -167,6 +194,8 @@ export function TorrentFileTree({
               selectedIndexes={selectedIndexes}
               query={query}
               readonly={readonly}
+              collapsedPaths={collapsedPaths}
+              onToggleCollapsed={toggleCollapsed}
               onToggleFile={onToggleFile}
               onToggleDirectory={onToggleDirectory}
             />

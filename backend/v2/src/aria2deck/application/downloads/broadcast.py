@@ -60,6 +60,7 @@ def task_message(projection: TaskProjection) -> BroadcastMessage:
             "files": [
                 {
                     "name": file.name,
+                    "path": file.relpath,
                     "index": file.index,
                     "total_bytes": file.total_bytes,
                     "completed_bytes": file.completed_bytes,

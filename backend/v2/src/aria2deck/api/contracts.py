@@ -276,6 +276,7 @@ class DownloadPreferencesRequest(DownloadPreferencesResponse):
 
 class TaskFileResponse(BaseModel):
     name: str
+    path: str
     index: int
     total_bytes: int
     completed_bytes: int

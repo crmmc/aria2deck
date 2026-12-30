@@ -2281,6 +2281,7 @@
         "completed_bytes",
         "index",
         "name",
+        "path",
         "selected",
         "total_bytes"
       ],
@@ -2288,6 +2289,7 @@
         "completed_bytes",
         "index",
         "name",
+        "path",
         "selected",
         "total_bytes"
       ]

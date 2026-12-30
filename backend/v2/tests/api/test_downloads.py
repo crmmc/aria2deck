@@ -159,6 +159,7 @@ def observe(
     status: str = "active",
     download_speed: int = 120,
     upload_speed: int = 12,
+    relpath: str = "public-file.iso",
 ) -> int:
     _, task_id = seed_task(settings, user_id=user_id, name=name)
     attempt = asyncio.run(_attempt_gid(settings, user_id=user_id, task_id=task_id))
@@ -173,11 +174,11 @@ def observe(
             connection_count=2,
             files=(
                 ObservedFile(
-                    name="public-file.iso",
+                    name=relpath.rsplit("/", 1)[-1],
                     total_bytes=1000,
                     completed_bytes=100,
                     selected=True,
-                    relpath="public-file.iso",
+                    relpath=relpath,
                     index=1,
                 ),
             ),
@@ -624,6 +625,7 @@ def test_projection_uses_database_state_and_only_fresh_observation_details(
         status="complete",
         download_speed=500,
         upload_speed=50,
+        relpath="bundle/public-file.iso",
     )
 
     task = fetch_task(client, task_id)
@@ -639,6 +641,7 @@ def test_projection_uses_database_state_and_only_fresh_observation_details(
     assert task["files"] == [
         {
             "name": "public-file.iso",
+            "path": "bundle/public-file.iso",
             "index": 1,
             "total_bytes": 1000,
             "completed_bytes": 100,

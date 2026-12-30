@@ -738,8 +738,31 @@
 }
 
 .torrent-tree-toggle {
+  width: 100%;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   color: var(--muted);
-  text-align: center;
+  cursor: pointer;
+  font: inherit;
+}
+
+.torrent-tree-toggle:hover {
+  color: var(--foreground);
+}
+
+.torrent-tree-toggle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.torrent-tree-toggle-placeholder {
+  cursor: default;
 }
 
 .torrent-check-button {

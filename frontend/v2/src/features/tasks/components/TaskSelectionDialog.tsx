@@ -27,7 +27,7 @@ export function TaskSelectionDialog({
     () =>
       (readonly ? selectedFilesOf(task) : task.files).map((file) => ({
         index: file.index,
-        path: file.name,
+        path: file.path,
         size: file.total_bytes,
       })),
     [task, readonly],
