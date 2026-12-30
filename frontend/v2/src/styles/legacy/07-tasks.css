@@ -608,7 +608,7 @@
 
 .torrent-wizard-header {
   min-height: 72px;
-  padding: 18px 22px;
+  padding: 18px 66px 18px 22px;
   border-bottom: 1px solid rgba(0, 0, 0, 0.08);
 }
 
@@ -1111,9 +1111,14 @@
   justify-content: space-between;
   align-items: center;
   margin-bottom: 16px;
+  padding-right: 44px;
 }
 
 .modal-close-btn {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;

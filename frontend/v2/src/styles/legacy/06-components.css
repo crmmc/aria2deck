@@ -2108,6 +2108,17 @@ body.col-resizing {
   padding: 0;
 }
 
+.dialog-head {
+  padding-right: 64px;
+}
+
+.dialog-head .icon-btn {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
+}
+
 .admin-dialog-content .dialog-shell {
   display: flex;
   flex-direction: column;
@@ -2121,7 +2132,7 @@ body.col-resizing {
   justify-content: space-between;
   gap: 16px;
   min-height: 66px;
-  padding: 0 20px;
+  padding: 0 64px 0 20px;
   border-bottom: 1px solid var(--border);
 }
 
