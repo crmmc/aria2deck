@@ -608,7 +608,7 @@
 
 .torrent-wizard-header {
   min-height: 72px;
-  padding: 18px 22px;
+  padding: 18px 66px 18px 22px;
   border-bottom: 1px solid rgba(0, 0, 0, 0.08);
 }
 
@@ -738,8 +738,31 @@
 }
 
 .torrent-tree-toggle {
+  width: 100%;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   color: var(--muted);
-  text-align: center;
+  cursor: pointer;
+  font: inherit;
+}
+
+.torrent-tree-toggle:hover {
+  color: var(--foreground);
+}
+
+.torrent-tree-toggle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.torrent-tree-toggle-placeholder {
+  cursor: default;
 }
 
 .torrent-check-button {
@@ -1088,9 +1111,14 @@
   justify-content: space-between;
   align-items: center;
   margin-bottom: 16px;
+  padding-right: 44px;
 }
 
 .modal-close-btn {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;

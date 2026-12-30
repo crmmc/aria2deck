@@ -617,8 +617,8 @@ describe("TasksPage 种子上传", () => {
     ["偏好开：待选择任务创建后立即打开选择弹窗", task(22, "queued", {
       follow: { state: "pending_selection", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: null, source_uri: null },
       files: [
-        { name: "a.bin", index: 1, total_bytes: 2048, completed_bytes: 0, selected: true },
-        { name: "b.txt", index: 2, total_bytes: 1024, completed_bytes: 0, selected: true },
+        { name: "a.bin", path: "a.bin", index: 1, total_bytes: 2048, completed_bytes: 0, selected: true },
+        { name: "b.txt", path: "b.txt", index: 2, total_bytes: 1024, completed_bytes: 0, selected: true },
       ],
     }), true],
     ["偏好关：任务直接活动，不弹窗", task(23, "queued"), false],
@@ -1930,8 +1930,8 @@ describe("A1 follow 任务卡片", () => {
     await renderWithTasks([task(1, "paused", {
       follow: { ...followBase, state: "pending_selection", bt_task_id: 1 },
       files: [
-        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
-        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+        { name: "a.bin", path: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+        { name: "b.bin", path: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
       ],
     })]);
     expect(screen.getByText("待选择文件")).toBeInTheDocument();
@@ -1995,8 +1995,8 @@ describe("A1 selection dialog", () => {
         source_uri: "https://example.com/source.torrent",
       },
       files: [
-        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
-        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+        { name: "a.bin", path: "a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+        { name: "b.bin", path: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
       ],
     });
   }
@@ -2088,6 +2088,47 @@ describe("A1 selection dialog", () => {
     expect(screen.getByRole("dialog", { name: "选择种子文件" })).toBe(dialog);
   });
 
+  it("selection dialog 按相对路径展示目录树，目录三态联动并支持收起", async () => {
+    const dialog = await createPendingSelection(liveSelectionTask([
+      { name: "a.bin", path: "bundle/a.bin", index: 1, total_bytes: 10, completed_bytes: 0, selected: true },
+      { name: "b.bin", path: "bundle/sub/b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: true },
+      { name: "c.bin", path: "other/c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true },
+    ]));
+    const bundle = within(dialog).getByRole("checkbox", { name: "bundle" });
+    expect(bundle).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByRole("checkbox", { name: "sub" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "a.bin" }));
+    expect(bundle).toHaveAttribute("aria-checked", "mixed");
+    expect(bundle.textContent).toBe("-");
+    expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(bundle);
+    expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByText("3 / 3")).toBeInTheDocument();
+
+    fireEvent.click(bundle);
+    expect(bundle).toHaveAttribute("aria-checked", "false");
+    expect(within(dialog).getByRole("checkbox", { name: "sub" })).toHaveAttribute("aria-checked", "false");
+    expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "false");
+    expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "false");
+    expect(within(dialog).getByRole("checkbox", { name: "c.bin" })).toHaveAttribute("aria-checked", "true");
+    expect(within(dialog).getByText("1 / 3")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "sub" }));
+    expect(bundle).toHaveAttribute("aria-checked", "mixed");
+    expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "折叠 bundle" }));
+    expect(within(dialog).queryByText("a.bin")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("sub")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("c.bin")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开 bundle" }));
+    expect(within(dialog).getByText("a.bin")).toBeInTheDocument();
+    expect(within(dialog).getByText("sub")).toBeInTheDocument();
+  });
+
   it("selection dialog 用户调整后连续推送不覆盖选择且提交调整后的索引", async () => {
     const dialog = await createPendingSelection(liveSelectionTask([]), (url) => {
       if (url === "/api/v2/tasks/22/selection") return selectionResponse();
@@ -2129,7 +2170,7 @@ describe("A1 selection dialog", () => {
     pushTask({
       ...selectionTask(),
       name: "latest.torrent",
-      files: [{ name: "c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true }],
+      files: [{ name: "c.bin", path: "c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true }],
       updated_at_ms: 500,
     });
     expect(await screen.findByText("latest.torrent")).toBeInTheDocument();
@@ -2144,7 +2185,7 @@ describe("A1 selection dialog", () => {
     const latest = {
       ...initial,
       name: "reread.torrent",
-      files: [{ name: "c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true }],
+      files: [{ name: "c.bin", path: "c.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true }],
       updated_at_ms: 500,
     };
     const snapshots = [[initial], [], [latest]];
@@ -2262,8 +2303,8 @@ describe("A1 selection dialog", () => {
     await renderWithTasks([task(1, "active", {
       follow: { state: "following", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: 2, source_uri: "https://example.com/source.torrent" },
       files: [
-        { name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true },
-        { name: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: false },
+        { name: "a.bin", path: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true },
+        { name: "b.bin", path: "b.bin", index: 2, total_bytes: 20, completed_bytes: 0, selected: false },
       ],
     })]);
     fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
@@ -2302,7 +2343,7 @@ describe("A1 selection dialog", () => {
   it("selection dialog 内容容器复用向导：只读态用确认模板且不渲染底部按钮", async () => {
     await renderWithTasks([task(1, "active", {
       follow: { state: "following", info_hash: "ab".repeat(20), bt_task_id: null, source_task_id: 2, source_uri: null },
-      files: [{ name: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true }],
+      files: [{ name: "a.bin", path: "a.bin", index: 1, total_bytes: 10, completed_bytes: 10, selected: true }],
     })]);
     fireEvent.click(document.querySelector(".task-name-button") as HTMLButtonElement);
     const dialog = await screen.findByRole("dialog", { name: "查看已选种子文件" });

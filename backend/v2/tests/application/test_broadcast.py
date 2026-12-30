@@ -90,6 +90,7 @@ def test_task_message_matches_rest_shape() -> None:
     assert payload["files"] == [
         {
             "name": file.name,
+            "path": file.relpath,
             "index": file.index,
             "total_bytes": file.total_bytes,
             "completed_bytes": file.completed_bytes,

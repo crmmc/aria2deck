@@ -404,7 +404,25 @@ describe("A1 task query", () => {
     const rule = css.match(/(?:^|\n)\.modal-close-btn\s*\{([^}]*)\}/)?.[1];
     const hover = css.match(/\.modal-close-btn:hover\s*\{([^}]*)\}/)?.[1];
     expect(rule).toMatch(/color:\s*var\(--danger\);/);
+    expect(rule).toMatch(/position:\s*absolute;/);
+    expect(rule).toMatch(/top:\s*16px;/);
+    expect(rule).toMatch(/right:\s*16px;/);
     expect(hover).toMatch(/color:\s*var\(--danger\);/);
+  });
+
+  it("弹窗关闭按钮固定在可见框右上角，头部为按钮预留空间", () => {
+    const tasks = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const components = readFileSync(resolve(__dirname, "../../../src/styles/legacy/06-components.css"), "utf8");
+    const wizardHeader = tasks.match(/(?:^|\n)\.torrent-wizard-header\s*\{([^}]*)\}/)?.[1];
+    const adminHead = components.match(/(?:^|\n)\.admin-dialog-content \.dialog-head\s*\{([^}]*)\}/)?.[1];
+    const adminClose = components.match(
+      /(?:^|\n)\.dialog-head \.icon-btn\s*\{([^}]*)\}/,
+    )?.[1];
+    expect(wizardHeader).toMatch(/padding:\s*18px 66px 18px 22px;/);
+    expect(adminHead).toMatch(/padding:\s*0 64px 0 20px;/);
+    expect(adminClose).toMatch(/position:\s*absolute;/);
+    expect(adminClose).toMatch(/top:\s*16px;/);
+    expect(adminClose).toMatch(/right:\s*16px;/);
   });
 
   it("task query 未命中时提示 BT 任务已结束", async () => {

@@ -69,6 +69,7 @@ export interface DownloadPreferences {
 
 export interface TaskFileResponse {
   name: string;
+  path: string;
   index: number;
   total_bytes: number;
   completed_bytes: number;
