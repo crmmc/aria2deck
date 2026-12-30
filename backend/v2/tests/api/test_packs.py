@@ -347,19 +347,19 @@ def test_clear_pack_records_endpoint_removes_terminal_and_keeps_outputs(
 @pytest.mark.parametrize(
     "pack_format,output_name,expected",
     [
-        ("zip", "", "archive.zip"),
-        ("tar.zst", "", "archive.tar.zst"),
+        ("zip", "", "报告.zip"),
+        ("tar.zst", "", "报告.tar.zst"),
         ("tar.zst", "自定义.tar.zst", "自定义.tar.zst"),
     ],
 )
 def test_output_name_defaults_to_the_pack_format(
     client: TestClient, settings: Settings, pack_format: str, output_name: str, expected: str
 ) -> None:
-    """AC5：空名由后端按当前格式生成；后缀匹配的原样保存。"""
+    """空名按单个来源名称与当前格式生成；后缀匹配的原样保存。"""
     admin = create_admin(client)
     login(client)
     assert client.patch("/api/v2/settings", json={"pack_format": pack_format}).status_code == 200
-    first = seed_file(settings, user_id=int(admin["id"]), index=41)
+    first = seed_file(settings, user_id=int(admin["id"]), index=41, name="报告.pdf")
 
     response = client.post(
         "/api/v2/packs", json={"items": [first[1]], "output_name": output_name}
@@ -519,10 +519,10 @@ def test_create_returns_done_when_a_completed_output_is_reused(
 
 
 @pytest.mark.background_workers
-def test_consecutive_default_pack_creates_increase_output_names(
+def test_consecutive_default_packs_use_each_single_source_name(
     client: TestClient, app: FastAPI, settings
 ) -> None:
-    """B4：连续默认打包（不同来源）——第一次 archive.zip，第二次 archive (2).zip，均完成且内容可读。"""
+    """连续单来源默认打包分别使用各来源名称，均完成且内容可读。"""
     _, user_id = _setup_two_users(client)
     first = seed_file(settings, user_id=user_id, index=1, payload=b"a" * 10)
     second = seed_file(settings, user_id=user_id, index=2, payload=b"b" * 5)
@@ -531,14 +531,14 @@ def test_consecutive_default_pack_creates_increase_output_names(
         json={"items": [first[1]], "output_name": "", "delete_source": False},
     ).json()["id"]
     view1 = _wait_pack_then_verify_api(client, settings, pack1, ("done",))
-    assert view1["output_name"] == "archive.zip"
+    assert view1["output_name"] == "file-1.zip"
 
     pack2 = client.post(
         "/api/v2/packs",
         json={"items": [second[1]], "output_name": "", "delete_source": False},
     ).json()["id"]
     view2 = _wait_pack_then_verify_api(client, settings, pack2, ("done",))
-    assert view2["output_name"] == "archive (2).zip"
+    assert view2["output_name"] == "file-2.zip"
 
     import zipfile
 

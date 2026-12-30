@@ -13,6 +13,7 @@ from ...domain.packs import (
     ArchiveEntrySummary,
     ArchiveItem,
     compute_pack_signature,
+    default_pack_output_name,
     resolve_pack_output_name,
 )
 from ...domain.quota import (
@@ -192,7 +193,9 @@ class PackAdmissionService:
         if not 1 <= len(user_file_ids) <= MAX_PACK_SOURCES:
             raise DomainError(ErrorCode.INVALID_INPUT, "打包来源数量必须在 1 到 100 之间")
         pack_format = self.settings().pack_format
-        resolved_name = resolve_pack_output_name(output_name, pack_format)
+        resolved_name = (
+            resolve_pack_output_name(output_name, pack_format) if output_name else None
+        )
         unique_ids = list(dict.fromkeys(user_file_ids))
         now_ms = self.clock_ms()
         async with self.uow_factory() as uow:
@@ -205,6 +208,14 @@ class PackAdmissionService:
             for source in sources:
                 if source.deletion_state is not ContentDeletionState.ACTIVE:
                     raise DomainError(ErrorCode.CONTENT_PENDING_DELETE, "来源正在删除，不能打包")
+            if resolved_name is None:
+                resolved_name = (
+                    default_pack_output_name(
+                        sources[0].display_name, kind=sources[0].kind, pack_format=pack_format
+                    )
+                    if len(sources) == 1
+                    else resolve_pack_output_name("", pack_format)
+                )
             summaries = await self._directory_summaries(repository, sources)
             budget = ArchiveBudget()
             for source in sources:
