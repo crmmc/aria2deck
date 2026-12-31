@@ -8,7 +8,6 @@ import { requestModalClose } from "@/shared/ui/modalClose";
 import { cancelTasks } from "../api";
 import { buildTorrentTree, fillDirectorySizes, isSelectionPending, selectedFilesOf } from "../model";
 import { TorrentFileTree } from "./TorrentFileTree";
-import { TorrentSelectionSummary } from "./TorrentSelectionSummary";
 
 type TaskSelectionDialogProps = {
   task: TaskResponse;
@@ -67,7 +66,7 @@ export function TaskSelectionDialog({
     });
   };
 
-  const toggleDirectory = (indexes: number[]) => {
+  const toggleIndexes = (indexes: number[]) => {
     setSelectedIndexes((previous) => {
       const next = new Set(previous);
       const allSelected = indexes.every((index) => next.has(index));
@@ -126,12 +125,10 @@ export function TaskSelectionDialog({
     >
       <header className="torrent-wizard-header flex-between">
         <div>
-          <h2>{readonly ? "已选文件" : "选择下载文件"}</h2>
-          <p>{task.name}</p>
-          {task.follow?.source_uri && <p className="muted text-sm">来源 {task.follow.source_uri}</p>}
+          <h2>{readonly ? "已选文件" : "选择要下载的文件"}</h2>
           {!loading && (
             <p className="muted text-sm">
-              {files.length} 个文件，共 {formatBytes(files.reduce((sum, file) => sum + file.size, 0))}
+              {selectedIndexes.size}/{files.length} 预计空间: {formatBytes(selectedSize)}
             </p>
           )}
         </div>
@@ -146,11 +143,6 @@ export function TaskSelectionDialog({
         </button>
       </header>
       <main className={readonly ? "torrent-wizard-panel torrent-wizard-panel-confirm" : "torrent-wizard-panel torrent-wizard-panel-select"}>
-        <TorrentSelectionSummary
-          selectedCount={selectedIndexes.size}
-          selectedSize={selectedSize}
-          totalCount={files.length}
-        />
         {!readonly && (
           <div className="torrent-toolbar">
             <input
@@ -160,14 +152,6 @@ export function TaskSelectionDialog({
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
             />
-            <div className="torrent-toolbar-actions">
-              <button type="button" className="button secondary shadow-none" onClick={() => setSelectedIndexes(new Set(files.map((file) => file.index)))}>
-                全选
-              </button>
-              <button type="button" className="button secondary shadow-none" onClick={() => setSelectedIndexes(new Set())}>
-                清空
-              </button>
-            </div>
           </div>
         )}
         {loading ? (
@@ -181,7 +165,8 @@ export function TaskSelectionDialog({
             searchQuery={searchQuery}
             readonly={readonly}
             onToggleFile={toggleFile}
-            onToggleDirectory={toggleDirectory}
+            onToggleDirectory={toggleIndexes}
+            onToggleAll={toggleIndexes}
           />
         )}
         {error && <div className="form-error" role="alert">{error}</div>}

@@ -632,42 +632,21 @@
 }
 
 .torrent-wizard-panel-select {
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
 .torrent-wizard-panel-confirm {
   grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
-.torrent-summary-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.torrent-summary-card {
-  min-height: 58px;
-  display: grid;
-  gap: 3px;
-  padding: 10px 12px;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.03);
-}
-
-.torrent-summary-card span {
-  color: var(--muted);
-  font-size: 0.75rem;
-}
-
 .torrent-toolbar {
-  display: grid;
-  grid-template-columns: minmax(280px, 1fr) auto;
-  gap: 10px;
-  align-items: center;
+  display: block;
 }
 
-.torrent-toolbar-actions,
+.torrent-search {
+  min-width: 0;
+}
+
 .torrent-wizard-actions,
 .torrent-cancel-actions {
   display: flex;
@@ -722,7 +701,44 @@
   font-weight: 700;
 }
 
-.torrent-tree-head span:last-child,
+.torrent-tree-collapse-all {
+  width: 100%;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.torrent-tree-collapse-all:hover:not(:disabled) {
+  color: var(--foreground);
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.torrent-tree-collapse-all:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.torrent-tree-collapse-all:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.torrent-check-slot {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.torrent-tree-head > span:last-child,
 .torrent-tree-size {
   text-align: right;
 }
@@ -768,10 +784,14 @@
 .torrent-check-button {
   width: 18px;
   height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 0;
   border: 0;
   background: transparent;
   cursor: pointer;
+  line-height: 0;
 }
 
 .torrent-check {
@@ -783,6 +803,7 @@
   border: 1px solid rgba(0, 0, 0, 0.22);
   border-radius: 4px;
   font-size: 0.75rem;
+  line-height: 1;
 }
 
 .torrent-check-checked {
@@ -794,6 +815,15 @@
 .torrent-check-partial {
   border-color: var(--primary);
   color: var(--primary);
+}
+
+.torrent-check-dash {
+  width: 8px;
+  height: 2px;
+  display: block;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: currentColor;
 }
 
 .torrent-tree-name {
@@ -851,14 +881,13 @@
     height: calc(100dvh - 24px);
   }
 
-  /* Summary cards keep the desktop 3-column row: stacked single-column they eat
-     most of a phone screen and push the file tree out of view */
-  .torrent-toolbar {
-    grid-template-columns: 1fr;
+  .torrent-wizard-header {
+    padding: 14px 56px 12px 16px;
   }
 
-  .torrent-summary-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  .torrent-wizard-panel {
+    gap: 8px;
+    padding: 10px 12px 12px;
   }
 
   .torrent-tree-head,
