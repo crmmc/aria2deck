@@ -5,6 +5,7 @@ export type IconName =
   | "alert"
   | "archive"
   | "check"
+  | "collapse-all"
   | "chevron-down"
   | "chevron-right"
   | "chevron-up"
@@ -15,6 +16,7 @@ export type IconName =
   | "edit"
   | "eye"
   | "eye-off"
+  | "expand-all"
   | "file"
   | "files"
   | "filter"
@@ -43,6 +45,7 @@ const drawings: Record<IconName, ReactNode> = {
   archive: <><path d="M4 8h16v12H4ZM3 4h18v4H3ZM10 12h4" /></>,
   alert: <><path d="M10.3 4.1 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z" /><path d="M12 9v4M12 17h.01" /></>,
   check: <path d="m5 12 4 4L19 6" />,
+  "collapse-all": <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M8 12h8" /></>,
   "chevron-down": <path d="m6 9 6 6 6-6" />,
   "chevron-right": <path d="m9 6 6 6-6 6" />,
   "chevron-up": <path d="m6 15 6-6 6 6" />,
@@ -53,6 +56,7 @@ const drawings: Record<IconName, ReactNode> = {
   edit: <path d="m14 5 5 5M4 20l4-1L19 8a2.8 2.8 0 0 0-4-4L4 15Z" />,
   eye: <><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>,
   "eye-off": <path d="m3 3 18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3 3.5M6.2 6.2C3.4 8.2 2 12 2 12s3.5 7 10 7a10 10 0 0 0 4-.8M10 10a3 3 0 0 0 4 4" />,
+  "expand-all": <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M8 12h8M12 8v8" /></>,
   file: <><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z" /><path d="M14 3v6h6M8 14h8M8 17h5" /></>,
   files: <path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
   filter: <path d="M3 5h18l-7 8v6l-4 2v-8Z" />,

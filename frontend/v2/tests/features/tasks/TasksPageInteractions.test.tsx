@@ -2075,7 +2075,7 @@ describe("A1 selection dialog", () => {
   it("selection dialog 创建响应空清单后在原弹窗接收首份清单并默认全选", async () => {
     const dialog = await createPendingSelection(liveSelectionTask([]));
     expect(within(dialog).getByText("正在读取文件清单")).toBeInTheDocument();
-    expect(within(dialog).queryByText(/0 个文件/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/0\/0/)).not.toBeInTheDocument();
     expect(within(dialog).queryByText("没有匹配文件")).not.toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "确认下载" })).toBeDisabled();
 
@@ -2083,7 +2083,7 @@ describe("A1 selection dialog", () => {
 
     expect(await within(dialog).findByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
     expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
-    expect(within(dialog).getByText("2 / 2")).toBeInTheDocument();
+    expect(within(dialog).getByText("2/2 预计空间: 30.0 B")).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "确认下载" })).toBeEnabled();
     expect(screen.getByRole("dialog", { name: "选择种子文件" })).toBe(dialog);
   });
@@ -2100,13 +2100,14 @@ describe("A1 selection dialog", () => {
 
     fireEvent.click(within(dialog).getByRole("checkbox", { name: "a.bin" }));
     expect(bundle).toHaveAttribute("aria-checked", "mixed");
-    expect(bundle.textContent).toBe("-");
+    expect(bundle.querySelector(".torrent-check-dash")).toBeInTheDocument();
+    expect(bundle.textContent).toBe("");
     expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
 
     fireEvent.click(bundle);
     expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
     expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "true");
-    expect(within(dialog).getByText("3 / 3")).toBeInTheDocument();
+    expect(within(dialog).getByText("3/3 预计空间: 60.0 B")).toBeInTheDocument();
 
     fireEvent.click(bundle);
     expect(bundle).toHaveAttribute("aria-checked", "false");
@@ -2114,7 +2115,7 @@ describe("A1 selection dialog", () => {
     expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "false");
     expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "false");
     expect(within(dialog).getByRole("checkbox", { name: "c.bin" })).toHaveAttribute("aria-checked", "true");
-    expect(within(dialog).getByText("1 / 3")).toBeInTheDocument();
+    expect(within(dialog).getByText("1/3 预计空间: 30.0 B")).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("checkbox", { name: "sub" }));
     expect(bundle).toHaveAttribute("aria-checked", "mixed");
@@ -2140,18 +2141,24 @@ describe("A1 selection dialog", () => {
     fireEvent.click(within(dialog).getByRole("checkbox", { name: "b.bin" }));
     expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
     expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "false");
-    expect(within(dialog).getByText("1 / 2")).toBeInTheDocument();
+    expect(within(dialog).getByText("1/2 预计空间: 10.0 B")).toBeInTheDocument();
 
     const frames = [
-      { name: "live-update-1.torrent", updated_at_ms: 200 },
-      { name: "live-update-2.torrent", updated_at_ms: 300 },
+      {
+        latest: { name: "live-update-1.bin", index: 3, total_bytes: 30, completed_bytes: 0, selected: true },
+        updated_at_ms: 200,
+      },
+      {
+        latest: { name: "live-update-2.bin", index: 4, total_bytes: 40, completed_bytes: 0, selected: true },
+        updated_at_ms: 300,
+      },
     ];
     for (const frame of frames) {
-      pushTask(liveSelectionTask(selectionTask().files, frame));
-      expect(await within(dialog).findByText(frame.name)).toBeInTheDocument();
+      pushTask(liveSelectionTask([...selectionTask().files, { ...frame.latest, path: frame.latest.name }], frame));
+      expect(await within(dialog).findByRole("checkbox", { name: frame.latest.name })).toHaveAttribute("aria-checked", "false");
       expect(within(dialog).getByRole("checkbox", { name: "a.bin" })).toHaveAttribute("aria-checked", "true");
       expect(within(dialog).getByRole("checkbox", { name: "b.bin" })).toHaveAttribute("aria-checked", "false");
-      expect(within(dialog).getByText("1 / 2")).toBeInTheDocument();
+      expect(within(dialog).getByText("1/3 预计空间: 10.0 B")).toBeInTheDocument();
     }
 
     fireEvent.click(within(dialog).getByRole("button", { name: "确认下载" }));
@@ -2177,7 +2184,7 @@ describe("A1 selection dialog", () => {
     const dialog = await openSelection();
     expect(within(dialog).getByText("c.bin")).toBeInTheDocument();
     expect(within(dialog).queryByText("a.bin")).not.toBeInTheDocument();
-    expect(within(dialog).getByText("1 / 1")).toBeInTheDocument();
+    expect(within(dialog).getByText("1/1 预计空间: 30.0 B")).toBeInTheDocument();
   });
 
   it("selection dialog 列表暂时缺失任务时经权威重读恢复", async () => {
@@ -2216,15 +2223,15 @@ describe("A1 selection dialog", () => {
       resolveRecovery?.(tasksEnvelope([latest]));
     });
     const dialog = await screen.findByRole("dialog", { name: "选择种子文件" });
-    expect(within(dialog).getByText("reread.torrent")).toBeInTheDocument();
     expect(within(dialog).getByText("c.bin")).toBeInTheDocument();
+    expect(within(dialog).getByText("1/1 预计空间: 30.0 B")).toBeInTheDocument();
     expect(within(dialog).queryByText("a.bin")).not.toBeInTheDocument();
   });
 
   it("selection dialog 空选时禁用确认", async () => {
     await renderWithTasks([selectionTask()]);
     await openSelection();
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "取消全选" }));
     expect(screen.getByRole("button", { name: "确认下载" })).toBeDisabled();
   });
 
@@ -2314,10 +2321,12 @@ describe("A1 selection dialog", () => {
     expect(screen.queryByRole("button", { name: "确认下载" })).not.toBeInTheDocument();
   });
 
-  it("selection dialog 头部显示来源 URI", async () => {
+  it("selection dialog 标题下方紧凑展示已选数量与预计空间", async () => {
     await renderWithTasks([selectionTask()]);
-    await openSelection();
-    expect(screen.getByText("来源 https://example.com/source.torrent")).toBeInTheDocument();
+    const dialog = await openSelection();
+    expect(within(dialog).getByRole("heading", { name: "选择要下载的文件" })).toBeInTheDocument();
+    expect(within(dialog).getByText("2/2 预计空间: 30.0 B")).toHaveClass("muted", "text-sm");
+    expect(within(dialog).queryByText("来源 https://example.com/source.torrent")).not.toBeInTheDocument();
   });
 
   it("selection dialog 内容容器复用向导：可编辑态用选择模板，底部是删除与确认两个按钮", async () => {
@@ -2328,8 +2337,7 @@ describe("A1 selection dialog", () => {
     expect(content).toHaveClass("torrent-wizard");
     const main = content?.querySelector("main");
     expect(main).toHaveClass("torrent-wizard-panel-select");
-    const [summary, toolbar, tree, footer] = Array.from(main?.children ?? []);
-    expect(summary).toHaveClass("torrent-summary-grid");
+    const [toolbar, tree, footer] = Array.from(main?.children ?? []);
     expect(toolbar).toHaveClass("torrent-toolbar");
     expect(tree).toHaveClass("torrent-tree-frame");
     expect(footer?.tagName).toBe("FOOTER");
@@ -2338,6 +2346,10 @@ describe("A1 selection dialog", () => {
     expect(within(footer as HTMLElement).getByRole("button", { name: "确认下载" })).toBeInTheDocument();
     expect(within(footer as HTMLElement).queryByRole("button", { name: "取消" })).toBeNull();
     expect(within(dialog).getByRole("button", { name: "关闭选择弹窗" })).toHaveClass("modal-close-btn");
+    expect(within(toolbar as HTMLElement).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "全选" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "清空" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "全部折叠" })).toBeInTheDocument();
   });
 
   it("selection dialog 内容容器复用向导：只读态用确认模板且不渲染底部按钮", async () => {

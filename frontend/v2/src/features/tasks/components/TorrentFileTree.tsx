@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { Icon } from "@/shared/components/Icon";
 import { formatBytes } from "@/shared/lib/format";
 import type { TorrentTreeNode } from "../model";
 
@@ -10,11 +11,25 @@ type TorrentFileTreeProps = {
   readonly?: boolean;
   onToggleFile?: (index: number) => void;
   onToggleDirectory?: (indexes: number[]) => void;
+  onToggleAll?: (indexes: number[]) => void;
 };
 
 function collectIndexes(node: TorrentTreeNode): number[] {
   if (node.type === "file") return node.index === undefined ? [] : [node.index];
   return node.children.flatMap(collectIndexes);
+}
+
+function collectDirectoryPaths(node: TorrentTreeNode): string[] {
+  if (node.type === "file") return [];
+  const path = node.path.join("/");
+  return [path, ...node.children.flatMap(collectDirectoryPaths)];
+}
+
+function hasVisibleExpandedDirectory(nodes: TorrentTreeNode[], collapsedPaths: Set<string>): boolean {
+  return nodes.some((node) => {
+    if (node.type === "file") return false;
+    return !collapsedPaths.has(node.path.join("/"));
+  });
 }
 
 function nodeMatches(node: TorrentTreeNode, query: string): boolean {
@@ -41,7 +56,7 @@ function directoryState(
 function CheckMark({ state }: { state: "checked" | "partial" | "empty" }) {
   return (
     <span className={`torrent-check torrent-check-${state}`} aria-hidden="true">
-      {state === "checked" ? "✓" : state === "partial" ? "-" : ""}
+      {state === "checked" ? "✓" : state === "partial" ? <span className="torrent-check-dash" /> : null}
     </span>
   );
 }
@@ -161,9 +176,14 @@ export function TorrentFileTree({
   readonly = false,
   onToggleFile,
   onToggleDirectory,
+  onToggleAll,
 }: TorrentFileTreeProps) {
   const query = searchQuery.trim().toLowerCase();
   const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(() => new Set());
+  const allIndexes = nodes.flatMap(collectIndexes);
+  const allState = directoryState(allIndexes, selectedIndexes);
+  const directoryPaths = nodes.flatMap(collectDirectoryPaths);
+  const allCollapsed = directoryPaths.length > 0 && !hasVisibleExpandedDirectory(nodes, collapsedPaths);
   const hasVisibleNodes = nodes.some(
     (node) => nodeMatches(node, query) && (!readonly || nodeHasSelectedLeaf(node, selectedIndexes)),
   );
@@ -175,12 +195,42 @@ export function TorrentFileTree({
       return next;
     });
   };
+  const toggleAllFolders = () => setCollapsedPaths(allCollapsed ? new Set() : new Set(directoryPaths));
+  const folderToggleLabel = allCollapsed ? "全部展开" : "全部折叠";
+  const toggleAllDescription = allState === "checked" ? "取消全选" : "全选";
+  const toggleAllHint = allState === "checked" ? "已选择全部文件，点击取消" : "未选择全部文件，点击全选";
 
   return (
     <div className="torrent-tree-frame">
       <div className="torrent-tree-head">
-        <span />
-        <span />
+        <button
+          type="button"
+          className="torrent-tree-collapse-all"
+          aria-label={folderToggleLabel}
+          title={folderToggleLabel}
+          onClick={toggleAllFolders}
+          disabled={directoryPaths.length === 0}
+        >
+          <Icon name={allCollapsed ? "expand-all" : "collapse-all"} className="icon-sm" />
+        </button>
+        {readonly ? (
+          <span className="torrent-check-slot">
+            <CheckMark state={allState} />
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="torrent-check-button"
+            role="checkbox"
+            aria-checked={allState === "partial" ? "mixed" : allState === "checked"}
+            aria-label={toggleAllDescription}
+            title={toggleAllHint}
+            onClick={() => onToggleAll?.(allIndexes)}
+            disabled={allIndexes.length === 0}
+          >
+            <CheckMark state={allState} />
+          </button>
+        )}
         <span>文件</span>
         <span>大小</span>
       </div>

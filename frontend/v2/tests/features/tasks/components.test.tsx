@@ -814,7 +814,8 @@ describe("TorrentFileTree 只读与部分选中", () => {
     );
     const dirCheckbox = screen.getByLabelText("A");
     expect(dirCheckbox).toHaveAttribute("aria-checked", "mixed");
-    expect(dirCheckbox.textContent).toBe("-");
+    expect(dirCheckbox.querySelector(".torrent-check-dash")).toBeInTheDocument();
+    expect(dirCheckbox.textContent).toBe("");
     fireEvent.click(dirCheckbox);
     expect(onToggleDirectory).toHaveBeenCalledWith([1, 2]);
   });
@@ -885,6 +886,99 @@ describe("TorrentFileTree 未选中/空目录/文件节点", () => {
       <TorrentFileTree nodes={nodes} selectedIndexes={new Set([7])} searchQuery="" readonly />,
     );
     expect(container.querySelector(".torrent-check-checked")?.textContent).toBe("✓");
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+
+  it("表头全部折叠按钮无目录节点时禁用", () => {
+    const nodes = fillDirectorySizes(buildTorrentTree([{ index: 7, path: "x.bin", size: 10 }]));
+    render(
+      <TorrentFileTree nodes={nodes} selectedIndexes={new Set([7])} searchQuery="" />,
+    );
+    expect(screen.getByRole("button", { name: "全部折叠" })).toBeDisabled();
+  });
+
+  it("全部折叠后隐藏所有目录后代，展开单个目录不会影响其他目录", () => {
+    const nodes = fillDirectorySizes(buildTorrentTree([
+      { index: 1, path: "A/sub/x.bin", size: 10 },
+      { index: 2, path: "A/y.bin", size: 20 },
+      { index: 3, path: "B/z.txt", size: 30 },
+    ]));
+    const { container } = render(
+      <TorrentFileTree nodes={nodes} selectedIndexes={new Set()} searchQuery="" />,
+    );
+    expect(container.textContent).toContain("x.bin");
+    expect(container.textContent).toContain("sub");
+    fireEvent.click(screen.getByRole("button", { name: "全部折叠" }));
+    expect(screen.getByRole("button", { name: "全部展开" })).toBeInTheDocument();
+    expect(container.textContent).not.toContain("x.bin");
+    expect(container.textContent).not.toContain("sub");
+    expect(container.textContent).not.toContain("y.bin");
+    expect(container.textContent).not.toContain("z.txt");
+    expect(screen.getByRole("button", { name: "展开 A" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "展开 B" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "展开 A" }));
+    expect(screen.getByRole("button", { name: "全部折叠" })).toBeInTheDocument();
+    expect(container.textContent).toContain("y.bin");
+    expect(container.textContent).not.toContain("x.bin");
+    expect(container.textContent).not.toContain("z.txt");
+    fireEvent.click(screen.getByRole("button", { name: "折叠 A" }));
+    expect(container.textContent).not.toContain("y.bin");
+    expect(container.textContent).not.toContain("x.bin");
+    expect(screen.getByRole("button", { name: "全部展开" })).toBeInTheDocument();
+  });
+
+  it("全部折叠状态下点击表头按钮会一键展开全部目录", () => {
+    const nodes = fillDirectorySizes(buildTorrentTree([
+      { index: 1, path: "A/sub/x.bin", size: 10 },
+      { index: 2, path: "B/z.txt", size: 30 },
+    ]));
+    const { container } = render(
+      <TorrentFileTree nodes={nodes} selectedIndexes={new Set()} searchQuery="" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "全部折叠" }));
+    fireEvent.click(screen.getByRole("button", { name: "全部展开" }));
+    expect(container.textContent).toContain("sub");
+    expect(container.textContent).toContain("x.bin");
+    expect(container.textContent).toContain("z.txt");
+    expect(screen.getByRole("button", { name: "全部折叠" })).toBeInTheDocument();
+  });
+
+  it.each([
+    [new Set<number>(), "false", "全选", "未选择全部文件，点击全选", [1, 2]],
+    [new Set([1]), "mixed", "全选", "未选择全部文件，点击全选", [1, 2]],
+    [new Set([1, 2]), "true", "取消全选", "已选择全部文件，点击取消", [1, 2]],
+  ])(
+    "表头复选框按全部文件的三态显示并触发同一组索引：%s",
+    (selectedIndexes, checked, ariaLabel, expectedHint, expected) => {
+      const nodes = fillDirectorySizes(buildTorrentTree([
+        { index: 1, path: "A/x.bin", size: 10 },
+        { index: 2, path: "B/y.bin", size: 20 },
+      ]));
+      const onToggleAll = jest.fn();
+      render(
+        <TorrentFileTree
+          nodes={nodes}
+          selectedIndexes={selectedIndexes}
+          searchQuery=""
+          onToggleAll={onToggleAll}
+        />,
+      );
+      const selectAll = screen.getByRole("checkbox", { name: ariaLabel });
+      expect(selectAll).toHaveAttribute("aria-checked", checked);
+      expect(selectAll).toHaveAttribute("title", expectedHint);
+      fireEvent.click(selectAll);
+      expect(onToggleAll).toHaveBeenCalledWith(expected);
+    },
+  );
+
+  it("只读模式表头复选框仅展示全部已选状态", () => {
+    const nodes = fillDirectorySizes(buildTorrentTree([
+      { index: 1, path: "A/x.bin", size: 10 },
+    ]));
+    const { container } = render(
+      <TorrentFileTree nodes={nodes} selectedIndexes={new Set([1])} searchQuery="" readonly />,
+    );
+    expect(container.querySelector(".torrent-tree-head .torrent-check")?.className).toContain("torrent-check-checked");
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
   });
 });

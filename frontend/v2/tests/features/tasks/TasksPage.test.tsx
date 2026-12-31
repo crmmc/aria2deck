@@ -425,6 +425,37 @@ describe("A1 task query", () => {
     expect(adminClose).toMatch(/right:\s*16px;/);
   });
 
+  it("移动端选择弹窗保留全宽搜索框，文件树表头与层级行共用列布局", () => {
+    const tasks = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const mobile = tasks.slice(tasks.indexOf("@media (max-width: 820px)"));
+    const toolbar = tasks.match(/(?:^|\n)\.torrent-toolbar\s*\{([^}]*)\}/)?.[1];
+    const sharedRow = tasks.match(/(?:\.torrent-tree-head,)\s*\n\.torrent-tree-row\s*\{([^}]*)\}/)?.[1];
+    const collapseAll = tasks.match(/(?:^|\n)\.torrent-tree-collapse-all\s*\{([^}]*)\}/)?.[1];
+    const header = mobile.match(/(?:^|\n)\s*\.torrent-wizard-header\s*\{([^}]*)\}/)?.[1];
+    const panel = mobile.match(/(?:^|\n)\s*\.torrent-wizard-panel\s*\{([^}]*)\}/)?.[1];
+    expect(toolbar).toMatch(/display:\s*block;/);
+    expect(sharedRow).toMatch(/grid-template-columns:\s*28px 28px minmax\(0, 1fr\) 110px;/);
+    expect(collapseAll).toMatch(/width:\s*100%;/);
+    expect(header).toMatch(/padding:\s*14px 56px 12px 16px;/);
+    expect(panel).toMatch(/gap:\s*8px;/);
+  });
+
+  it("文件树复选框三态使用固定居中盒，符号变化不产生位置偏移", () => {
+    const tasks = readFileSync(resolve(__dirname, "../../../src/styles/legacy/07-tasks.css"), "utf8");
+    const button = tasks.match(/(?:^|\n)\.torrent-check-button\s*\{([^}]*)\}/)?.[1];
+    const check = tasks.match(/(?:^|\n)\.torrent-check\s*\{([^}]*)\}/)?.[1];
+    const dash = tasks.match(/(?:^|\n)\.torrent-check-dash\s*\{([^}]*)\}/)?.[1];
+    expect(button).toMatch(/display:\s*inline-flex;/);
+    expect(button).toMatch(/align-items:\s*center;/);
+    expect(button).toMatch(/justify-content:\s*center;/);
+    expect(button).toMatch(/line-height:\s*0;/);
+    expect(check).toMatch(/justify-content:\s*center;/);
+    expect(check).toMatch(/line-height:\s*1;/);
+    expect(dash).toMatch(/width:\s*8px;/);
+    expect(dash).toMatch(/height:\s*2px;/);
+    expect(dash).toMatch(/background:\s*currentColor;/);
+  });
+
   it("task query 未命中时提示 BT 任务已结束", async () => {
     setup([]);
     renderPageAt("/tasks?task=99");
